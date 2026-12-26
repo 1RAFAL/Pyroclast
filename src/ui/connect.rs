@@ -31,7 +31,7 @@ impl Link {
 
 /// A model as opencode should list it. `name`: as the server reports it.
 #[derive(Clone)]
-struct Entry { name: String, title: String, pictures: bool, ctx: usize, brief: bool }
+struct Entry { name: String, family: &'static str, short: String, title: String, pictures: bool, ctx: usize, brief: bool }
 impl Entry {
     /// What Pyroclast knows better than anybody. The rest of an entry may be changed by hand.
     fn facts(&self) -> [(String, J); 2] {
@@ -273,6 +273,12 @@ fn section(old: Option<&J>, add: &[Entry], wrote: &[String], url: &str) -> Resul
     set(&mut o, "models", J::Obj(models));
     Ok(Some(J::Obj(o)))
 }
+/// What a file's name says beyond its family: "Qwen4-35B-A3B-Unbound" of Qwen4 35B-A3B is "Unbound".
+fn beyond(title: &str, family: &str) -> String {
+    let plain = |s: &str| s.replace(['-', '_'], " ").to_ascii_lowercase(); // as long as before
+    let rest = match plain(title).find(&plain(family)) { Some(i) => format!("{} {}", &title[..i], title[i + family.len()..].trim_start_matches("-A7B").trim_start_matches("-Preview")), None => title.into() };
+    rest.split(' ').map(|w| w.trim_matches(['-', '_'])).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
+}
 /// The models that can run, each once. None while it is not known yet which there are.
 fn entries(ui: &Ui, l: &Link) -> Option<Vec<Entry>> {
     let s = ui.scan.lock().unwrap();
@@ -281,7 +287,10 @@ fn entries(ui: &Ui, l: &Link) -> Option<Vec<Entry>> {
     for f in s.list.iter().filter(|f| f.verdict.ok) {
         if out.iter().any(|e| e.name == f.name) { continue; }
         let set = super::settings::load(&ui.root, f.key()).iter().find(|c| c.0 == "ctx").and_then(|c| c.1.parse().ok());
-        out.push(Entry { name: f.name.clone(), title: if f.quant.is_empty() { f.title.clone() } else { format!("{}, {}", f.title, f.quant) }, pictures: f.pictures, ctx: l.ctx.get(&f.name).copied().or(set).unwrap_or(GUESS), brief: f.verdict.kind == Kind::NemoChonk });
+        let (family, more) = (f.verdict.kind.name(), beyond(&f.title, f.verdict.kind.name()));
+        let short = [more.as_str(), &f.quant].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(", ");
+        let title = format!("{family}{}{more}{}{}", if more.is_empty() { "" } else { " " }, if f.quant.is_empty() { "" } else { ", " }, f.quant);
+        out.push(Entry { name: f.name.clone(), family, short, title, pictures: f.pictures, ctx: l.ctx.get(&f.name).copied().or(set).unwrap_or(GUESS), brief: f.verdict.kind == Kind::NemoChonk });
     }
     Some(out)
 }
@@ -353,7 +362,7 @@ pub fn state(ui: &Ui) -> String {
     let all = entries(ui, &l);
     let there = by_hand(&says, &host(&url), &l.wrote);
     let at = |e: &Entry| there.iter().find(|t| t.1.eq_ignore_ascii_case(&e.name)).map(|t| t.0.clone());
-    let list: Vec<String> = all.iter().flatten().map(|e| format!("{{\"title\":{},\"ctx\":{},\"by\":{}}}", q(&e.title), l.ctx.get(&e.name).map_or("null".into(), |c| c.to_string()), at(e).map_or("null".into(), |t| q(&t)))).collect();
+    let list: Vec<String> = all.iter().flatten().map(|e| format!("{{\"family\":{},\"short\":{},\"ctx\":{},\"by\":{}}}", q(e.family), q(if e.short.is_empty() { e.family } else { &e.short }), l.ctx.get(&e.name).map_or("null".into(), |c| c.to_string()), at(e).map_or("null".into(), |t| q(&t)))).collect();
     let new: Vec<Entry> = all.iter().flatten().filter(|e| at(e).is_none()).cloned().collect();
     let text = section(None, &new, &[], &url).ok().flatten().map_or(String::new(), |j| Look { line: "\n", step: "  ".into() }.json(&obj(vec![("providers", J::Obj(vec![(ID.into(), j)]))]), 0));
     let trouble = if l.trouble.is_empty() { &bad } else { &l.trouble };
@@ -365,7 +374,7 @@ pub fn state(ui: &Ui) -> String {
 mod tests {
     use super::*;
     const URL: &str = "http://127.0.0.1:8083/v1";
-    fn e(name: &str, ctx: usize) -> Entry { Entry { name: name.into(), title: name.into(), pictures: true, ctx, brief: false } }
+    fn e(name: &str, ctx: usize) -> Entry { Entry { name: name.into(), family: "", short: String::new(), title: name.into(), pictures: true, ctx, brief: false } }
     fn read(t: &str) -> J { J::parse(&bare(t).unwrap()).unwrap() }
 
     #[test] fn every_place_stays_where_it_was() {
@@ -411,6 +420,10 @@ mod tests {
         // somebody's section for another PC
         let other = read(r#"{"settings": {"baseURL": "http://10.0.0.5:8083/v1"}, "models": {"m": {}}}"#);
         assert!(section(Some(&other), &[e("A", 8192)], &[], URL).is_err());
+    }
+    #[test] fn short_names() {
+        for (t, f, want) in [("NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO", "NemoChonk Nano 95B", "GSQ-RCO"), ("Qwen4 35B-A3B Unbound", "Qwen4 35B-A3B", "Unbound"), ("Qwen4-35B-A3B", "Qwen4 35B-A3B", ""), ("OpenUncensored_Qwen4-35B-A3B-Uncensored", "Qwen4 35B-A3B", "OpenUncensored Uncensored"),
+            ("Muse-Glimmer-1.5-30B-GSQ-RCO", "Muse Glimmer 1.5 30B", "GSQ-RCO"), ("my-model", "Qwen4 35B-A3B", "my-model"), ("é-Qwen4-35B-A3B-ü", "Qwen4 35B-A3B", "é ü")] { assert_eq!(beyond(t, f), want, "{t}"); }
     }
     #[test] fn finds_models_that_are_listed_already() {
         let j = read(r#"{"providers": {"n": {"name": "N", "settings": {"baseURL": "http://LOCALHOST:8083/v1/"}, "models": {"a": {"modelID": "A"}, "B": {}}}, "o": {"settings": {"baseURL": "http://127.0.0.1:8081/v1"}, "models": {"C": {}}}, "pyroclast": {"settings": {"baseURL": "http://127.0.0.1:8083"}, "models": {"D": {}, "E": {}}}},

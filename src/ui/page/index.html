@@ -105,14 +105,14 @@
 <section id="setup" class="page" hidden>
   <div class="panel"><h2>Three steps</h2><ol id="steps"></ol></div>
   <div class="panel" id="link"><h2>opencode</h2>
-    <p id="link-text"></p>
+    <div id="link-top"><div><p class="state"><span class="lamp"></span><strong id="link-state" role="status"></strong></p><p id="link-text" class="dim"></p></div><button type="button" id="link-switch" class="main" hidden></button></div>
     <p id="link-trouble" class="bad" role="alert" hidden></p>
-    <ul id="link-models"></ul>
-    <p class="buttons"><button type="button" id="link-switch" class="main" hidden></button><span id="link-note" class="dim" role="status"></span></p>
+    <div id="link-models"></div>
+    <p id="link-note" class="dim" hidden></p>
     <details id="link-more" hidden><summary>Do it by hand</summary><p class="row"><button type="button" class="small" id="link-copy">Copy</button><span id="link-file" class="dim"></span></p><pre id="link-json"></pre></details>
   </div>
   <div class="panel"><h2>Your PC</h2>
-    <p class="row"><button type="button" id="recheck">Check again</button><span class="dim">This only looks and changes nothing.</span></p>
+    <p class="row"><button type="button" id="recheck">Check again</button><span class="dim" id="check-text" role="status">This only looks and changes nothing.</span></p>
     <ul id="checks"></ul>
   </div>
 </section>
