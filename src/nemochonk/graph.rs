@@ -29,11 +29,22 @@ const SEEN: usize = 2048; // pairs the draft head attends to
 use super::model::{FEW, SHORT}; // the draft head proposes the most common tokens: the first rows of the output head
 const EXTRA: usize = 4096; // rare words, from row FEW on, that it may propose besides because the chats have shown them; whole groups of `s_max`
 const KV_BLOCK: usize = 8 * KV_POS * 1280;
-/// Bytes of a block of 4096 positions of context. Keys and values at 4 bits are Qwen4's alone.
-fn kv_block(kv: Kv) -> Result<usize, String> { if kv == Kv::F16 { Ok(KV_BLOCK) } else { Err(format!("--kv {}: NemoChonk keeps its keys and values as f16 only", kv.name())) } }
-fn kv_kv_block(kv: Kv) -> usize { if kv == Kv::F16 { KV_KV_BLOCK } else { 0 } }
-fn kv_kv_layer(kv: Kv) -> usize { if kv == Kv::F16 { KV_KV_LAYER } else { 0 } }
-fn kv_stage_layer(kv: Kv) -> usize { if kv == Kv::F16 { KV_KV_LAYER } else { 0 } }
+/// Bytes of a key and of a value: of one position in one layer. With fewer bits, 32 elements share a scale (kernels/kvq.h).
+fn kv_vectors(kv: Kv) -> Result<(usize, usize), String> {
+    let of = |bits: usize| 256 * bits / 8 + 256 / 32 * 2;
+    Ok(match kv {
+        Kv::F16 => (512, 512),
+        Kv::Int8 => (of(8), of(8)),
+        Kv::K6v4 => (of(6), of(4)),
+        Kv::Q4 => (of(4), of(4)),
+        Kv::Nvfp4 => return Err("--kv nvfp4 is for Qwen4; NemoChonk has int8, k6v4 and q4_0".into()),
+    })
+}
+/// Bytes of a block of 4096 positions of context: with the indexer's keys, without them, and those of one layer.
+fn kv_block(kv: Kv) -> Result<usize, String> { kv_vectors(kv).map(|(k, v)| KV_LAYERS * (KV_POS * (k + v) + KV_IDX_LAYER)) }
+fn kv_kv_block(kv: Kv) -> usize { KV_LAYERS * kv_kv_layer(kv) }
+fn kv_kv_layer(kv: Kv) -> usize { kv_vectors(kv).map_or(0, |(k, v)| KV_POS * (k + v)) }
+fn kv_stage_layer(kv: Kv) -> usize { kv_kv_layer(kv) }
 /// Streamed KV layout: the indexer keys stay in VRAM; K and V of each block live in the window ring or host spill.
 const KV_LAYERS: usize = 8;
 const KV_IDX_LAYER: usize = KV_POS * 128 * 2;
@@ -151,7 +162,22 @@ impl Sift {
         s.launch(best, (self.t as u32, 1), 256, self);
     }
 }
+impl SiftL {
+    fn limits(&self, s: &Stream, few: Kernel, floor: Kernel) {
+        s.launch(few, (groups(self.s.nf as usize, 16), 1), 32, self);
+        s.launch(floor, (self.s.t as u32, 1), 256, &self.s);
+    }
+    fn search(&self, s: &Stream, sift: Kernel, best: Kernel) {
+        s.launch(sift, (groups(self.s.t as usize, 64), groups((self.s.pos + self.s.t) as usize, Sift::SEG)), 256, self);
+        s.launch(best, (self.s.t as u32, 1), 256, &self.s);
+    }
+}
 #[repr(C)] #[derive(Clone, Copy)] struct AttnAS { x: Ptr, kv: Ptr, q: Ptr, iw: Ptr, nw: Ptr, nb: Ptr, y: Ptr, score: Ptr, list: Ptr, dots: Ptr, part: Ptr, layer: i32, pos: i32, t: i32, chunk: i32, stride: i32, eps: f32, win_base: Ptr, spill: Ptr, win_mask: u32, first: u32, stage: Ptr }
+/// AttnArgsL and SiftArgsL of kernels/kvless.h: for keys and values with fewer bits, where the blocks are.
+#[repr(C)] #[derive(Clone, Copy)] struct AttnAL { a: AttnA, win: Ptr, spill: Ptr, stage: Ptr, idx: Ptr, win_step: i64, win_mask: u32, first: u32, block: u32, of_layer: u32, idx_step: u32, idx_layer: u32 }
+#[repr(C)] #[derive(Clone, Copy)] struct SiftL { s: Sift, idx: Ptr, idx_step: u32, idx_layer: u32 }
+/// The kernels for keys and values with fewer bits, those that depend on their format.
+#[derive(Clone, Copy)] struct Less { d_prep: Kernel, p_prep: Kernel, dot: Kernel, val: Kernel, tiles: Kernel, exact: Kernel }
 #[repr(C)] #[derive(Clone, Copy)] struct PrepBesideS { a: AttnAS, f: FfnA }
 #[derive(Clone, Copy)] struct SpillKernels { d_prep_s: Kernel, p_prep_s: Kernel, p_idx_score_s: Kernel, p_idx_tiles_s: Kernel, a_dot_s: Kernel, p_dot_tiles_s: Kernel, a_val_s: Kernel, p_attn_exact_s: Kernel, d_idx_score_s: [Kernel; VT], d_prep_beside_s: [Kernel; VT] }
 impl SpillKernels {
@@ -172,10 +198,25 @@ kernels! {
     p_idx_norm p_idx_score p_idx_tiles p_sift_few p_sift_floor p_sift p_sift_best p_dot_tiles t_row a_dot a_soft a_val d_attn_sum p_attn_sum t_hist t_pick t_count t_emit v_put s_adjust s_max s_gum s_sum s_pick d_token
     d_copy d_flag d_stamp m_norm m_norm_many m_norm_half m_sum m_pick m_pick_own
     c_gdp c_attn_prep c_dot c_soft c_val c_attn_sum
+    d_attn_prep_i8 p_attn_prep_i8 a_dot_i8 a_val_i8 p_dot_tiles_i8 p_attn_exact_i8
+    d_attn_prep_k6 p_attn_prep_k6 a_dot_k6 a_val_k6 p_dot_tiles_k6 p_attn_exact_k6
+    d_attn_prep_q4 p_attn_prep_q4 a_dot_q4 a_val_q4 p_dot_tiles_q4 p_attn_exact_q4
+    d_attn_sum_back p_attn_sum_back p_idx_score_l p_idx_tiles_l p_sift_few_l p_sift_l
+}
+impl Kernels {
+    fn less(&self, kv: Kv) -> Option<Less> {
+        let k = self;
+        Some(match kv {
+            Kv::F16 | Kv::Nvfp4 => return None,
+            Kv::Int8 => Less { d_prep: k.d_attn_prep_i8, p_prep: k.p_attn_prep_i8, dot: k.a_dot_i8, val: k.a_val_i8, tiles: k.p_dot_tiles_i8, exact: k.p_attn_exact_i8 },
+            Kv::K6v4 => Less { d_prep: k.d_attn_prep_k6, p_prep: k.p_attn_prep_k6, dot: k.a_dot_k6, val: k.a_val_k6, tiles: k.p_dot_tiles_k6, exact: k.p_attn_exact_k6 },
+            Kv::Q4 => Less { d_prep: k.d_attn_prep_q4, p_prep: k.p_attn_prep_q4, dot: k.a_dot_q4, val: k.a_val_q4, tiles: k.p_dot_tiles_q4, exact: k.p_attn_exact_q4 },
+        })
+    }
 }
 
 // Decode kernels that exist once per number of tokens in the pass; index with T - 1.
-batch_kernels! { d_gemv_768 d_gemv_1536 d_gemv_3072 d_gemv_3072_act d_gemv_4096 d_gemv_6144 d_gemv_12288 d_router d_ffn1 d_ffn2 d_idx_score d_gdp_beside d_prep_beside c_gdp_beside c_prep_beside }
+batch_kernels! { d_gemv_768 d_gemv_1536 d_gemv_3072 d_gemv_3072_act d_gemv_4096 d_gemv_6144 d_gemv_12288 d_router d_ffn1 d_ffn2 d_idx_score d_gdp_beside d_prep_beside c_gdp_beside c_prep_beside d_idx_score_l d_beside }
 
 /// How prompts are read: PYROCLAST_PROMPT = fp32 (token by token, without the matrix units) or exact (the recurrence and the
 /// attention in f64, slow), both for measuring; otherwise the matrix units.
@@ -1397,8 +1438,22 @@ impl Engine {
     fn complete(&self) -> bool { true }
     fn tokens_after(&self, t: usize) -> usize { t }
 }
+/// The blocks from a.kv, their end, downwards: `block` bytes each, of which `layer` are the keys and values of a layer.
+fn less_whole(a: AttnA, block: usize, layer: usize) -> AttnAL {
+    let of_layer = (block / KV_LAYERS) as u32;
+    AttnAL { a, win: a.kv - block as Ptr, spill: 0, stage: 0, idx: a.kv + layer as Ptr, win_step: -(block as i64), win_mask: !0, first: 0, block: block as u32, of_layer, idx_step: block as u32, idx_layer: of_layer }
+}
 impl Engine {
     fn spill_args(&self, a: AttnA) -> AttnAS { AttnAS { x: a.x, kv: a.kv, q: a.q, iw: a.iw, nw: a.nw, nb: a.nb, y: a.y, score: a.score, list: a.list, dots: a.dots, part: a.part, layer: a.layer, pos: a.pos, t: a.t, chunk: a.chunk, stride: a.stride, eps: a.eps, win_base: self.win_base, spill: self.spill_dev, win_mask: self.win_mask, first: self.first as u32, stage: self.stage } }
+    /// The same for keys and values with fewer bits: one kind of kernels, whether old blocks are in RAM or not.
+    fn less_args(&self, a: AttnA) -> AttnAL {
+        let (kvb, layer) = (self.kvb, kv_kv_layer(self.opt.kv));
+        if self.win > 0 {
+            AttnAL { a, win: self.win_base, spill: self.spill_dev, stage: self.stage, idx: self.win_base, win_step: self.kvkvb as i64, win_mask: self.win_mask, first: self.first as u32, block: self.kvkvb as u32, of_layer: layer as u32, idx_step: KV_IDX_BLOCK as u32, idx_layer: KV_IDX_LAYER as u32 }
+        } else {
+            less_whole(a, kvb, layer)
+        }
+    }
     fn run_experts(&self, layer: usize, b: &Batch, (_, th, first, second): (usize, u32, Kernel, Kernel)) {
         let x = self.expert_args(layer, b);
         self.main.launch(first, (XG.0, (b.g1 - b.g0) as u32), th, &x);
@@ -1455,7 +1510,7 @@ impl Engine {
     /// Where a pass leaves what the draft head wants to see of the model.
     fn for_draft(&self) -> Ptr { self.sc.xa }
     /// Whether one pass can serve several chats, see `Rows` in engine.rs.
-    fn shares(&self) -> bool { true }
+    fn shares(&self) -> bool { self.opt.kv == Kv::F16 } // the kernels for several chats read f16
     /// The 40 blocks for `n` tokens; their final hidden states land in sc.xa. With `rows` they belong to several chats, and `pos` means nothing.
     fn graph(&self, ids: Ptr, pos: usize, n: usize, rows: Option<&Rows>) {
         let m = self.m.clone();
@@ -1501,7 +1556,11 @@ impl Engine {
                         self.rest(&m, b, n, r1, r2);
                         continue;
                     }
-                    if moe {
+                    let less = k.less(self.opt.kv);
+                    if let Some(l) = less {
+                        s.launch(l.d_prep, (tn, 1), 256, &self.less_args(t));
+                        if moe { s.launch(kt.d_beside[i], (tn * 80, 1), 256, &beside); }
+                    } else if moe {
                         if let Some(sk) = self.sk { s.launch(sk.d_prep_beside_s[i], (tn + tn * 80, 1), 256, &PrepBesideS { a: self.spill_args(t), f: beside }); }
                         else { s.launch(kt.d_prep_beside[i], (tn + tn * 80, 1), 256, &PrepBeside { a: t, f: beside }); }
                     } else if let Some(sk) = self.sk { s.launch(sk.d_prep_s, (tn, 1), 256, &self.spill_args(t)); }
@@ -1510,7 +1569,8 @@ impl Engine {
                         s.launch(k.d_idx_norm, (tn, 1), 256, &AttnA { x: sc.xa, nw: a.qw, nb: a.qb_b, y: sc.us, ..t });
                         self.gemv(&a.qb, sc.us, self.sc.iq, n);
                         let it = AttnA { x: sc.iq, ..t };
-                        if let Some(sk) = self.sk { s.launch(sk.d_idx_score_s[i], (groups(end, 128), 1), 32, &self.spill_args(it)); }
+                        if less.is_some() { s.launch(kt.d_idx_score_l[i], (groups(end, 128), 1), 32, &self.less_args(it)); }
+                        else if let Some(sk) = self.sk { s.launch(sk.d_idx_score_s[i], (groups(end, 128), 1), 32, &self.spill_args(it)); }
                         else { s.launch(kt.d_idx_score[i], (groups(end, 128), 1), 32, &it); }
                         self.best(sc.score, sc.list, end, pos + 1, n);
                         t.list = sc.list;
@@ -1518,7 +1578,12 @@ impl Engine {
                     let g = groups(end.min(TOPN), 32);
                     // a_dot's results do not depend on its chunk; a_val's do, its chunks are sums of their own
                     let (gd, dot) = (groups(end.min(TOPN), DOTS), AttnA { chunk: DOTS as i32, ..t });
-                    if let Some(sk) = self.sk {
+                    if let Some(l) = less {
+                        s.launch(l.dot, (gd, tn), 32, &self.less_args(dot));
+                        s.launch(k.a_soft, (16, tn), 256, &t);
+                        s.launch(l.val, (g, tn), 32, &self.less_args(t));
+                        s.launch(k.d_attn_sum_back, (16, tn), 256, &t);
+                    } else if let Some(sk) = self.sk {
                         let ts = self.spill_args(t);
                         s.launch(sk.a_dot_s, (gd, tn), 32, &self.spill_args(dot));
                         s.launch(k.a_soft, (16, tn), 256, &t);
@@ -1694,6 +1759,7 @@ impl Engine {
     }
     /// Times every decode kernel: many launches back to back, so launch and barrier overhead is included once each.
     fn profile_decode(&mut self) {
+        if self.opt.kv != Kv::F16 { println!("(the times of single kernels are for --kv f16)"); return; }
         let m = self.m.clone();
         let (k, s, sc, eps) = (self.k, self.main, &self.sc, m.eps);
         let (g, gb) = m.blocks.iter().find_map(|b| if let Mixer::Gdp(g) = &b.mixer { Some((*g, b)) } else { None }).unwrap();
@@ -1840,7 +1906,8 @@ impl Engine {
         let a = self.m.blocks.iter().rev().find_map(|b| if let Mixer::Attn(a) = &b.mixer { Some(a) } else { None }).unwrap();
         self.main.sync();
         let it = AttnA { x: sc.iq, kv: self.kv_end, q: 0, iw: sc.aiw, nw: 0, nb: 0, y: 0, score: sc.score, list: 0, dots: 0, part: 0, layer: a.layer as i32, pos: n as i32 - 1, t: 1, chunk: 32, stride: n as i32, eps: 1e-6 };
-        if let Some(sk) = self.sk { self.main.launch(sk.d_idx_score_s[0], (groups(n, 128), 1), 32, &self.spill_args(it)); }
+        if self.opt.kv != Kv::F16 { self.main.launch(self.kt.d_idx_score_l[0], (groups(n, 128), 1), 32, &self.less_args(it)); }
+        else if let Some(sk) = self.sk { self.main.launch(sk.d_idx_score_s[0], (groups(n, 128), 1), 32, &self.spill_args(it)); }
         else { self.main.launch(self.kt.d_idx_score[0], (groups(n, 128), 1), 32, &it); }
         self.best(sc.score, sc.list, n, n, 1);
         self.main.sync();
@@ -1860,7 +1927,7 @@ impl Engine {
             let at = if self.win > 0 {
                 self.win_base - ((j / KV_POS + 1) * self.kv_idxb) as Ptr + (a.layer * KV_IDX_LAYER + j % KV_POS * 256) as Ptr
             } else {
-                self.kv_end - ((j / KV_POS + 1) * KV_BLOCK) as Ptr + (a.layer * KV_POS * 1280 + KV_POS * 1024 + j % KV_POS * 256) as Ptr
+                self.kv_end - ((j / KV_POS + 1) * self.kvb) as Ptr + (a.layer * (self.kvb / KV_LAYERS) + kv_kv_layer(self.opt.kv) + j % KV_POS * 256) as Ptr
             };
             let k: Vec<f32> = get(at, 256).iter().flat_map(|&x| [x as u16, (x >> 16) as u16]).map(crate::gguf::f16_to_f32).collect();
             let s: f32 = (0..4).map(|h| w[h] * (0..128).map(|i| q[h * 128 + i] * k[i]).sum::<f32>().max(0.0)).sum();
@@ -2016,7 +2083,9 @@ impl Engine {
         self.gemm(&a.proj, x, sc.proj, n, false);
         let end = pos + n;
         let base = AttnA { x: sc.proj, kv: self.kv_end, q: sc.aq, iw: sc.aiw, nw: a.kw, nb: a.kb, y: sc.o, score: sc.score, list: 0, dots: sc.dots, part: sc.apart, layer: a.layer as i32, pos: pos as i32, t: n as i32, chunk: 64, stride: end as i32, eps: 1e-6 };
-        if let Some(sk) = self.sk { s.launch(sk.p_prep_s, (n as u32, 1), 256, &self.spill_args(base)); }
+        let less = k.less(self.opt.kv);
+        if let Some(l) = less { s.launch(l.p_prep, (n as u32, 1), 256, &self.less_args(base)); }
+        else if let Some(sk) = self.sk { s.launch(sk.p_prep_s, (n as u32, 1), 256, &self.spill_args(base)); }
         else { s.launch(k.p_attn_prep, (n as u32, 1), 256, &base); }
         if end > TOPN {
             s.launch(k.p_idx_norm, (n as u32, 1), 256, &AttnA { x, nw: a.qw, nb: a.qb_b, y: um, ..base }); // um is free until the output
@@ -2037,9 +2106,17 @@ impl Engine {
                 let x = AttnA { x: sc.iq + (o * 1024) as Ptr, iw: sc.aiw + (o * 16) as Ptr, pos: (pos + o) as i32, t: lists.len() as i32, list: sc.score, ..base };
                 let rest = sc.score + (Sift::MOST * TOPN * 4) as Ptr; // behind the lists
                 let limits = if split { rest } else { sc.dots };
-                Sift::sample(&x, lists.len(), SIFT_STEP, limits).limits(&s, k.p_sift_few, k.p_sift_floor);
+                let sample = Sift::sample(&x, lists.len(), SIFT_STEP, limits);
                 let rows = if split { Sift::rows(&x, limits, sc.dots, limits + (lists.len() * 4) as Ptr) } else { Sift::batch(&x, limits, rest) };
-                rows.search(&s, k.p_sift, k.p_sift_best);
+                if less.is_some() {
+                    let l = self.less_args(x);
+                    let of = |s: Sift| SiftL { s, idx: l.idx, idx_step: l.idx_step, idx_layer: l.idx_layer };
+                    of(sample).limits(&s, k.p_sift_few_l, k.p_sift_floor);
+                    of(rows).search(&s, k.p_sift_l, k.p_sift_best);
+                } else {
+                    sample.limits(&s, k.p_sift_few, k.p_sift_floor);
+                    rows.search(&s, k.p_sift, k.p_sift_best);
+                }
             }
             let c = batch.min(if deep { lists.end } else { n } - o);
             next += c;
@@ -2050,11 +2127,13 @@ impl Engine {
                 let x = AttnA { x: off(sc.iq, 1024), ..t };
                 if deep {
                 } else if tiles {
-                    if let Some(sk) = self.sk { s.launch(sk.p_idx_tiles_s, (groups(last, 16), 1), 32, &self.spill_args(x)); }
+                    if less.is_some() { s.launch(k.p_idx_tiles_l, (groups(last, 16), 1), 32, &self.less_args(x)); }
+                    else if let Some(sk) = self.sk { s.launch(sk.p_idx_tiles_s, (groups(last, 16), 1), 32, &self.spill_args(x)); }
                     else { s.launch(k.p_idx_tiles, (groups(last, 16), 1), 32, &x); }
                     s.launch(k.t_row, (c as u32, 1), 256, &Top { v: sc.score, hist: 0, meta: 0, cnt: 0, out: sc.list, stride: end as i32, n0: (pos + o + 1) as i32, inc: 1, level: 0 });
                 } else {
-                    if let Some(sk) = self.sk { s.launch(sk.p_idx_score_s, (groups(last, 128), c as u32), 32, &self.spill_args(x)); }
+                    if less.is_some() { s.launch(k.p_idx_score_l, (groups(last, 128), c as u32), 32, &self.less_args(x)); }
+                    else if let Some(sk) = self.sk { s.launch(sk.p_idx_score_s, (groups(last, 128), c as u32), 32, &self.spill_args(x)); }
                     else { s.launch(k.p_idx_score, (groups(last, 128), c as u32), 32, &x); }
                     self.top(sc.score, sc.list, end, pos + o + 1, 1, c);
                 }
@@ -2063,11 +2142,19 @@ impl Engine {
             }
             let g = (groups(last.min(TOPN), 64), c as u32);
             if prompt_kind() == Prompt::Exact {
-                if let Some(sk) = self.sk { s.launch(sk.p_attn_exact_s, (16, c as u32), 256, &self.spill_args(t)); }
+                if let Some(l) = less { s.launch(l.exact, (16, c as u32), 256, &self.less_args(t)); }
+                else if let Some(sk) = self.sk { s.launch(sk.p_attn_exact_s, (16, c as u32), 256, &self.spill_args(t)); }
                 else { s.launch(k.p_attn_exact, (16, c as u32), 256, &t); }
                 continue;
             }
-            if let Some(sk) = self.sk {
+            if let Some(l) = less {
+                s.launch(if tiles { l.tiles } else { l.dot }, g, 32, &self.less_args(t));
+                self.stamp("attention, keys");
+                s.launch(k.a_soft, (16, c as u32), 256, &t);
+                s.launch(l.val, g, 32, &self.less_args(t));
+                s.launch(k.p_attn_sum_back, (16, c as u32), 256, &t);
+                self.stamp("attention, softmax and values");
+            } else if let Some(sk) = self.sk {
                 let ts = self.spill_args(t);
                 s.launch(if tiles { sk.p_dot_tiles_s } else { sk.a_dot_s }, g, 32, &ts);
                 self.stamp("attention, keys");
@@ -2209,4 +2296,139 @@ mod layout_tests {
         near.hear(&mut l);
         assert_eq!((near.n, l.heard), (5, [3, 0]));
     }
+}
+
+/// `pyroclast kv-test`: attention on keys and values with fewer bits against a plain calculation in f64 on what the kernels stored, for a
+/// context that lies in VRAM as a whole and for one with old blocks in RAM; and how far what they stored is from the f16 keys and values.
+pub fn kv_test() -> Result<(), String> {
+    use crate::gguf::{f16_to_f32, f32_to_f16};
+    use crate::muse::kvq;
+    const AD: usize = 256;
+    const AH: usize = 16;
+    const ID: usize = 128;
+    const IH: usize = 4;
+    const ADIM: usize = 4740;
+    let module = Module::load(hip::gpu().nemochonk())?;
+    let (k, kt, s) = (Kernels::new(&module), Batched::new(&module), Stream::new());
+    let (blocks, total, layer, t) = (3usize, 2 * KV_POS + 700, 5usize, 5usize);
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut rnd = || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; ((seed >> 40) as f32 / 8388608.0) - 1.0 };
+    let up = |v: *const u8, n: usize| { let p = hip::malloc(n); s.copy_h2d(p, v, n); s.sync(); p };
+    let read = |p: Ptr, n: usize| { let mut v = vec![0u8; n]; s.copy_d2h(v.as_mut_ptr(), p, n); s.sync(); v };
+    let floats = |p: Ptr, n: usize| -> Vec<f32> { read(p, n * 4).chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect() };
+    // some columns are much larger than the others, as in the model
+    let xs: Vec<u16> = (0..total * ADIM).map(|i| f32_to_f16(rnd() * rnd() * if i % ADIM % 61 == 0 { 9.0 } else { 1.0 })).collect();
+    let last: Vec<f32> = xs[(total - t) * ADIM..].iter().map(|&x| f16_to_f32(x)).collect();
+    let (dx, dlast, one) = (up(xs.as_ptr() as _, xs.len() * 2), up(last.as_ptr() as _, last.len() * 4), up(vec![1f32; ID].as_ptr() as _, ID * 4));
+    let (q, iw, y) = (hip::malloc(total * AH * AD * 4), hip::malloc(total * IH * 4), hip::malloc(t * AH * AD * 4));
+    let (dots, part, score) = (hip::malloc(t * AH * TOPN * 4), hip::malloc(t * 64 * AH * AD * 4), hip::malloc(t * total * 4));
+    let pos = total - t;
+    let iq: Vec<f32> = (0..t * IH * ID).map(|_| f16_to_f32(f32_to_f16(rnd()))).collect();
+    let iq16: Vec<u16> = iq.iter().map(|&x| f32_to_f16(x)).collect();
+    let (diq, diq16) = (up(iq.as_ptr() as _, iq.len() * 4), up(iq16.as_ptr() as _, iq16.len() * 2));
+    // every token looks at positions of its own, from all blocks
+    let lists: Vec<Vec<i32>> = (0..t).map(|r| { let n = pos + r + 1; let mut of: Vec<(u32, i32)> = (0..n as i32).map(|p| (rnd().to_bits(), p)).collect(); of.sort(); let mut l: Vec<i32> = of[..TOPN].iter().map(|x| x.1).collect(); l.sort(); l }).collect();
+    let list = up(lists.concat().as_ptr() as _, t * TOPN * 4);
+    for kv in [Kv::Int8, Kv::K6v4, Kv::Q4] {
+        let l = k.less(kv).unwrap();
+        let ((kb, vb), (kbits, vbits)) = (kv_vectors(kv)?, match kv { Kv::Int8 => (8, 8), Kv::K6v4 => (6, 4), _ => (4, 4) });
+        let (block, bare, of) = (kv_block(kv)?, kv_kv_block(kv), kv_kv_layer(kv));
+        let mem = hip::malloc(blocks * block);
+        s.zero(mem, blocks * block);
+        let base = AttnA { x: dx, kv: mem + (blocks * block) as Ptr, q, iw, nw: one, nb: one, y, score, list: 0, dots, part, layer: layer as i32, pos: 0, t: total as i32, chunk: 32, stride: total as i32, eps: 1e-6 };
+        s.launch(l.p_prep, (total as u32, 1), 256, &less_whole(base, block, of));
+        s.sync();
+        let host = read(mem, blocks * block);
+        let at = |p: usize| (blocks - 1 - p / KV_POS) * block + layer * (block / KV_LAYERS);
+        let keys: Vec<[f32; AD]> = (0..total).map(|p| kvq::key(&host[at(p) + p % KV_POS * kb..], kbits)).collect();
+        let vals: Vec<[f32; AD]> = (0..total).map(|p| kvq::key(&host[at(p) + KV_POS * kb + p % KV_POS * vb..], vbits)).collect();
+        // how far what is stored is from what the f16 KV would hold
+        let (mut off, mut all) = ([0f64; 2], [0f64; 2]);
+        for p in 0..total { for (i, (first, got)) in [(4096, &keys[p]), (4352, &vals[p])].into_iter().enumerate() {
+            let mut b: Vec<f64> = got.iter().map(|&x| x as f64).collect();
+            kvq::turn(&mut b);
+            for (e, b) in b.iter().enumerate() { let a = f16_to_f32(xs[p * ADIM + first + e]) as f64; off[i] += (a - b / 16.0).powi(2); all[i] += a * a; }
+        } }
+        let far = |i: usize| (off[i] / all[i]).sqrt();
+        let most = |bits: usize| match bits { 8 => 0.01, 6 => 0.03, _ => 0.13 };
+        if far(0) > most(kbits) || far(1) > most(vbits) { return Err(format!("kv-test (NemoChonk), {}: keys are off by {:.4}, values by {:.4}", kv.name(), far(0), far(1))); }
+        // the same context with block 0 in RAM (here: elsewhere), as --kv-spill has it: indexer keys below, a ring of two blocks above
+        let ring = hip::malloc(blocks * KV_IDX_BLOCK + 2 * bare);
+        let old = hip::malloc(bare);
+        for b in 0..blocks { for lay in 0..KV_LAYERS {
+            let from = ((blocks - 1 - b) * block + lay * (block / KV_LAYERS)) as usize;
+            s.copy_h2d(ring + ((blocks - 1 - b) * KV_IDX_BLOCK + lay * KV_IDX_LAYER) as Ptr, host[from + of..].as_ptr(), KV_IDX_LAYER);
+            let to = if b == 0 { old + (lay * of) as Ptr } else { ring + (blocks * KV_IDX_BLOCK + (b & 1) * bare + lay * of) as Ptr };
+            s.copy_h2d(to, host[from..].as_ptr(), of);
+        } }
+        s.sync();
+        let split = |a: AttnA| AttnAL { a, win: ring + (blocks * KV_IDX_BLOCK) as Ptr, spill: old, stage: 0, idx: ring + (blocks * KV_IDX_BLOCK) as Ptr, win_step: bare as i64, win_mask: 1, first: 1, block: bare as u32, of_layer: of as u32, idx_step: KV_IDX_BLOCK as u32, idx_layer: KV_IDX_LAYER as u32 };
+        let mut told = vec![];
+        for (whole, short) in [(true, false), (false, false), (true, true)] {
+            // `short`: few positions, all of them seen, so no list
+            let pos = if short { 700 - t } else { pos };
+            let place = |a: AttnA| if whole { less_whole(a, block, of) } else { split(a) };
+            let rows: Vec<f32> = if short { xs[pos * ADIM..(pos + t) * ADIM].iter().map(|&x| f16_to_f32(x)).collect() } else { last.clone() };
+            let drows = if short { up(rows.as_ptr() as _, rows.len() * 4) } else { dlast };
+            let a = AttnA { x: drows, pos: pos as i32, t: t as i32, list: if short { 0 } else { list }, ..base };
+            let slot = |p: usize| if whole { mem + (at(p) + p % KV_POS * kb) as Ptr } else { ring + (blocks * KV_IDX_BLOCK + (p / KV_POS & 1) * bare + layer * of + p % KV_POS * kb) as Ptr };
+            let before = read(slot(pos), t * kb);
+            s.launch(l.d_prep, (t as u32, 1), 256, &place(a));
+            s.sync();
+            if read(slot(pos), t * kb) != before { return Err(format!("kv-test (NemoChonk), {}: writing stores other keys than reading a prompt", kv.name())); }
+            let qs = floats(q, t * AH * AD);
+            // queries times keys, without the turn, are what the f16 KV's kernels calculate: x / 16 . k
+            let mut want = vec![0f64; t * AH * AD];
+            for (i, o) in want.chunks_exact_mut(AD).enumerate() {
+                let (r, qv) = (i / AH, &qs[i * AD..(i + 1) * AD]);
+                let seen: Vec<usize> = if short { (0..pos + r + 1).collect() } else { lists[r].iter().map(|&p| p as usize).collect() };
+                let sc: Vec<f64> = seen.iter().map(|&p| qv.iter().zip(&keys[p]).map(|(a, b)| *a as f64 * *b as f64).sum()).collect();
+                let m = sc.iter().copied().fold(f64::MIN, f64::max);
+                let mut z = 0.0;
+                for (&p, s) in seen.iter().zip(&sc) { let c = (s - m).exp(); z += c; for (o, v) in o.iter_mut().zip(&vals[p]) { *o += c * *v as f64; } }
+                kvq::turn(o);
+                for o in o.iter_mut() { *o /= 16.0 * z; }
+            }
+            let size = (want.iter().map(|x| x * x).sum::<f64>() / want.len() as f64).sqrt();
+            let n = if short { pos + t } else { TOPN };
+            for name in ["writing", "prompt", "exact"] {
+                let small = AttnA { chunk: DOTS as i32, ..a };
+                let a = AttnA { chunk: if name == "prompt" { 64 } else { 32 }, ..a };
+                let (g, tn) = (groups(n, a.chunk as usize), t as u32);
+                match name {
+                    "writing" => { s.launch(l.dot, (groups(n, DOTS), tn), 32, &place(small)); s.launch(k.a_soft, (16, tn), 256, &a); s.launch(l.val, (g, tn), 32, &place(a)); s.launch(k.d_attn_sum_back, (16, tn), 256, &a); }
+                    "prompt" => { s.launch(l.tiles, (g, tn), 32, &place(a)); s.launch(k.a_soft, (16, tn), 256, &a); s.launch(l.val, (g, tn), 32, &place(a)); s.launch(k.p_attn_sum_back, (16, tn), 256, &a); }
+                    _ => s.launch(l.exact, (16, tn), 256, &place(a)),
+                }
+                s.sync();
+                let got: Vec<f32> = if name == "writing" { floats(y, t * AH * AD) } else { read(y, t * AH * AD * 2).chunks_exact(2).map(|b| f16_to_f32(u16::from_le_bytes([b[0], b[1]]))).collect() };
+                let worst = got.iter().zip(&want).map(|(a, b)| (*a as f64 - b).abs() / (size + b.abs())).fold(0.0, f64::max);
+                let name = format!("{name}{}{}", if short { ", short" } else { "" }, if whole { "" } else { ", blocks in RAM" });
+                if worst.is_nan() || worst > 0.002 { return Err(format!("kv-test (NemoChonk), {}: {name} is off by up to {worst:.5}; before: {}", kv.name(), told.join(", "))); }
+                told.push(format!("{name} {worst:.5}"));
+            }
+            if short { hip::free(drows); continue; }
+            // the search: scores of the indexer's keys, by all kernels that calculate them
+            let w: Vec<f32> = (0..t * IH).map(|i| 0.05 + 0.01 * (i % 5) as f32).collect();
+            let dw = up(w.as_ptr() as _, w.len() * 4);
+            let ix = AttnA { x: diq, iw: dw, ..a };
+            let of_idx = |p: usize| { let o = at(p) + of + p % KV_POS * ID * 2; host[o..o + ID * 2].chunks_exact(2).map(|b| f16_to_f32(u16::from_le_bytes([b[0], b[1]])) as f64).collect::<Vec<f64>>() };
+            let some: Vec<usize> = (0..pos).step_by(97).chain([KV_POS - 1, KV_POS, 2 * KV_POS - 1, 2 * KV_POS, pos]).collect();
+            for (name, kernel, g, x) in [("d_idx_score_l", kt.d_idx_score_l[t - 1], (groups(total, 128), 1), diq), ("p_idx_score_l", k.p_idx_score_l, (groups(total, 128), t as u32), diq16), ("p_idx_tiles_l", k.p_idx_tiles_l, (groups(total, 16), 1), diq16)] {
+                s.zero(score, t * total * 4);
+                s.launch(kernel, g, 32, &place(AttnA { x, ..ix }));
+                s.sync();
+                let got = floats(score, t * total);
+                for &p in &some { let key = of_idx(p); for r in 0..t {
+                    let want: f64 = (0..IH).map(|h| w[r * IH + h] as f64 * (0..ID).map(|e| iq[(r * IH + h) * ID + e] as f64 * key[e]).sum::<f64>().max(0.0)).sum();
+                    if (got[r * total + p] as f64 - want).abs() > 1e-4 * (1.0 + want) { return Err(format!("kv-test (NemoChonk), {}: {name} gives {} for position {p}, not {want}", kv.name(), got[r * total + p])); }
+                } }
+            }
+            hip::free(dw);
+        }
+        println!("kv-test (NemoChonk), {}: keys off by {:.4}, values by {:.4} of their size; the result differs from f64 by at most: {}", kv.name(), far(0), far(1), told.join(", "));
+        for p in [mem, ring, old] { hip::free(p); }
+    }
+    println!("kv-test (NemoChonk): PASS");
+    Ok(())
 }

@@ -302,27 +302,32 @@ A picture reader (`mmproj-*.gguf`) beside the file is found by itself. Without o
 
 [Numbers and checks](bench-results/2026-12-22-iquants-on-main/README.md)
 
-### Fewer bits for Muse's context
+## A chat in fewer bits
 
-`--kv int8`, `--kv k6v4` and `--kv q4_0` round the keys and values of the 13 blocks that see the whole chat. The other 39 keep a window of 2,048 tokens and stay `f16`, like the draft model. **This is not exact**, so it is off unless you set it.
+`--kv int8`, `--kv k6v4` and `--kv q4_0` round the keys and values that NemoChonk and Muse Glimmer keep of a chat ([Qwen4 has its own](#qwen4-files-with-nvfp4-experts)). **This is not exact**, so it is off unless you set it. If your chats fit without it, leave it off. If they do not, `int8` is the one to try first: it stays closest to `f16`.
 
-| `--kv` | Keys, values | 128K tokens take | Mean KL against `f16` | Same most likely token |
-| --- | --- | ---: | ---: | ---: |
-| `f16` (default) | 16, 16 bits | 1.63 GiB | 0 | 100% |
-| `int8` | 8, 8 bits | 0.86 GiB | 0.00018 | 99.2% |
-| `k6v4` | 6, 4 bits | 0.56 GiB | 0.0015 | 99.6% |
-| `q4_0` | 4, 4 bits | 0.46 GiB | 0.0031 | 98.8% |
+| `--kv` | Keys, values | NemoChonk: 128K tokens take | Mean KL against `f16` | Same most likely token | Muse: 128K tokens take | Mean KL against `f16` | Same most likely token |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `f16` (default) | 16, 16 bits | 1.25 GiB | 0 | 100% | 1.63 GiB | 0 | 100% |
+| `int8` | 8, 8 bits | 0.78 GiB | 0.0010 | 98.8% | 0.86 GiB | 0.00018 | 99.2% |
+| `k6v4` | 6, 4 bits | 0.59 GiB | 0.0019 | 98.4% | 0.56 GiB | 0.0015 | 99.6% |
+| `q4_0` | 4, 4 bits | 0.53 GiB | 0.0046 | 98.0% | 0.46 GiB | 0.0031 | 98.8% |
 
-It saves graphics memory, not time: with 64K tokens before it, a pass took 33.5 ms with `k6v4` and 33.7 ms with `f16`, and reading was up to 2% slower. On a 24 GB card `f16` already holds a full 262K chat, so it is for smaller cards and longer chats. Before they are rounded, the 128 numbers of a head are turned by a Hadamard matrix, which spreads large ones over all. [Measurements](bench-results/2026-12-26-muse-kv-bits/README.md)
+- **NemoChonk** puts more experts into the memory that gets free. After 262,144 tokens it wrote 4% (`int8`) and 5% (`k6v4`) faster on an RX 7900 XTX, and read as fast. The keys that choose where to look stay `f16`.
+- **Muse Glimmer** lies in VRAM as a whole, so it saves memory but no time. Only the 13 blocks that see the whole chat are rounded; the other 39 keep a window of 2,048 tokens. On a 24 GB card `f16` already holds a full 262K chat.
+
+Before they are rounded, the numbers of a key or value are turned by a Hadamard matrix, which spreads large ones over all. Measurements: [NemoChonk](bench-results/2026-12-26-nemochonk-kv-bits/README.md), [Muse](bench-results/2026-12-26-muse-kv-bits/README.md)
 
 ## Streamed KV for contexts larger than VRAM
 
-`--kv-spill GIB` moves old KV blocks out of VRAM into page-locked RAM and `--kv-window N` sets how many 4,096-position blocks stay resident. Both default off. NemoChonk streams `f16` blocks only; Qwen4 and Muse Glimmer stream every `--kv` format they have. For Muse Glimmer only the 13 blocks that look at the whole chat are streamed; the other 39 keep their 2,048-token sliding window in VRAM.
+`--kv-spill GIB` moves old KV blocks out of VRAM into page-locked RAM and `--kv-window N` sets how many 4,096-position blocks stay resident. Both default off. All three stream every `--kv` format they have. For Muse Glimmer only the 13 blocks that look at the whole chat are streamed; the other 39 keep their 2,048-token sliding window in VRAM.
 
 | Model and KV | Full block | Finished indexer stack, stays in VRAM | K/V block, window or spill |
 | --- | ---: | ---: | ---: |
 | NemoChonk f16 | 40 MiB | 8 MiB | 32 MiB |
+| NemoChonk int8, k6v4, q4_0 | 25, 19, 17 MiB | 8 MiB | 17, 11, 9 MiB |
 | Muse Glimmer f16 | 52 MiB | 0 | 52 MiB |
+| Muse Glimmer int8, k6v4, q4_0 | 27.6, 17.9, 14.6 MiB | 0 | the same |
 | Qwen4 f16 | 92.5 MiB | 2.5 MiB | 90 MiB |
 | Qwen4 int8 | 53.75 MiB | 2.5 MiB | 51.25 MiB |
 | Qwen4 nvfp4 or q4_0 | 35 MiB | 2.5 MiB | 32.5 MiB |

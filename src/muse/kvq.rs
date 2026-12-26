@@ -26,10 +26,10 @@ impl Form {
 fn half(b: &[u8], at: usize) -> f32 { f16_to_f32(u16::from_le_bytes([b[at], b[at + 1]])) }
 fn worth(code: u8, bits: usize, scale: f32) -> f32 { (code as i32 - (1 << (bits - 1))) as f32 * scale }
 
-/// The 128 elements of one head of a key.
-pub fn key(rec: &[u8], bits: usize) -> [f32; HEAD] {
+/// The elements of one head of a key: 128, or NemoChonk's 256, whose values lie like that too.
+pub fn key<const N: usize>(rec: &[u8], bits: usize) -> [f32; N] {
     std::array::from_fn(|e| {
-        let (seg, n, scale) = (&rec[e / 16 * 2 * bits..], e % 16, half(rec, HEAD * bits / 8 + e / SHARE * 2));
+        let (seg, n, scale) = (&rec[e / 16 * 2 * bits..], e % 16, half(rec, N * bits / 8 + e / SHARE * 2));
         if bits == 8 { return worth(seg[n], 8, scale); }
         let low = seg[n / 8 * 4 + n % 4] >> (n & 4) & 15;
         worth(if bits == 6 { low | (seg[8 + n % 4] >> (n / 4 * 2) & 3) << 4 } else { low }, bits, scale)

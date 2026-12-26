@@ -968,6 +968,7 @@ struct AttnArgs {
     f32* score; i32* list; f32* dots; f32* part;
     i32 layer, pos, T, chunk, stride; f32 eps;             // pos = position of the first token of this batch
 };
+DEV f16* idx_at(const AttnArgs& a, u32 pos) { return kv_i(a.kv, a.layer, pos); }
 DEV int keys_of(const AttnArgs& a, int t) { const int n = a.pos + t + 1; return n < TOPN ? n : TOPN; }
 // The same for the rows of several chats. A row that sees no more than TOPN positions has no list.
 struct AttnChatsArgs { AttnArgs a; u8* kv[MOST_ROWS]; i32 pos[MOST_ROWS]; };
@@ -1055,7 +1056,7 @@ KERNEL WG(256) void d_idx_norm(AttnArgs a) { idx_norm<f32>(a); }
 KERNEL WG(256) void p_idx_norm(AttnArgs a) { idx_norm<f16>(a); }
 
 // Indexer score of 128 keys for one token: sum over 4 heads of weight * max(0, q . k). x = indexer queries [T][512].
-template <class F> DEV void idx_score(const AttnArgs& a) {
+template <class F, class A> DEV void idx_score(const A& a) {
     const int t = gidy(), lane = tid(), sub = lane & 7, n = a.pos + t + 1;
     const int j0 = gid() * 128;
     if (j0 >= n) return;
@@ -1067,7 +1068,7 @@ template <class F> DEV void idx_score(const AttnArgs& a) {
 #pragma unroll
         for (int i = 0; i < 16; ++i) q[h][i] = (f32)qp[h * ID + sub * 16 + i];
     }
-    const f16* base = kv_i(a.kv, a.layer, j0);             // 128 keys never cross a 4096 block
+    const f16* base = idx_at(a, j0);                       // 128 keys never cross a 4096 block
 #pragma unroll 4
     for (int r = 0; r < 32; ++r) {
         const int j = r * 4 + (lane >> 3);
@@ -1086,7 +1087,7 @@ template <class F> DEV void idx_score(const AttnArgs& a) {
     }
 }
 // Decode: T consecutive tokens share one read of the keys.
-template <int T> DEV void idx_scores(const AttnArgs& a) {
+template <int T, class A> DEV void idx_scores(const A& a) {
     const int lane = tid(), sub = lane & 15, j0 = gid() * 128;
     constexpr int B = T <= 6 ? T : 4; // as in gemvt
 #pragma unroll 1
@@ -1101,7 +1102,7 @@ template <int T> DEV void idx_scores(const AttnArgs& a) {
 #pragma unroll
             for (int i = 0; i < 8; ++i) q[t][h][i] = ((const f32*)a.x)[(tt * IH + h) * ID + sub * 8 + i];
         }
-    const f16* base = kv_i(a.kv, a.layer, j0);             // 128 keys never cross a 4096 block
+    const f16* base = idx_at(a, j0);                       // 128 keys never cross a 4096 block
 #pragma unroll 4
     for (int r = 0; r < 64; ++r) {
         const int j = r * 2 + (lane >> 4);
@@ -1128,32 +1129,11 @@ KERNEL WG(32) void p_idx_score(AttnArgs a) { idx_score<f16>(a); }
 
 // The two for prompts on the matrix units. Queries and keys are f16 as they come out of the projections, so every product is exact.
 // Scores of 16 keys for up to 128 tokens. x = indexer queries [T][4][128].
-KERNEL WG(32) void p_idx_tiles(AttnArgs a) {
-    const int n = tid(), r = n & 15, j0 = gid() * 16;
-    if (j0 >= a.pos + a.T) return;
-    const f16* base = kv_i(a.kv, a.layer, j0) + r * ID + fa_col(n, 0);   // 16 keys never cross a 4096 block
-    const f32x8 zero = {0, 0, 0, 0, 0, 0, 0, 0};           // a matrix unit rounds its sum 8 times: the long sums stay outside
-    Operand k[8];
-#pragma unroll
-    for (int j = 0; j < 8; ++j) k[j] = *(const Operand*)(base + j * 16);
-    auto token = [&](int t) { return t < a.T ? t : a.T - 1; };
-#pragma unroll 1
-    for (int t1 = 0; t1 < a.T; t1 += 16) {
-        const f16* qp = (const f16*)a.x + (i64)token(t1 + r) * IH * ID + fa_col(n, 0);
-        f32x8 tot = zero;
-#pragma unroll
-        for (int h = 0; h < IH; ++h) {
-            f32x8 d = zero;
-#pragma unroll
-            for (int j = 0; j < 8; ++j) d += mmul(*(const Operand*)(qp + h * ID + j * 16), k[j], zero);
-#pragma unroll
-            for (int i = 0; i < 8; ++i) tot[i] += a.iw[token(t1 + fa_row(n, i)) * IH + h] * (d[i] > 0 ? d[i] : 0);
-            __asm__ volatile("" ::: "memory");             // one head's queries at a time: registers
-        }
-#pragma unroll
-        for (int i = 0; i < 8; ++i) { const int t = t1 + fa_row(n, i); if (t < a.T && j0 + r <= a.pos + t) a.score[(i64)t * a.stride + j0 + r] = tot[i]; }
-    }
-}
+#define SEARCH_KERNEL(N, NAME, ARGS) KERNEL WG(N) void NAME(ARGS a)
+#define ATTN_ARGS AttnArgs
+#include "idxtiles.h"
+#undef ATTN_ARGS
+#undef SEARCH_KERNEL
 // a_dot: 16 heads times 16 keys at a time.
 KERNEL WG(32) void p_dot_tiles(AttnArgs a) {
     const int t = gidy(), n = tid(), r = n & 15, all = keys_of(a, t), i0 = gid() * a.chunk, i1 = i0 + a.chunk < all ? i0 + a.chunk : all;
@@ -1487,6 +1467,8 @@ KERNEL WG(256) void p_attn_exact_s(AttnArgsS a) {
     for (int i = 0; i < n; ++i) o += w[i] * (double)(f32)skv_v(a, a.layer, list ? (u32)list[i] : (u32)i)[l];
     ((f16*)a.y)[((i64)t * AH + h) * AD + l] = (f16)(o / s);
 }
+
+#include "kvless.h"
 
 // ================================================================ draft head
 // One plain residual stream: adds up to two updates to it, then one or two normalized reads.

@@ -15,8 +15,9 @@ Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from versio
 - NemoChonk finds a draft head (`mtp-*.gguf`) in the model's own folder too, if there is no `NemoChonk-MTP` folder.
 - Muse Glimmer can keep old parts of a long chat in RAM, with [`--kv-spill`](docs/MODELS.md#streamed-kv-for-contexts-larger-than-vram) as NemoChonk and Qwen4 do. It is off unless you set it.
   By [noctrex](https://github.com/AlienTekOrigin/Pyroclast/pull/40). [Measurements](docs/bench-results/2026-12-23-muse-kv-spill/README.md).
-- Muse Glimmer can keep a chat in fewer bits, with [`--kv int8`, `k6v4` or `q4_0`](docs/MODELS.md#fewer-bits-for-muses-context), so that 1.9, 2.9 or 3.6 times as long chats fit in the same memory.
-  It is no faster and not exact: answers can differ, so it is off unless you set it. [Measurements](docs/bench-results/2026-12-26-muse-kv-bits/README.md).
+- NemoChonk and Muse Glimmer can keep a chat in fewer bits, as Qwen4 could already: [`--kv int8`, `k6v4` or `q4_0`](docs/MODELS.md#a-chat-in-fewer-bits), or "Chat memory" on the settings page.
+  In the same memory fit 1.6, 2.1 or 2.4 times as long chats with NemoChonk and 1.9, 2.9 or 3.6 times with Muse. It is not exact, answers can differ, so it is off unless you set it.
+  Measurements: [NemoChonk](docs/bench-results/2026-12-26-nemochonk-kv-bits/README.md), [Muse](docs/bench-results/2026-12-26-muse-kv-bits/README.md).
 
 **Faster**
 - NemoChonk writes about 2% faster in ordinary chats, 168.0 instead of 164.3 tokens per second, with the same exactness. Not in files with other formats than the listed one.
