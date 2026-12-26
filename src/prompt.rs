@@ -105,7 +105,7 @@ pub fn role(m: &J) -> &str {
 }
 
 pub fn build(body: &J, tk: &Tokenizer, memory: &Memory, look: Option<Look>) -> Result<Prompt, String> {
-    match tk.family { tok::Family::Qwen if tk.next => return crate::flash::chat::build(body, tk, memory, look), tok::Family::Qwen => return crate::qwen4::chat::build(body, tk, memory, look), tok::Family::Muse => return crate::muse::chat::build(body, tk, memory, &crate::muse::chat::today(), look), tok::Family::DeepSeek => return crate::deepseek::chat::build(body, tk, memory, look), tok::Family::Tekken => {} }
+    match tk.family { tok::Family::Qwen if tk.next => return crate::flash::chat::build(body, tk, memory, look), tok::Family::Qwen => return crate::qwen4::chat::build(body, tk, memory, look), tok::Family::Muse => return crate::muse::chat::build(body, tk, memory, &crate::muse::chat::today(), look), tok::Family::DeepSeek => return crate::deepseek::chat::build(body, tk, memory, look), tok::Family::Hy4 => return crate::hy4::chat::build(body, tk, memory, look), tok::Family::Tekken => {} }
     let mut base = 0;
     let msgs = body.get("messages").ok_or("'messages' is missing")?.arr();
     if msgs.is_empty() { return Err("'messages' is empty".into()); }
@@ -241,20 +241,25 @@ pub enum Piece { Think(String), Text(String), Call { name: String, args: String 
 
 #[derive(PartialEq, Clone, Copy, Debug)]
 enum Mode { Text, Think, Name, Id, Args, /// a tool call of Qwen4, from tag to tag
-    Tags }
+    Tags, /// Hy4's tool call block, waiting for a call
+    HyCalls, /// Hy4's argument key
+    HyKey, /// Hy4's argument value
+    HyValue, /// Hy4's call after a value, waiting for the next key or the end
+    HyCallArgs }
 
 /// Takes the model's tokens one by one and cuts them into pieces.
 pub struct Answer { mode: Mode, bytes: Vec<u8>, held: String, name: String, args: String, stops: Vec<String>, one_call: bool, tools: Vec<String>, pub calls: usize, /// for Qwen4's and Muse's answers: what the tools take
     qwen: Option<Vec<(String, J)>>, /// Muse: whether thoughts and text have been handed out
     muse: Option<(bool, bool)>, /// an answer of DeepSeek
-    deep: bool, /// nothing but white space since the thoughts or the last call
+    deep: bool, /// an answer of Hy4
+    hy: bool, hy_key: String, hy_value: String, hy_args: Vec<(String, J)>, /// nothing but white space since the thoughts or the last call
     fresh: bool, /// the model ended the answer itself
     pub ended: bool }
 
 impl Answer {
     pub fn new(start: &Start, stops: Vec<String>, one_call: bool, tools: Vec<String>) -> Answer {
         let (mode, name) = match start { Start::Text => (Mode::Text, String::new()), Start::ToolName => (Mode::Name, String::new()), Start::ToolArgs(n) => (Mode::Args, n.clone()) };
-        Answer { mode, bytes: vec![], held: String::new(), name, args: String::new(), stops, one_call, tools, calls: 0, qwen: None, muse: None, deep: false, fresh: false, ended: false }
+        Answer { mode, bytes: vec![], held: String::new(), name, args: String::new(), stops, one_call, tools, calls: 0, qwen: None, muse: None, deep: false, hy: false, hy_key: String::new(), hy_value: String::new(), hy_args: vec![], fresh: false, ended: false }
     }
     /// An answer of Qwen4. `think`: it begins in the middle of a thought.
     pub fn qwen(start: &Start, stops: Vec<String>, one_call: bool, tools: Vec<String>, schemas: Vec<(String, J)>, think: bool) -> Answer {
@@ -269,6 +274,16 @@ impl Answer {
     /// An answer of DeepSeek. `think`: it begins in the middle of a thought.
     pub fn deepseek(start: &Start, stops: Vec<String>, one_call: bool, tools: Vec<String>, schemas: Vec<(String, J)>, think: bool) -> Answer {
         Answer { args: crate::deepseek::chat::begin(start), deep: true, ..Answer::qwen(start, stops, one_call, tools, schemas, think) }
+    }
+    /// An answer of Hy4. `think`: it begins in the middle of a thought.
+    pub fn hy4(start: &Start, stops: Vec<String>, one_call: bool, tools: Vec<String>, schemas: Vec<(String, J)>, think: bool) -> Answer {
+        let (mode, name) = match start {
+            Start::ToolArgs(n) => (Mode::Name, n.clone()),
+            Start::ToolName => (Mode::HyCalls, String::new()),
+            Start::Text if think => (Mode::Think, String::new()),
+            Start::Text => (Mode::Text, String::new()),
+        };
+        Answer { mode, name, qwen: Some(schemas), hy: true, fresh: true, ..Answer::new(&Start::Text, stops, one_call, tools) }
     }
     /// A control token of DeepSeek. The tags of its calls are text with a token of their own in it: "<", the token, " calls>".
     fn deep_token(&mut self, id: u32, out: &mut Vec<Piece>) -> bool {
@@ -291,6 +306,76 @@ impl Answer {
             BEGIN | END | SYSTEM | USER | ASSISTANT => { self.end_call(out, true); self.ended = id == END; return false; }
             _ => {}
         }
+        true
+    }
+    /// A control token of Hy4.
+    fn hy_token(&mut self, id: u32, out: &mut Vec<Piece>) -> bool {
+        use tok::hy4::*;
+        if !self.rest(out) { return false; }
+        match id {
+            THINK => self.mode = Mode::Think,
+            THINK_END => { self.mode = Mode::Text; self.fresh = true; }
+            TOOL_CALLS => { self.hy_finish(out, true); self.mode = Mode::HyCalls; }
+            TOOL_CALL => {
+                if self.one_call && self.calls > 0 { return false; }
+                self.hy_finish(out, true);
+                self.hy_clear();
+                self.mode = Mode::Name;
+            }
+            ARG_KEY => {
+                if matches!(self.mode, Mode::Name | Mode::HyCallArgs) { self.hy_key.clear(); self.mode = Mode::HyKey; }
+            }
+            ARG_KEY_END => { if self.mode == Mode::HyKey { self.mode = Mode::HyCallArgs; } }
+            ARG_VALUE => {
+                if self.mode == Mode::HyCallArgs { self.hy_value.clear(); self.mode = Mode::HyValue; }
+            }
+            ARG_VALUE_END => {
+                if self.mode == Mode::HyValue { self.hy_push_arg(); self.mode = Mode::HyCallArgs; }
+            }
+            TOOL_CALL_END => {
+                self.hy_finish(out, true);
+                self.mode = Mode::HyCalls;
+                if self.one_call && self.calls > 0 { return false; }
+            }
+            TOOL_CALLS_END => {
+                self.hy_finish(out, true);
+                self.mode = Mode::Text;
+                self.fresh = true;
+                if self.one_call && self.calls > 0 { return false; }
+            }
+            END | START | MIDDLE => {
+                self.hy_finish(out, true);
+                self.ended = id == END;
+                return false;
+            }
+            _ => {}
+        }
+        true
+    }
+    fn hy_clear(&mut self) { self.name.clear(); self.hy_args.clear(); self.hy_key.clear(); self.hy_value.clear(); }
+    fn hy_push_arg(&mut self) {
+        let key = std::mem::take(&mut self.hy_key);
+        let raw = std::mem::take(&mut self.hy_value);
+        let name = self.name.trim();
+        let schema = self.qwen.as_ref().and_then(|s| s.iter().find(|t| t.0 == name)).map(|t| &t.1);
+        let kinds = schema.map_or(vec![], |s| s.get("properties").and_then(|p| p.get(key.trim())).map_or(vec![], |p| crate::qwen4::chat::kinds(p, s, 0)));
+        let v = crate::qwen4::chat::value(&raw, &kinds);
+        self.hy_args.retain(|a| a.0 != key);
+        self.hy_args.push((key, v));
+    }
+    /// Hands out the call being written. `whole`: the model ended it itself.
+    fn hy_finish(&mut self, out: &mut Vec<Piece>, whole: bool) -> bool {
+        let pending = matches!(self.mode, Mode::Name | Mode::HyCallArgs | Mode::HyKey | Mode::HyValue);
+        if !pending { self.hy_clear(); return false; }
+        if !whole { self.hy_clear(); return false; }
+        if self.mode == Mode::HyValue { self.hy_push_arg(); }
+        else if self.mode == Mode::HyKey { self.hy_clear(); return false; }
+        let name = self.name.trim().to_string();
+        if name.is_empty() { self.hy_clear(); return false; }
+        let args = J::Obj(std::mem::take(&mut self.hy_args)).python();
+        self.calls += 1;
+        out.push(Piece::Call { name, args });
+        self.hy_clear();
         true
     }
     /// A control token of Muse.
@@ -325,6 +410,7 @@ impl Answer {
             self.bytes.drain(..keep);
             return self.add(&s, out);
         }
+        if self.hy { return self.hy_token(id, out); }
         if self.deep { return self.deep_token(id, out); }
         if !self.rest(out) { return false; }
         if self.muse.is_some() { return self.turn(id, out); }
@@ -369,6 +455,9 @@ impl Answer {
                 self.args.push_str(s);
                 if self.deep && s.contains('>') && crate::deepseek::chat::over(&self.args, self.one_call) { self.end_call(out, true); self.fresh = true; return !self.one_call; }
             }
+            Mode::HyKey => self.hy_key.push_str(s),
+            Mode::HyValue => self.hy_value.push_str(s),
+            Mode::HyCalls | Mode::HyCallArgs => {}
             Mode::Id => {}
             Mode::Text => {
                 let s = if self.fresh { s.trim_start() } else { s };
@@ -451,7 +540,7 @@ impl Answer {
         out.push(Piece::Call { name: name.into(), args: if args.trim().is_empty() { "{}".into() } else { args.trim().into() } });
     }
     /// The answer stopped without an end token (length limit or cancelled).
-    pub fn finish(&mut self, out: &mut Vec<Piece>) { self.rest(out); self.end_call(out, false); }
+    pub fn finish(&mut self, out: &mut Vec<Piece>) { self.rest(out); if self.hy { self.hy_finish(out, false); self.mode = Mode::Text; } else { self.end_call(out, false); } }
 }
 
 #[cfg(test)]
@@ -564,5 +653,45 @@ mod tests {
         assert_eq!(J::parse("\"\\ud83d\\ude00\\ud800x\"").unwrap(), J::Str("😀\u{FFFD}x".into()));
         for bad in ["", "{", "[1,]", "{\"a\"}", "\"\\u12\"", "01x", "nul", "[1] 2"] { assert!(J::parse(bad).is_err(), "{bad}"); }
         assert!(J::parse(&"[".repeat(100000)).is_err());
+    }
+    #[test] fn hy4_answers() {
+        use tok::hy4::*;
+        let schemas = vec![("get_weather".to_string(), J::parse(r#"{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}}}"#).unwrap())];
+        let say = |a: &mut Answer, t: &[(u32, &str)]| { let mut p = vec![]; let mut go = true; for &(id, b) in t { go = a.token(id, b.as_bytes(), id >= START, &mut p); if !go { break; } } (p, go) };
+        let call = |name: &str, args: &str| Piece::Call { name: name.into(), args: args.into() };
+        let mut a = Answer::hy4(&Start::Text, vec![], false, vec!["get_weather".into()], schemas.clone(), true);
+        let (p, go) = say(&mut a, &[(THINK, ""), (5000, "hm"), (THINK_END, ""), (5000, "Ok."), (TOOL_CALLS, ""), (TOOL_CALL, ""), (5000, "get_weather"),
+            (ARG_KEY, ""), (5000, "city"), (ARG_KEY_END, ""), (ARG_VALUE, ""), (5000, "Paris"), (ARG_VALUE_END, ""),
+            (ARG_KEY, ""), (5000, "days"), (ARG_KEY_END, ""), (ARG_VALUE, ""), (5000, "3"), (ARG_VALUE_END, ""),
+            (TOOL_CALL_END, ""), (TOOL_CALLS_END, ""), (END, "")]);
+        assert!(!go && a.ended && a.calls == 1);
+        assert_eq!(p, vec![Piece::Think("hm".into()), Piece::Text("Ok.".into()), call("get_weather", r#"{"city": "Paris", "days": 3}"#)]);
+        let two = [(TOOL_CALLS, ""), (TOOL_CALL, ""), (5000, "get_weather"), (ARG_KEY, ""), (5000, "city"), (ARG_KEY_END, ""), (ARG_VALUE, ""), (5000, "Paris"), (ARG_VALUE_END, ""), (TOOL_CALL_END, ""),
+            (TOOL_CALL, ""), (5000, "get_weather"), (ARG_KEY, ""), (5000, "days"), (ARG_KEY_END, ""), (ARG_VALUE, ""), (5000, "3"), (ARG_VALUE_END, ""), (TOOL_CALL_END, ""), (TOOL_CALLS_END, ""), (END, "")];
+        let mut a = Answer::hy4(&Start::Text, vec![], false, vec!["get_weather".into()], schemas.clone(), false);
+        let (p, go) = say(&mut a, &two);
+        assert!(!go && a.calls == 2);
+        assert_eq!(p, vec![call("get_weather", r#"{"city": "Paris"}"#), call("get_weather", r#"{"days": 3}"#)]);
+        let mut a = Answer::hy4(&Start::Text, vec![], true, vec!["get_weather".into()], schemas.clone(), false);
+        let (p, go) = say(&mut a, &two);
+        assert!(!go && a.calls == 1);
+        assert_eq!(p, vec![call("get_weather", r#"{"city": "Paris"}"#)]);
+        let mut a = Answer::hy4(&Start::ToolArgs("get_weather".into()), vec![], false, vec!["get_weather".into()], schemas.clone(), false);
+        let (p, go) = say(&mut a, &[(ARG_KEY, ""), (5000, "city"), (ARG_KEY_END, ""), (ARG_VALUE, ""), (5000, "Paris"), (ARG_VALUE_END, ""), (TOOL_CALL_END, ""), (TOOL_CALLS_END, ""), (END, "")]);
+        assert!(!go);
+        assert_eq!(p, vec![call("get_weather", r#"{"city": "Paris"}"#)]);
+        let mut a = Answer::hy4(&Start::ToolName, vec![], false, vec!["get_weather".into()], schemas.clone(), false);
+        let (p, go) = say(&mut a, &[(TOOL_CALL, ""), (5000, "get_weather"), (TOOL_CALL_END, ""), (TOOL_CALLS_END, ""), (END, "")]);
+        assert!(!go);
+        assert_eq!(p, vec![call("get_weather", "{}")]);
+        let mut a = Answer::hy4(&Start::Text, vec![], false, vec!["get_weather".into()], schemas.clone(), false);
+        let (mut p, _) = say(&mut a, &[(TOOL_CALLS, ""), (TOOL_CALL, ""), (5000, "get_weather"), (ARG_KEY, ""), (5000, "city"), (ARG_KEY_END, ""), (ARG_VALUE, ""), (5000, "Par")]);
+        a.finish(&mut p);
+        assert!(p.is_empty() && a.calls == 0);
+        let mut a = Answer::hy4(&Start::Text, vec![], false, vec!["get_weather".into()], schemas, false);
+        let (mut p, _) = say(&mut a, &[(TOOL_CALLS, ""), (TOOL_CALL, ""), (5000, "get_weather"), (TOOL_CALL_END, ""), (TOOL_CALL, ""), (5000, "get_weather"), (ARG_KEY, ""), (5000, "city")]);
+        a.finish(&mut p);
+        assert_eq!(p, vec![call("get_weather", "{}")]);
+        assert_eq!(a.calls, 1);
     }
 }

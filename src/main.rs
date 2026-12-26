@@ -3,6 +3,7 @@ mod cpu;
 #[allow(dead_code)] // not wired in yet
 mod deepseek;
 mod fetch;
+mod hy4;
 mod gguf;
 mod grammar;
 mod hip;
@@ -210,6 +211,7 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     let cpu_pace = ["prefill-cpu-cost", "prefill-cpu-cost-1k"].iter().any(|k| a.str(k).is_some()).then_some((1.0, 1.0));
     let mut g = gguf::Gguf::open(&model_dir(a)?)?;
     let tk = tok::Tokenizer::load(&g)?;
+    if tk.family == tok::Family::Hy4 { return Err("Hy4 model loading is not implemented yet".into()); }
     let (qwen, deepseek) = (tk.family == tok::Family::Qwen, tk.family == tok::Family::DeepSeek);
     if let Some(file) = a.str("ple") {
         if !qwen && !deepseek { return Err("--ple is only for Qwen4 and DeepSeek models".into()); }
