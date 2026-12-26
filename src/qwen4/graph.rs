@@ -568,7 +568,9 @@ pub fn chats_test() -> Result<(), String> {
             let to: [Ptr; VT] = std::array::from_fn(|t| b[0] + (t * state) as Ptr);
             let g = GdnA { x: df, conv: df, a: db, dt: df, norm: df, out: b[1], st: [0; RING], c: 0, s: CONV as u64, ring: 0, t: n as i32, eps: 1e-6 };
             let a = AttnA { x: df, kv: 0, q: b[4], iq: b[5], nq: df, nk: df, niq: df, nik: df, rot: drot, y: b[2], score: b[6], blocks: b[7], list: 0, dots: b[8], part: b[9], layer: 3, pos: 0, t: n as i32, chunk: 32, stride: (END / 4) as i32, eps: 1e-6, placed: 0, shift: 0, place: 0 };
-            let turned = |c: usize| (c * 5 % 3) as i32; // as after pictures
+            // The indexer turns a finished block at its first position (pos - 3).
+            // A simulated picture shift in the first block would turn before position zero.
+            let turned = |c: usize| if chats[c].1 < 4 { 0 } else { (c * 5 % 3) as i32 };
             if together == 1 {
                 let c = ChatsA { first: std::array::from_fn(|i| first.get(i).copied().unwrap_or(n) as i32), chats: chats.len() as i32, from: std::array::from_fn(|i| from.get(i).copied().unwrap_or(0)), to };
                 s.launch(k("c_gdn"), (NV * chats.len() as u32, 1), 256, &GdnChats { g, c });
