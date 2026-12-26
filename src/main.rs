@@ -229,6 +229,7 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     let (least, more) = if tk.family == tok::Family::Muse { (3.0, 1.25) } else if card > 19.0 { (4.0, 2.0) } else if card > 14.0 { (2.5, 2.0) } else { (1.5, 1.25) };
     let reserve = a.num("reserve", f64::max(least, ((others + more) * 4.0).ceil() / 4.0))?;
     eprintln!("Pyroclast {VERSION} on {} ({}, {}, {card:.0} GiB), processor with {} cores, {} | other programs hold {others:.1} GiB of VRAM, reserving {reserve:.2}", gpu.name, gpu.chip, gpu.family(), cpu::cores().len(), cpu::kind());
+    let mut paced = "Ryzen 9 9950X3D"; // whose times the processor's are compared with
     enum Loaded { N(nemochonk::model::Model), Q(qwen4::model::Model), F(flash::model::Model), M(muse::model::Model, Option<muse::draft::Draft>), D(deepseek::model::Model) }
 
     let (m, vram, dg) = if tk.family == tok::Family::Muse {
@@ -259,12 +260,14 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
         let rows = table_on_disk(a, &g, dg.is_some() || own, ((card - reserve).max(0.0) * (1u64 << 30) as f64) as usize)?;
         let (m, v) = if is_next(&g) { let m = flash::model::Model::load(&g, dg.as_ref().or(own.then_some(&g)), 16, rows)?; let v = m.vram; (Loaded::F(m), v) } else { let m = qwen4::model::Model::load(&g, dg.as_ref().or(own.then_some(&g)), 16, rows)?; let v = m.vram; (Loaded::Q(m), v) };
         let dg = if own { Some(gguf::Gguf::open(&model_dir(a)?)?) } else { dg }; (m, v, dg) } else {
-        // the draft head lies next to the model: models\NemoChonk-MTP
-        let dir = match a.str("draft") { Some("off") => None, Some(d) => Some(PathBuf::from(d)), None => g.dir.ancestors().skip(1).take(3).map(|p| p.join("NemoChonk-MTP")).find(|d| d.is_dir()) };
+        // the draft head lies next to the model: models\NemoChonk-MTP, or mtp-*.gguf in the model's own folder
+        let dir = match a.str("draft") { Some("off") => None, Some(d) => Some(PathBuf::from(d)), None => g.dir.ancestors().skip(1).take(3).map(|p| p.join("NemoChonk-MTP")).find(|d| d.is_dir())
+            .or_else(|| std::fs::read_dir(&g.dir).ok()?.flatten().map(|e| e.path()).find(|p| p.file_name().is_some_and(|n| { let n = n.to_string_lossy(); n.starts_with("mtp-") && n.ends_with(".gguf") }))) };
         // or it is part of the file
         let own = dir.is_none() && a.str("draft") != Some("off") && g.tensors.contains_key(&format!("blk.{}.nextn.eh_proj.weight", nemochonk::model::BLOCKS));
         let dg = if own { Some(gguf::Gguf::open(&model_dir(a)?)?) } else { dir.map(|d| gguf::Gguf::open_draft(&d)).transpose()? };
         let m = nemochonk::model::Model::load(&g, dg.as_ref(), 16, card > 18.0)?;
+        if m.iq { paced = "Ryzen 7 5800X3D"; }
         let v = m.vram;
         (Loaded::N(m), v, dg)
     };
@@ -298,7 +301,7 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     if e.all_experts() == 0 { let chunk = e.opt().chunk; eprintln!("  ready after {:.1} s: context up to {}, prompts in chunks of {chunk}, {:.2} GiB of VRAM in all", t0.elapsed().as_secs_f32(), e.max_ctx(), e.vram_bytes() as f64 / (1u64 << 30) as f64); return Ok((e, tk)); }
     if e.opt().kv != run::Kv::F16 { eprintln!("  --kv {}: keys and values of the context in {} bits, which is not exact: answers can differ from those with f16", e.opt().kv.name(), e.opt().kv.bits()); }
     eprintln!("  ready after {:.1} s: {} of {} experts in VRAM, context up to {}, prompts in chunks of {}, {:.0} us per expert over PCIe", t0.elapsed().as_secs_f32(), e.vram_experts(), e.all_experts(), e.max_ctx(), e.opt().chunk.min(chunk), e.pcie());
-    if let Some((read, count)) = e.opt().cpu_pace.filter(|&p| p != (1.0, 1.0)) { eprintln!("  reading prompts: this processor takes {read:.1} times as long as a Ryzen 9 9950X3D to fetch an expert from RAM, {count:.1} times to calculate, and gets less to do"); }
+    if let Some((read, count)) = e.opt().cpu_pace.filter(|&p| p != (1.0, 1.0)) { eprintln!("  reading prompts: this processor takes {read:.1} times as long as a {paced} to fetch an expert from RAM, {count:.1} times to calculate, and gets less to do"); }
     Ok((e, tk))
 }
 
@@ -773,7 +776,7 @@ fn main() {
         Some("nv-test") => { hip::init(gpu_wanted(&a)?)?; qwen4::engine::nv_test() }
         Some("deepseek-test") => { hip::init(gpu_wanted(&a)?)?; deepseek::test::run() }
         Some("mix-test") => { hip::init(gpu_wanted(&a)?)?; if a.pos.get(1).is_some_and(|x| x == "speed") { muse::test::speed(a.pos.get(2).map(|x| x.as_str())) } else { muse::test::run(a.pos.get(1).map(|x| x.as_str())) } }
-        Some("iq-test") => { hip::init(gpu_wanted(&a)?)?; qwen4::engine::iq_test() }
+        Some("iq-test") => { hip::init(gpu_wanted(&a)?)?; qwen4::engine::iq_test()?; nemochonk::engine::iq_test() }
         Some("gdn-test") => { hip::init(gpu_wanted(&a)?)?; here!(gdn_test(a.pos.get(1).and_then(|n| n.parse().ok()).unwrap_or(37))) }
         Some("tokens") => {
             let tk = tok::Tokenizer::load(&gguf::Gguf::open(&model_dir(&a)?)?)?;

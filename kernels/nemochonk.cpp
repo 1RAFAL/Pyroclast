@@ -24,6 +24,9 @@ enum {
 #define SLOT_BYTES (2u * (W_NIB + W_SCL))
 
 #include "gemv.h"
+#ifdef IQ
+#include "iqn.h"
+#endif
 #include "gemm.h"
 #include "sample.h"
 #include "tiles.h"
@@ -34,21 +37,27 @@ enum {
 #else
 #define DENSE(T, LPR, RW, NW, ACT, w, s, x, group, rows, ...) gemvt<Q8, T, LPR, RW, NW, ACT>(w, s, x, group, rows, __VA_ARGS__)
 #endif
+// One of those that files with experts in i-quants (-DIQ) have in few bits too. The others are Q8_0 there.
+#ifdef IQ
+#define DENSE_FEW(T, LPR, RW, NW, ACT, w, s, x, group, rows, ...) gemvt_iq<T, LPR, RW, NW, ACT>(w, s, x, group, rows, __VA_ARGS__)
+#else
+#define DENSE_FEW DENSE
+#endif
 
 #define PER_T(M) M(1) M(2) M(3) M(4) M(5) M(6) M(7) M(8)
 struct GemvArgs { const u8* w; const u8* s; const f32* x; f32* y; i32 rows; };   // x [T][columns], y [T][rows]
-#define GEMV(name, T, LPR, RW, NW, ACT)                                                                          \
+#define GEMV(name, T, LPR, RW, NW, ACT, MUL)                                                                     \
     KERNEL WG(NW * 32) void name##_t##T(GemvArgs a) {                                                            \
-        DENSE(T, LPR, RW, NW, ACT, a.w, a.s, a.x, gid(), a.rows, [&](int t, int r, f32 v) { a.y[(i64)t * a.rows + r] = v; }); \
+        MUL(T, LPR, RW, NW, ACT, a.w, a.s, a.x, gid(), a.rows, [&](int t, int r, f32 v) { a.y[(i64)t * a.rows + r] = v; }); \
     }
 #define GEMVS(T)                                                                                                 \
-    GEMV(d_gemv_768, T, 8, 4, 3, false)                    /* 16 rows per group */                               \
-    GEMV(d_gemv_1536, T, 16, 4, 3, false)                  /* 8 rows per group */                                \
-    GEMV(d_gemv_3072, T, 32, 4, 3, false)                  /* 4 rows per group, as the rest */                   \
-    GEMV(d_gemv_3072_act, T, 32, 4, 3, true)                                                                     \
-    GEMV(d_gemv_4096, T, 32, 4, 4, false)                                                                        \
-    GEMV(d_gemv_6144, T, 32, 4, 6, false)                                                                        \
-    GEMV(d_gemv_12288, T, 32, 4, 12, false)
+    GEMV(d_gemv_768, T, 8, 4, 3, false, DENSE)                    /* 16 rows per group */                               \
+    GEMV(d_gemv_1536, T, 16, 4, 3, false, DENSE_FEW)                  /* 8 rows per group */                                \
+    GEMV(d_gemv_3072, T, 32, 4, 3, false, DENSE_FEW)                  /* 4 rows per group, as the rest */                   \
+    GEMV(d_gemv_3072_act, T, 32, 4, 3, true, DENSE)                                                                     \
+    GEMV(d_gemv_4096, T, 32, 4, 4, false, DENSE)                                                                        \
+    GEMV(d_gemv_6144, T, 32, 4, 6, false, DENSE)                                                                        \
+    GEMV(d_gemv_12288, T, 32, 4, 12, false, DENSE)
 PER_T(GEMVS)
 
 // ================================================================ wide residual
@@ -242,14 +251,14 @@ struct FfnArgs {
 template <int T> DEV void ffn1(const FfnArgs& a) {
     const int g = gid();
     if (g < 1024) {
-        DENSE(T, 32, 4, 3, true, a.sw, a.ss, a.sx, g, I, [&](int t, int r, f32 v) { a.sy[t * I + r] = v; });
+        DENSE_FEW(T, 32, 4, 3, true, a.sw, a.ss, a.sx, g, I, [&](int t, int r, f32 v) { a.sy[t * I + r] = v; });
         return;
     }
     const int unit = (g - 1024) * 3 + (tid() >> 5), e = unit / 64, t = e / KX, k = e % KX;
     if (t >= T) return;
     const i32 slot = a.route[t].slots[k];
     if (slot < 0) return;
-#ifdef ANY
+#if defined(ANY) || defined(IQ)
     x_rows(x_slot(a.arena, slot), x_kind(a.arena) & 63, a.ex + t * L, unit % 64, [&](int r, f32 v) { a.ey[e * I + r] = v; });
 #else
     const u8* p = a.arena + (u64)slot * SLOT_BYTES;
@@ -310,15 +319,27 @@ DEV void columns(const u8* w, const f32* x, int q, f32* y) {
     o[0] = a[0]; o[1] = a[1]; o[64] = a[2]; o[65] = a[3];
 }
 template <int T> DEV void ffn2(const FfnArgs& a) {
+#ifdef IQ
+    if (!x_mx(x_kind(a.arena) >> 6)) {                     // whole rows, 16 per group
+        const int g = gid(), e = g / X_SECOND, t = e / KX, k = e % KX;
+        if (t >= T) { DENSE_FEW(T, 32, 4, 4, false, a.sw, a.ss, a.sx, g - T * KX * X_SECOND, H, [&](int t, int r, f32 v) { a.sy[t * H + r] = v; }); return; }
+        const i32 slot = a.route[t].slots[k];
+        if (slot < 0) return;
+        x_whole(x_slot(a.arena, slot) + x_size(x_kind(a.arena) & 63), x_kind(a.arena) >> 6, a.ex + e * I, g % X_SECOND, [&](int r, f32 v) { a.ey[e * L + r] = v; });
+        return;
+    }
+#endif
     const int g = gid(), e = g / 6, t = e / KX, k = e % KX;
     if (t >= T) {                                          // the experts come first: their waves take longest
-        DENSE(T, 32, 4, 4, false, a.sw, a.ss, a.sx, g - T * KX * 6, H, [&](int t, int r, f32 v) { a.sy[t * H + r] = v; });
+        DENSE_FEW(T, 32, 4, 4, false, a.sw, a.ss, a.sx, g - T * KX * 6, H, [&](int t, int r, f32 v) { a.sy[t * H + r] = v; });
         return;
     }
     const i32 slot = a.route[t].slots[k];
     if (slot < 0) return;
 #ifdef ANY
     x_columns(x_slot(a.arena, slot) + x_size(x_kind(a.arena) & 63), x_kind(a.arena) >> 6, a.ex + e * I, g % 6, a.ey + e * L);
+#elif defined(IQ)
+    columns(x_slot(a.arena, slot) + x_size(x_kind(a.arena) & 63), a.ex + e * I, g % 6, a.ey + e * L);
 #else
     columns(a.arena + (u64)slot * SLOT_BYTES + W_NIB + W_SCL, a.ex + e * I, g % 6, a.ey + e * L);
 #endif
@@ -412,6 +433,9 @@ KERNEL WG(256) void c_gdp(GdpChatsArgs a) { gdp_chats(a.g, a.c); }
 #ifdef ANY
 KERNEL WG(128) void p_gemm(GemmArgs a) { dense_any<false, 2, 2, 4, 4, 32>(a); }
 KERNEL WG(128) void p_gemm_act(GemmArgs a) { dense_any<true, 2, 2, 4, 4, 32>(a); }
+#elif defined(IQ)
+KERNEL WG(256) void p_gemm(GemmArgs a) { dense_iq<false>(a); }
+KERNEL WG(256) void p_gemm_act(GemmArgs a) { dense_iq<true>(a); }
 #else
 KERNEL WG(128) void p_gemm(GemmArgs a) { dense_gemm<Q8, false, 2, 2, 4, 4, 32>(a); }
 KERNEL WG(128) void p_gemm_act(GemmArgs a) { dense_gemm<Q8, true, 2, 2, 4, 4, 32>(a); }
@@ -448,8 +472,8 @@ KERNEL WG(32) void p_route(PRouteArgs a) {
 struct Group { const u8* expert; u32 off; u32 cnt; };
 struct ExpertArgs {
     const Group* groups; const u32* tasks; const f16* lat; f16* inter; f32* part;
-#ifdef ANY
-    i32 kind;                                              // see anyx.h
+#if defined(ANY) || defined(IQ)
+    i32 kind;                                              // see anyx.h, iqn.h
 #endif
 };
 KERNEL WG(128) void p_expert1(ExpertArgs a) {
@@ -457,7 +481,7 @@ KERNEL WG(128) void p_expert1(ExpertArgs a) {
     const Group g = a.groups[gidy()];
     const int r0 = gid() * 256;
     Acc<4, 4> c;
-#ifdef ANY
+#if defined(ANY) || defined(IQ)
     x_expert1<1>(m, g.expert, a.kind, r0, g.cnt, [&](int t) { return a.lat + (i64)(a.tasks[g.off + t] / KX) * L; }, c);
 #else
     gemm<MX4, 1, 4, 4, 4, 32>(m, g.expert, g.expert + W_NIB, L, r0, I, g.cnt, [&](int t) { return a.lat + (i64)(a.tasks[g.off + t] / KX) * L; }, c);
@@ -469,7 +493,7 @@ KERNEL WG(128) void p_expert2(ExpertArgs a) {
     const Group g = a.groups[gidy()];
     const int r0 = gid() * 256;
     Acc<4, 4> c;
-#ifdef ANY
+#if defined(ANY) || defined(IQ)
     x_expert2<1>(m, g.expert, a.kind, r0, g.cnt, [&](int t) { return a.inter + (i64)(g.off + t) * I; }, c);
 #else
     const u8* w = g.expert + W_NIB + W_SCL;
@@ -484,7 +508,7 @@ KERNEL WG(256) void p_expert1_wide(ExpertArgs a) {
     const Group g = a.groups[gidy()];
     const int r0 = gid() * 256;
     Acc<4, 4> c;
-#ifdef ANY
+#if defined(ANY) || defined(IQ)
     x_expert1<2>(m, g.expert, a.kind, r0, g.cnt, [&](int t) { return a.lat + (i64)(a.tasks[g.off + t] / KX) * L; }, c);
 #else
     gemm<MX4, 2, 4, 4, 4, 32>(m, g.expert, g.expert + W_NIB, L, r0, I, g.cnt, [&](int t) { return a.lat + (i64)(a.tasks[g.off + t] / KX) * L; }, c);
@@ -496,7 +520,7 @@ KERNEL WG(256) void p_expert2_wide(ExpertArgs a) {
     const Group g = a.groups[gidy()];
     const int r0 = gid() * 256;
     Acc<4, 4> c;
-#ifdef ANY
+#if defined(ANY) || defined(IQ)
     x_expert2<2>(m, g.expert, a.kind, r0, g.cnt, [&](int t) { return a.inter + (i64)(g.off + t) * I; }, c);
 #else
     const u8* w = g.expert + W_NIB + W_SCL;
@@ -952,7 +976,7 @@ template <int T> DEV void beside(const FfnArgs& a, int first) {
     if (t >= T) return;
     const i32 slot = a.route[t].slots[k];
     if (slot < 0) return;
-#ifdef ANY
+#if defined(ANY) || defined(IQ)
     x_rows(x_slot(a.arena, slot), x_kind(a.arena) & 63, a.ex + t * L, unit % 64, [&](int r, f32 v) { a.ey[e * I + r] = v; });
 #else
     const u8* p = a.arena + (u64)slot * SLOT_BYTES;
