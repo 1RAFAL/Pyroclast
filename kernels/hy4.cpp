@@ -970,3 +970,311 @@ KERNEL WG(256) void d_add(AddArgs a) {
     const int i = gid() * 256 + tid();
     if (i < a.n) a.a[i] += a.b[i];
 }
+
+// ================================================================ prompt chunks (2 to 16 tokens)
+// Each token keeps the accumulation order of its decode kernel, so prompt and decode logits agree bit for bit.
+struct P8Args { const u8* w; const u8* s; const f32* x; f32* y; const f32* bias; i32 k, rows, T; f32 scale; };
+KERNEL WG(256) void p_q8(P8Args a) {
+    const int l = tid(), wave = l >> 5, lane = l & 31, row = gid() * 8 + wave;
+    if (row >= a.rows) return;
+    const int nb = a.k / 32;
+    const u8* wr = a.w + (i64)row * a.k;
+    const f16* sc = (const f16*)(a.s + (i64)row * (a.k / 16));
+    for (int t0 = 0; t0 < a.T; t0 += 4) {
+        const int n = a.T - t0 < 4 ? a.T - t0 : 4;
+        f32 acc[4] = {0, 0, 0, 0};
+        for (int b = 0; b < nb; ++b) {
+            const f32 wv = (f32)(i32)(i8)wr[b * 32 + lane];
+            const f32 sv = (f32)sc[b];
+#pragma unroll
+            for (int r = 0; r < 4; ++r) if (r < n) {
+                const f32 xv = a.x[(i64)(t0 + r) * a.k + b * 32 + lane];
+                acc[r] += wv * xv * sv;
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < 4; ++r) if (r < n) {
+            const f32 v = lane_sum<32>(acc[r]);
+            if (lane == 0) {
+                f32 y = v * a.scale;
+                if (a.bias) y += a.bias[row];
+                a.y[(i64)(t0 + r) * a.rows + row] = y;
+            }
+        }
+    }
+}
+
+struct P8GluArgs { const u8* gw; const u8* gs; const u8* uw; const u8* us; const f32* x; f32* mid; i32 k, rows, T; };
+KERNEL WG(256) void p_q8_glu(P8GluArgs a) {
+    const int l = tid(), wave = l >> 5, lane = l & 31, row = gid() * 8 + wave;
+    if (row >= a.rows) return;
+    const int nb = a.k / 32;
+    const u8* gwr = a.gw + (i64)row * a.k;
+    const u8* uwr = a.uw + (i64)row * a.k;
+    const f16* gsr = (const f16*)(a.gs + (i64)row * (a.k / 16));
+    const f16* usr = (const f16*)(a.us + (i64)row * (a.k / 16));
+    for (int t0 = 0; t0 < a.T; t0 += 4) {
+        const int n = a.T - t0 < 4 ? a.T - t0 : 4;
+        f32 g[4] = {0, 0, 0, 0}, u[4] = {0, 0, 0, 0};
+        for (int b = 0; b < nb; ++b) {
+            const int c = b * 32 + lane;
+            const f32 gwv = (f32)(i32)(i8)gwr[c], uwv = (f32)(i32)(i8)uwr[c];
+            const f32 gsv = (f32)gsr[b], usv = (f32)usr[b];
+#pragma unroll
+            for (int r = 0; r < 4; ++r) if (r < n) {
+                const f32 xv = a.x[(i64)(t0 + r) * a.k + c];
+                g[r] += gwv * xv * gsv;
+                u[r] += uwv * xv * usv;
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < 4; ++r) if (r < n) {
+            const f32 gg = lane_sum<32>(g[r]), uu = lane_sum<32>(u[r]);
+            if (lane == 0) a.mid[(i64)(t0 + r) * a.rows + row] = silu(gg) * uu;
+        }
+    }
+}
+
+struct PF32Args { const f32* w; const f32* x; f32* y; i32 k, rows, T; };
+KERNEL WG(256) void p_f32_rows(PF32Args a) {
+    const int l = tid(), wave = l >> 5, lane = l & 31, row = gid() * 8 + wave;
+    if (row >= a.rows) return;
+    const f32* wr = a.w + (i64)row * a.k;
+    for (int t0 = 0; t0 < a.T; t0 += 4) {
+        const int n = a.T - t0 < 4 ? a.T - t0 : 4;
+        f32 acc[4] = {0, 0, 0, 0};
+        for (int i = lane; i < a.k; i += 32) {
+            const f32 wv = wr[i];
+#pragma unroll
+            for (int r = 0; r < 4; ++r) if (r < n) acc[r] += wv * a.x[(i64)(t0 + r) * a.k + i];
+        }
+#pragma unroll
+        for (int r = 0; r < 4; ++r) if (r < n) {
+            const f32 v = lane_sum<32>(acc[r]);
+            if (lane == 0) a.y[(i64)(t0 + r) * a.rows + row] = v;
+        }
+    }
+}
+
+struct PIhcPostArgs { f32* st; const f32* cur; const f32* mix; i32 n, t; };
+KERNEL WG(256) void p_ihc_post(PIhcPostArgs a) {
+    const int l = tid(), t = gid();
+    if (t >= a.t) return;
+    f32* st = a.st + (i64)t * WIDE;
+    const f32* cur = a.cur + (i64)t * a.n;
+    const f32* post = a.mix + (i64)t * 8 + 4;
+    const f32 p0 = post[0], p1 = post[1], p2 = post[2], p3 = post[3];
+    for (int i = l; i < a.n; i += 256) {
+        const f32 c = cur[i];
+        st[i] += c * p0; st[a.n + i] += c * p1; st[2 * a.n + i] += c * p2; st[3 * a.n + i] += c * p3;
+    }
+}
+
+struct PRopeArgs { f32* x; const double* turns; const i32* pos; i32 p0, p1, p2, n, stride, off, mrope, T; };
+KERNEL WG(32) void p_rope(PRopeArgs a) {
+    LDS f32 t0[32], t1[32];
+    const int lane = tid(), v = gid(), t = gidy();
+    if (v >= a.n || t >= a.T) return;
+    f32* x = a.x + (i64)(t * a.n + v) * a.stride + a.off;
+    const f32 a0 = x[lane * 2], a1 = x[lane * 2 + 1];
+    Turn tr;
+    if (a.mrope) {
+        const int sec = lane;
+        const i32 ps = sec % 3 == 1 && sec < 30 ? (a.pos ? a.pos[(i64)t * 3 + 1] : a.p1)
+                     : sec % 3 == 2 && sec < 30 ? (a.pos ? a.pos[(i64)t * 3 + 2] : a.p2)
+                     : (a.pos ? a.pos[(i64)t * 3] : a.p0);
+        tr = turn_at(a.turns, lane, ps);
+    } else {
+        tr = turn_at(a.turns, lane, a.pos ? a.pos[(i64)t * 3] : a.p0 + t);
+    }
+    const f32 r0 = a0 * tr.c - a1 * tr.s, r1 = a0 * tr.s + a1 * tr.c;
+    if (a.mrope) {
+        t0[lane] = r0; t1[lane] = r1;
+        barrier();
+        x[lane] = t0[lane]; x[32 + lane] = t1[lane];
+    } else {
+        x[lane * 2] = r0; x[lane * 2 + 1] = r1;
+    }
+}
+
+struct PAbsorbArgs { const f32* qraw; f32* qcur; const u8* kw; const u8* ks; i32 heads, T; };
+KERNEL WG(256) void p_absorb_q(PAbsorbArgs a) {
+    const int l = tid(), wave = l >> 5, lane = l & 31, grp = gid(), t = gidy();
+    const int per = KVR / 8, head = grp / per, rg = grp % per;
+    if (head >= a.heads || t >= a.T) return;
+    const int row = rg * 8 + wave;
+    const f32* qr = a.qraw + ((i64)t * a.heads + head) * KEY_MLA;
+    const u8* kw = a.kw + (i64)head * KVR * NOPE;
+    const u8* ks = a.ks + (i64)head * (KVR * NOPE / 16);
+    const f32 v = tiled_q8_row(kw, ks, row, NOPE, qr, lane);
+    if (lane == 0) a.qcur[((i64)t * a.heads + head) * KEY_LEN + row] = v;
+    if (rg == 0 && l < ROT) a.qcur[((i64)t * a.heads + head) * KEY_LEN + KVR + l] = qr[NOPE + l];
+}
+
+struct PKvStoreArgs { const u8* src; u8* dst; i32 pos0, n, slots; };
+KERNEL WG(256) void p_kv_store(PKvStoreArgs a) {
+    const i64 total = (i64)a.n * KEY_LEN, i = (i64)gid() * 256 + tid();
+    if (i >= total) return;
+    const int t = (int)(i / KEY_LEN), c = (int)(i % KEY_LEN);
+    const int slot = a.slots ? ((a.pos0 + t) & (a.slots - 1)) : (a.pos0 + t);
+    ((u16*)a.dst)[(i64)slot * KEY_LEN + c] = ((const u16*)a.src)[i];
+}
+
+struct PAttnSwaArgs { const f32* q; const u8* ring; const u8* fresh; const f32* sinks; const u8* vw; const u8* vs; f32* out; i32 pos0, T; };
+KERNEL WG(256) void p_attn_swa(PAttnSwaArgs a) {
+    LDS f32 ql[KEY_LEN];
+    LDS f32 logits[SWA_SLOTS];
+    LDS f32 lat[KVR];
+    LDS f32 red[8];
+    const int l = tid(), lane = l & 31, wave = l >> 5, head = gid();
+    for (int t = 0; t < a.T; ++t) {
+        const i32 pos = a.pos0 + t;
+        const f32* qh = a.q + ((i64)t * HEADS_SWA + head) * KEY_LEN;
+        for (int i = l; i < KEY_LEN; i += 256) ql[i] = qh[i];
+        barrier();
+        const int n = pos + 1 < SWA_SLOTS ? pos + 1 : SWA_SLOTS;
+        const int start = pos + 1 - n;
+        for (int i = wave; i < n; i += 8) {
+            const int qp = start + i;
+            const f16* key = qp >= a.pos0 ? (const f16*)(a.fresh + (i64)(qp - a.pos0) * KEY_LEN * 2)
+                                          : (const f16*)(a.ring + (i64)((qp & (SWA_SLOTS - 1)) * KEY_LEN * 2));
+            f32 acc = 0;
+            for (int k = lane; k < KEY_LEN; k += 32) acc += ql[k] * (f32)key[k];
+            acc = lane_sum<32>(acc) * KQ_SCALE;
+            if (lane == 0) logits[i] = acc;
+        }
+        barrier();
+        f32 mx = -__builtin_inff();
+        for (int i = l; i < n; i += 256) { const f32 v = logits[i]; if (v > mx) mx = v; }
+        mx = block_max(mx, red, lane, wave);
+        const f32 sk = a.sinks[head];
+        if (sk > mx) mx = sk;
+        f32 ss = 0;
+        for (int i = l; i < n; i += 256) { const f32 w = __ocml_exp_f32(logits[i] - mx); logits[i] = w; ss += w; }
+        ss = block_sum(ss, red, lane, wave) + __ocml_exp_f32(sk - mx);
+        barrier();
+        const f32 invz = 1.0f / ss;
+        for (int half = 0; half < 2; ++half) {
+            const int d = l + half * 256;
+            f32 acc = 0;
+            for (int i = 0; i < n; ++i) {
+                const int qp = start + i;
+                const f16* row = qp >= a.pos0 ? (const f16*)(a.fresh + (i64)(qp - a.pos0) * KEY_LEN * 2)
+                                              : (const f16*)(a.ring + (i64)((qp & (SWA_SLOTS - 1)) * KEY_LEN * 2));
+                acc += logits[i] * invz * (f32)row[d];
+            }
+            lat[d] = acc;
+        }
+        barrier();
+        const u8* vw = a.vw + (i64)head * VAL_MLA * KVR;
+        const u8* vs = a.vs + (i64)head * (VAL_MLA * KVR / 16);
+        for (int row = wave; row < VAL_MLA; row += 8) {
+            const f32 v = tiled_q8_row(vw, vs, row, KVR, lat, lane);
+            if (lane == 0) a.out[((i64)t * HEADS_SWA + head) * VAL_MLA + row] = v;
+        }
+        barrier();
+    }
+}
+
+struct PAttnSparseArgs { const f32* q; const u8* cache; const u32* cells; const f32* sinks; const u8* vw; const u8* vs; f32* out; i32 n_cells, T; };
+KERNEL WG(256) void p_attn_sparse(PAttnSparseArgs a) {
+    LDS f32 ql[KEY_LEN];
+    LDS f32 logits[TOP_K_CELLS];
+    LDS f32 lat[KVR];
+    LDS f32 red[8];
+    const int l = tid(), lane = l & 31, wave = l >> 5, head = gid();
+    const int nc = a.n_cells;
+    for (int t = 0; t < a.T; ++t) {
+        const f32* qh = a.q + ((i64)t * HEADS_SPARSE + head) * KEY_LEN;
+        for (int i = l; i < KEY_LEN; i += 256) ql[i] = qh[i];
+        barrier();
+        const u32* cells = a.cells + (i64)t * nc;
+        for (int c = wave; c < nc; c += 8) {
+            const u32 cell = cells[c];
+            if (cell == 0xFFFFFFFFu) { if (lane == 0) logits[c] = -__builtin_inff(); continue; }
+            const f16* key = (const f16*)(a.cache + (i64)cell * KEY_LEN * 2);
+            f32 acc = 0;
+            for (int k = lane; k < KEY_LEN; k += 32) acc += ql[k] * (f32)key[k];
+            acc = lane_sum<32>(acc) * KQ_SCALE;
+            if (lane == 0) logits[c] = acc;
+        }
+        barrier();
+        f32 mx = -__builtin_inff();
+        for (int c = l; c < nc; c += 256) { const f32 v = logits[c]; if (v > mx) mx = v; }
+        mx = block_max(mx, red, lane, wave);
+        const f32 sk = a.sinks[head];
+        if (sk > mx) mx = sk;
+        f32 ss = 0;
+        for (int c = l; c < nc; c += 256) { const f32 w = __ocml_exp_f32(logits[c] - mx); logits[c] = w; ss += w; }
+        ss = block_sum(ss, red, lane, wave) + __ocml_exp_f32(sk - mx);
+        barrier();
+        const f32 invz = ss > 0.0f ? 1.0f / ss : 0.0f;
+        for (int half = 0; half < 2; ++half) {
+            const int d = l + half * 256;
+            f32 acc = 0;
+            for (int c = 0; c < nc; ++c) {
+                const u32 cell = cells[c];
+                if (cell == 0xFFFFFFFFu) continue;
+                const f16* row = (const f16*)(a.cache + (i64)cell * KEY_LEN * 2);
+                acc += logits[c] * invz * (f32)row[d];
+            }
+            lat[d] = acc;
+        }
+        barrier();
+        const u8* vw = a.vw + (i64)head * VAL_MLA * KVR;
+        const u8* vs = a.vs + (i64)head * (VAL_MLA * KVR / 16);
+        for (int row = wave; row < VAL_MLA; row += 8) {
+            const f32 v = tiled_q8_row(vw, vs, row, KVR, lat, lane);
+            if (lane == 0) a.out[((i64)t * HEADS_SPARSE + head) * VAL_MLA + row] = v;
+        }
+        barrier();
+    }
+}
+
+struct PIdxStoreArgs { const f32* ik; const u8* vw; const u8* vs; const u8* gw; const u8* gs; u8* out; i32 T; };
+KERNEL WG(256) void p_indexer_store(PIdxStoreArgs a) {
+    const int l = tid(), wave = l >> 5, lane = l & 31, row = gid() * 8 + wave, t = gidy();
+    if (row >= IDX_ROW || t >= a.T) return;
+    const bool gate = row >= INDEXER_KEY;
+    const int r = gate ? row - INDEXER_KEY : row;
+    const u8* w = gate ? a.gw : a.vw;
+    const u8* s = gate ? a.gs : a.vs;
+    const f32 v = q8_warp(w + r * INDEXER_KEY, s + r * (INDEXER_KEY / 16), a.ik + (i64)t * INDEXER_KEY, INDEXER_KEY, lane);
+    if (lane == 0) ((f16*)(a.out + (i64)t * IDX_ROW * 2))[row] = (f16)v;
+}
+
+struct PIdxWArgs { const f32* w; const f32* x; f32* out; f32 scale; i32 T; };
+KERNEL WG(256) void p_indexer_weights(PIdxWArgs a) {
+    const int l = tid(), lane = l & 31, wave = l >> 5, t = gidy();
+    if (t >= a.T) return;
+    const f32* x = a.x + (i64)t * H;
+    f32* out = a.out + (i64)t * INDEXER_HEADS;
+    for (int r = wave; r < INDEXER_HEADS; r += 8) {
+        const f32* wr = a.w + (i64)r * H;
+        f32 acc = 0;
+        for (int i = lane; i < H; i += 32) acc += wr[i] * x[i];
+        acc = lane_sum<32>(acc);
+        if (lane == 0) out[r] = acc * a.scale;
+    }
+}
+
+struct PHeadArgs { const u16* w; const f32* x; f32* y; i32 k, rows, T; f32 scale; };
+KERNEL WG(256) void p_head_bf16(PHeadArgs a) {
+    const int l = tid(), wave = l >> 5, lane = l & 31, row = gid() * 8 + wave;
+    if (row >= a.rows) return;
+    const u16* wr = a.w + (i64)row * a.k;
+    for (int t0 = 0; t0 < a.T; t0 += 4) {
+        const int n = a.T - t0 < 4 ? a.T - t0 : 4;
+        f32 acc[4] = {0, 0, 0, 0};
+        for (int j = lane; j < a.k; j += 32) {
+            const f32 wv = as_f32((u32)wr[j] << 16);
+#pragma unroll
+            for (int r = 0; r < 4; ++r) if (r < n) acc[r] += wv * a.x[(i64)(t0 + r) * a.k + j];
+        }
+#pragma unroll
+        for (int r = 0; r < 4; ++r) if (r < n) {
+            const f32 v = lane_sum<32>(acc[r]);
+            if (lane == 0) a.y[(i64)(t0 + r) * a.rows + row] = v * a.scale;
+        }
+    }
+}

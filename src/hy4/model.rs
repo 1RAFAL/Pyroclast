@@ -452,13 +452,10 @@ impl Model {
     pub fn load_experts(&mut self, g: &Gguf, threads: usize, places: usize, direct: Vec<Ptr>, skip: &[bool]) -> Result<(), String> {
         let (t, all) = (std::time::Instant::now(), direct.len());
         let (sizes, class) = (self.places(), (0..all).map(|e| self.class(e)).collect());
-        let group = sizes.group() * if places < all { 1 } else { 8 };
-        self.store = Store::sized(sizes, class, places, group, 3, direct, skip.contains(&true))?;
-        if self.store.locked == 0 && std::env::var("PYROCLAST_LOCK").ok().as_deref() == Some("0") {
-            eprintln!("  experts stay unlocked in RAM: {:.1} GiB in {:.1} s", self.store.sizes.at(self.store.places) as f64 / (1u64 << 30) as f64, t.elapsed().as_secs_f32());
-        } else {
-            mem::told(self.store.sizes.at(self.store.locked), self.store.places - self.store.locked, t);
-        }
+        self.store = Store::sized_unlocked(sizes, class, places, 3, direct, skip.contains(&true))?;
+        let skipped = skip.iter().filter(|&&s| s).count();
+        eprintln!("  experts unlocked in RAM: {:.1} GiB in {:.1} s{}", self.store.sizes.at(self.store.places) as f64 / (1u64 << 30) as f64, t.elapsed().as_secs_f32(),
+            if skipped > 0 { format!("; {skipped} of {all} stay on the SSD") } else { String::new() });
         let mut jobs = std::mem::take(&mut self.later);
         if self.store.on_ssd {
             self.source = Some(g.twin()?);
@@ -483,6 +480,34 @@ impl Model {
         let name = self.names.get(layer * 3 + which).cloned().filter(|x| !x.is_empty()).unwrap_or_else(|| format!("blk.{b}.ffn_{}_exps.weight", EXPS[which]));
         let j = Job::Experts { name, b, which, e0: e, e1: e + 1 };
         run(g, &j, buf, std::ptr::null_mut(), s, &self.store, &self.kinds, std::ptr::null_mut())
+    }
+
+    /// Brings every missing expert of `ids` from the SSD into RAM, taking free places or copies no longer needed in this layer.
+    pub fn ensure_loaded(&self, ids: &[usize]) -> Result<(), String> {
+        if !self.store.on_ssd { return Ok(()); }
+        let mut missing: Vec<usize> = ids.iter().copied().filter(|&e| !self.store.has(e)).collect();
+        missing.sort_unstable();
+        missing.dedup();
+        if missing.is_empty() { return Ok(()); }
+        let g = self.source.as_ref().ok_or("the SSD expert source is not open")?;
+        let mut buf = Aligned::new();
+        let s = Stream::nowhere();
+        for e in missing {
+            let cls = self.class(e);
+            let place = match self.store.take(cls) {
+                Some((p, _, _)) => p,
+                None => {
+                    let victim = (0..self.all()).find(|&v| self.class(v) == cls && self.store.has(v) && !ids.contains(&v))
+                        .ok_or_else(|| format!("no RAM place for expert {e} on the SSD"))?;
+                    self.store.release(victim);
+                    self.store.take(cls).ok_or_else(|| format!("no RAM place for expert {e} on the SSD after eviction"))?.0
+                }
+            };
+            self.store.begin(e, place, 3);
+            for which in 0..3 { self.load_part(g, e, which, &mut buf, &s)?; }
+            if !self.store.has(e) { return Err(format!("expert {e} did not become whole from the SSD")); }
+        }
+        Ok(())
     }
 }
 
@@ -1035,6 +1060,21 @@ mod tests {
         assert_eq!(sizes.1.classes(), 2);
         assert!(sizes.1.large() > sizes.1.of_class(0));
     }
+    #[test]
+    fn unlocked_store_has_free_places_and_no_locks() {
+        let st = Store::sized_unlocked(Sizes::one(4096), vec![0; 8], 4, 3, vec![0; 8], true).unwrap();
+        assert_eq!(st.locked, 0);
+        assert_eq!(st.places, 4);
+        let (p, ptr, locked) = st.take(0).expect("a free place for an SSD fetch");
+        assert!(!locked && !ptr.is_null());
+        st.give_back(0, p);
+        let (p, _, _) = st.take(0).unwrap();
+        st.begin(0, p, 3);
+        assert!(st.coming(0) && !st.has(0));
+        for _ in 0..3 { st.loaded(0, 8, std::ptr::null_mut(), &Stream::nowhere()); }
+        assert!(st.has(0) && !st.coming(0));
+    }
+
     #[test] #[ignore]
     fn real_file() {
         let path = PathBuf::from(std::env::var("PYROCLAST_HY4_FILE").expect("PYROCLAST_HY4_FILE is not set"));

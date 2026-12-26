@@ -101,11 +101,18 @@ impl Store {
     }
     /// The same for experts of several classes; `class`: that of each expert.
     pub fn sized(sizes: Sizes, class: Vec<u8>, places: usize, group: usize, parts: u8, direct: Vec<Ptr>, on_ssd: bool) -> Result<Store, String> {
+        Store::sized_with(sizes, class, places, group, parts, direct, on_ssd, true)
+    }
+    /// The same in ordinary RAM, with no page-locked places: for experts only the processor reads.
+    pub fn sized_unlocked(sizes: Sizes, class: Vec<u8>, places: usize, parts: u8, direct: Vec<Ptr>, on_ssd: bool) -> Result<Store, String> {
+        Store::sized_with(sizes, class, places, 1, parts, direct, on_ssd, false)
+    }
+    fn sized_with(sizes: Sizes, class: Vec<u8>, places: usize, group: usize, parts: u8, direct: Vec<Ptr>, on_ssd: bool, lock_ram: bool) -> Result<Store, String> {
         let all = direct.len();
         let full = places >= all;
         let places = if full { all } else { places };
         let base = big_host(sizes.at(places))?;
-        let locked = lock(base, places / group, sizes.at(group), ENGINE_PINS) * group;
+        let locked = if lock_ram { lock(base, places / group, sizes.at(group), ENGINE_PINS) * group } else { 0 };
         // the page-locked ones first
         let mut free: Vec<Vec<u32>> = vec![vec![]; sizes.classes()];
         for p in (0..places as u32).rev() { free[sizes.class(p as usize) as usize].push(p); }

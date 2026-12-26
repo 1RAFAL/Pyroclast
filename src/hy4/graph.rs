@@ -11,6 +11,8 @@ use std::sync::Arc;
 pub const NEAR_BYTES: usize = ENGRAM_MODULES * ENGRAM_COLS * ENGRAM_ROW;
 pub const ROWS_PER_TOKEN: usize = ENGRAM_MODULES * ENGRAM_COLS;
 pub const LOOKAHEAD: usize = 32; // passes that may be queued at once, as DeepSeek's table ring
+/// Prompt tokens processed in one chunked pass; decode runs one token per pass.
+pub const VT: usize = 16;
 pub type NearWords = [Option<u32>; ENGRAM_NGRAM];
 
 /// The 64 row ids of one token in fetch order: module by module, sixteen columns each; and the fifteen-column mask of the layer.
@@ -117,6 +119,12 @@ pub fn swa_slot(pos: usize) -> usize { pos % SWA_RING }
 
 pub fn sparse_bytes(ctx: usize) -> usize { SPARSE_LAYERS * ctx * KV_BYTES }
 pub fn indexer_bytes(ctx: usize) -> usize { SPARSE_LAYERS * ctx * IDX_BYTES }
+/// Longest context whose fixed SWA ring, latent KV, indexer caches and pool buffers fit in the free VRAM beside the reserve.
+pub fn context_limit(free: usize, reserve: usize, model_ctx: usize) -> usize {
+    let per_token = SPARSE_LAYERS * (KV_BYTES + IDX_BYTES) + 300;
+    let avail = free.saturating_sub(reserve).saturating_sub(SWA_BYTES + (32 << 20));
+    (avail / per_token).max(1).min(model_ctx)
+}
 
 /// RoPE turns (cycles per position) for the 32 pairs of a 64-wide rope: `base^(-2i/64) / (2 pi)`. Kernels take these as f64.
 pub fn rope_turns(base: f64) -> Vec<f64> { (0..ROPE_TURNS).map(|i| base.powf(-2.0 * i as f64 / ROT as f64) / (2.0 * std::f64::consts::PI)).collect() }
@@ -161,5 +169,13 @@ mod tests {
         let turns = rope_turns(10_000.0);
         assert_eq!(turns.len(), 32);
         assert!((turns[0] - 1.0 / (2.0 * std::f64::consts::PI)).abs() < 1e-15);
+    }
+    #[test] fn sixteen_k_context_fits_the_budget() {
+        let reserve = 4 << 30;
+        let per_token = SPARSE_LAYERS * (KV_BYTES + IDX_BYTES) + 300;
+        let free = reserve + SWA_BYTES + (32 << 20) + per_token * 16384;
+        assert_eq!(context_limit(free, reserve, 1 << 20), 16384);
+        assert!(context_limit(free - per_token * 16384 / 2, reserve, 1 << 20) < 16384);
+        assert!(context_limit(free, reserve, 8192) <= 8192);
     }
 }

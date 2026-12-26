@@ -1,5 +1,5 @@
 // `pyroclast hy4-test`: every Hy4 decode kernel alone, on made-up numbers, against plain.rs. No model needed.
-use super::graph::{Near, NearWords, NEAR_BYTES, ROWS_PER_TOKEN, rope_turns, row_ids};
+use super::graph::{Near, NearWords, NEAR_BYTES, ROWS_PER_TOKEN, VT, rope_turns, row_ids};
 use super::kq;
 use super::model::*;
 use super::plain;
@@ -1057,6 +1057,113 @@ fn engine_helpers(l: &mut Lab) {
     for p in [pt, py, pw, px, prow, pa, pb] { hip::free(p); }
 }
 
+fn prompt_parity(l: &mut Lab) {
+    println!("Prompt chunk kernels");
+    #[repr(C)] #[derive(Clone, Copy)] struct P8Args { w: Ptr, s: Ptr, x: Ptr, y: Ptr, bias: Ptr, k: i32, rows: i32, t: i32, scale: f32 }
+    #[repr(C)] #[derive(Clone, Copy)] struct P8GluArgs { gw: Ptr, gs: Ptr, uw: Ptr, us: Ptr, x: Ptr, mid: Ptr, k: i32, rows: i32, t: i32 }
+    #[repr(C)] #[derive(Clone, Copy)] struct PF32Args { w: Ptr, x: Ptr, y: Ptr, k: i32, rows: i32, t: i32 }
+    #[repr(C)] #[derive(Clone, Copy)] struct PIhcPostArgs { st: Ptr, cur: Ptr, mix: Ptr, n: i32, t: i32 }
+    #[repr(C)] #[derive(Clone, Copy)] struct PRopeArgs { x: Ptr, turns: Ptr, pos: Ptr, p0: i32, p1: i32, p2: i32, n: i32, stride: i32, off: i32, mrope: i32, t: i32 }
+    #[repr(C)] #[derive(Clone, Copy)] struct PHeadArgs { w: Ptr, x: Ptr, y: Ptr, k: i32, rows: i32, t: i32, scale: f32 }
+    #[repr(C)] #[derive(Clone, Copy)] struct PKvStoreArgs { src: Ptr, dst: Ptr, pos0: i32, n: i32, slots: i32 }
+    let mut ok = true;
+    let (rows, k) = (16usize, 128usize);
+    let s1 = q8_make(l, rows, k);
+    let s2 = q8_make(l, rows, k);
+    let (pw1, ps1) = q8_upload(l, &s1, rows, k);
+    let (pw2, ps2) = q8_upload(l, &s2, rows, k);
+    let x: Vec<f32> = (0..VT * k).map(|_| l.num()).collect();
+    let px = l.up(&x);
+    let pd = l.room(rows * 4);
+    let pp = l.room(VT * rows * 4);
+    for t in [2usize, 5, 16] {
+        let mut want = vec![];
+        for i in 0..t {
+            l.run("d_q8", (rows / 8, 1), 256, &Q8Args { w: pw1, s: ps1, x: px + (i * k * 4) as Ptr, y: pd, k: k as i32, rows: rows as i32, scale: 1.25, bias: 0 });
+            want.extend(l.get::<f32>(pd, rows));
+        }
+        l.run("p_q8", (rows / 8, 1), 256, &P8Args { w: pw1, s: ps1, x: px, y: pp, bias: 0, k: k as i32, rows: rows as i32, t: t as i32, scale: 1.25 });
+        ok &= l.get::<f32>(pp, t * rows) == want;
+    }
+    let gd = l.room(rows * 4);
+    let gp = l.room(VT * rows * 4);
+    for t in [2usize, 5, 16] {
+        let mut want = vec![];
+        for i in 0..t {
+            l.run("d_q8_glu", (rows / 8, 1), 256, &Q8GluArgs { gw: pw1, gs: ps1, uw: pw2, us: ps2, x: px + (i * k * 4) as Ptr, mid: gd, k: k as i32, rows: rows as i32 });
+            want.extend(l.get::<f32>(gd, rows));
+        }
+        l.run("p_q8_glu", (rows / 8, 1), 256, &P8GluArgs { gw: pw1, gs: ps1, uw: pw2, us: ps2, x: px, mid: gp, k: k as i32, rows: rows as i32, t: t as i32 });
+        ok &= l.get::<f32>(gp, t * rows) == want;
+    }
+    let fw = l.nums(rows * k, 1.0);
+    let pfw = l.up(&fw);
+    let fd = l.room(rows * 4);
+    let fp = l.room(VT * rows * 4);
+    for t in [2usize, 5, 16] {
+        let mut want = vec![];
+        for i in 0..t {
+            l.run("d_f32_rows", (rows / 8, 1), 256, &F32RowsArgs { w: pfw, x: px + (i * k * 4) as Ptr, y: fd, k: k as i32, rows: rows as i32 });
+            want.extend(l.get::<f32>(fd, rows));
+        }
+        l.run("p_f32_rows", (rows / 8, 1), 256, &PF32Args { w: pfw, x: px, y: fp, k: k as i32, rows: rows as i32, t: t as i32 });
+        ok &= l.get::<f32>(fp, t * rows) == want;
+    }
+    let hw: Vec<u16> = (0..rows * k).map(|_| 0x3C00u16 ^ (l.next() as u16 & 0x03FF)).collect();
+    let phw = l.up(&hw);
+    let hd = l.room(rows * 4);
+    let hp = l.room(VT * rows * 4);
+    for t in [2usize, 5, 16] {
+        let mut want = vec![];
+        for i in 0..t {
+            l.run("d_head_bf16", (rows / 8, 1), 256, &HeadArgs { w: phw, x: px + (i * k * 4) as Ptr, y: hd, k: k as i32, rows: rows as i32, scale: 1.0 });
+            want.extend(l.get::<f32>(hd, rows));
+        }
+        l.run("p_head_bf16", (rows / 8, 1), 256, &PHeadArgs { w: phw, x: px, y: hp, k: k as i32, rows: rows as i32, t: t as i32, scale: 1.0 });
+        ok &= l.get::<f32>(hp, t * rows) == want;
+    }
+    let ihc_w = WIDE;
+    let st0: Vec<f32> = (0..16 * ihc_w).map(|_| l.num()).collect();
+    let cur0: Vec<f32> = (0..16 * H).map(|_| l.num()).collect();
+    let mix0: Vec<f32> = (0..16 * 8).map(|_| l.num()).collect();
+    let (pst0, pcur0, pmix0) = (l.up(&st0), l.up(&cur0), l.up(&mix0));
+    let st_d = l.room(16 * ihc_w * 4);
+    let st_p = l.room(16 * ihc_w * 4);
+    for t in [2usize, 5, 16] {
+        l.s.copy_h2d(st_d, st0.as_ptr() as _, t * ihc_w * 4);
+        l.s.copy_h2d(st_p, st0.as_ptr() as _, t * ihc_w * 4);
+        for i in 0..t {
+            l.run("d_ihc_post", (1, 1), 256, &IhcPostArgs { st: st_d + (i * ihc_w * 4) as Ptr, cur: pcur0 + (i * H * 4) as Ptr, post: pmix0 + (i * 8 * 4 + 16) as Ptr, n: H as i32, t: 1 });
+        }
+        l.run("p_ihc_post", (t, 1), 256, &PIhcPostArgs { st: st_p, cur: pcur0, mix: pmix0, n: H as i32, t: t as i32 });
+        ok &= l.get::<f32>(st_d, t * ihc_w) == l.get::<f32>(st_p, t * ihc_w);
+    }
+    let turns = l.up(&rope_turns(10_000.0));
+    let pos: Vec<i32> = (0..16).flat_map(|i| [(100 + i) as i32, 0, 0]).collect();
+    let ppos = l.up(&pos);
+    let (n, stride, off) = (4usize, 64usize, 0usize);
+    let rx: Vec<f32> = (0..16 * n * stride).map(|_| l.num()).collect();
+    let rd = l.up(&rx);
+    let rp = l.up(&rx);
+    for t in [2usize, 5, 16] {
+        for i in 0..t {
+            l.run("d_rope", (n, 1), 32, &RopeArgs { x: rd + (i * n * stride * 4) as Ptr, turns, pos: 0, p0: 100 + i as i32, p1: 0, p2: 0, n: n as i32, stride: stride as i32, off: off as i32, mrope: 0 });
+        }
+        l.run("p_rope", (n, t), 32, &PRopeArgs { x: rp, turns, pos: ppos, p0: 0, p1: 0, p2: 0, n: n as i32, stride: stride as i32, off: off as i32, mrope: 0, t: t as i32 });
+        ok &= l.get::<f32>(rd, t * n * stride) == l.get::<f32>(rp, t * n * stride);
+    }
+    let src: Vec<u16> = (0..VT * KEY_LEN).map(|_| l.next() as u16).collect();
+    let psrc = l.up(&src);
+    let pdst = l.room(512 * KEY_LEN * 2);
+    l.run("p_kv_store", (((16 * KEY_LEN) as usize).div_ceil(256), 1), 256, &PKvStoreArgs { src: psrc, dst: pdst, pos0: 508, n: 16, slots: 512 });
+    let got = l.get::<u16>(pdst, 512 * KEY_LEN);
+    let mut copy_ok = true;
+    for t in 0..16 { let slot = (508 + t) % 512; copy_ok &= (0..KEY_LEN).all(|i| got[slot * KEY_LEN + i] == src[t * KEY_LEN + i]); }
+    ok &= copy_ok;
+    l.told("prompt p_* kernels match decode d_* bit for bit (1..16 tokens)", ok, "q8, q8_glu, f32_rows, head, ihc_post, rope, kv_store".into());
+    for p in [pw1, pw2, px, pd, pp, gd, gp, pfw, fd, fp, phw, hd, hp, pst0, pcur0, pmix0, st_d, st_p, turns, ppos, rd, rp, psrc, pdst] { hip::free(p); }
+}
+
 pub fn run() -> Result<(), String> {
     let t0 = Instant::now();
     let mut l = Lab::new()?;
@@ -1072,6 +1179,7 @@ pub fn run() -> Result<(), String> {
     indexer(&mut l);
     selection(&mut l);
     engine_helpers(&mut l);
+    prompt_parity(&mut l);
     let r = runtime();
     let vi = super::engine::verify_indexer()?;
     println!("  {vi}");

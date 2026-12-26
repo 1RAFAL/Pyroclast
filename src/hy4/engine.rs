@@ -38,6 +38,7 @@ const ENGRAM_COLS: usize = model::ENGRAM_COLS;
 const ENGRAM_ROW: usize = model::ENGRAM_ROW;
 const NORM_EPS: f32 = 1e-5;
 const GIB: usize = 1 << 30;
+const VT: usize = graph::VT;
 
 #[repr(C)] #[derive(Clone, Copy, Default)] struct Route { ids: [u32; 16], wts: [f32; 16] }
 #[repr(C)] #[derive(Clone, Copy)] struct RmsArgs { x: Ptr, w: Ptr, y: Ptr, n: i32, rows: i32, eps: f32 }
@@ -67,6 +68,18 @@ const GIB: usize = 1 << 30;
 #[repr(C)] #[derive(Clone, Copy)] struct EmbedArgs { table: Ptr, y: Ptr, row: u32 }
 #[repr(C)] #[derive(Clone, Copy)] struct F32RowsArgs { w: Ptr, x: Ptr, y: Ptr, k: i32, rows: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct AddArgs { a: Ptr, b: Ptr, n: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct P8Args { w: Ptr, s: Ptr, x: Ptr, y: Ptr, bias: Ptr, k: i32, rows: i32, t: i32, scale: f32 }
+#[repr(C)] #[derive(Clone, Copy)] struct P8GluArgs { gw: Ptr, gs: Ptr, uw: Ptr, us: Ptr, x: Ptr, mid: Ptr, k: i32, rows: i32, t: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct PF32Args { w: Ptr, x: Ptr, y: Ptr, k: i32, rows: i32, t: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct PIhcPostArgs { st: Ptr, cur: Ptr, mix: Ptr, n: i32, t: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct PRopeArgs { x: Ptr, turns: Ptr, pos: Ptr, p0: i32, p1: i32, p2: i32, n: i32, stride: i32, off: i32, mrope: i32, t: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct PAbsorbArgs { qraw: Ptr, qcur: Ptr, kw: Ptr, ks: Ptr, heads: i32, t: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct PKvStoreArgs { src: Ptr, dst: Ptr, pos0: i32, n: i32, slots: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct PAttnSwaArgs { q: Ptr, ring: Ptr, fresh: Ptr, sinks: Ptr, vw: Ptr, vs: Ptr, out: Ptr, pos0: i32, t: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct PAttnSparseArgs { q: Ptr, cache: Ptr, cells: Ptr, sinks: Ptr, vw: Ptr, vs: Ptr, out: Ptr, n_cells: i32, t: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct PIdxStoreArgs { ik: Ptr, vw: Ptr, vs: Ptr, gw: Ptr, gs: Ptr, out: Ptr, t: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct PIdxWArgs { w: Ptr, x: Ptr, out: Ptr, scale: f32, t: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct PHeadArgs { w: Ptr, x: Ptr, y: Ptr, k: i32, rows: i32, t: i32, scale: f32 }
 
 thread_local! { static EXP_TMP: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) }; }
 
@@ -80,13 +93,14 @@ struct Scratch {
     eng_norm: Ptr, eng_kv: Ptr, valid: Ptr, eng_rows: Ptr,
     idx_ik_raw: Ptr, idx_ik: Ptr, idx_q: Ptr, idx_w: Ptr,
     pool_raw: Ptr, pool_norm: Ptr, pool_cells: Ptr, pool_mask: Ptr, pool_pos: Ptr,
-    tail: Ptr, scores: Ptr, selected: Ptr,
+    tail: Ptr, scores: Ptr, selected: Ptr, kv_chunk: Ptr, chunk_pos: Ptr,
 }
 fn alloc(own: &mut usize, n: usize) -> Ptr { let n = n.max(256); *own += n; hip::malloc(n) }
 impl Scratch {
     fn new(max_pool: usize) -> (Scratch, usize) {
         let mut own = 0usize;
-        let f = |own: &mut usize, n: usize| alloc(own, n * 4);
+        let f = |own: &mut usize, n: usize| alloc(own, n * VT * 4);
+        let g = |own: &mut usize, n: usize| alloc(own, n * 4);
         let s = Scratch {
             st: f(&mut own, 4 * H), cur: f(&mut own, H), cur2: f(&mut own, H), xn: f(&mut own, H),
             mix1: f(&mut own, 8), mix2: f(&mut own, 8),
@@ -94,12 +108,13 @@ impl Scratch {
             attn_lat: f(&mut own, HEADS_SWA * VAL_MLA), gate_logits: f(&mut own, HEADS_SWA * VAL_MLA), attn_out: f(&mut own, H), attn_post: f(&mut own, H),
             ffn_mid: f(&mut own, DENSE_FFN), ffn_out: f(&mut own, H), ffn_post: f(&mut own, H), shared_mid: f(&mut own, M),
             lat_in: f(&mut own, M), lat_out: f(&mut own, M), routed_full: f(&mut own, H), shared_out: f(&mut own, H),
-            route_logits: f(&mut own, EXPERTS), route: alloc(&mut own, 128), cur_h: f(&mut own, H), normed: f(&mut own, H), logits: f(&mut own, VOCAB),
-            eng_norm: f(&mut own, 16 * ENGRAM_ROW), eng_kv: f(&mut own, 5 * H), valid: f(&mut own, 16), eng_rows: alloc(&mut own, graph::NEAR_BYTES),
+            route_logits: f(&mut own, EXPERTS), route: alloc(&mut own, 128 * VT), cur_h: f(&mut own, H), normed: f(&mut own, H), logits: f(&mut own, VOCAB),
+            eng_norm: f(&mut own, 16 * ENGRAM_ROW), eng_kv: f(&mut own, 5 * H), valid: f(&mut own, 16), eng_rows: alloc(&mut own, graph::NEAR_BYTES * VT),
             idx_ik_raw: f(&mut own, INDEXER_KEY), idx_ik: f(&mut own, INDEXER_KEY), idx_q: f(&mut own, INDEXER_HEADS * INDEXER_KEY), idx_w: f(&mut own, INDEXER_HEADS),
-            pool_raw: f(&mut own, max_pool * INDEXER_KEY), pool_norm: f(&mut own, max_pool * INDEXER_KEY),
-            pool_cells: alloc(&mut own, max_pool * 4 * 4), pool_mask: f(&mut own, max_pool), pool_pos: alloc(&mut own, max_pool * 3 * 4),
-            tail: alloc(&mut own, 16), scores: f(&mut own, max_pool), selected: alloc(&mut own, TOP_K * 4),
+            pool_raw: g(&mut own, max_pool * INDEXER_KEY), pool_norm: g(&mut own, max_pool * INDEXER_KEY),
+            pool_cells: alloc(&mut own, max_pool * 4 * 4), pool_mask: g(&mut own, max_pool), pool_pos: alloc(&mut own, max_pool * 3 * 4),
+            tail: alloc(&mut own, 16 * VT), scores: g(&mut own, max_pool), selected: alloc(&mut own, TOP_K * 4 * VT),
+            kv_chunk: alloc(&mut own, KEY_LEN * 2 * VT), chunk_pos: alloc(&mut own, VT * 3 * 4),
         };
         (s, own)
     }
@@ -110,7 +125,7 @@ impl Drop for Scratch {
                   self.attn_lat, self.gate_logits, self.attn_out, self.attn_post, self.ffn_mid, self.ffn_out, self.ffn_post, self.shared_mid,
                   self.lat_in, self.lat_out, self.routed_full, self.shared_out, self.route_logits, self.route, self.cur_h, self.normed, self.logits,
                   self.eng_norm, self.eng_kv, self.valid, self.eng_rows, self.idx_ik_raw, self.idx_ik, self.idx_q, self.idx_w, self.pool_raw, self.pool_norm,
-                  self.pool_cells, self.pool_mask, self.pool_pos, self.tail, self.scores, self.selected] { hip::free(p); }
+                  self.pool_cells, self.pool_mask, self.pool_pos, self.tail, self.scores, self.selected, self.kv_chunk, self.chunk_pos] { hip::free(p); }
     }
 }
 
@@ -151,26 +166,29 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn new(mut m: Model, g: &Gguf, opt: Options) -> Result<Engine, String> {
+    pub fn new(mut m: Model, g: &Gguf, mut opt: Options) -> Result<Engine, String> {
         if opt.kv != crate::run::Kv::F16 { return Err(format!("--kv {}: Hy4 keeps its latent KV and indexer caches in f16 only", opt.kv.name())); }
         if opt.kv_spill != 0 { return Err("--kv-spill is not supported for Hy4 models".into()); }
         if opt.slots > 1 { return Err("--slots more than 1 is not supported for Hy4 yet".into()); }
         let k = Module::load(hip::gpu().hy4())?;
         let s = Stream::new();
         let all = m.all();
-        // Experts stay in CPU RAM and the CPU reads them; the GPU never copies them, so page-locking them only wastes a driver resource.
-        let saved_lock = std::env::var_os("PYROCLAST_LOCK");
-        std::env::set_var("PYROCLAST_LOCK", "0");
-        let loaded = m.load_experts(g, opt.threads.max(1), all, vec![0; all], &vec![false; all]);
-        match saved_lock { Some(v) => std::env::set_var("PYROCLAST_LOCK", v), None => std::env::remove_var("PYROCLAST_LOCK") }
-        loaded?;
+        // Experts stay in CPU RAM and the CPU reads them; the GPU never copies them, so page-locking or Ferry transfers are not needed.
+        let sizes = m.places();
+        let fit = match opt.ram { Some(room) => sizes.fit(room.saturating_sub(64 << 20)).min(all), None => all };
+        let places = fit;
+        let mut skip = vec![false; all];
+        if places < all {
+            if opt.ssd == Some(false) { return Err(format!("--ssd off: not enough RAM for all {all} experts ({:.1} GiB fit, {:.1} GiB are needed)", sizes.at(places) as f64 / GIB as f64, sizes.at(all) as f64 / GIB as f64)); }
+            if places < KX * VT + 32 { return Err(format!("not enough RAM for the Hy4 experts: {:.1} GiB holds {places} places, and a prompt chunk needs at least {}", sizes.at(places) as f64 / GIB as f64, KX * VT + 32)); }
+            let mut caps: Vec<usize> = (0..sizes.classes()).map(|c| sizes.count(c as u8, places)).collect();
+            for e in 0..all { let c = m.class(e) as usize; if caps[c] > 0 { caps[c] -= 1; } else { skip[e] = true; } }
+        }
+        m.load_experts(g, opt.threads.max(1), places, vec![0; all], &skip)?;
         // Choose a context whose KV and indexer caches fit the free VRAM beside the weights and reserve.
         let free = hip::mem_info().0;
         let reserve = (opt.reserve.max(0.0) * GIB as f64) as usize;
-        let per_token = SPARSE_LAYERS * (KV_BYTES + IDX_BYTES) + 300;
-        let avail = free.saturating_sub(reserve).saturating_sub(graph::SWA_BYTES + (32 << 20));
-        let cap = (avail / per_token).max(1).min(m.ctx);
-        let ctx = opt.ctx.min(m.ctx).min(cap).max(1);
+        let ctx = opt.ctx.min(graph::context_limit(free, reserve, m.ctx)).max(1);
         let max_pool = ctx.div_ceil(KPOOL).max(1) + 1;
         let swa = hip::malloc(graph::SWA_BYTES);
         let sparse = hip::malloc(graph::sparse_bytes(ctx));
@@ -189,10 +207,14 @@ impl Engine {
         s.copy_h2d(sc.pool_cells, cells.as_ptr() as _, cells.len() * 4);
         s.copy_h2d(sc.pool_pos, pos3.as_ptr() as _, pos3.len() * 4);
         s.zero(sc.pool_mask, max_pool * 4);
-        let near_buf = hip::host_alloc(graph::NEAR_BYTES, true) as usize;
+        let near_buf = hip::host_alloc(graph::NEAR_BYTES * VT, true) as usize;
         s.sync();
         let own_vram = graph::SWA_BYTES + graph::sparse_bytes(ctx) + graph::indexer_bytes(ctx) + sc_own + graph::ROPE_TURNS * 16;
+        if own_vram > free.saturating_sub(reserve) {
+            return Err(format!("Hy4 needs {:.2} GiB of VRAM for a {ctx}-token context beside the weights and {:.2} GiB reserve, but only {:.2} GiB is free", own_vram as f64 / GIB as f64, reserve as f64 / GIB as f64, free as f64 / GIB as f64));
+        }
         let pool = Pool::new(opt.threads.clamp(1, 16));
+        if opt.cpu_pace.is_none() { opt.cpu_pace = Some(pace_cpu(&m, &pool)); }
         Ok(Engine {
             m, k, s, opt, pool, ctx, layout, swa, sparse, indexer, turns_sparse, turns_swa, sc, near_buf, own_vram,
             tokens: vec![], marks: vec![], parked: vec![], splits: vec![], passing_n: 0,
@@ -313,6 +335,10 @@ impl Engine {
                     let ids = route.ids;
                     let layer_base = (b - 1) * EXPERTS;
                     let model_ref = &self.m;
+                    if model_ref.store.on_ssd {
+                        let need: Vec<usize> = ids.iter().map(|&e| layer_base + e as usize).collect();
+                        model_ref.ensure_loaded(&need).expect("loading Hy4 experts from the SSD");
+                    }
                     let pool = &self.pool;
                     pool.run(KX, &|i| {
                         let eid = layer_base + ids[i] as usize;
@@ -369,6 +395,202 @@ impl Engine {
         self.times[4] += total;
         self.times[5] += total;
         self.block_count += 1;
+        host_logits
+    }
+
+    fn process_chunk(&mut self, toks: &[u32], want_logits: bool) -> Vec<Vec<f32>> {
+        let t_len = toks.len();
+        assert!((2..=VT).contains(&t_len), "Hy4 prompt chunks hold 2 to {VT} tokens");
+        let pos0 = self.tokens.len();
+        if pos0 + t_len > self.ctx { panic!("Hy4 context is full: {} tokens, chunk at {pos0} of {t_len}", self.ctx); }
+        let model = &self.m;
+        let sc = &self.sc;
+        let s = self.s;
+        let k = &self.k;
+        let layout = self.layout;
+        let t_start = Instant::now();
+        let mut pos_host = Vec::with_capacity(t_len * 3);
+        for i in 0..t_len { pos_host.extend_from_slice(&[(pos0 + i) as i32, 0, 0]); }
+        let mut tails = Vec::with_capacity(t_len * 4);
+        for i in 0..t_len {
+            let pos = pos0 + i;
+            let b0 = (pos / KPOOL * KPOOL) as u32;
+            tails.extend_from_slice(&[b0, (b0 + 1).min(pos as u32), (b0 + 2).min(pos as u32), (b0 + 3).min(pos as u32)]);
+        }
+        let mut nears = Vec::with_capacity(t_len);
+        for i in 0..t_len {
+            let p = pos0 + i;
+            let at = |q: usize| if q >= pos0 { toks[q - pos0] } else { self.tokens[q] };
+            nears.push([Some(toks[i]), p.checked_sub(1).map(at), p.checked_sub(2).map(at)]);
+        }
+        let (row_ids, valids) = graph::many_ids(&model.table, &nears);
+        let flat_valid: Vec<f32> = valids.iter().flat_map(|v| v.iter().copied()).collect();
+        let batch = model.rows.fetch(&row_ids, Some(self.near_buf as *mut u8));
+        for i in 0..t_len {
+            s.launch(k.get("d_embed"), (1, 1), 128, &EmbedArgs { table: model.embed_dev, y: sc.st + (i * 4 * H * 4) as Ptr, row: toks[i] });
+        }
+        s.copy_h2d(sc.valid, flat_valid.as_ptr() as _, t_len * 16 * 4);
+        s.copy_h2d(sc.tail, tails.as_ptr() as _, t_len * 16);
+        s.copy_h2d(sc.chunk_pos, pos_host.as_ptr() as _, t_len * 3 * 4);
+        batch.wait();
+        s.copy_h2d(sc.eng_rows, self.near_buf as *const u8, t_len * graph::NEAR_BYTES);
+        let mut cpu_us = 0u64;
+        for b in 0..BLOCKS {
+            let blk = &model.blocks[b];
+            let sparse = model::is_sparse(b);
+            let heads = model::head_count(b);
+            let turns = if sparse { self.turns_sparse } else { self.turns_swa };
+            if let Some(eng) = &blk.engram {
+                let mi = model::engram_index(b).unwrap();
+                let rows_ptr = sc.eng_rows + (mi * ENGRAM_COLS * ENGRAM_ROW) as Ptr;
+                s.launch(k.get("d_engram_norm"), (t_len as u32, 1), 256, &EngramNormArgs { rows: rows_ptr, norm: eng.lookup_norm, valid: sc.valid, y: sc.eng_norm, t: t_len as i32, row_stride: graph::NEAR_BYTES as i32 });
+                s.launch(k.get("p_q8"), ((5 * H / 8) as u32, 1), 256, &P8Args { w: eng.kv.w, s: eng.kv.s, x: sc.eng_norm, y: sc.eng_kv, bias: eng.kv_b, k: eng.kv.k as i32, rows: eng.kv.n as i32, t: t_len as i32, scale: 1.0 });
+                s.launch(k.get("d_engram_delta"), (t_len as u32, 1), 256, &EngramDeltaArgs { st: sc.st, kv: sc.eng_kv, gate: eng.gate, pre_gamma: eng.pre_gamma, hc_scale: eng.hc_scale, valid: sc.valid, t: t_len as i32 });
+            }
+            let hc = &blk.hc_attn;
+            s.launch(k.get("d_ihc_pre"), (t_len as u32, 1), 256, &IhcPreArgs { h: sc.st, f: hc.func, scale: hc.scale, base: hc.base, cur: sc.cur, mix: sc.mix1, n: H as i32, t: t_len as i32 });
+            s.launch(k.get("d_rms_norm"), (t_len as u32, 1), 256, &RmsArgs { x: sc.cur, w: blk.attn.norm, y: sc.xn, n: H as i32, rows: t_len as i32, eps: NORM_EPS });
+            let att = &blk.attn;
+            s.launch(k.get("p_q8"), ((QR / 8) as u32, 1), 256, &P8Args { w: att.q_a.w, s: att.q_a.s, x: sc.xn, y: sc.qr_raw, bias: 0, k: H as i32, rows: QR as i32, t: t_len as i32, scale: 1.0 });
+            s.launch(k.get("d_rms_norm"), (t_len as u32, 1), 256, &RmsArgs { x: sc.qr_raw, w: att.q_a_norm, y: sc.qr, n: QR as i32, rows: t_len as i32, eps: NORM_EPS });
+            let qrows = heads * KEY_MLA;
+            s.launch(k.get("p_q8"), ((qrows / 8) as u32, 1), 256, &P8Args { w: att.q_b.w, s: att.q_b.s, x: sc.qr, y: sc.qraw, bias: 0, k: QR as i32, rows: qrows as i32, t: t_len as i32, scale: 1.0 });
+            s.launch(k.get("p_rope"), (heads as u32, t_len as u32), 32, &PRopeArgs { x: sc.qraw, turns, pos: sc.chunk_pos, p0: 0, p1: 0, p2: 0, n: heads as i32, stride: KEY_MLA as i32, off: NOPE as i32, mrope: 0, t: t_len as i32 });
+            s.launch(k.get("p_absorb_q"), ((heads * (KVR / 8)) as u32, t_len as u32), 256, &PAbsorbArgs { qraw: sc.qraw, qcur: sc.qcur, kw: att.k_b.w, ks: att.k_b.s, heads: heads as i32, t: t_len as i32 });
+            s.launch(k.get("p_q8"), ((KEY_LEN / 8) as u32, 1), 256, &P8Args { w: att.kv_a_mqa.w, s: att.kv_a_mqa.s, x: sc.xn, y: sc.kvraw, bias: 0, k: H as i32, rows: KEY_LEN as i32, t: t_len as i32, scale: 1.0 });
+            s.launch(k.get("d_mla_kv"), (t_len as u32, 1), 256, &MlaKvArgs { raw: sc.kvraw, norm: att.kv_a_norm, out: sc.kv_chunk, turns, pos: sc.chunk_pos, p0: 0, p1: 0, p2: 0, n: t_len as i32, mrope: 0 });
+            if !sparse {
+                s.launch(k.get("p_attn_swa"), (HEADS_SWA as u32, 1), 256, &PAttnSwaArgs { q: sc.qcur, ring: layout.swa_base(b).unwrap(), fresh: sc.kv_chunk, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, pos0: pos0 as i32, t: t_len as i32 });
+                let total = (t_len * KEY_LEN) as u32;
+                s.launch(k.get("p_kv_store"), (total.div_ceil(256), 1), 256, &PKvStoreArgs { src: sc.kv_chunk, dst: layout.swa_base(b).unwrap(), pos0: pos0 as i32, n: t_len as i32, slots: graph::SWA_RING as i32 });
+            } else {
+                let ix = att.indexer.as_ref().expect("sparse block has an indexer");
+                s.launch(k.get("p_q8"), ((INDEXER_HEADS * INDEXER_KEY / 8) as u32, 1), 256, &P8Args { w: ix.attn_q_b.w, s: ix.attn_q_b.s, x: sc.qr, y: sc.idx_q, bias: 0, k: QR as i32, rows: (INDEXER_HEADS * INDEXER_KEY) as i32, t: t_len as i32, scale: 1.0 });
+                s.launch(k.get("p_rope"), (INDEXER_HEADS as u32, t_len as u32), 32, &PRopeArgs { x: sc.idx_q, turns, pos: sc.chunk_pos, p0: 0, p1: 0, p2: 0, n: INDEXER_HEADS as i32, stride: INDEXER_KEY as i32, off: (INDEXER_KEY - ROT) as i32, mrope: 0, t: t_len as i32 });
+                s.launch(k.get("p_q8"), ((INDEXER_KEY / 8) as u32, 1), 256, &P8Args { w: ix.attn_k.w, s: ix.attn_k.s, x: sc.xn, y: sc.idx_ik_raw, bias: 0, k: H as i32, rows: INDEXER_KEY as i32, t: t_len as i32, scale: 1.0 });
+                s.launch(k.get("d_rms_norm"), (t_len as u32, 1), 256, &RmsArgs { x: sc.idx_ik_raw, w: ix.k_norm, y: sc.idx_ik, n: INDEXER_KEY as i32, rows: t_len as i32, eps: NORM_EPS });
+                s.launch(k.get("p_indexer_store"), ((2 * INDEXER_KEY / 8) as u32, t_len as u32), 256, &PIdxStoreArgs { ik: sc.idx_ik, vw: ix.comp_value.w, vs: ix.comp_value.s, gw: ix.comp_gate.w, gs: ix.comp_gate.s, out: layout.indexer_slot(b, pos0).unwrap(), t: t_len as i32 });
+                let iw_scale = 1.0f32 / ((INDEXER_KEY * INDEXER_HEADS) as f32).sqrt();
+                s.launch(k.get("p_indexer_weights"), (1, t_len as u32), 256, &PIdxWArgs { w: ix.proj, x: sc.xn, out: sc.idx_w, scale: iw_scale, t: t_len as i32 });
+                let max_sel = (pos0 + t_len - 1) / KPOOL;
+                if max_sel > 0 {
+                    let g = max_sel as u32;
+                    let idx_base = layout.indexer_slot(b, 0).unwrap();
+                    s.launch(k.get("d_indexer_pool"), (g.div_ceil(8), 1), 256, &IdxPoolArgs { cache: idx_base, cells: sc.pool_cells, ape: ix.comp_ape, out: sc.pool_raw, n: max_sel as i32 });
+                    s.launch(k.get("d_pool_norm"), (g.div_ceil(8), 1), 256, &PoolNormArgs { x: sc.pool_raw, w: ix.comp_norm, y: sc.pool_norm, n: max_sel as i32 });
+                    s.launch(k.get("d_rope"), (g, 1), 32, &RopeArgs { x: sc.pool_norm, turns, pos: sc.pool_pos, p0: 0, p1: 0, p2: 0, n: max_sel as i32, stride: INDEXER_KEY as i32, off: (INDEXER_KEY - ROT) as i32, mrope: 0 });
+                }
+                for i in 0..t_len {
+                    let sel = ((pos0 + i) / KPOOL) as i32;
+                    if sel > 0 {
+                        let g = sel as u32;
+                        s.launch(k.get("d_indexer_score"), (g.div_ceil(8), 1), 256, &IdxScoreArgs { q: sc.idx_q + (i * INDEXER_HEADS * INDEXER_KEY * 4) as Ptr, keys: sc.pool_norm, w: sc.idx_w + (i * INDEXER_HEADS * 4) as Ptr, mask: sc.pool_mask, out: sc.scores, n: sel });
+                    }
+                    s.launch(k.get("d_indexer_topk"), (1, 1), 256, &TopkArgs { scores: sc.scores, pools: sc.pool_cells, tail: sc.tail + (i * 16) as Ptr, out: sc.selected + (i * TOP_K * 4) as Ptr, n: sel });
+                }
+                let total = (t_len * KEY_LEN) as u32;
+                s.launch(k.get("p_kv_store"), (total.div_ceil(256), 1), 256, &PKvStoreArgs { src: sc.kv_chunk, dst: layout.sparse_slot(b, 0).unwrap(), pos0: pos0 as i32, n: t_len as i32, slots: 0 });
+                s.launch(k.get("p_attn_sparse"), (HEADS_SPARSE as u32, 1), 256, &PAttnSparseArgs { q: sc.qcur, cache: layout.sparse_slot(b, 0).unwrap(), cells: sc.selected, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, n_cells: TOP_K as i32, t: t_len as i32 });
+            }
+            let vdim = heads * VAL_MLA;
+            s.launch(k.get("p_q8"), ((vdim / 8) as u32, 1), 256, &P8Args { w: att.gate.w, s: att.gate.s, x: sc.xn, y: sc.gate_logits, bias: 0, k: H as i32, rows: vdim as i32, t: t_len as i32, scale: 1.0 });
+            let flat = vdim * t_len;
+            s.launch(k.get("d_gate_mul"), (flat.div_ceil(256) as u32, 1), 256, &GateArgs { a: sc.attn_lat, g: sc.gate_logits, n: flat as i32 });
+            s.launch(k.get("p_q8"), ((H / 8) as u32, 1), 256, &P8Args { w: att.output.w, s: att.output.s, x: sc.attn_lat, y: sc.attn_out, bias: 0, k: vdim as i32, rows: H as i32, t: t_len as i32, scale: 1.0 });
+            s.launch(k.get("d_rms_norm"), (t_len as u32, 1), 256, &RmsArgs { x: sc.attn_out, w: att.post_norm, y: sc.attn_post, n: H as i32, rows: t_len as i32, eps: NORM_EPS });
+            s.launch(k.get("p_ihc_post"), (t_len as u32, 1), 256, &PIhcPostArgs { st: sc.st, cur: sc.attn_post, mix: sc.mix1, n: H as i32, t: t_len as i32 });
+            let hf = &blk.hc_ffn;
+            s.launch(k.get("d_ihc_pre"), (t_len as u32, 1), 256, &IhcPreArgs { h: sc.st, f: hf.func, scale: hf.scale, base: hf.base, cur: sc.cur2, mix: sc.mix2, n: H as i32, t: t_len as i32 });
+            s.launch(k.get("d_rms_norm"), (t_len as u32, 1), 256, &RmsArgs { x: sc.cur2, w: blk.ffn_norm, y: sc.xn, n: H as i32, rows: t_len as i32, eps: NORM_EPS });
+            let ffn_src;
+            match &blk.ffn {
+                Ffn::Dense { gate, up, down } => {
+                    s.launch(k.get("p_q8_glu"), ((DENSE_FFN / 8) as u32, 1), 256, &P8GluArgs { gw: gate.w, gs: gate.s, uw: up.w, us: up.s, x: sc.xn, mid: sc.ffn_mid, k: H as i32, rows: DENSE_FFN as i32, t: t_len as i32 });
+                    s.launch(k.get("p_q8"), ((H / 8) as u32, 1), 256, &P8Args { w: down.w, s: down.s, x: sc.ffn_mid, y: sc.ffn_out, bias: 0, k: DENSE_FFN as i32, rows: H as i32, t: t_len as i32, scale: 1.0 });
+                    ffn_src = sc.ffn_out;
+                }
+                Ffn::Moe(moe) => {
+                    s.launch(k.get("p_f32_rows"), ((EXPERTS / 8) as u32, 1), 256, &PF32Args { w: moe.router, x: sc.xn, y: sc.route_logits, k: H as i32, rows: EXPERTS as i32, t: t_len as i32 });
+                    s.launch(k.get("d_route"), (t_len as u32, 1), 32, &RouteArgs { logits: sc.route_logits, bias: moe.bias, route: sc.route, t: t_len as i32 });
+                    s.launch(k.get("p_q8"), ((LATENT / 8) as u32, 1), 256, &P8Args { w: moe.routed_down.w, s: moe.routed_down.s, x: sc.xn, y: sc.lat_in, bias: 0, k: H as i32, rows: LATENT as i32, t: t_len as i32, scale: 1.0 });
+                    s.sync();
+                    let mut rbytes = vec![0u8; t_len * 128];
+                    let mut lb = vec![0u8; t_len * LATENT * 4];
+                    s.copy_d2h(rbytes.as_mut_ptr(), sc.route, rbytes.len());
+                    s.copy_d2h(lb.as_mut_ptr(), sc.lat_in, lb.len());
+                    s.sync();
+                    let mut routes = vec![Route::default(); t_len];
+                    for i in 0..t_len { unsafe { std::ptr::copy_nonoverlapping(rbytes.as_ptr().add(i * 128), &mut routes[i] as *mut Route as *mut u8, 128); } }
+                    let mut lat_host = vec![0f32; t_len * LATENT];
+                    for (i, b4) in lb.chunks_exact(4).enumerate() { lat_host[i] = f32::from_le_bytes(b4.try_into().unwrap()); }
+                    let tc = Instant::now();
+                    let mut outs = vec![0f32; t_len * KX * LATENT];
+                    let out_base = outs.as_mut_ptr() as usize;
+                    let x_base = lat_host.as_ptr() as usize;
+                    let layer_base = (b - 1) * EXPERTS;
+                    let mut groups: std::collections::HashMap<usize, Vec<(usize, usize)>> = std::collections::HashMap::new();
+                    for i in 0..t_len { for kk in 0..KX { groups.entry(layer_base + routes[i].ids[kk] as usize).or_default().push((i, kk)); } }
+                    let groups: Vec<(usize, Vec<(usize, usize)>)> = groups.into_iter().collect();
+                    let model_ref = &self.m;
+                    if model_ref.store.on_ssd {
+                        let need: Vec<usize> = groups.iter().map(|g| g.0).collect();
+                        model_ref.ensure_loaded(&need).expect("loading Hy4 experts from the SSD");
+                    }
+                    let pool = &self.pool;
+                    pool.run(groups.len(), &|gi| {
+                        let (eid, slots) = &groups[gi];
+                        let e = model_ref.weights(*eid);
+                        let xs: Vec<*const f32> = slots.iter().map(|&(t, _)| (x_base + t * LATENT * 4) as *const f32).collect();
+                        let ys: Vec<*mut f32> = slots.iter().map(|&(t, kk)| (out_base + (t * KX + kk) * LATENT * 4) as *mut f32).collect();
+                        EXP_TMP.with(|c| { let mut tmp = c.borrow_mut(); unsafe { super::maths::expert(e, &xs, &ys, &mut tmp); } });
+                    });
+                    let mut moe_out = vec![0f32; t_len * LATENT];
+                    for i in 0..t_len {
+                        let o0 = i * LATENT;
+                        for kk in 0..KX {
+                            let w = routes[i].wts[kk];
+                            let s0 = (i * KX + kk) * LATENT;
+                            for o in 0..LATENT { moe_out[o0 + o] += w * outs[s0 + o]; }
+                        }
+                    }
+                    cpu_us += tc.elapsed().as_micros() as u64;
+                    s.copy_h2d(sc.lat_out, moe_out.as_ptr() as _, t_len * LATENT * 4);
+                    s.launch(k.get("p_q8"), ((H / 8) as u32, 1), 256, &P8Args { w: moe.routed_up.w, s: moe.routed_up.s, x: sc.lat_out, y: sc.routed_full, bias: 0, k: LATENT as i32, rows: H as i32, t: t_len as i32, scale: 1.0 });
+                    s.launch(k.get("p_q8_glu"), ((M / 8) as u32, 1), 256, &P8GluArgs { gw: moe.shared_gate.w, gs: moe.shared_gate.s, uw: moe.shared_up.w, us: moe.shared_up.s, x: sc.xn, mid: sc.shared_mid, k: H as i32, rows: M as i32, t: t_len as i32 });
+                    s.launch(k.get("p_q8"), ((H / 8) as u32, 1), 256, &P8Args { w: moe.shared_down.w, s: moe.shared_down.s, x: sc.shared_mid, y: sc.shared_out, bias: 0, k: M as i32, rows: H as i32, t: t_len as i32, scale: 1.0 });
+                    let flat = H * t_len;
+                    s.launch(k.get("d_add"), (flat.div_ceil(256) as u32, 1), 256, &AddArgs { a: sc.routed_full, b: sc.shared_out, n: flat as i32 });
+                    ffn_src = sc.routed_full;
+                }
+            }
+            s.launch(k.get("d_rms_norm"), (t_len as u32, 1), 256, &RmsArgs { x: ffn_src, w: blk.post_ffw_norm, y: sc.ffn_post, n: H as i32, rows: t_len as i32, eps: NORM_EPS });
+            s.launch(k.get("p_ihc_post"), (t_len as u32, 1), 256, &PIhcPostArgs { st: sc.st, cur: sc.ffn_post, mix: sc.mix2, n: H as i32, t: t_len as i32 });
+        }
+        let mut host_logits = Vec::new();
+        if want_logits {
+            let hm = &model.head_hc;
+            s.launch(k.get("d_ihc_head"), (t_len as u32, 1), 256, &IhcHeadArgs { h: sc.st, f: hm.func, scale: hm.scale, base: hm.base, y: sc.cur_h, n: H as i32, t: t_len as i32 });
+            s.launch(k.get("d_rms_norm"), (t_len as u32, 1), 256, &RmsArgs { x: sc.cur_h, w: model.output_norm, y: sc.normed, n: H as i32, rows: t_len as i32, eps: NORM_EPS });
+            s.launch(k.get("p_head_bf16"), (VOCAB.div_ceil(8) as u32, 1), 256, &PHeadArgs { w: model.head.w, x: sc.normed, y: sc.logits, k: H as i32, rows: VOCAB as i32, t: t_len as i32, scale: 1.0 });
+            s.sync();
+            let mut all = vec![0f32; t_len * VOCAB];
+            s.copy_d2h(all.as_mut_ptr() as *mut u8, sc.logits, t_len * VOCAB * 4);
+            s.sync();
+            host_logits = all.chunks_exact(VOCAB).map(|r| r.to_vec()).collect();
+        } else {
+            s.sync();
+        }
+        let total = t_start.elapsed().as_secs_f64();
+        self.stats.passes += 1;
+        let moe_lookups = ((BLOCKS - 1) * KX) as u64 * t_len as u64;
+        self.stats.lookups += moe_lookups;
+        self.stats.cold += moe_lookups;
+        self.stats.reads += moe_lookups;
+        self.stats.cpu_us += cpu_us;
+        self.times[2] += cpu_us as f64 / 1e6;
+        self.times[4] += total;
+        self.times[5] += total;
+        self.block_count += t_len as u64;
         host_logits
     }
 
@@ -496,6 +718,36 @@ fn uniform(seed: u64, pos: usize) -> f32 {
     x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     (((x ^ (x >> 31)) >> 40) as f32 + 0.5) / 16777216.0
 }
+/// Microseconds per expert with one token and with thirty-two, as the processor of this PC takes them; printed by `PYROCLAST_PACE`.
+pub fn pace_cpu(m: &Model, pool: &Pool) -> (f64, f64) {
+    const N: usize = 96;
+    let any: Vec<usize> = (0..m.all()).filter(|&e| m.store.has(e)).collect();
+    let Some(usual) = m.timed().filter(|_| any.len() >= N) else { return (1.0, 1.0) };
+    let x: Vec<Vec<f32>> = (0..32).map(|t| (0..LATENT).map(|i| ((i * 7919 + t * 104729) % 2001) as f32 / 1000.0 - 1.0).collect()).collect();
+    let mut next = 0usize;
+    pool.hot(true);
+    let mut run = |tokens: usize| {
+        let first = next;
+        next += N;
+        let t = Instant::now();
+        pool.run(N, &|j| unsafe {
+            thread_local! { static TMP: std::cell::RefCell<(Vec<f32>, Vec<f32>)> = const { std::cell::RefCell::new((vec![], vec![])) }; }
+            TMP.with(|v| {
+                let (tmp, out) = &mut *v.borrow_mut();
+                out.resize(32 * LATENT, 0.0);
+                let (from, to): (Vec<_>, Vec<_>) = (0..tokens).map(|t| (x[t].as_ptr(), out.as_mut_ptr().add(t * LATENT))).unzip();
+                super::maths::expert(m.weights(any[(first + j) * 97 % any.len()]), &from, &to, tmp);
+            });
+        });
+        t.elapsed().as_secs_f64() * 1e6 / N as f64
+    };
+    let mut best = |tokens: usize| (0..8).map(|_| run(tokens)).fold(f64::MAX, f64::min);
+    let (one, many) = (best(1), best(32));
+    pool.hot(false);
+    if std::env::var_os("PYROCLAST_PACE").is_some() { eprintln!("  timed: {one:.2} us per expert with 1 token, {many:.2} with 32"); }
+    let pace = |us: f64, usual: f64| if (usual * 0.7..usual * 1.4).contains(&us) { 1.0 } else { us / usual };
+    (pace(one, usual.0), pace(many, usual.1))
+}
 pub(crate) fn pick(lg: &[f32], sp: &Sampling, u: f32) -> u32 {
     let m = lg.iter().copied().fold(f32::MIN, f32::max);
     if sp.temp <= 0.0 { return lg.iter().position(|&x| x == m).unwrap_or(0) as u32; }
@@ -521,10 +773,20 @@ impl crate::run::Engine for Engine {
         let splits: Vec<usize> = self.splits.drain(..).collect();
         let mut at = reused;
         while at < want && !self.cancel.load(Relaxed) {
-            let tok = ids[at];
-            let _ = self.process(tok, false);
-            self.tokens.push(tok);
-            at += 1;
+            let next_split = splits.iter().copied().filter(|&s| s > at && s <= want).min();
+            let mut take = (want - at).min(VT);
+            if let Some(s) = next_split { take = take.min(s - at); }
+            if take >= 2 {
+                let chunk = ids[at..at + take].to_vec();
+                let _ = self.process_chunk(&chunk, false);
+                self.tokens.extend_from_slice(&chunk);
+                at += take;
+            } else {
+                let tok = ids[at];
+                let _ = self.process(tok, false);
+                self.tokens.push(tok);
+                at += 1;
+            }
             if splits.contains(&self.tokens.len()) { self.mark(false); }
         }
         self.mark(false);
@@ -546,22 +808,56 @@ impl crate::run::Engine for Engine {
             input = tok;
         }
     }
-    fn feed(&mut self, ids: &[u32], _n: usize, mut logits: Option<&mut dyn FnMut(&[f32])>) {
-        for &tok in ids {
-            let l = self.process(tok, logits.is_some());
-            self.tokens.push(tok);
-            if let (Some(f), Some(l)) = (logits.as_deref_mut(), l) { f(&l); }
+    fn feed(&mut self, ids: &[u32], n: usize, mut logits: Option<&mut dyn FnMut(&[f32])>) {
+        let step = n.max(1).min(VT);
+        let mut at = 0;
+        while at < ids.len() {
+            let take = (ids.len() - at).min(step);
+            if take >= 2 {
+                let chunk = &ids[at..at + take];
+                let out = self.process_chunk(chunk, logits.is_some());
+                self.tokens.extend_from_slice(chunk);
+                if let Some(f) = logits.as_deref_mut() { for l in &out { f(l); } }
+            } else {
+                let tok = ids[at];
+                let l = self.process(tok, logits.is_some());
+                self.tokens.push(tok);
+                if let (Some(f), Some(l)) = (logits.as_deref_mut(), l) { f(&l); }
+            }
+            at += take;
         }
     }
     fn prefill(&mut self, ids: &[u32]) {
-        for &tok in ids { let _ = self.process(tok, false); self.tokens.push(tok); }
+        let mut at = 0;
+        while at < ids.len() {
+            let take = (ids.len() - at).min(VT);
+            if take >= 2 {
+                let _ = self.process_chunk(&ids[at..at + take], false);
+                self.tokens.extend_from_slice(&ids[at..at + take]);
+            } else {
+                let _ = self.process(ids[at], false);
+                self.tokens.push(ids[at]);
+            }
+            at += take;
+        }
     }
     fn prefill_logits(&mut self, ids: &[u32], from: usize, f: &mut dyn FnMut(&[f32])) {
-        for (i, &tok) in ids.iter().enumerate() {
-            let want = i >= from;
-            let l = self.process(tok, want);
-            self.tokens.push(tok);
-            if let Some(l) = l { f(&l); }
+        let mut at = 0;
+        while at < ids.len() {
+            let take = (ids.len() - at).min(VT);
+            let need = at + take > from;
+            if take >= 2 {
+                let chunk = &ids[at..at + take];
+                let out = self.process_chunk(chunk, need);
+                self.tokens.extend_from_slice(chunk);
+                for (i, l) in out.iter().enumerate() { if at + i >= from { f(l); } }
+            } else {
+                let want = at >= from;
+                let l = self.process(ids[at], want);
+                self.tokens.push(ids[at]);
+                if let Some(l) = l { if want { f(&l); } }
+            }
+            at += take;
         }
     }
     fn reset(&mut self) {
@@ -614,7 +910,7 @@ impl crate::run::Engine for Engine {
     fn vram_experts(&self) -> usize { 0 }
     fn all_experts(&self) -> usize { self.m.all() }
     fn lookups(&self) -> usize { (BLOCKS - 1) * KX }
-    fn widest(&self) -> usize { 1 }
+    fn widest(&self) -> usize { VT }
     fn verify_indexer(&mut self) -> Result<String, String> { verify_indexer() }
     fn verify_sampler(&mut self) -> Result<String, String> {
         let mut x = 1u64;

@@ -235,15 +235,15 @@ Legend: `[ ]` = not started, `[~]` = in progress, `[x]` = done. A row is `[x]` o
 | 86  | [x]  | 6     | Reject unsupported `--kv`, `--ple` and `--kv-spill` combinations for Hy4               | `src/main.rs`, `src/hy4/engine.rs`                                     | Medium   |
 | 87  | [x]  | 6     | Add the `hy4.eprof` profile path in main                                               | `src/main.rs`                                                          | Low      |
 | 88  | [x]  | 6     | Run short `chat`, `logits`, `check` and `same` smoke tests with an explicit model path | `src/main.rs`                                                          | High     |
-| 89  | [ ]  | 7     | Add chunked prompt kernels for norms, iHC and Engram                                   | `kernels/hy4.cpp`, `src/hy4/graph.rs`                                  | High     |
-| 90  | [ ]  | 7     | Add chunked prompt kernels for MoE, dense layer 0 and router                           | `kernels/hy4.cpp`, `src/hy4/graph.rs`                                  | High     |
-| 91  | [ ]  | 7     | Add the chunked prompt path for MLA attention, SWA and sparse attention                | `src/hy4/graph.rs`, `kernels/hy4.cpp`                                  | High     |
-| 92  | [ ]  | 7     | Add the chunked prompt path for pooled indexer and pool selection                      | `src/hy4/graph.rs`, `kernels/hy4.cpp`                                  | High     |
-| 93  | [ ]  | 7     | Verify prompt and decode logits are identical for tokens per pass 2 through 16         | `src/hy4/test.rs`, `src/hy4/graph.rs`                                  | High     |
-| 94  | [ ]  | 7     | Run `check` at a longer position with chunked prompts and explicit model path          | `src/hy4/graph.rs`                                                     | Medium   |
-| 95  | [ ]  | 7     | Measure CPU expert pace and set `KQ_COST` and `KQ_TIMED` in `sizes.rs`                 | `src/hy4/sizes.rs`                                                     | Medium   |
-| 96  | [ ]  | 7     | Add unlocked/Ferry and SSD load tests with `PYROCLAST_LOCK` and `--ram`                | `src/hy4/model.rs`, `src/hy4/engine.rs`                                | High     |
-| 97  | [ ]  | 7     | Add a 16K context memory budget check and report `max_ctx`                             | `src/hy4/engine.rs`                                                    | Medium   |
+| 89  | [x]  | 7     | Add chunked prompt kernels for norms, iHC and Engram                                   | `kernels/hy4.cpp`, `src/hy4/graph.rs`                                  | High     |
+| 90  | [x]  | 7     | Add chunked prompt kernels for MoE, dense layer 0 and router                           | `kernels/hy4.cpp`, `src/hy4/graph.rs`                                  | High     |
+| 91  | [x]  | 7     | Add the chunked prompt path for MLA attention, SWA and sparse attention                | `src/hy4/graph.rs`, `kernels/hy4.cpp`                                  | High     |
+| 92  | [x]  | 7     | Add the chunked prompt path for pooled indexer and pool selection                      | `src/hy4/graph.rs`, `kernels/hy4.cpp`                                  | High     |
+| 93  | [x]  | 7     | Verify prompt and decode logits are identical for tokens per pass 2 through 16         | `src/hy4/test.rs`, `src/hy4/graph.rs`                                  | High     |
+| 94  | [x]  | 7     | Run `check` at a longer position with chunked prompts and explicit model path          | `src/hy4/graph.rs`                                                     | Medium   |
+| 95  | [x]  | 7     | Measure CPU expert pace and set `KQ_COST` and `KQ_TIMED` in `sizes.rs`                 | `src/hy4/sizes.rs`                                                     | Medium   |
+| 96  | [x]  | 7     | Add unlocked/Ferry and SSD load tests with `PYROCLAST_LOCK` and `--ram`                | `src/hy4/model.rs`, `src/hy4/engine.rs`                                | High     |
+| 97  | [x]  | 7     | Add a 16K context memory budget check and report `max_ctx`                             | `src/hy4/engine.rs`                                                    | Medium   |
 | 98  | [ ]  | 8     | Load mmproj ViT weights, biases, norm weights and positions                            | `src/hy4/eyes.rs`                                                      | Medium   |
 | 99  | [ ]  | 8     | Load projector weights, `v.image_newline` and validate mmproj types                    | `src/hy4/eyes.rs`                                                      | Medium   |
 | 100 | [ ]  | 8     | Add patch embedding and LayerNorm-with-bias ViT kernels                                | `kernels/hy4.cpp`                                                      | Medium   |
@@ -284,7 +284,7 @@ Legend: `[ ]` = not started, `[~]` = in progress, `[x]` = done. A row is `[x]` o
 | 4     | [x]  | Decode kernels and kernel harness                      | 50-64   |
 | 5     | [x]  | Attention and pooled indexer                           | 65-77   |
 | 6     | [x]  | Engine, decode path, commands and short smoke tests    | 78-88   |
-| 7     | [ ]  | Prompt kernels, long checks, memory and pace           | 89-97   |
+| 7     | [x]  | Prompt kernels, long checks, memory and pace           | 89-97   |
 | 8     | [ ]  | Vision reader, M-RoPE and pictures                     | 98-113  |
 | 9     | [ ]  | Draft nextn head and limitation handling               | 114-118 |
 | 10    | [ ]  | Tools, docs, server tests and benchmark                | 119-126 |

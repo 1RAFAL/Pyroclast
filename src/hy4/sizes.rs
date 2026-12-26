@@ -9,6 +9,7 @@ pub const M: usize = 1536;
 pub const FIRST: usize = 16;
 /// Routed SwiGLU clamps gate from above at 10 and up to [-10, 10].
 pub const CLAMP: bool = true;
-/// Placeholders copied from Qwen4 until the Hy4 pace is measured on this PC.
-pub const KQ_COST: (f64, f64) = (45.0, 2.8);
-pub const KQ_TIMED: (f64, f64) = (29.7, 94.6);
+/// Measured on this PC from `PYROCLAST_PACE=1` (Hy4.1 flash): one expert from RAM with one token takes 128 us,
+/// with thirty-two tokens 917 us.
+pub const KQ_COST: (f64, f64) = (128.2, 916.7);
+pub const KQ_TIMED: (f64, f64) = (128.21, 916.66);
