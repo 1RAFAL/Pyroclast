@@ -2,6 +2,7 @@
 #![allow(dead_code, unused_imports)]
 pub mod chat;
 pub mod engine;
+pub mod eyes;
 pub mod graph;
 pub mod model;
 pub mod plain;

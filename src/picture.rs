@@ -35,6 +35,10 @@ pub trait Reader: Sized {
 
 pub const QWEN_PATCH: usize = 16;
 const QWEN_CELL: usize = 32;
+pub const HY_PATCH: usize = 16;
+pub const HY_CELL: usize = 32;
+const HY_MIN_PIXELS: usize = 4096;
+const HY_MAX_PIXELS: usize = 4_194_304;
 pub const MUSE_PATCH: usize = 14;
 const MUSE_CELL: usize = 28;
 const MUSE_TOKENS: usize = 4096; // the most one picture gets
@@ -366,24 +370,137 @@ fn cut<const P: usize>(px: &[u8], w: usize, h: usize) -> Vec<f32> {
     out
 }
 
+/// Hy4's dynamic size: align to 32, between 4,096 and 4,194,304 pixels, ties to even, as mtmd-image.cpp.
+fn hy_grid(w: usize, h: usize) -> Result<(usize, usize), String> {
+    if w == 0 || h == 0 { return Err("the picture has no pixels".into()); }
+    const A: f32 = HY_CELL as f32;
+    let (fw, fh) = (w as f32, h as f32);
+    let round_by = |x: f32| -> usize { (((x / A).round_ties_even() as i64) * HY_CELL as i64).max(HY_CELL as i64) as usize };
+    let ceil_by = |x: f32| -> usize { ((x / A).ceil() as i64 * HY_CELL as i64).max(HY_CELL as i64) as usize };
+    let floor_by = |x: f32| -> usize { ((x / A).floor() as i64 * HY_CELL as i64).max(HY_CELL as i64) as usize };
+    let (mut wb, mut hb) = (round_by(fw), round_by(fh));
+    if (hb as u64) * (wb as u64) > HY_MAX_PIXELS as u64 {
+        let beta = (fw * fh / HY_MAX_PIXELS as f32).sqrt();
+        wb = floor_by(fw / beta); hb = floor_by(fh / beta);
+    } else if (hb as u64) * (wb as u64) < HY_MIN_PIXELS as u64 {
+        let beta = (HY_MIN_PIXELS as f32 / (fw * fh)).sqrt();
+        wb = ceil_by(fw * beta); hb = ceil_by(fh * beta);
+    }
+    // the short edge may have been raised to 32, so cut the long edge to the pixel limit
+    if (hb as u64) * (wb as u64) > HY_MAX_PIXELS as u64 {
+        if wb > hb { wb = (HY_MAX_PIXELS / hb / HY_CELL * HY_CELL).max(HY_CELL); }
+        else { hb = (HY_MAX_PIXELS / wb / HY_CELL * HY_CELL).max(HY_CELL); }
+    }
+    Ok((wb / HY_CELL, hb / HY_CELL))
+}
+
+/// Pillow-compatible separable bicubic resize with 22-bit fixed-point weights, as mtmd-image.cpp.
+fn hy_resize(img: &Rgb, tw: usize, th: usize) -> Vec<u8> {
+    const P: i32 = 22;
+    fn filter(mut x: f64) -> f64 {
+        if x < 0.0 { x = -x; }
+        if x < 1.0 { ((-0.5 + 2.0) * x - (-0.5 + 3.0)) * x * x + 1.0 }
+        else if x < 2.0 { (((x - 5.0) * x + 8.0) * x - 4.0) * -0.5 }
+        else { 0.0 }
+    }
+    // (first input pixel, count, fixed-point weights per output pixel)
+    fn coeffs(in_size: usize, out_size: usize) -> (usize, Vec<(usize, usize, Vec<i32>)>) {
+        let scale = in_size as f64 / out_size as f64;
+        let filterscale = scale.max(1.0);
+        let support = 2.0 * filterscale;
+        let ksize = (support.ceil() as i32) * 2 + 1;
+        let ss = 1.0 / filterscale;
+        let fxp = (1i64 << P) as f64;
+        let mut all = Vec::with_capacity(out_size);
+        for xx in 0..out_size {
+            let center = (xx as f64 + 0.5) * scale;
+            let mut xmin = (center - support + 0.5) as i32;
+            if xmin < 0 { xmin = 0; }
+            let mut xmax = (center + support + 0.5) as i32;
+            if xmax > in_size as i32 { xmax = in_size as i32; }
+            let cnt = (xmax - xmin).max(0) as usize;
+            let mut pre = vec![0f64; ksize as usize];
+            let mut ww = 0.0;
+            for x in 0..cnt {
+                let w = filter((x as f64 + xmin as f64 - center + 0.5) * ss);
+                pre[x] = w; ww += w;
+            }
+            if ww != 0.0 { for w in pre.iter_mut().take(cnt) { *w /= ww; } }
+            let weights: Vec<i32> = (0..cnt).map(|i| {
+                let v = pre[i];
+                let rounded = v * fxp + if v < 0.0 { -0.5 } else { 0.5 };
+                rounded as i32
+            }).collect();
+            all.push((xmin as usize, cnt, weights));
+        }
+        (ksize as usize, all)
+    }
+    let clip8 = |v: i64| -> u8 { v.clamp(0, 255) as u8 };
+    let (sw, sh) = (img.w, img.h);
+    let mut mid = vec![0u8; tw * sh * 3];
+    if tw == sw {
+        mid.copy_from_slice(&img.px);
+    } else {
+        let (_, cols) = coeffs(sw, tw);
+        each_chunk(&mut mid, tw * 3, |y, row| {
+            for (xx, (xmin, cnt, k)) in cols.iter().enumerate() {
+                let p = &img.px[(y * sw + *xmin) * 3..];
+                let (mut r, mut g, mut b) = (1i64 << (P - 1), 1i64 << (P - 1), 1i64 << (P - 1));
+                for x in 0..*cnt { let w = k[x] as i64; r += p[x * 3] as i64 * w; g += p[x * 3 + 1] as i64 * w; b += p[x * 3 + 2] as i64 * w; }
+                row[xx * 3] = clip8(r >> P); row[xx * 3 + 1] = clip8(g >> P); row[xx * 3 + 2] = clip8(b >> P);
+            }
+        });
+    }
+    if th == sh { return mid; }
+    let (_, rows) = coeffs(sh, th);
+    let mut out = vec![0u8; tw * th * 3];
+    each_chunk(&mut out, tw * 3, |y, row| {
+        let (ymin, cnt, k) = &rows[y];
+        let mut acc = vec![1i64 << (P - 1); tw * 3];
+        for j in 0..*cnt {
+            let src = &mid[((ymin + j) * tw * 3)..][..tw * 3];
+            let w = k[j] as i64;
+            for (a, s) in acc.iter_mut().zip(src) { *a += *s as i64 * w; }
+        }
+        for (o, a) in row.iter_mut().zip(&acc) { *o = clip8(a >> P); }
+    });
+    out
+}
+
+/// Hy4 patches: resized to multiples of 32 pixels, normalized to [-1, 1], laid out for the patch projection.
+fn hy_patches(w: usize, h: usize, px: Vec<u8>) -> Vec<f32> { cut::<HY_PATCH>(&px, w, h) }
+
 /// A picture on its way to the model.
 /// `gw` x `gh` tokens, made of `fine.0` x `fine.1` patches.
 pub struct Picture { pub kind: Kind, pub id: u64, pub gw: usize, pub gh: usize, pub fine: (usize, usize), patches: Mutex<Vec<f32>>, seen: OnceLock<Vec<f32>> }
 impl Picture {
     /// `id` stands for the picture's content: the same picture must always get the same one.
     pub fn new(kind: Kind, id: u64, img: &Rgb) -> Result<Picture, String> {
-        if kind == Kind::Hy { return Err("Hy4 pictures are not supported yet".into()); }
         if kind == Kind::Deep {
             let (w, h) = deep_grid(img.w, img.h);
             return Ok(Picture { kind, id, gw: w.div_ceil(DEEP_FOLD), gh: h.div_ceil(DEEP_FOLD), fine: (w, h), patches: Mutex::new(deep_patches(img, w, h)), seen: OnceLock::new() });
         }
-        let (gw, gh) = match kind { Kind::Nemo => grid(img.w, img.h), Kind::Qwen => qwen_grid(img.w, img.h)?, _ => muse_grid(img.w, img.h) };
-        Ok(Picture { kind, id, gw, gh, fine: (gw * 2, gh * 2), patches: Mutex::new(match kind { Kind::Nemo => patches(img, gw, gh), Kind::Qwen => even_patches::<QWEN_PATCH>(img, gw, gh, false), _ => even_patches::<MUSE_PATCH>(img, gw, gh, true) }), seen: OnceLock::new() })
+        let (gw, gh) = match kind {
+            Kind::Nemo => grid(img.w, img.h),
+            Kind::Qwen => qwen_grid(img.w, img.h)?,
+            Kind::Muse => muse_grid(img.w, img.h),
+            Kind::Hy => hy_grid(img.w, img.h)?,
+            Kind::Deep => unreachable!(),
+        };
+        let patches = match kind {
+            Kind::Nemo => patches(img, gw, gh),
+            Kind::Qwen => even_patches::<QWEN_PATCH>(img, gw, gh, false),
+            Kind::Muse => even_patches::<MUSE_PATCH>(img, gw, gh, true),
+            Kind::Hy => { let (w, h) = (gw * HY_CELL, gh * HY_CELL); let px = hy_resize(img, w, h); hy_patches(w, h, px) }
+            Kind::Deep => unreachable!(),
+        };
+        Ok(Picture { kind, id, gw, gh, fine: (gw * 2, gh * 2), patches: Mutex::new(patches), seen: OnceLock::new() })
     }
     pub fn take_patches(&self) -> Vec<f32> { std::mem::take(&mut *self.patches.lock().unwrap()) }
     pub fn set_seen(&self, v: Vec<f32>) { let _ = self.seen.set(v); }
-    /// Tokens it takes: one per cell; for DeepSeek also its marks; for NemoChonk also one after every row but the last (the end mark that follows is ordinary text).
-    pub fn tokens(&self) -> usize { match self.kind { Kind::Nemo => self.gw * self.gh + self.gh - 1, Kind::Deep => deep_tokens(self.gw, self.gh), _ => self.gw * self.gh } }
+    /// Tokens it takes: one per cell; for DeepSeek also its marks; for NemoChonk also one after every row but the last (the end mark that follows is ordinary text);
+    /// for Hy4 one image_newline per row.
+    pub fn tokens(&self) -> usize { match self.kind { Kind::Nemo => self.gw * self.gh + self.gh - 1, Kind::Deep => deep_tokens(self.gw, self.gh), Kind::Hy => (self.gw + 1) * self.gh, _ => self.gw * self.gh } }
     /// Stand-ins for its tokens in the text: no real tokens, and different ones for different pictures, so that comparing two
     /// texts also compares their pictures. Qwen4's also say how wide the picture is, because that decides about the positions of
     /// all tokens from there on (see `Places`): 10 bits after the first.
@@ -620,7 +737,7 @@ pub fn see(reader: &Path, file: &str, out: Option<&str>, card: Option<usize>) ->
         Some(Kind::Qwen) => see_with::<crate::qwen4::eyes::Eyes>(Kind::Qwen, reader, file, out, card),
         Some(Kind::Muse) => see_with::<crate::muse::eyes::Eyes>(Kind::Muse, reader, file, out, card),
         Some(Kind::Deep) => see_with::<crate::deepseek::eyes::Eyes>(Kind::Deep, reader, file, out, card),
-        Some(Kind::Hy) => Err("Hy4 pictures are not supported yet".into()),
+        Some(Kind::Hy) => see_with::<crate::hy4::eyes::Eyes>(Kind::Hy, reader, file, out, card),
         None => Err(format!("{} is not a picture reader for these models", reader.display())),
     }
 }
@@ -706,6 +823,50 @@ mod tests {
         let p = open(&b).unwrap();
         assert_eq!((p.w, p.h, &p.px[..]), (2, 1, &[255, 0, 0, 0, 0, 255][..]));
         assert!(open(b"no picture").is_err() && open(&[]).is_err());
+    }
+    #[test] fn hy_sizes_and_resize() {
+        // Dynamic Hy4 size: align 32, min 4096 pixels, max 4194304 pixels, round half to even.
+        for ((w, h), want) in [((640, 480), (20, 15)), ((1920, 1080), (60, 34)), ((100, 100), (3, 3)), ((10, 10), (2, 2)), ((2048, 2048), (64, 64)), ((32, 32), (2, 2)), ((4000, 100), (125, 3))] {
+            assert_eq!(hy_grid(w, h).unwrap(), want, "{w} x {h}");
+        }
+        // A 64x64 picture has six media slots for its 2x2 cell grid.
+        let img = Rgb { w: 64, h: 64, px: vec![128; 64 * 64 * 3] };
+        let p = Picture::new(Kind::Hy, 1, &img).unwrap();
+        assert_eq!((p.gw, p.gh, p.fine, p.tokens()), (2, 2, (4, 4), 6));
+        assert_eq!(p.take_patches().len(), 4 * 4 * 3 * 16 * 16);
+        // A flat picture stays flat through the bicubic resize, and every 16x16 patch is normalized to [-1, 1].
+        let img = Rgb { w: 100, h: 80, px: vec![255; 100 * 80 * 3] };
+        let px = hy_resize(&img, 96, 64);
+        assert!(px.iter().all(|&x| x == 255));
+        let q = Picture::new(Kind::Hy, 1, &img).unwrap();
+        assert_eq!((q.gw, q.gh, q.tokens()), (3, 2, 8));
+        assert!(q.take_patches().iter().all(|&x| x == 1.0));
+    }
+    // mtmd-image.cpp always runs the horizontal pass before the vertical one, as here. Pillow can swap that order
+    // when both edges shrink, which changes a few pixels by 1 LSB (100x80 below); the model's mtmd path is the reference.
+    #[test] fn hy_preprocessing_matches_mtmd() {
+        let make = |w, h| {
+            let mut px = Vec::with_capacity(w * h * 3);
+            for y in 0..h { for x in 0..w { px.extend([(x * 3 + y * 5) as u8, (x * 7 + y * 11) as u8, (x * x + y * 13) as u8]); } }
+            Rgb { w, h, px }
+        };
+        let fnv = |b: &[u8]| -> u64 { b.iter().fold(14695981039346656037u64, |h, &v| (h ^ v as u64).wrapping_mul(1099511628211)) };
+        for ((w, h), (gw, gh), want) in [
+            ((333, 211), (10, 7), 3857036101841538609u64),
+            ((100, 80), (3, 2), 6783214365573468790),
+            ((257, 319), (8, 10), 6065990870703538049),
+        ] {
+            assert_eq!(hy_grid(w, h).unwrap(), (gw, gh), "grid {w} x {h}");
+            let out = hy_resize(&make(w, h), gw * HY_CELL, gh * HY_CELL);
+            assert_eq!(out.len(), gw * gh * HY_CELL * HY_CELL * 3);
+            assert_eq!(fnv(&out), want, "Pillow bicubic differs for {w} x {h}");
+        }
+        let img = make(100, 80);
+        let out = hy_resize(&img, 96, 64);
+        assert_eq!(&out[..9], &[1, 2, 2, 4, 9, 3, 7, 17, 6]);
+        let q = Picture::new(Kind::Hy, 1, &img).unwrap();
+        let patches = q.take_patches();
+        assert!((patches[0] + 0.99215686).abs() < 1e-6 && (patches[1] + 0.96862745).abs() < 1e-6);
     }
     #[test] fn stand_ins() {
         let img = Rgb { w: 60, h: 60, px: vec![9; 60 * 60 * 3] };

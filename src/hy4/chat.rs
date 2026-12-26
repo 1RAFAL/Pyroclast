@@ -677,6 +677,31 @@ mod tests {
         assert!(build(&J::parse(body).unwrap(), tk(), &Memory::default(), None).is_err());
     }
 
+    #[test] fn picture_layout_places_media_between_markers() {
+        use crate::picture::{Kind, Picture, Rgb};
+        use std::sync::Arc;
+        let img = |w, h, v| Rgb { w, h, px: vec![v; w * h * 3] };
+        let p1 = Arc::new(Picture::new(Kind::Hy, 1, &img(64, 64, 40)).unwrap());
+        let p2 = Arc::new(Picture::new(Kind::Hy, 2, &img(100, 80, 80)).unwrap());
+        assert_eq!((p1.tokens(), p2.tokens()), (6, 8));
+        let look = |u: &str| -> Result<Arc<Picture>, String> {
+            match u { "img:one" => Ok(p1.clone()), "img:two" => Ok(p2.clone()), _ => Err(format!("unknown picture {u}")) }
+        };
+        let body = r#"{"messages":[{"role":"user","content":[{"type":"text","text":"Compare "},{"type":"image_url","image_url":{"url":"img:one"}},{"type":"text","text":" with "},{"type":"image","image":"img:two"},{"type":"text","text":" now"}]}]}"#;
+        let p = build(&J::parse(body).unwrap(), tk(), &Memory::default(), Some(&look)).unwrap();
+        assert_eq!(p.pictures.len(), 2);
+        assert_eq!(p.pictures[0].0, p.ids.iter().position(|&x| x == IMAGE_START).unwrap() + 1);
+        assert_eq!(p.pictures[1].0, p.ids.iter().rposition(|&x| x == IMAGE_START).unwrap() + 1);
+        for ((at, pic), want) in p.pictures.iter().zip([&p1, &p2]) {
+            assert_eq!(p.ids[at - 1], IMAGE_START);
+            assert_eq!(&p.ids[*at..*at + want.tokens()], want.ids().collect::<Vec<_>>());
+            assert_eq!(p.ids[at + want.tokens()], IMAGE_END);
+        }
+        assert_eq!(p.ids.iter().filter(|&&x| x == IMAGE_START).count(), 2);
+        assert_eq!(p.ids.iter().filter(|&&x| x == IMAGE_END).count(), 2);
+        assert!(!p.ids.contains(&IMAGE_PAD));
+    }
+
     #[test] fn tool_json_filters_keys() {
         let tool = r#"{"type":"function","function":{"name":"f","description":"d","strict":true,"defer_loading":false,"parameters":{"type":"object","properties":{}}}}"#;
         let body = format!(r#"{{"messages":[{{"role":"user","content":"Hi"}}],"tools":[{tool}]}}"#);

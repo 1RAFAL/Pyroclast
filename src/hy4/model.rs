@@ -34,6 +34,8 @@ pub const HEADS_SWA: usize = 64;
 pub const SWA: usize = 512;
 pub const ROPE_BASE: f64 = 10_000_000.0;
 pub const ROPE_BASE_SWA: f64 = 10_000.0;
+/// Hy4's interleaved M-RoPE sections over the 32 rotary pairs: 12 temporal, 10 height, 10 width, 0 extra.
+pub const ROPE_SECTIONS: [i64; 4] = [12, 10, 10, 0];
 pub const NORM_EPS: f64 = 1e-5;
 pub const INDEXER_HEADS: usize = 16;
 pub const INDEXER_KEY: usize = 128;
@@ -144,6 +146,8 @@ pub struct Model {
     pub embed_dev: Ptr,
     pub ctx: usize,
     pub vram: usize,
+    /// The file carries hy_v4_flash.rope.dimension_sections; otherwise pictures use the fixed Hy4.1 sections [12, 10, 10, 0].
+    pub rope_sections: bool,
 }
 unsafe impl Send for Model {}
 unsafe impl Sync for Model {}
@@ -344,6 +348,14 @@ impl Model {
         near("attention.layer_norm_rms_epsilon", NORM_EPS, 1e-9)?;
         near("rope.freq_base", ROPE_BASE, 1e-3)?;
         near("rope.freq_base_swa", ROPE_BASE_SWA, 1e-3)?;
+        // The released text file has no rope.dimension_sections key; a VL file may carry it. When present it must be the
+        // fixed interleaved sections this engine implements, so the missing key is not silently mistaken for other M-RoPE math.
+        if let Some(v) = g.meta.get(&key("rope.dimension_sections")) {
+            match v {
+                gguf::Value::Ints(s) if s.as_slice() == ROPE_SECTIONS => {}
+                _ => return Err("hy_v4_flash.rope.dimension_sections must be [12, 10, 10, 0] when present".into()),
+            }
+        }
         near("hyper_connection.epsilon", HC_EPS, 1e-9)?;
         near("hyper_connection.magnitude", HC_MAG, 1e-9)?;
         near("expert_weights_scale", EXPERT_SCALE, 1e-5)?;
@@ -431,7 +443,8 @@ impl Model {
         let ctx = g.int("hy_v4_flash.context_length").unwrap_or(1 << 20) as usize;
         let classes = Sizes::of(&kinds.iter().map(|&k| kq::used(k as usize)).collect::<Vec<_>>());
         let vram = l.v.total;
-        Ok(Model { blocks, head, output_norm, head_hc, table, rows, store: Store::none(), classes, kinds, names: vec![], source: None, later, host: embed_bytes + crate::rows::CACHE, embed_dev, ctx, vram })
+        let rope_sections = g.meta.contains_key(&key("rope.dimension_sections"));
+        Ok(Model { blocks, head, output_norm, head_hc, table, rows, store: Store::none(), classes, kinds, names: vec![], source: None, later, host: embed_bytes + crate::rows::CACHE, embed_dev, ctx, vram, rope_sections })
     }
 
     pub fn all(&self) -> usize { MOE_COUNT * EXPERTS }
@@ -970,6 +983,16 @@ mod tests {
         assert!(Model::check(&g).is_err());
         let mut g = valid();
         g.meta.insert(key("attention.layer_norm_rms_epsilon"), gguf::Value::Float(1e-6));
+        assert!(Model::check(&g).is_err());
+    }
+    #[test] fn rope_sections_are_optional_but_validated() {
+        let mut g = valid();
+        assert!(Model::check(&g).is_ok()); // the released text GGUF has no dimension_sections key
+        g.meta.insert(key("rope.dimension_sections"), gguf::Value::Ints(ROPE_SECTIONS.to_vec()));
+        assert!(Model::check(&g).is_ok());
+        if let Some(gguf::Value::Ints(v)) = g.meta.get_mut(&key("rope.dimension_sections")) { v[1] = 12; }
+        assert!(Model::check(&g).is_err());
+        g.meta.insert(key("rope.dimension_sections"), gguf::Value::Ints(vec![12, 10, 10]));
         assert!(Model::check(&g).is_err());
     }
     #[test] fn rejects_wrong_per_layer_arrays() {

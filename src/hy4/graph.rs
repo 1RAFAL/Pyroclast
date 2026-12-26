@@ -91,7 +91,7 @@ pub fn chunk_free(p: *mut u8) { hip::host_free(p); }
 /// Latent MLA key/value row: 512 kv_cmpr plus 64 roped k_pe, f16 (1152 bytes). A row's first 512 values are its value.
 pub const KV_F16: usize = KEY_LEN;
 pub const KV_BYTES: usize = KEY_LEN * 2;
-pub const SWA_RING: usize = SWA;
+pub const SWA_RING: usize = 16384; // holds up to two maximum-width Hy4 pictures inside one 512-position window
 pub const SWA_LAYERS: usize = BLOCKS - INDEXER_LAYERS.len();
 pub const SPARSE_LAYERS: usize = INDEXER_LAYERS.len();
 /// Indexer cache row: 128 value f16 and 128 gate f16, 512 bytes per token per sparse layer.
@@ -110,12 +110,21 @@ pub fn swa_index(il: usize) -> Option<usize> {
 /// The sparse layer's index in the latent KV and indexer cache arrays, or None for a SWA block.
 pub fn sparse_index(il: usize) -> Option<usize> { INDEXER_LAYERS.iter().position(|&b| b == il) }
 
-/// The visible part of the 512-token SWA window at `pos`: (first position, count).
+/// The visible part of the text SWA window at `pos`: (first position, count). Pictures use temporal positions instead.
 pub fn swa_visible(pos: usize) -> (usize, usize) {
-    let n = (pos + 1).min(SWA_RING);
+    let n = (pos + 1).min(SWA);
     (pos + 1 - n, n)
 }
 pub fn swa_slot(pos: usize) -> usize { pos % SWA_RING }
+
+/// M-RoPE [t, y, x] of token `i` in an `ow` x `oh` picture cell grid at temporal `base`; the newline column is ow.
+pub fn picture_position(base: i32, ow: usize, oh: usize, i: usize) -> [i32; 3] {
+    assert!(i < (ow + 1) * oh);
+    let nx = ow + 1;
+    [base, base + (i / nx) as i32, base + (i % nx) as i32]
+}
+/// Temporal advance after a picture grid: max(ow + 1, oh).
+pub fn picture_advance(ow: usize, oh: usize) -> i32 { (ow + 1).max(oh) as i32 }
 
 pub fn sparse_bytes(ctx: usize) -> usize { SPARSE_LAYERS * ctx * KV_BYTES }
 pub fn indexer_bytes(ctx: usize) -> usize { SPARSE_LAYERS * ctx * IDX_BYTES }
@@ -165,10 +174,21 @@ mod tests {
         assert_eq!(swa_visible(511), (0, 512));
         assert_eq!(swa_visible(512), (1, 512));
         assert_eq!(swa_slot(511), 511);
-        assert_eq!(swa_slot(512), 0);
+        assert_eq!(swa_slot(512), 512);
+        assert_eq!(swa_slot(SWA_RING), 0);
         let turns = rope_turns(10_000.0);
         assert_eq!(turns.len(), 32);
         assert!((turns[0] - 1.0 / (2.0 * std::f64::consts::PI)).abs() < 1e-15);
+    }
+    #[test] fn picture_positions_follow_mrope_grid() {
+        // Picture tokens share the temporal base; y is the row and x the column including the trailing newline.
+        assert_eq!(picture_position(100, 2, 2, 0), [100, 100, 100]);
+        assert_eq!(picture_position(100, 2, 2, 1), [100, 100, 101]);
+        assert_eq!(picture_position(100, 2, 2, 2), [100, 100, 102]);
+        assert_eq!(picture_position(100, 2, 2, 3), [100, 101, 100]);
+        assert_eq!(picture_position(100, 2, 2, 5), [100, 101, 102]);
+        assert_eq!(picture_advance(2, 2), 3);
+        assert_eq!(picture_advance(1, 5), 5);
     }
     #[test] fn sixteen_k_context_fits_the_budget() {
         let reserve = 4 << 30;

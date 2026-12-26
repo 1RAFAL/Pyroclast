@@ -132,7 +132,8 @@ fn eyes_file(a: &Args) -> Option<PathBuf> {
     if family_guess(a) == tok::Family::DeepSeek { return find(dir, picture::Kind::Deep).or_else(|| find(up, picture::Kind::Deep)); }
     let next = dir.to_string_lossy().to_lowercase().contains("flash-next");
     if family_guess(a) == tok::Family::Qwen { return find(dir.clone(), picture::Kind::Qwen).or_else(|| find(up, picture::Kind::Qwen)).or_else(|| near(picture::Kind::Qwen, if next { flash::model::H } else { qwen4::model::H } as i64)); }
-    if family_guess(a) == tok::Family::Muse { return find(dir.clone(), picture::Kind::Muse).or_else(|| find(up, picture::Kind::Muse)).or_else(|| near(picture::Kind::Muse, muse::model::H as i64)); }
+    if family_guess(a) == tok::Family::Muse { return find(dir.clone(), picture::Kind::Muse).or_else(|| find(up.clone(), picture::Kind::Muse)).or_else(|| near(picture::Kind::Muse, muse::model::H as i64)); }
+    if family_guess(a) == tok::Family::Hy4 { return find(dir.clone(), picture::Kind::Hy).or_else(|| find(up.clone(), picture::Kind::Hy)).or_else(|| near(picture::Kind::Hy, hy4::model::H as i64)); }
     find(up.join("NemoChonk-llama"), picture::Kind::Nemo).or_else(|| near(picture::Kind::Nemo, nemochonk::model::H as i64)).or_else(|| find(dir, picture::Kind::Qwen)).or_else(|| find(up, picture::Kind::Qwen))
 }
 
@@ -358,8 +359,9 @@ fn chat(a: &Args) -> Result<(), String> {
         if a.str("temp").is_none() { sp.temp = 0.9; }
         if a.str("top-p").is_none() { sp.top_p = 1.0; }
         if a.str("min-p").is_none() { sp.min_p = 0.0; }
-        if a.str("picture").is_some() { return Err("Hy4 picture reading is not implemented yet".into()); }
-        let q = ask(&tk, a.str("system"), a.str("effort").unwrap_or("high"), &text, None)?;
+        let pic = match a.str("picture") { None => None, Some(f) => Some(std::sync::Arc::new(picture::Picture::new(picture::Kind::Hy, 1, &picture::open(&std::fs::read(f).map_err(|e| format!("{f}: {e}"))?)?)?)) };
+        let q = ask(&tk, a.str("system"), a.str("effort").unwrap_or("high"), &text, pic)?;
+        if !q.pictures.is_empty() { e.open_eyes(eyes_file(a).as_deref(), &q.pictures)?; e.set_pictures(q.pictures); }
         q.ids
     } else if tk.family == tok::Family::Qwen {
         let pic = match a.str("picture") { None => None, Some(f) => Some(std::sync::Arc::new(picture::Picture::new(picture::Kind::Qwen, 1, &picture::open(&std::fs::read(f).map_err(|e| format!("{f}: {e}"))?)?)?)) };

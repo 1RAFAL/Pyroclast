@@ -10,10 +10,17 @@ static constexpr int LAT = 1536, XM = 1536;              // routed expert input/
 static constexpr int EXPERTS = 512, KX = 16;
 static constexpr int E_HEADS = 16, E_ROW = 96, E_DIM = E_HEADS * E_ROW;
 static constexpr int QR = 1024, KVR = 512, ROT = 64, NOPE = 192, KEY_MLA = 256, KEY_LEN = KVR + ROT, VAL_MLA = 256;
-static constexpr int HEADS_SWA = 64, HEADS_SPARSE = 32, SWA_SLOTS = 512;
+static constexpr int HEADS_SWA = 64, HEADS_SPARSE = 32, SWA_WINDOW = 512, SWA_RING = 16384;
 static constexpr int INDEXER_HEADS = 16, INDEXER_KEY = 128, KPOOL = 4, TOP_K_CELLS = 2048, IDX_ROW = 2 * INDEXER_KEY;
 static constexpr f32 NORM_EPS = 1e-5f, HC_EPS = 1e-6f, HC_MAG = 2.0f, ENGRAM_EPS = 1.1920929e-7f;
 static constexpr f32 NORM_CLAMP = 6.103515625e-5f, EXPERT_SCALE = 3.998f, CLAMP = 10.0f;
+
+// The SWA score buffer in global memory crosses waves: release stores, synchronize, then invalidate L1.
+DEV void barrier_global() {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "global");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "global");
+}
 
 // ================================================================ norms and hyper-connections
 struct RmsArgs { const f32* x; const f32* w; f32* y; i32 n, rows; f32 eps; };
@@ -625,28 +632,30 @@ DEV f32 block_sum(f32 v, f32* red, int lane, int wave) {
     return s;
 }
 
-// SWA attention: 64 heads, 512-slot ring of f16 [576] rows, sinks, then per-head attn_v_b (tiled Q8 [256][512]).
-struct AttnSwaArgs { const f32* q; const u8* ring; const f32* sinks; const u8* vw; const u8* vs; f32* out; i32 pos; };
+// SWA attention: 64 heads, latent f16 [576] ring rows, sinks, then per-head attn_v_b (tiled Q8 [256][512]).
+// Work holds one f32 score per window token for each head; the window spans temporal positions. The global work buffer
+// crosses waves, so those two hand-offs use workgroup fences as well as s_barrier.
+struct AttnSwaArgs { const f32* q; const u8* ring; const f32* sinks; const u8* vw; const u8* vs; f32* out; f32* work; i32 pos, start; };
 KERNEL WG(256) void d_attn_swa(AttnSwaArgs a) {
     LDS f32 ql[KEY_LEN];
-    LDS f32 logits[SWA_SLOTS];
     LDS f32 lat[KVR];
     LDS f32 red[8];
     const int l = tid(), lane = l & 31, wave = l >> 5, head = gid();
+    if (head >= HEADS_SWA) return;
     const f32* qh = a.q + (i64)head * KEY_LEN;
     for (int i = l; i < KEY_LEN; i += 256) ql[i] = qh[i];
     barrier();
-    const int n = a.pos + 1 < SWA_SLOTS ? a.pos + 1 : SWA_SLOTS;
-    const int start = a.pos + 1 - n;
+    const int n = a.pos - a.start + 1;
+    f32* logits = a.work + (i64)head * SWA_RING;
     for (int i = wave; i < n; i += 8) {
-        const int slot = (start + i) & (SWA_SLOTS - 1);
+        const int slot = (a.start + i) & (SWA_RING - 1);
         const f16* key = (const f16*)(a.ring + (i64)slot * KEY_LEN * 2);
         f32 acc = 0;
         for (int k = lane; k < KEY_LEN; k += 32) acc += ql[k] * (f32)key[k];
         acc = lane_sum<32>(acc) * KQ_SCALE;
         if (lane == 0) logits[i] = acc;
     }
-    barrier();
+    barrier_global();
     f32 mx = -__builtin_inff();
     for (int i = l; i < n; i += 256) { const f32 v = logits[i]; if (v > mx) mx = v; }
     mx = block_max(mx, red, lane, wave);
@@ -654,6 +663,7 @@ KERNEL WG(256) void d_attn_swa(AttnSwaArgs a) {
     if (sk > mx) mx = sk;
     f32 ss = 0;
     for (int i = l; i < n; i += 256) { const f32 w = __ocml_exp_f32(logits[i] - mx); logits[i] = w; ss += w; }
+    barrier_global();
     ss = block_sum(ss, red, lane, wave) + __ocml_exp_f32(sk - mx);
     barrier();
     const f32 invz = 1.0f / ss;
@@ -661,7 +671,7 @@ KERNEL WG(256) void d_attn_swa(AttnSwaArgs a) {
         const int d = l + half * 256;
         f32 acc = 0;
         for (int i = 0; i < n; ++i) {
-            const int slot = (start + i) & (SWA_SLOTS - 1);
+            const int slot = (a.start + i) & (SWA_RING - 1);
             const f16* row = (const f16*)(a.ring + (i64)slot * KEY_LEN * 2);
             acc += logits[i] * invz * (f32)row[d];
         }
@@ -1120,30 +1130,31 @@ KERNEL WG(256) void p_kv_store(PKvStoreArgs a) {
     ((u16*)a.dst)[(i64)slot * KEY_LEN + c] = ((const u16*)a.src)[i];
 }
 
-struct PAttnSwaArgs { const f32* q; const u8* ring; const u8* fresh; const f32* sinks; const u8* vw; const u8* vs; f32* out; i32 pos0, T; };
+struct PAttnSwaArgs { const f32* q; const u8* ring; const u8* fresh; const f32* sinks; const u8* vw; const u8* vs; f32* out; f32* work; const i32* starts; i32 pos0, T; };
 KERNEL WG(256) void p_attn_swa(PAttnSwaArgs a) {
     LDS f32 ql[KEY_LEN];
-    LDS f32 logits[SWA_SLOTS];
     LDS f32 lat[KVR];
     LDS f32 red[8];
     const int l = tid(), lane = l & 31, wave = l >> 5, head = gid();
+    if (head >= HEADS_SWA) return;
+    f32* logits = a.work + (i64)head * SWA_RING;
     for (int t = 0; t < a.T; ++t) {
         const i32 pos = a.pos0 + t;
+        const i32 start = a.starts[t];
+        const int n = pos - start + 1;
         const f32* qh = a.q + ((i64)t * HEADS_SWA + head) * KEY_LEN;
         for (int i = l; i < KEY_LEN; i += 256) ql[i] = qh[i];
         barrier();
-        const int n = pos + 1 < SWA_SLOTS ? pos + 1 : SWA_SLOTS;
-        const int start = pos + 1 - n;
         for (int i = wave; i < n; i += 8) {
             const int qp = start + i;
             const f16* key = qp >= a.pos0 ? (const f16*)(a.fresh + (i64)(qp - a.pos0) * KEY_LEN * 2)
-                                          : (const f16*)(a.ring + (i64)((qp & (SWA_SLOTS - 1)) * KEY_LEN * 2));
+                                          : (const f16*)(a.ring + (i64)((qp & (SWA_RING - 1)) * KEY_LEN * 2));
             f32 acc = 0;
             for (int k = lane; k < KEY_LEN; k += 32) acc += ql[k] * (f32)key[k];
             acc = lane_sum<32>(acc) * KQ_SCALE;
             if (lane == 0) logits[i] = acc;
         }
-        barrier();
+        barrier_global();
         f32 mx = -__builtin_inff();
         for (int i = l; i < n; i += 256) { const f32 v = logits[i]; if (v > mx) mx = v; }
         mx = block_max(mx, red, lane, wave);
@@ -1151,6 +1162,7 @@ KERNEL WG(256) void p_attn_swa(PAttnSwaArgs a) {
         if (sk > mx) mx = sk;
         f32 ss = 0;
         for (int i = l; i < n; i += 256) { const f32 w = __ocml_exp_f32(logits[i] - mx); logits[i] = w; ss += w; }
+        barrier_global();
         ss = block_sum(ss, red, lane, wave) + __ocml_exp_f32(sk - mx);
         barrier();
         const f32 invz = 1.0f / ss;
@@ -1160,7 +1172,7 @@ KERNEL WG(256) void p_attn_swa(PAttnSwaArgs a) {
             for (int i = 0; i < n; ++i) {
                 const int qp = start + i;
                 const f16* row = qp >= a.pos0 ? (const f16*)(a.fresh + (i64)(qp - a.pos0) * KEY_LEN * 2)
-                                              : (const f16*)(a.ring + (i64)((qp & (SWA_SLOTS - 1)) * KEY_LEN * 2));
+                                              : (const f16*)(a.ring + (i64)((qp & (SWA_RING - 1)) * KEY_LEN * 2));
                 acc += logits[i] * invz * (f32)row[d];
             }
             lat[d] = acc;
@@ -1276,5 +1288,141 @@ KERNEL WG(256) void p_head_bf16(PHeadArgs a) {
             const f32 v = lane_sum<32>(acc[r]);
             if (lane == 0) a.y[(i64)(t0 + r) * a.rows + row] = v * a.scale;
         }
+    }
+}
+
+// ================================================================ Hy4 picture reader (mmproj)
+// ViT: 27 layers of width 1152, 16 heads of 72, FFN 4304, patch 16, merge 2; no ViT rope.
+// The blocks are in f32 between layers; the products use BF16 weights via eyes.h's v_gemm (input split to BF16).
+#define EYES_BIAS
+#include "eyes.h"
+static constexpr int VIT_D = 1152, VIT_F = 4304, VIT_FP = 4320, VIT_HEADS = 16, VIT_VHD = 72, VIT_FREQ = 72;
+static constexpr int VIT_PX = 3 * 16 * 16, VIT_TAIL_H = 3072, VIT_POS_GRID = 128;
+
+// LayerNorm with weight then bias in w[0..2D], as qwen4's v_norm for its picture reader.
+struct HvNormArgs { const f32* x; const f32* w; f32* y; i32 n; f32 eps; };
+KERNEL WG(128) void hv_norm(HvNormArgs a) {
+    LDS f32 sums[4];
+    const int l = tid();
+    const i64 o = (i64)gid() * VIT_D;
+    f32 v[VIT_D / 128];
+#pragma unroll
+    for (int i = 0; i < VIT_D / 128; ++i) v[i] = a.x[o + i * 128 + l];
+    auto all = [&](f32 s) {
+        s = lane_sum<32>(s);
+        if ((l & 31) == 0) sums[l >> 5] = s;
+        barrier();
+        s = sums[0] + sums[1] + sums[2] + sums[3];
+        barrier();
+        return s;
+    };
+    f32 s = 0;
+#pragma unroll
+    for (int i = 0; i < VIT_D / 128; ++i) s += v[i];
+    const f32 mean = all(s) / VIT_D;
+    s = 0;
+#pragma unroll
+    for (int i = 0; i < VIT_D / 128; ++i) { v[i] -= mean; s += v[i] * v[i]; }
+    const f32 r = rsqrt(all(s) / VIT_D + a.eps);
+#pragma unroll
+    for (int i = 0; i < VIT_D / 128; ++i) a.y[o + i * 128 + l] = v[i] * r * a.w[i * 128 + l] + a.w[VIT_D + i * 128 + l];
+}
+
+// x = [patch][queries | keys | values] f32 -> q,k [head][patch][128] and v [head][128][patch], each with f16 residual planes.
+// The 72 real head values live in the first 72 slots; the rest are zero. q is scaled by 4/3 so eyes.h's 1/sqrt(128) gives 1/sqrt(72).
+struct HvSplitArgs { const f32* x; f16* q; f16* k; f16* v; i32 n, np; };
+KERNEL WG(256) void hv_split(HvSplitArgs a) {
+    const int t = gid(), l = tid();
+    const f32* x = a.x + (i64)t * 3 * VIT_D;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int p = j * 256 + l, h = p >> 7, i = p & 127;
+        const int o = h * VIT_VHD + i;
+        if (i < VIT_VHD) {
+            const f32 q = x[o] * (4.0f / 3.0f);
+            const f32 k = x[VIT_D + o];
+            const f32 v = x[2 * VIT_D + o];
+            f16* y = a.v + (i64)(h * 128 + i) * a.np + t;
+            y[0] = (f16)v; y[(i64)a.np * 2048] = (f16)(v - (f32)(f16)v);
+            const i64 at = ((i64)h * a.n + t) * 128 + i, left = (i64)a.n * 2048;
+            a.q[at] = (f16)q; a.q[at + left] = (f16)(q - (f32)(f16)q);
+            a.k[at] = (f16)k; a.k[at + left] = (f16)(k - (f32)(f16)k);
+        } else {
+            const i64 at = ((i64)h * a.n + t) * 128 + i, left = (i64)a.n * 2048;
+            a.q[at] = 0; a.q[at + left] = 0;
+            a.k[at] = 0; a.k[at + left] = 0;
+        }
+    }
+}
+
+KERNEL WG(128) void hv_sum(VLookArgs a) {
+    const int h = gidy(), t = gid(), l = tid();
+    if (l >= VIT_VHD) return;
+    f32 v = 0;
+#pragma unroll 4
+    for (int i = 0; i < a.parts; ++i) v += a.part[((i64)(h * 256 + t) * a.parts + i) * 128 + l];
+    a.o[(i64)(a.q0 + t) * VIT_D + h * VIT_VHD + l] = v * a.z[h * 256 + t];
+}
+
+struct HvActArgs { f32* x; i32 exact; };
+KERNEL WG(256) void hv_act(HvActArgs a) {
+    f32* x = a.x + (i64)gid() * 1024 + tid() * 4;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const f32 v = x[i];
+        x[i] = v * (a.exact ? 0.5f * __ocml_erfc_f32(v * -0.70710678118654752f) : 0.5f + 0.5f * __ocml_tanh_f32(0.79788456080286536f * v * (1.0f + 0.044715f * v * v)));
+    }
+}
+
+// 2x2 merge gather: x patches [ph][pw][D] -> y cells [oh][ow][4*D] with k = kw + 2*kh + 4*ic as mm.0's weight expects.
+struct HvGatherArgs { const f32* x; f32* y; i32 cells, ow; };
+KERNEL WG(256) void hv_gather(HvGatherArgs a) {
+    const int cell = gid(), l = tid();
+    if (cell >= a.cells) return;
+    const int oy = cell / a.ow, ox = cell % a.ow, pw = a.ow * 2;
+    f32* out = a.y + (i64)cell * (4 * VIT_D);
+    for (int j = l; j < 4 * VIT_D; j += 256) {
+        const int c = j >> 2, r = j & 3;
+        const int px = ox * 2 + (r & 1), py = oy * 2 + (r >> 1);
+        out[j] = a.x[(i64)(py * pw + px) * VIT_D + c];
+    }
+}
+
+struct HvAdd2Args { f32* y; const f32* x; i32 n; };
+KERNEL WG(256) void hv_add2(HvAdd2Args a) {
+    const i64 i = (i64)gid() * 256 + tid();
+    if (i < a.n) a.y[i] += a.x[i];
+}
+
+// F32 matrix multiply: y[t][n] = sum_k x[t][k] * w[n][k], plus bias and optional erf gelu in the caller.
+// 16x16 output tile per workgroup; two 16x16 LDS tiles (padded to 17 columns) staged from K in 16-column steps.
+struct HvMmArgs { const f32* w; const f32* x; const f32* bias; f32* y; i32 T, K, N; };
+KERNEL WG(256) void hv_mm_f32(HvMmArgs a) {
+    LDS f32 ta[16][17], tb[16][17];
+    const int l = tid(), ar = l >> 4, ac = l & 15;
+    const int t = gid() * 16 + ac, n = gidy() * 16 + ar;
+    f32 acc = 0.0f;
+    for (int k0 = 0; k0 < a.K; k0 += 16) {
+        const int tt = gid() * 16 + ar, kk = k0 + ac;
+        ta[ar][ac] = (tt < a.T && kk < a.K) ? a.x[(i64)tt * a.K + kk] : 0.0f;
+        const int nn = gidy() * 16 + ar, bk = k0 + ac;
+        tb[ar][ac] = (nn < a.N && bk < a.K) ? a.w[(i64)nn * a.K + bk] : 0.0f;
+        barrier();
+#pragma unroll
+        for (int q = 0; q < 16; ++q) acc += ta[ac][q] * tb[ar][q];
+        barrier();
+    }
+    if (t < a.T && n < a.N) a.y[(i64)t * a.N + n] = acc + (a.bias ? a.bias[n] : 0.0f);
+}
+
+// What the picture reader saw takes the place of token embeddings, in all four residual streams.
+struct Put4Args { const f32* x; f32* st; i32 t; };
+KERNEL WG(256) void d_put4(Put4Args a) {
+    const int l = tid();
+    const f32* src = a.x + (i64)gid() * VIT_TAIL_H;
+    f32* st = a.st + (i64)gid() * WIDE;
+    for (int i = l; i < VIT_TAIL_H; i += 256) {
+        const f32 v = src[i];
+        st[i] = v; st[H + i] = v; st[2 * H + i] = v; st[3 * H + i] = v;
     }
 }

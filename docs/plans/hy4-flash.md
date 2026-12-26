@@ -1,6 +1,6 @@
 # Plan: Hy4.1 flash (hy_v4_flash) text backbone
 
-Status: In progress
+Status: In progress (Phases 1-8 done; Phase 9 next)
 Scope: new `src/hy4/` module and `kernels/hy4.cpp`; wiring in `build.rs`, `src/hip.rs`, `src/main.rs`, `src/server.rs`, `src/tok.rs`, `src/prompt.rs`, `src/picture.rs`, `src/qwen4/kq.rs`, `src/qwen4/maths.rs`, `src/qwen4/experts.rs`, `src/qwen4/avx2.rs`, `src/qwen4/avx512.rs`, `tools/start.py`, `tools/monitor.py`, `tools/server_test.py`, `pyroclast.ps1` and docs; user-visible: `--model hy4` runs Hy4.1 flash Q4_K_M text chat, pictures after Phase 8; no behavior change to NemoChonk, Qwen4, Qwen3.8-Flash-Next, Muse Glimmer or DeepSeek.
 
 Legend: `[ ]` = not started, `[~]` = in progress, `[x]` = done. A row is `[x]` only after its tests pass and the phase gate is green.
@@ -244,22 +244,22 @@ Legend: `[ ]` = not started, `[~]` = in progress, `[x]` = done. A row is `[x]` o
 | 95  | [x]  | 7     | Measure CPU expert pace and set `KQ_COST` and `KQ_TIMED` in `sizes.rs`                 | `src/hy4/sizes.rs`                                                     | Medium   |
 | 96  | [x]  | 7     | Add unlocked/Ferry and SSD load tests with `PYROCLAST_LOCK` and `--ram`                | `src/hy4/model.rs`, `src/hy4/engine.rs`                                | High     |
 | 97  | [x]  | 7     | Add a 16K context memory budget check and report `max_ctx`                             | `src/hy4/engine.rs`                                                    | Medium   |
-| 98  | [ ]  | 8     | Load mmproj ViT weights, biases, norm weights and positions                            | `src/hy4/eyes.rs`                                                      | Medium   |
-| 99  | [ ]  | 8     | Load projector weights, `v.image_newline` and validate mmproj types                    | `src/hy4/eyes.rs`                                                      | Medium   |
-| 100 | [ ]  | 8     | Add patch embedding and LayerNorm-with-bias ViT kernels                                | `kernels/hy4.cpp`                                                      | Medium   |
-| 101 | [ ]  | 8     | Add biased ViT attention and tanh GELU FFN kernels                                     | `kernels/hy4.cpp`                                                      | Medium   |
-| 102 | [ ]  | 8     | Implement bilinear position resampling with `(out+0.1)/128` convention                 | `src/hy4/eyes.rs`                                                      | Medium   |
-| 103 | [ ]  | 8     | Implement projector RMSNorm, 2x2 merge conv, gelu_erf, 1x1 conv and image_newline      | `kernels/hy4.cpp`                                                      | Medium   |
-| 104 | [ ]  | 8     | Implement dynamic preprocessing with align 32, pixel limits, round-half-even, bicubic  | `src/picture.rs`                                                       | Medium   |
-| 105 | [ ]  | 8     | Complete all `Kind::Hy` match arms in picture                                          | `src/picture.rs`                                                       | Medium   |
-| 106 | [ ]  | 8     | Add Hy4 `eyes_file` branch in main                                                     | `src/main.rs`                                                          | Medium   |
-| 107 | [ ]  | 8     | Add Hy4 M-RoPE sections `[12, 10, 10]` and 3D position generation                      | `src/hy4/engine.rs`, `src/hy4/graph.rs`                                | Medium   |
-| 108 | [ ]  | 8     | Handle missing GGUF rope sections with fixed sections or a VL-file requirement         | `src/hy4/model.rs`, `src/hy4/engine.rs`                                | High     |
-| 109 | [ ]  | 8     | Define image token layout: image_start, `(ow+1)*oh` media slots, image_end             | `src/hy4/chat.rs`, `src/picture.rs`                                    | Medium   |
-| 110 | [ ]  | 8     | Wire `open_eyes` and `set_pictures` for Hy4 media insertion                            | `src/hy4/engine.rs`, `src/hy4/graph.rs`                                | Medium   |
-| 111 | [ ]  | 8     | Add `see` and `logits --picture` checks against mtmd/HF reference                      | `src/hy4/eyes.rs`, `kernels/hy4.cpp`                                   | Medium   |
-| 112 | [ ]  | 8     | Add picture chat fixture tests for image token placement                               | `src/hy4/chat.rs`                                                      | Medium   |
-| 113 | [ ]  | 8     | Add tests for position resampling and M-RoPE image positions                           | `src/hy4/eyes.rs`, `src/hy4/plain.rs`                                  | Medium   |
+| 98  | [x]  | 8     | Load mmproj ViT weights, biases, norm weights and positions                            | `src/hy4/eyes.rs`                                                      | Medium   |
+| 99  | [x]  | 8     | Load projector weights, `v.image_newline` and validate mmproj types                    | `src/hy4/eyes.rs`                                                      | Medium   |
+| 100 | [x]  | 8     | Add patch embedding and LayerNorm-with-bias ViT kernels                                | `kernels/hy4.cpp`                                                      | Medium   |
+| 101 | [x]  | 8     | Add biased ViT attention and tanh GELU FFN kernels                                     | `kernels/hy4.cpp`                                                      | Medium   |
+| 102 | [x]  | 8     | Implement bilinear position resampling with `(out+0.1)/128` convention                 | `src/hy4/eyes.rs`                                                      | Medium   |
+| 103 | [x]  | 8     | Implement projector RMSNorm, 2x2 merge conv, gelu_erf, 1x1 conv and image_newline      | `kernels/hy4.cpp`                                                      | Medium   |
+| 104 | [x]  | 8     | Implement dynamic preprocessing with align 32, pixel limits, round-half-even, bicubic  | `src/picture.rs`                                                       | Medium   |
+| 105 | [x]  | 8     | Complete all `Kind::Hy` match arms in picture                                          | `src/picture.rs`                                                       | Medium   |
+| 106 | [x]  | 8     | Add Hy4 `eyes_file` branch in main                                                     | `src/main.rs`                                                          | Medium   |
+| 107 | [x]  | 8     | Add Hy4 M-RoPE sections `[12, 10, 10]` and 3D position generation                      | `src/hy4/engine.rs`, `src/hy4/graph.rs`                                | Medium   |
+| 108 | [x]  | 8     | Handle missing GGUF rope sections with fixed sections or a VL-file requirement         | `src/hy4/model.rs`, `src/hy4/engine.rs`                                | High     |
+| 109 | [x]  | 8     | Define image token layout: image_start, `(ow+1)*oh` media slots, image_end             | `src/hy4/chat.rs`, `src/picture.rs`                                    | Medium   |
+| 110 | [x]  | 8     | Wire `open_eyes` and `set_pictures` for Hy4 media insertion                            | `src/hy4/engine.rs`, `src/hy4/graph.rs`                                | Medium   |
+| 111 | [x]  | 8     | Add `see` and `logits --picture` checks against mtmd/HF reference                      | `src/hy4/eyes.rs`, `kernels/hy4.cpp`                                   | Medium   |
+| 112 | [x]  | 8     | Add picture chat fixture tests for image token placement                               | `src/hy4/chat.rs`                                                      | Medium   |
+| 113 | [x]  | 8     | Add tests for position resampling and M-RoPE image positions                           | `src/hy4/eyes.rs`, `src/hy4/plain.rs`                                  | Medium   |
 | 114 | [ ]  | 9     | Load block 42 nextn tensors including `nextn.*` behind a flag                          | `src/hy4/model.rs`                                                     | Low      |
 | 115 | [ ]  | 9     | Add the MTP draft pass for nextn block 42                                              | `src/hy4/graph.rs`                                                     | Low      |
 | 116 | [ ]  | 9     | Add guess validation with `same` and record the reference limitation                   | `src/hy4/engine.rs`                                                    | Low      |
@@ -274,6 +274,15 @@ Legend: `[ ]` = not started, `[~]` = in progress, `[x]` = done. A row is `[x]` o
 | 125 | [ ]  | 10    | Run `tools/bench.py` and add a Hy4 bench-results page                                  | `docs/bench-results/`                                                  | Low      |
 | 126 | [ ]  | 10    | Add Hy4 download, folder and model-card notes to docs                                  | `docs/MODELS.md`                                                       | Medium   |
 
+## Phase 8 verification
+
+- Vision reader and preprocessing: `see` on `R:/Temp/hy4-test.png` matches the independent NumPy GGUF reference (max abs difference 4.6e-5, newline rows exact); gradient preprocessing matches mtmd's fixed-point bicubic on three sizes (Pillow can swap pass order when both edges shrink, changing a few pixels by 1 LSB).
+- Kernel suite: `cargo test --release` passes 249 tests (16 ignored); `hy4-test` passes the new vision kernel checks (`hv_norm`, `hv_split`, `hv_sum`, `hv_act`, `hv_gather`, `hv_add2`, `hv_mm_f32`, `d_put4`).
+- Prompt/decode parity: `check` at `--at 60 --n 4` with the picture passes 5 consecutive runs, and `check --at 900 --n 4` with a 792-token picture passes for all tokens-per-pass 2..16, exercising SWA windows over 512 tokens. `logits --picture` decode and prefill outputs are bit-identical.
+- SWA synchronization: the score workspace is global memory because picture windows can exceed LDS; cross-wave hand-offs use explicit workgroup-scope global release/acquire fences (`barrier_global` in `kernels/hy4.cpp`). Feature-built `as-rdna2`, `as-rdna4` and `as-linux` pass `hy4-test` and repeated short picture checks.
+- Kernel gate: all 55 Hy4 kernels report `.vgpr_spill_count: 0` on gfx1030, gfx1100 and gfx1200; all non-Hy4 gfx1100 code objects match the previously recorded hashes.
+- SWA ring: kept at 16,384 slots (two maximum pictures plus the 512-token window); `open_eyes` rejects prompts whose picture tokens plus the text window exceed it, and the 16K context budget still fits.
+
 ## Phase roll-up
 
 | Phase | Done | Scope                                                  | Rows    |
@@ -285,7 +294,7 @@ Legend: `[ ]` = not started, `[~]` = in progress, `[x]` = done. A row is `[x]` o
 | 5     | [x]  | Attention and pooled indexer                           | 65-77   |
 | 6     | [x]  | Engine, decode path, commands and short smoke tests    | 78-88   |
 | 7     | [x]  | Prompt kernels, long checks, memory and pace           | 89-97   |
-| 8     | [ ]  | Vision reader, M-RoPE and pictures                     | 98-113  |
+| 8     | [x]  | Vision reader, M-RoPE and pictures                     | 98-113  |
 | 9     | [ ]  | Draft nextn head and limitation handling               | 114-118 |
 | 10    | [ ]  | Tools, docs, server tests and benchmark                | 119-126 |
 

@@ -1,5 +1,5 @@
 // `pyroclast hy4-test`: every Hy4 decode kernel alone, on made-up numbers, against plain.rs. No model needed.
-use super::graph::{Near, NearWords, NEAR_BYTES, ROWS_PER_TOKEN, VT, rope_turns, row_ids};
+use super::graph::{Near, NearWords, NEAR_BYTES, ROWS_PER_TOKEN, SWA_RING, VT, rope_turns, row_ids};
 use super::kq;
 use super::model::*;
 use super::plain;
@@ -63,6 +63,14 @@ fn wide(v: &[f32]) -> Vec<f64> { v.iter().map(|x| *x as f64).collect() }
 #[repr(C)] #[derive(Clone, Copy)] struct Expert1Args { w: Ptr, x: Ptr, mid: Ptr, kind: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Expert2Args { w: Ptr, mid: Ptr, y: Ptr, kind: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct HeadArgs { w: Ptr, x: Ptr, y: Ptr, k: i32, rows: i32, scale: f32 }
+#[repr(C)] #[derive(Clone, Copy)] struct HvNormArgs { x: Ptr, w: Ptr, y: Ptr, n: i32, eps: f32 }
+#[repr(C)] #[derive(Clone, Copy)] struct HvSplitArgs { x: Ptr, q: Ptr, k: Ptr, v: Ptr, n: i32, np: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct HvLookArgs { q: Ptr, k: Ptr, v: Ptr, s: Ptr, p: Ptr, z: Ptr, part: Ptr, o: Ptr, n: i32, np: i32, q0: i32, cnt: i32, parts: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct HvActArgs { x: Ptr, exact: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct HvGatherArgs { x: Ptr, y: Ptr, cells: i32, ow: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct HvAdd2Args { y: Ptr, x: Ptr, n: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct HvMmArgs { w: Ptr, x: Ptr, bias: Ptr, y: Ptr, t: i32, k: i32, n: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct HvPut4Args { x: Ptr, st: Ptr, t: i32 }
 
 const NORM_EPS_: f32 = 1e-5;
 const ENGRAM_EPS_: f64 = 1.1920929e-7;
@@ -517,7 +525,7 @@ fn runtime() -> Result<(), String> {
 #[repr(C)] #[derive(Clone, Copy)] struct MlaKvArgs { raw: Ptr, norm: Ptr, out: Ptr, turns: Ptr, pos: Ptr, p0: i32, p1: i32, p2: i32, n: i32, mrope: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct AbsorbArgs { qraw: Ptr, qcur: Ptr, kw: Ptr, ks: Ptr, heads: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct GateArgs { a: Ptr, g: Ptr, n: i32 }
-#[repr(C)] #[derive(Clone, Copy)] struct AttnSwaArgs { q: Ptr, ring: Ptr, sinks: Ptr, vw: Ptr, vs: Ptr, out: Ptr, pos: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct AttnSwaArgs { q: Ptr, ring: Ptr, sinks: Ptr, vw: Ptr, vs: Ptr, out: Ptr, work: Ptr, pos: i32, start: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct AttnSparseArgs { q: Ptr, cache: Ptr, cells: Ptr, sinks: Ptr, vw: Ptr, vs: Ptr, out: Ptr, n_cells: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct IdxStoreArgs { ik: Ptr, vw: Ptr, vs: Ptr, gw: Ptr, gs: Ptr, out: Ptr }
 #[repr(C)] #[derive(Clone, Copy)] struct IdxPoolArgs { cache: Ptr, cells: Ptr, ape: Ptr, out: Ptr, n: i32 }
@@ -685,9 +693,14 @@ fn attn_ref(q: &[f32], heads: usize, keys: &[Vec<f64>], vals: &[Vec<f64>], sinks
 
 fn attention(l: &mut Lab) {
     println!("MLA attention");
-    // SWA: 64 heads over a 512-slot ring, sinks, then attn_v_b.
+    // SWA: 64 heads over the temporal window, sinks, then attn_v_b.
     let cache_bits = f16_vec_bits(&l.nums(SWA * KEY_LEN, 1.0));
-    let pcache = l.up(&cache_bits);
+    let mut ring_bits = vec![0u16; SWA_RING * KEY_LEN];
+    ring_bits[..cache_bits.len()].copy_from_slice(&cache_bits);
+    let pcache = l.room(SWA_RING * KEY_LEN * 2);
+    l.s.copy_h2d(pcache, ring_bits.as_ptr() as _, ring_bits.len() * 2);
+    l.s.sync();
+    let pwork = l.room(HEADS_SWA * SWA_RING * 4);
     let q = l.nums(HEADS_SWA * KEY_LEN, 1.0);
     let pq = l.up(&q);
     let sinks = l.nums(HEADS_SWA, 0.7);
@@ -697,15 +710,15 @@ fn attention(l: &mut Lab) {
     let pv = l.up(&v_slot);
     let pout = l.room(HEADS_SWA * VAL_MLA * 4);
     for pos in [0usize, 510, 511, 512] {
-        l.run("d_attn_swa", (HEADS_SWA, 1), 256, &AttnSwaArgs { q: pq, ring: pcache, sinks: psinks, vw: pv, vs: pv + v_total as Ptr, out: pout, pos: pos as i32 });
-        let got = l.get::<f32>(pout, HEADS_SWA * VAL_MLA);
         let n = (pos + 1).min(SWA);
         let start = pos + 1 - n;
+        l.run("d_attn_swa", (HEADS_SWA, 1), 256, &AttnSwaArgs { q: pq, ring: pcache, sinks: psinks, vw: pv, vs: pv + v_total as Ptr, out: pout, work: pwork, pos: pos as i32, start: start as i32 });
+        let got = l.get::<f32>(pout, HEADS_SWA * VAL_MLA);
         let mut keys = Vec::with_capacity(n);
         let mut vals = Vec::with_capacity(n);
         for i in 0..n {
-            let slot = (start + i) % SWA;
-            let row = &cache_bits[slot * KEY_LEN..(slot + 1) * KEY_LEN];
+            let slot = (start + i) % SWA_RING;
+            let row = &ring_bits[slot * KEY_LEN..(slot + 1) * KEY_LEN];
             let k64: Vec<f64> = row.iter().map(|&b| f16_to_f32(b) as f64).collect();
             vals.push(k64[..KVR].to_vec());
             keys.push(k64);
@@ -713,6 +726,7 @@ fn attention(l: &mut Lab) {
         let want = attn_ref(&q, HEADS_SWA, &keys, &vals, &sinks, &v_slot);
         l.near(&format!("d_attn_swa pos {pos} (window {} + sinks + v_b)", n), &got, &want, 5e-5);
     }
+    hip::free(pwork);
     // Sparse: 32 heads, selected cells with sentinels.
     let ctx = 8usize;
     let sparse_bits = f16_vec_bits(&l.nums(ctx * KEY_LEN, 1.0));
@@ -1057,6 +1071,189 @@ fn engine_helpers(l: &mut Lab) {
     for p in [pt, py, pw, px, prow, pa, pb] { hip::free(p); }
 }
 
+fn vision(l: &mut Lab) {
+    println!("Hy4 picture reader kernels");
+    const D: usize = 1152;
+    const VHEADS: usize = 16;
+    const HD: usize = 72;
+    const VK: usize = 128;
+    const VSPLIT: usize = VHEADS * VK;
+    const VH: usize = 3072;
+    // LayerNorm with weight then bias.
+    let rows = 3usize;
+    let x: Vec<f32> = (0..rows * D).map(|_| l.num()).collect();
+    let w: Vec<f32> = (0..2 * D).map(|i| l.num() + if i < D { 1.0 } else { 0.5 }).collect();
+    let (px, pw, py) = (l.up(&x), l.up(&w), l.room(rows * D * 4));
+    l.run("hv_norm", (rows, 1), 128, &HvNormArgs { x: px, w: pw, y: py, n: D as i32, eps: 1e-5 });
+    let got = l.get::<f32>(py, rows * D);
+    let mut want = vec![0f64; rows * D];
+    for r in 0..rows {
+        let row = &x[r * D..(r + 1) * D];
+        let mean = row.iter().map(|&v| v as f64).sum::<f64>() / D as f64;
+        let var = row.iter().map(|&v| (v as f64 - mean).powi(2)).sum::<f64>() / D as f64;
+        let rr = 1.0 / (var + 1e-5f64).sqrt();
+        for i in 0..D { want[r * D + i] = (row[i] as f64 - mean) * rr * w[i] as f64 + w[D + i] as f64; }
+    }
+    l.near("hv_norm", &got, &want, 2e-5);
+    for p in [px, pw, py] { hip::free(p); }
+
+    // Q/K/V split with f16 base and residual planes, 72 real head values in 128 slots.
+    let n = 3usize;
+    let np = n.next_multiple_of(32);
+    let xs: Vec<f32> = (0..n * 3 * D).map(|_| l.num()).collect();
+    let (pxs, qb, kb, vb) = (l.up(&xs), l.room(np * VSPLIT * 4), l.room(np * VSPLIT * 4), l.room(np * VSPLIT * 4));
+    l.run("hv_split", (n, 1), 256, &HvSplitArgs { x: pxs, q: qb, k: kb, v: vb, n: n as i32, np: np as i32 });
+    let qg = l.get::<u16>(qb, np * VSPLIT * 2);
+    let kg = l.get::<u16>(kb, np * VSPLIT * 2);
+    let vg = l.get::<u16>(vb, np * VSPLIT * 2);
+    let mut err = 0f64;
+    let mut norm = 0f64;
+    let mut zero_bad = 0usize;
+    let mut pair = |got: &[u16], at: usize, residual: usize, value: f32, valid: bool| {
+        if !valid {
+            if got[at] != 0 || got[at + residual] != 0 { zero_bad += 1; }
+            return;
+        }
+        let gotv = f16_to_f32(got[at]) as f64 + f16_to_f32(got[at + residual]) as f64;
+        err += (gotv - value as f64).powi(2);
+        norm += (value as f64).powi(2);
+    };
+    let left = n * VSPLIT;
+    for t in 0..n {
+        for h in 0..VHEADS {
+            for i in 0..VK {
+                let real = i < HD;
+                let c = h * HD + i;
+                let qv = if real { xs[t * 3 * D + c] * (4.0f32 / 3.0f32) } else { 0.0 };
+                let kv = if real { xs[t * 3 * D + D + c] } else { 0.0 };
+                let vv = if real { xs[t * 3 * D + 2 * D + c] } else { 0.0 };
+                let at = (h * n + t) * 128 + i;
+                pair(&qg, at, left, qv, real);
+                pair(&kg, at, left, kv, real);
+                let vat = (h * 128 + i) * np + t;
+                pair(&vg, vat, np * VSPLIT, vv, real);
+            }
+        }
+    }
+    let rel = (err / norm).sqrt();
+    l.told("hv_split", rel < 1e-5 && zero_bad == 0, format!("q/k/v f16 base+residual rel off {rel:.1e}, zero padding{}", if zero_bad == 0 { " exact" } else { " WRONG" }));
+    for p in [pxs, qb, kb, vb] { hip::free(p); }
+
+    // Sum partial attention outputs for one query batch and scale by z.
+    let (cnt, q0, parts, ntok) = (2usize, 2usize, 2usize, 4usize);
+    let mut part = vec![0f32; VHEADS * 256 * parts * 128];
+    let mut z = vec![0f32; VHEADS * 256];
+    for h in 0..VHEADS {
+        for t in 0..cnt {
+            z[h * 256 + t] = l.num() * 0.3 + 0.5;
+            for i in 0..parts {
+                for ll in 0..128 { part[((h * 256 + t) * parts + i) * 128 + ll] = l.num(); }
+            }
+        }
+    }
+    let (ppart, pz, po) = (l.up(&part), l.up(&z), l.room(ntok * D * 4));
+    l.run("hv_sum", (cnt, VHEADS), 128, &HvLookArgs { q: 0, k: 0, v: 0, s: 0, p: 0, z: pz, part: ppart, o: po, n: 0, np: 0, q0: q0 as i32, cnt: cnt as i32, parts: parts as i32 });
+    let got = l.get::<f32>(po, ntok * D);
+    let mut want = vec![0f64; ntok * D];
+    for h in 0..VHEADS {
+        for t in 0..cnt {
+            let zz = z[h * 256 + t] as f64;
+            for ll in 0..HD {
+                let mut sum = 0.0;
+                for i in 0..parts { sum += part[((h * 256 + t) * parts + i) * 128 + ll] as f64; }
+                want[(q0 + t) * D + h * HD + ll] = sum * zz;
+            }
+        }
+    }
+    l.near("hv_sum", &got, &want, 1e-6);
+    for p in [ppart, pz, po] { hip::free(p); }
+
+    // tanh GELU (ViT) and erf GELU (projector).
+    let count = 2048usize;
+    let xa: Vec<f32> = (0..count).map(|_| l.num() * 2.0).collect();
+    let (pt, pe) = (l.up(&xa), l.up(&xa));
+    l.run("hv_act", (count.div_ceil(1024), 1), 256, &HvActArgs { x: pt, exact: 0 });
+    l.run("hv_act", (count.div_ceil(1024), 1), 256, &HvActArgs { x: pe, exact: 1 });
+    let gt = l.get::<f32>(pt, count);
+    let ge = l.get::<f32>(pe, count);
+    let erf = |x: f64| -> f64 {
+        let t = 1.0 / (1.0 + 0.3275911 * x.abs());
+        let y = 1.0 - (((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t) * (-x * x).exp();
+        if x >= 0.0 { y } else { -y }
+    };
+    let (mut wt, mut we) = (vec![0f64; count], vec![0f64; count]);
+    for i in 0..count {
+        let v = xa[i] as f64;
+        wt[i] = 0.5 * v * (1.0 + ((2.0 / std::f64::consts::PI).sqrt() * (v + 0.044715 * v * v * v)).tanh());
+        we[i] = 0.5 * v * (1.0 + erf(v / std::f64::consts::SQRT_2));
+    }
+    l.near("hv_act: tanh GELU", &gt, &wt, 1e-5);
+    l.near("hv_act: erf GELU", &ge, &we, 2e-5);
+    for p in [pt, pe] { hip::free(p); }
+
+    // 2x2 merge gather with k = kw + 2*kh + 4*channel.
+    let (pw_, ph_) = (6usize, 4usize);
+    let (ow, oh) = (pw_ / 2, ph_ / 2);
+    let cells = ow * oh;
+    let xg: Vec<f32> = (0..ph_ * pw_ * D).map(|_| l.num()).collect();
+    let (pxg, pyg) = (l.up(&xg), l.room(cells * 4 * D * 4));
+    l.run("hv_gather", (cells, 1), 256, &HvGatherArgs { x: pxg, y: pyg, cells: cells as i32, ow: ow as i32 });
+    let got = l.get::<f32>(pyg, cells * 4 * D);
+    let mut want = vec![0f32; cells * 4 * D];
+    for cell in 0..cells {
+        let (oy, ox) = (cell / ow, cell % ow);
+        for c in 0..D {
+            for r in 0..4 {
+                let (px0, py0) = (ox * 2 + (r & 1), oy * 2 + (r >> 1));
+                want[cell * 4 * D + 4 * c + r] = xg[(py0 * pw_ + px0) * D + c];
+            }
+        }
+    }
+    l.told("hv_gather", got == want, "2x2 merge order".into());
+    for p in [pxg, pyg] { hip::free(p); }
+
+    let nadd = 1000usize;
+    let (aa, bb): (Vec<f32>, Vec<f32>) = ((0..nadd).map(|_| l.num()).collect(), (0..nadd).map(|_| l.num()).collect());
+    let (padd, pb) = (l.up(&aa), l.up(&bb));
+    l.run("hv_add2", (nadd.div_ceil(256), 1), 256, &HvAdd2Args { y: padd, x: pb, n: nadd as i32 });
+    let got = l.get::<f32>(padd, nadd);
+    let want: Vec<f64> = aa.iter().zip(&bb).map(|(a, b)| (*a + *b) as f64).collect();
+    l.near("hv_add2", &got, &want, 1e-7);
+    for p in [padd, pb] { hip::free(p); }
+
+    for &(t, k, nn, with_bias) in &[(5usize, 19usize, 17usize, true), (17, 33, 18, false)] {
+        let xm: Vec<f32> = (0..t * k).map(|_| l.num()).collect();
+        let wm: Vec<f32> = (0..nn * k).map(|_| l.num()).collect();
+        let bm: Vec<f32> = if with_bias { (0..nn).map(|_| l.num()).collect() } else { vec![] };
+        let (pxm, pwm) = (l.up(&xm), l.up(&wm));
+        let pbm = if with_bias { l.up(&bm) } else { 0 };
+        let pym = l.room(t * nn * 4);
+        l.run("hv_mm_f32", (t.div_ceil(16), nn.div_ceil(16)), 256, &HvMmArgs { w: pwm, x: pxm, bias: pbm, y: pym, t: t as i32, k: k as i32, n: nn as i32 });
+        let got = l.get::<f32>(pym, t * nn);
+        let mut want = vec![0f64; t * nn];
+        for ti in 0..t { for ni in 0..nn {
+            let mut acc = 0.0;
+            for ki in 0..k { acc += xm[ti * k + ki] as f64 * wm[ni * k + ki] as f64; }
+            want[ti * nn + ni] = acc + if with_bias { bm[ni] as f64 } else { 0.0 };
+        } }
+        l.near(if with_bias { "hv_mm_f32: bias" } else { "hv_mm_f32: no bias" }, &got, &want, 2e-5);
+        for p in [pxm, pwm, pym] { hip::free(p); }
+        if with_bias { hip::free(pbm); }
+    }
+
+    // Picture embeddings replace token embeddings in all four streams.
+    let tp = 2usize;
+    let xp: Vec<f32> = (0..tp * VH).map(|_| l.num()).collect();
+    let st0: Vec<f32> = (0..tp * 4 * VH).map(|_| l.num()).collect();
+    let (pxp, pst) = (l.up(&xp), l.up(&st0));
+    l.run("d_put4", (tp, 1), 256, &HvPut4Args { x: pxp, st: pst, t: tp as i32 });
+    let got = l.get::<f32>(pst, tp * 4 * VH);
+    let mut want = st0.clone();
+    for t in 0..tp { for s in 0..4 { for i in 0..VH { want[t * 4 * VH + s * VH + i] = xp[t * VH + i]; } } }
+    l.told("d_put4", got == want, "all four streams".into());
+    for p in [pxp, pst] { hip::free(p); }
+}
+
 fn prompt_parity(l: &mut Lab) {
     println!("Prompt chunk kernels");
     #[repr(C)] #[derive(Clone, Copy)] struct P8Args { w: Ptr, s: Ptr, x: Ptr, y: Ptr, bias: Ptr, k: i32, rows: i32, t: i32, scale: f32 }
@@ -1179,6 +1376,7 @@ pub fn run() -> Result<(), String> {
     indexer(&mut l);
     selection(&mut l);
     engine_helpers(&mut l);
+    vision(&mut l);
     prompt_parity(&mut l);
     let r = runtime();
     let vi = super::engine::verify_indexer()?;
