@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.6.21-257de0" alt="Version 0.6.21"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.6.22-257de0" alt="Version 0.6.22"></a>
   <a href="docs/HARDWARE.md"><img src="https://img.shields.io/badge/GPU-RDNA%203%20%7C%20RDNA%202%20and%204%20(experimental)-ED1C24?logo=amd" alt="GPU: Radeon RDNA 3; RDNA 2 and 4 experimental"></a>
   <a href="docs/HARDWARE.md#ram-and-system"><img src="https://img.shields.io/badge/OS-Windows%2011%20%7C%20Linux-0078D4" alt="Windows 11 and Linux"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-noncommercial-lightgrey" alt="License: noncommercial"></a>
@@ -30,7 +30,7 @@ except that nothing leaves your computer.
   <sub>Version 0.6.1 with 4-bit Qwen4 and four agents at once on an RX 7900 XTX. <a href="docs/USAGE.md#page-in-the-browser">More about the page</a></sub>
 </p>
 
-**New in 0.6.21:** [one click puts your models into opencode](docs/USAGE.md#opencode). [Changelog](CHANGELOG.md#0621---2026-12-26)
+**New in 0.6.22:** [finetunes of Qwen3.8-Flash-Next](docs/MODELS.md#qwen38-flash-next-finetunes-and-other-files), and one search for all models. [Changelog](CHANGELOG.md#0622---2026-12-27)
 
 **New in 0.6.2:** a fix for very long NemoChonk chats, [longer chats in the same memory](docs/MODELS.md#a-chat-in-fewer-bits) for NemoChonk and Muse, and [NemoChonk in 2 and 3 bits](docs/MODELS.md#nemochonk-in-2-and-3-bits-gsq-rco). [What else changed](CHANGELOG.md#062---2026-12-26)
 

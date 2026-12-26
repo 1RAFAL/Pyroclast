@@ -2,7 +2,7 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
-## Not published yet
+## 0.6.22 - 2026-12-27
 
 **New**
 - [Finetunes of Qwen3.8-Flash-Next](docs/MODELS.md#qwen38-flash-next-finetunes-and-other-files), and other files of it than UD-Q4_K_XL, in the common formats from IQ1_S to Q8_0. By their headers, all files of
