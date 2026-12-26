@@ -26,7 +26,7 @@ except that nothing leaves your computer.
   <sub>Version 0.6.1 with 4-bit Qwen4 and four agents at once on an RX 7900 XTX. <a href="docs/USAGE.md#page-in-the-browser">More about the page</a></sub>
 </p>
 
-**New in 0.6.1:** this page, [several agents at once](docs/USAGE.md#several-agents-at-once), and any finetune of three model families. [What else changed](CHANGELOG.md#061---2026-12-26)
+**New in 0.6.2:** a fix for very long NemoChonk chats, [longer chats in the same memory](docs/MODELS.md#a-chat-in-fewer-bits) for NemoChonk and Muse, and [NemoChonk in 2 and 3 bits](docs/MODELS.md#nemochonk-in-2-and-3-bits-gsq-rco). [What else changed](CHANGELOG.md#062---2026-12-26)
 
 > [!NOTE]
 > **Testers wanted:** the page on Linux, where it has not been tried yet; [NemoChonk and 8-bit Qwen4 with 32 GB of RAM](docs/bench-results/2026-12-23-experts-on-ssd/README.md) and an SSD, and
