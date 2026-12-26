@@ -179,23 +179,23 @@ Legend: `[ ]` = not started, `[~]` = in progress, `[x]` = done. A row is `[x]` o
 | 30  | [x]  | 2     | Add `Model::check` validation for `hy_v4_flash` including per-layer arrays             | `src/hy4/model.rs`                                                     | High     |
 | 31  | [x]  | 2     | Add synthetic GGUF rejection tests for `Model::check`                                  | `src/hy4/model.rs`                                                     | Medium   |
 | 32  | [x]  | 2     | Add plain tests for router bias, normalization clamp and expert scale                  | `src/hy4/plain.rs`                                                     | High     |
-| 33  | [ ]  | 3     | Add the Hy4 model loader skeleton and `check` invocation                               | `src/hy4/model.rs`                                                     | High     |
-| 34  | [ ]  | 3     | Load F32 small tensors and Q8_0 dense matrices with jobs                               | `src/hy4/model.rs`                                                     | High     |
-| 35  | [ ]  | 3     | Load the BF16 output head and page-locked Q8_0 `token_embd` rows                       | `src/hy4/model.rs`                                                     | High     |
-| 36  | [ ]  | 3     | Load per-head `attn_k_b` and `attn_v_b` in a tiled layout                              | `src/hy4/model.rs`                                                     | High     |
-| 37  | [ ]  | 3     | Load shared experts and dense block 0 weights                                          | `src/hy4/model.rs`                                                     | Medium   |
-| 38  | [ ]  | 3     | Load routed experts into the Store with size classes and Q4_K/Q6_K kinds               | `src/hy4/model.rs`                                                     | High     |
-| 39  | [ ]  | 3     | Skip nextn block 42 tensors by default and validate their presence                     | `src/hy4/model.rs`                                                     | High     |
-| 40  | [ ]  | 3     | Open the F8 engram table in the second shard through `Rows` and `Place`                | `src/hy4/model.rs`                                                     | High     |
-| 41  | [ ]  | 3     | Add the Hy4 sizes module with H=1536, M=1536 and COST/TIMED placeholders               | `src/hy4/sizes.rs`                                                     | High     |
-| 42  | [ ]  | 3     | Include the Qwen4 expert math files in a Hy4 compile unit through `#[path]`            | `src/hy4/mod.rs`                                                       | High     |
-| 43  | [ ]  | 3     | Add clamp-10 GLU functions in AVX-512 and AVX2 with exact asymmetric limits            | `src/qwen4/avx512.rs`, `src/qwen4/avx2.rs`                             | High     |
-| 44  | [ ]  | 3     | Route Hy4 routed expert math to the clamp variant without changing Qwen4 or Flash      | `src/qwen4/kq.rs`, `src/qwen4/maths.rs`, `src/qwen4/experts.rs`        | High     |
-| 45  | [ ]  | 3     | Add clamp boundary and AVX2/AVX-512 agreement tests                                    | `src/qwen4/experts.rs`, `src/qwen4/kq.rs`                              | High     |
-| 46  | [ ]  | 3     | Wire expert loading with the SSD third place and unlocked/Ferry transfers              | `src/hy4/model.rs`, `src/hy4/engine.rs`                                | High     |
-| 47  | [ ]  | 3     | Add the ignored real-file shape, offset, type and table-row test                       | `src/hy4/model.rs`                                                     | Medium   |
-| 48  | [ ]  | 3     | Add table row-count and second-shard offset validation                                 | `src/hy4/model.rs`                                                     | High     |
-| 49  | [ ]  | 3     | Add a loader test that nextn tensors are not allocated by default                      | `src/hy4/model.rs`                                                     | Medium   |
+| 33  | [x]  | 3     | Add the Hy4 model loader skeleton and `check` invocation                               | `src/hy4/model.rs`                                                     | High     |
+| 34  | [x]  | 3     | Load F32 small tensors and Q8_0 dense matrices with jobs                               | `src/hy4/model.rs`                                                     | High     |
+| 35  | [x]  | 3     | Load the BF16 output head and page-locked Q8_0 `token_embd` rows                       | `src/hy4/model.rs`                                                     | High     |
+| 36  | [x]  | 3     | Load per-head `attn_k_b` and `attn_v_b` in a tiled layout                              | `src/hy4/model.rs`                                                     | High     |
+| 37  | [x]  | 3     | Load shared experts and dense block 0 weights                                          | `src/hy4/model.rs`                                                     | Medium   |
+| 38  | [x]  | 3     | Load routed experts into the Store with size classes and Q4_K/Q6_K kinds               | `src/hy4/model.rs`                                                     | High     |
+| 39  | [x]  | 3     | Skip nextn block 42 tensors by default and validate their presence                     | `src/hy4/model.rs`                                                     | High     |
+| 40  | [x]  | 3     | Open the F8 engram table in the second shard through `Rows` and `Place`                | `src/hy4/model.rs`                                                     | High     |
+| 41  | [x]  | 3     | Add the Hy4 sizes module with H=1536, M=1536 and COST/TIMED placeholders               | `src/hy4/sizes.rs`                                                     | High     |
+| 42  | [x]  | 3     | Include the Qwen4 expert math files in a Hy4 compile unit through `#[path]`            | `src/hy4/mod.rs`                                                       | High     |
+| 43  | [x]  | 3     | Add clamp-10 GLU functions in AVX-512 and AVX2 with exact asymmetric limits            | `src/qwen4/avx512.rs`, `src/qwen4/avx2.rs`                             | High     |
+| 44  | [x]  | 3     | Route Hy4 routed expert math to the clamp variant without changing Qwen4 or Flash      | `src/qwen4/kq.rs`, `src/qwen4/maths.rs`, `src/qwen4/experts.rs`        | High     |
+| 45  | [x]  | 3     | Add clamp boundary and AVX2/AVX-512 agreement tests                                    | `src/qwen4/experts.rs`, `src/qwen4/kq.rs`                              | High     |
+| 46  | [x]  | 3     | Wire expert loading with the SSD third place and unlocked/Ferry transfers              | `src/hy4/model.rs`, `src/hy4/engine.rs`                                | High     |
+| 47  | [x]  | 3     | Add the ignored real-file shape, offset, type and table-row test                       | `src/hy4/model.rs`                                                     | Medium   |
+| 48  | [x]  | 3     | Add table row-count and second-shard offset validation                                 | `src/hy4/model.rs`                                                     | High     |
+| 49  | [x]  | 3     | Add a loader test that nextn tensors are not allocated by default                      | `src/hy4/model.rs`                                                     | Medium   |
 | 50  | [ ]  | 4     | Add `kernels/hy4.cpp` skeleton and its build job                                       | `kernels/hy4.cpp`, `build.rs`                                          | High     |
 | 51  | [ ]  | 4     | Add the Hy4 code-object tuple entry and `hip.rs` accessor                              | `build.rs`, `src/hip.rs`                                               | High     |
 | 52  | [ ]  | 4     | Add RMSNorm and sandwich norm kernels                                                  | `kernels/hy4.cpp`                                                      | High     |
@@ -280,7 +280,7 @@ Legend: `[ ]` = not started, `[~]` = in progress, `[x]` = done. A row is `[x]` o
 | ----- | ---- | ------------------------------------------------------ | ------- |
 | 1     | [x]  | Tokenizer, chat layout, answer parsing and server arms | 1-20    |
 | 2     | [x]  | Geometry, f64 reference, engram hashing and checks     | 21-32   |
-| 3     | [ ]  | Loader, stores, sizes and expert math                  | 33-49   |
+| 3     | [x]  | Loader, stores, sizes and expert math                  | 33-49   |
 | 4     | [ ]  | Decode kernels and kernel harness                      | 50-64   |
 | 5     | [ ]  | Attention and pooled indexer                           | 65-77   |
 | 6     | [ ]  | Engine, decode path, commands and short smoke tests    | 78-88   |

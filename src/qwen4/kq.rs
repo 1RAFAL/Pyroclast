@@ -612,7 +612,11 @@ pub mod tests {
             unsafe { expert(e.as_ptr(), more.as_ptr(), kind, &xs.iter().map(|x| x.as_ptr()).collect::<Vec<_>>(), &many.iter_mut().map(|y| y.as_mut_ptr()).collect::<Vec<_>>(), &mut vec![]) };
             for (x, y) in xs.iter().zip(&many) {
                 let row = |w: &[f64], r: usize| (0..H).map(|i| w[r * H + i] * x[i] as f64).sum::<f64>();
-                let mid: Vec<f64> = (0..M).map(|r| { let g = row(&want[0], r); g / (1.0 + (-g).exp()) * row(&want[1], r) }).collect();
+                let mid: Vec<f64> = (0..M).map(|r| {
+                    let (mut g, mut u) = (row(&want[0], r), row(&want[1], r));
+                    if super::super::sizes::CLAMP { g = g.min(10.0); u = u.clamp(-10.0, 10.0); }
+                    g / (1.0 + (-g).exp()) * u
+                }).collect();
                 let out: Vec<f64> = (0..H).map(|r| (0..M).map(|i| want[2][r * M + i] * mid[i]).sum()).collect();
                 let top = out.iter().fold(0f64, |a, b| a.max(b.abs()));
                 let (mut m, mut one) = (vec![0f32; M], vec![0f32; H]);
@@ -620,5 +624,29 @@ pub mod tests {
                 for r in 0..H { assert!((out[r] - y[r] as f64).abs() < top * 4e-6 && (out[r] - one[r] as f64).abs() < top * 4e-6, "kind {kind}, {r}: {} {} {}", out[r], y[r], one[r]); }
             }
         }
+    }
+    #[test] fn routed_glu_follows_sizes() {
+        if super::super::sizes::NEXT { return; } // Flash-Next's down rows are not multiples of 256
+        let kind = 6; // gate, up and down in Q4_K
+        let n = H * M;
+        let block = round(Q4_K, &[0.1f32; 256]);
+        let mut e = vec![0u8; used(kind)];
+        let more = std::ptr::null_mut::<u8>();
+        for which in 0..3 {
+            for i in 0..n / 256 {
+                unsafe { store(Q4_K, &block, parts_of(e.as_mut_ptr(), more, kind, which == 2), pair(which, i * 256), |c| seat(which, i * 256 + c * 32)) };
+            }
+        }
+        let x = vec![1f32; H];
+        let mut y = vec![0f32; H];
+        let (xp, yp) = ([x.as_ptr()], [y.as_mut_ptr()]);
+        unsafe { expert(e.as_ptr(), more, kind, &xp, &yp, &mut vec![]) };
+        let (g, u) = (H as f64 * 0.1, H as f64 * 0.1);
+        let (gc, uc) = if super::super::sizes::CLAMP { (g.min(10.0), u.clamp(-10.0, 10.0)) } else { (g, u) };
+        let mid = gc / (1.0 + (-gc).exp()) * uc;
+        let want = 0.1 * M as f64 * mid;
+        for &v in &y { assert!((v as f64 - want).abs() <= want.abs().max(1.0) * 2e-3, "{v} vs {want}"); }
+        // Clamped Hy4 output is orders of magnitude smaller than the unclamped Qwen4/Flash value.
+        if super::super::sizes::CLAMP { assert!(want < 1e6); } else { assert!(want > 1e5); }
     }
 }

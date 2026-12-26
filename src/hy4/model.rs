@@ -1,6 +1,14 @@
-// Hy4.1 flash (hy_v4_flash): geometry, metadata checks and, in later phases, the loader.
+// Hy4.1 flash (hy_v4_flash): geometry, the loader of its trunk weights, its Engram table and its routed experts.
 #![allow(dead_code)]
-use crate::gguf::{Gguf, Value};
+use super::{kq, maths};
+use super::table::Table;
+use crate::gguf::{self, Aligned, Gguf, Tensor};
+use crate::hip::{Ptr, Stream};
+use crate::mem::{self, gpu_host};
+use crate::rows::{Place, Rows};
+use crate::store::{Sizes, Store};
+use std::sync::atomic::{AtomicUsize, Ordering::*};
+use std::sync::Mutex;
 
 /// Trunk blocks 0..41; block 42 is the nextn block.
 pub const BLOCKS: usize = 42;
@@ -51,6 +59,11 @@ pub const NORM_CLAMP: f64 = 6.103515625e-5;
 pub const INDEXER_LAYERS: [usize; 12] = [0, 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41];
 /// Sparse blocks including the nextn block.
 pub const SPARSE_LAYERS: [usize; 13] = [0, 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, NEXTN];
+pub const MOE_START: usize = 1;
+pub const MOE_COUNT: usize = BLOCKS - MOE_START;
+pub const PIECES: [u8; 2] = [3, 3];
+const EXPS: [&str; 3] = ["gate", "up", "down"];
+const STAGE: usize = 24 << 20;
 
 pub fn is_sparse(il: usize) -> bool { SPARSE_LAYERS.contains(&il) }
 pub fn is_swa(il: usize) -> bool { il < ALL_BLOCKS && !is_sparse(il) }
@@ -58,30 +71,256 @@ pub fn head_count(il: usize) -> usize { if is_sparse(il) { HEADS_SPARSE } else {
 pub fn has_indexer(il: usize) -> bool { INDEXER_LAYERS.contains(&il) }
 pub fn engram_index(il: usize) -> Option<usize> { ENGRAM_LAYERS.iter().position(|&x| x == il) }
 
+/// A Q8_0 matrix in VRAM: int8 [n][k], then one f16 scale per 32 columns.
+#[derive(Clone, Copy, Default)]
+pub struct Mat { pub w: Ptr, pub s: Ptr, pub k: usize, pub n: usize }
+impl Mat { pub fn bytes(&self) -> usize { self.n * self.k + self.n * self.k / 16 } }
+
+/// A Q8_0 matrix with per-head tiled blocks (256 rows x 64 columns, as kernels/qwen4.cpp reads them).
+#[derive(Clone, Copy, Default)]
+pub struct TiledQ8 { pub w: Ptr, pub s: Ptr, pub k: usize, pub n: usize, pub heads: usize }
+impl TiledQ8 { pub fn bytes(&self) -> usize { self.heads * self.n * self.k + self.heads * self.n * self.k / 16 } }
+
+/// The BF16 output head as it lies in the file.
+#[derive(Clone, Copy, Default)]
+pub struct Head { pub w: Ptr, pub k: usize, pub n: usize }
+/// Hyper-connection mixers for one half layer: fn [4H][8], base [8], scale [2].
+#[derive(Clone, Copy, Default)]
+pub struct Half { pub func: Ptr, pub base: Ptr, pub scale: Ptr }
+/// The output head's hyper-connection mixer: fn [4H][4], base [4], scale [1].
+#[derive(Clone, Copy, Default)]
+pub struct HeadMix { pub func: Ptr, pub base: Ptr, pub scale: Ptr }
+
+pub struct Indexer {
+    pub attn_k: Mat, pub attn_q_b: Mat, pub k_norm: Ptr, pub proj: Ptr,
+    pub comp_ape: Ptr, pub comp_gate: Mat, pub comp_norm: Ptr, pub comp_value: Mat,
+}
+pub struct Engram {
+    pub gate: Ptr, pub hc_scale: Ptr, pub kv: Mat, pub kv_b: Ptr, pub lookup_norm: Ptr, pub pre_gamma: Ptr,
+}
+pub struct Attn {
+    pub norm: Ptr,
+    pub q_a: Mat, pub q_a_norm: Ptr, pub q_b: Mat,
+    pub kv_a_mqa: Mat, pub kv_a_norm: Ptr,
+    pub k_b: TiledQ8, pub v_b: TiledQ8,
+    pub gate: Mat, pub output: Mat, pub sinks: Ptr,
+    pub post_norm: Ptr,
+    pub indexer: Option<Indexer>,
+}
+pub struct Moe {
+    pub router: Ptr, pub bias: Ptr,
+    pub routed_down: Mat, pub routed_up: Mat,
+    pub shared_gate: Mat, pub shared_up: Mat, pub shared_down: Mat,
+    pub kind: u16,
+}
+pub enum Ffn {
+    Dense { gate: Mat, up: Mat, down: Mat },
+    Moe(Box<Moe>),
+}
+pub struct Block {
+    pub hc_attn: Half, pub hc_ffn: Half,
+    pub attn: Attn,
+    pub ffn_norm: Ptr, pub post_ffw_norm: Ptr,
+    pub ffn: Ffn,
+    pub engram: Option<Engram>,
+}
+
+pub struct Model {
+    pub blocks: Vec<Block>,
+    pub head: Head,
+    pub output_norm: Ptr,
+    pub head_hc: HeadMix,
+    pub table: Table,
+    pub rows: Rows,
+    pub store: Store,
+    /// classes of the routed experts, by MoE layer (compact: layer 0 is block 1)
+    classes: (Vec<u8>, Sizes),
+    /// kq::KINDS index for each MoE layer
+    pub kinds: Vec<u16>,
+    names: Vec<String>,
+    pub source: Option<Gguf>,
+    later: Vec<Job>,
+    pub host: usize,
+    pub embed_dev: Ptr,
+    pub ctx: usize,
+    pub vram: usize,
+}
+unsafe impl Send for Model {}
+unsafe impl Sync for Model {}
+
 fn key(k: &str) -> String { format!("hy_v4_flash.{k}") }
 fn int(g: &Gguf, k: &str) -> Option<i64> { g.int(&key(k)) }
-fn float(g: &Gguf, k: &str) -> Option<f64> { match g.meta.get(&key(k)) { Some(Value::Float(x)) => Some(*x), _ => None } }
+fn float(g: &Gguf, k: &str) -> Option<f64> { match g.meta.get(&key(k)) { Some(gguf::Value::Float(x)) => Some(*x), _ => None } }
 fn flag(g: &Gguf, k: &str) -> Option<bool> {
     match g.meta.get(&key(k)) {
-        Some(Value::Int(x)) => Some(*x != 0),
-        Some(Value::Float(x)) => Some(*x != 0.0),
+        Some(gguf::Value::Int(x)) => Some(*x != 0),
+        Some(gguf::Value::Float(x)) => Some(*x != 0.0),
         _ => None,
     }
 }
-fn ints<'a>(g: &'a Gguf, k: &str) -> Option<&'a [i64]> { match g.meta.get(&key(k)) { Some(Value::Ints(v)) => Some(v), _ => None } }
-fn floats<'a>(g: &'a Gguf, k: &str) -> Option<&'a [f64]> { match g.meta.get(&key(k)) { Some(Value::Floats(v)) => Some(v), _ => None } }
+fn ints<'a>(g: &'a Gguf, k: &str) -> Option<&'a [i64]> { match g.meta.get(&key(k)) { Some(gguf::Value::Ints(v)) => Some(v), _ => None } }
+fn floats<'a>(g: &'a Gguf, k: &str) -> Option<&'a [f64]> { match g.meta.get(&key(k)) { Some(gguf::Value::Floats(v)) => Some(v), _ => None } }
 fn bools(g: &Gguf, k: &str) -> Option<Vec<bool>> {
     match g.meta.get(&key(k)) {
-        Some(Value::Ints(v)) => Some(v.iter().map(|&x| x != 0).collect()),
-        Some(Value::Floats(v)) => Some(v.iter().map(|&x| x != 0.0).collect()),
+        Some(gguf::Value::Ints(v)) => Some(v.iter().map(|&x| x != 0).collect()),
+        Some(gguf::Value::Floats(v)) => Some(v.iter().map(|&x| x != 0.0).collect()),
         _ => None,
     }
 }
 
+fn want(g: &Gguf, name: &str, ty: u32, dims: &[usize], file: usize) -> Result<(), String> {
+    let t = g.tensor(name)?;
+    if t.ty != ty || t.dims.as_slice() != dims {
+        return Err(format!("{name}: expected type {ty} {dims:?}, found type {} {:?}", t.ty, t.dims));
+    }
+    if t.file != file { return Err(format!("{name}: expected in shard {}, found file {}", file + 1, t.file + 1)); }
+    Ok(())
+}
+
+fn check_indexer(g: &Gguf, b: usize) -> Result<(), String> {
+    let n = |s: &str| format!("blk.{b}.{s}");
+    want(g, &n("indexer.attn_k.weight"), gguf::Q8_0, &[H, INDEXER_KEY], 0)?;
+    want(g, &n("indexer.attn_q_b.weight"), gguf::Q8_0, &[QR, INDEXER_HEADS * INDEXER_KEY], 0)?;
+    want(g, &n("indexer.k_norm.weight"), gguf::F32, &[INDEXER_KEY], 0)?;
+    want(g, &n("indexer.proj.weight"), gguf::F32, &[H, INDEXER_HEADS], 0)?;
+    want(g, &n("indexer_compressor_ape.weight"), gguf::F32, &[INDEXER_KEY, KPOOL], 0)?;
+    want(g, &n("indexer_compressor_gate.weight"), gguf::Q8_0, &[INDEXER_KEY, INDEXER_KEY], 0)?;
+    want(g, &n("indexer_compressor_norm.weight"), gguf::F32, &[INDEXER_KEY], 0)?;
+    want(g, &n("indexer_compressor_value.weight"), gguf::Q8_0, &[INDEXER_KEY, INDEXER_KEY], 0)?;
+    Ok(())
+}
+
+fn check_engram(g: &Gguf, b: usize) -> Result<(), String> {
+    let n = |s: &str| format!("blk.{b}.{s}");
+    want(g, &n("engram_gate.weight"), gguf::F32, &[H, HC], 0)?;
+    want(g, &n("engram_hc_scale.weight"), gguf::F32, &[H, HC], 0)?;
+    want(g, &n("engram_kv.weight"), gguf::Q8_0, &[LATENT, 5 * H], 0)?;
+    want(g, &n("engram_kv_b.weight"), gguf::F32, &[H, 5], 0)?;
+    want(g, &n("engram_lookup_norm.weight"), gguf::F32, &[ENGRAM_ROW, ENGRAM_COLS], 0)?;
+    want(g, &n("engram_pre_gamma.weight"), gguf::F32, &[H], 0)?;
+    Ok(())
+}
+
+fn check_block(g: &Gguf, b: usize) -> Result<(), String> {
+    let n = |s: &str| format!("blk.{b}.{s}");
+    let heads = head_count(b);
+    let qdim = heads * KEY_MLA;
+    let vdim = heads * VAL_MLA;
+    want(g, &n("attn_norm.weight"), gguf::F32, &[H], 0)?;
+    want(g, &n("post_attention_norm.weight"), gguf::F32, &[H], 0)?;
+    want(g, &n("post_ffw_norm.weight"), gguf::F32, &[H], 0)?;
+    want(g, &n("ffn_norm.weight"), gguf::F32, &[H], 0)?;
+    for what in ["attn", "ffn"] {
+        want(g, &n(&format!("hc_{what}_fn.weight")), gguf::F32, &[4 * H, HC_MIX], 0)?;
+        want(g, &n(&format!("hc_{what}_base.weight")), gguf::F32, &[HC_MIX], 0)?;
+        want(g, &n(&format!("hc_{what}_scale.weight")), gguf::F32, &[2], 0)?;
+    }
+    want(g, &n("attn_q_a.weight"), gguf::Q8_0, &[H, QR], 0)?;
+    want(g, &n("attn_q_a_norm.weight"), gguf::F32, &[QR], 0)?;
+    want(g, &n("attn_q_b.weight"), gguf::Q8_0, &[QR, qdim], 0)?;
+    want(g, &n("attn_kv_a_mqa.weight"), gguf::Q8_0, &[H, KEY_LEN], 0)?;
+    want(g, &n("attn_kv_a_norm.weight"), gguf::F32, &[KVR], 0)?;
+    want(g, &n("attn_k_b.weight"), gguf::Q8_0, &[NOPE, KVR, heads], 0)?;
+    want(g, &n("attn_v_b.weight"), gguf::Q8_0, &[KVR, VAL_MLA, heads], 0)?;
+    want(g, &n("attn_gate.weight"), gguf::Q8_0, &[H, vdim], 0)?;
+    want(g, &n("attn_output.weight"), gguf::Q8_0, &[vdim, H], 0)?;
+    want(g, &n("attn_sinks.weight"), gguf::F32, &[heads], 0)?;
+    if has_indexer(b) { check_indexer(g, b)?; }
+    if engram_index(b).is_some() { check_engram(g, b)?; }
+    if b == 0 {
+        want(g, &n("ffn_gate.weight"), gguf::Q8_0, &[H, DENSE_FFN], 0)?;
+        want(g, &n("ffn_up.weight"), gguf::Q8_0, &[H, DENSE_FFN], 0)?;
+        want(g, &n("ffn_down.weight"), gguf::Q8_0, &[DENSE_FFN, H], 0)?;
+    } else {
+        want(g, &n("ffn_gate_inp.weight"), gguf::F32, &[H, EXPERTS], 0)?;
+        want(g, &format!("blk.{b}.exp_probs_b.bias"), gguf::F32, &[EXPERTS], 0)?;
+        want(g, &n("ffn_routed_down.weight"), gguf::Q8_0, &[H, LATENT], 0)?;
+        want(g, &n("ffn_routed_up.weight"), gguf::Q8_0, &[LATENT, H], 0)?;
+        want(g, &n("ffn_gate_shexp.weight"), gguf::Q8_0, &[H, M], 0)?;
+        want(g, &n("ffn_up_shexp.weight"), gguf::Q8_0, &[H, M], 0)?;
+        want(g, &n("ffn_down_shexp.weight"), gguf::Q8_0, &[M, H], 0)?;
+        want(g, &n("ffn_gate_exps.weight"), gguf::Q4_K, &[LATENT, M, EXPERTS], 0)?;
+        want(g, &n("ffn_up_exps.weight"), gguf::Q4_K, &[LATENT, M, EXPERTS], 0)?;
+        let d = g.tensor(&n("ffn_down_exps.weight"))?;
+        if d.dims.as_slice() != [M, LATENT, EXPERTS] || !matches!(d.ty, gguf::Q4_K | gguf::Q6_K) {
+            return Err(format!("{}: expected Q4_K or Q6_K {EXPERTS}-expert down matrix, found type {} {:?}", d.name, d.ty, d.dims));
+        }
+        if d.file != 0 { return Err(format!("{}: expected in shard 1, found file {}", d.name, d.file + 1)); }
+    }
+    Ok(())
+}
+
+fn check_nextn(g: &Gguf) -> Result<(), String> {
+    let b = NEXTN;
+    let n = |s: &str| format!("blk.{b}.{s}");
+    let heads = HEADS_SPARSE;
+    let qdim = heads * KEY_MLA;
+    let vdim = heads * VAL_MLA;
+    let bf = gguf::BF16;
+    let f32 = gguf::F32;
+    want(g, &n("attn_norm.weight"), f32, &[H], 0)?;
+    want(g, &n("attn_q_a.weight"), bf, &[H, QR], 0)?;
+    want(g, &n("attn_q_a_norm.weight"), f32, &[QR], 0)?;
+    want(g, &n("attn_q_b.weight"), bf, &[QR, qdim], 0)?;
+    want(g, &n("attn_kv_a_mqa.weight"), bf, &[H, KEY_LEN], 0)?;
+    want(g, &n("attn_kv_a_norm.weight"), f32, &[KVR], 0)?;
+    want(g, &n("attn_k_b.weight"), bf, &[NOPE, KVR, heads], 0)?;
+    want(g, &n("attn_v_b.weight"), bf, &[KVR, VAL_MLA, heads], 0)?;
+    want(g, &n("attn_gate.weight"), bf, &[H, vdim], 0)?;
+    want(g, &n("attn_output.weight"), bf, &[vdim, H], 0)?;
+    want(g, &n("attn_sinks.weight"), f32, &[heads], 0)?;
+    want(g, &n("post_attention_norm.weight"), f32, &[H], 0)?;
+    want(g, &n("ffn_norm.weight"), f32, &[H], 0)?;
+    want(g, &n("ffn_gate_inp.weight"), f32, &[H, EXPERTS], 0)?;
+    want(g, &format!("blk.{b}.exp_probs_b.bias"), f32, &[EXPERTS], 0)?;
+    want(g, &n("ffn_routed_down.weight"), bf, &[H, LATENT], 0)?;
+    want(g, &n("ffn_routed_up.weight"), bf, &[LATENT, H], 0)?;
+    want(g, &n("ffn_gate_shexp.weight"), bf, &[H, M], 0)?;
+    want(g, &n("ffn_up_shexp.weight"), bf, &[H, M], 0)?;
+    want(g, &n("ffn_down_shexp.weight"), bf, &[M, H], 0)?;
+    want(g, &n("ffn_gate_exps.weight"), bf, &[LATENT, M, EXPERTS], 0)?;
+    want(g, &n("ffn_up_exps.weight"), bf, &[LATENT, M, EXPERTS], 0)?;
+    want(g, &n("ffn_down_exps.weight"), bf, &[M, LATENT, EXPERTS], 0)?;
+    want(g, &n("post_ffw_norm.weight"), f32, &[H], 0)?;
+    want(g, &n("indexer.attn_k.weight"), bf, &[H, INDEXER_KEY], 0)?;
+    want(g, &n("indexer.attn_q_b.weight"), bf, &[QR, INDEXER_HEADS * INDEXER_KEY], 0)?;
+    want(g, &n("indexer.k_norm.weight"), f32, &[INDEXER_KEY], 0)?;
+    want(g, &n("indexer.proj.weight"), bf, &[H, INDEXER_HEADS], 0)?;
+    want(g, &n("indexer_compressor_ape.weight"), f32, &[INDEXER_KEY, KPOOL], 0)?;
+    want(g, &n("indexer_compressor_gate.weight"), bf, &[INDEXER_KEY, INDEXER_KEY], 0)?;
+    want(g, &n("indexer_compressor_norm.weight"), f32, &[INDEXER_KEY], 0)?;
+    want(g, &n("indexer_compressor_value.weight"), bf, &[INDEXER_KEY, INDEXER_KEY], 0)?;
+    for name in ["blk.42.nextn.eh_proj.weight", "blk.42.nextn.enorm.weight", "blk.42.nextn.hnorm.weight", "blk.42.nextn.shared_head_norm.weight"] {
+        g.tensor(name)?;
+    }
+    want(g, "blk.42.nextn.eh_proj.weight", bf, &[2 * H, H], 0)?;
+    want(g, "blk.42.nextn.enorm.weight", f32, &[H], 0)?;
+    want(g, "blk.42.nextn.hnorm.weight", f32, &[H], 0)?;
+    want(g, "blk.42.nextn.shared_head_norm.weight", f32, &[H], 0)?;
+    Ok(())
+}
+
+fn check_offsets(g: &Gguf) -> Result<(), String> {
+    let mut spans: Vec<(usize, u64, u64, String)> = Vec::with_capacity(g.tensors.len());
+    for t in g.tensors.values() {
+        if t.file >= g.paths.len() { return Err(format!("{}: file {} is outside the model's files", t.name, t.file + 1)); }
+        if t.off % 32 != 0 { return Err(format!("{}: offset {} is not 32-byte aligned", t.name, t.off)); }
+        let bytes = t.try_bytes_of(t.count()).ok_or_else(|| format!("{}: tensor type {} is not supported", t.name, t.ty))?;
+        spans.push((t.file, t.off, t.off + bytes as u64, t.name.clone()));
+    }
+    spans.sort_by_key(|s| (s.0, s.1));
+    for pair in spans.windows(2) {
+        let (a, b) = (&pair[0], &pair[1]);
+        if a.0 == b.0 && b.1 < a.2 { return Err(format!("{} at {} overlaps {} ending at {}", b.3, b.1, a.3, a.2)); }
+    }
+    Ok(())
+}
+
 impl Model {
-    /// Whether this file is a Hy4.1 flash model whose geometry this engine knows; says what is wrong with it.
+    /// Whether this file is a Hy4.1 flash model this loader knows; says what is wrong with it.
     pub fn check(g: &Gguf) -> Result<(), String> {
-        match g.meta.get("general.architecture") { Some(Value::Str(s)) if s == b"hy_v4_flash" => {} a => return Err(format!("this file is not a Hy4.1 flash model but {a:?}")) }
+        match g.meta.get("general.architecture") { Some(gguf::Value::Str(s)) if s == b"hy_v4_flash" => {} a => return Err(format!("this file is not a Hy4.1 flash model but {a:?}")) }
+        if g.paths.len() != 2 { return Err(format!("Hy4.1 flash needs its two shards (model and Engram table), found {} files", g.paths.len())); }
         let want_int = |k: &str, want: i64| -> Result<(), String> {
             if int(g, k) != Some(want) { Err(format!("hy_v4_flash.{k} is not {want}: only Hy4.1 flash is supported")) } else { Ok(()) }
         };
@@ -134,29 +373,393 @@ impl Model {
         let sizes = ints(g, "ple.head_vocab_sizes").ok_or("hy_v4_flash.ple.head_vocab_sizes is missing")?;
         let from = ints(g, "ple.head_offsets").ok_or("hy_v4_flash.ple.head_offsets is missing")?;
         if sizes.len() != ENGRAM_MODULES * ENGRAM_COLS || from.len() != sizes.len() { return Err("hy_v4_flash engram head arrays must hold 4 modules x 16 heads".into()); }
+        let mut at = 0i64;
         for i in 0..sizes.len() {
             let (s, o) = (sizes[i], from[i]);
             if s < 2 || o < 0 || o > i32::MAX as i64 || s > i32::MAX as i64 - o { return Err(format!("hy_v4_flash engram head {i}: bucket range out of range")); }
+            if o != at { return Err(format!("hy_v4_flash engram head {i}: offsets are not cumulative (expected {at}, found {o})")); }
+            at += s;
         }
+        if at != ENGRAM_ROWS as i64 { return Err(format!("hy_v4_flash.ple.head_vocab_sizes sum to {at}, not {ENGRAM_ROWS}")); }
         let map = ints(g, "engram.token_map").ok_or("hy_v4_flash.engram.token_map is missing")?;
         if map.len() != VOCAB || map.iter().any(|&w| w < 0 || w > u32::MAX as i64) { return Err(format!("hy_v4_flash.engram.token_map must hold {VOCAB} word ids")); }
         let pad = int(g, "engram.pad_token_id").ok_or("hy_v4_flash.engram.pad_token_id is missing")?;
         if pad < 0 || pad as usize >= map.len() { return Err("hy_v4_flash.engram.pad_token_id is outside the token map".into()); }
+
+        for name in ["output.weight", "output_hc_base.weight", "output_hc_fn.weight", "output_hc_scale.weight", "output_norm.weight", "token_embd.weight"] {
+            g.tensor(name)?;
+        }
+        want(g, "output.weight", gguf::BF16, &[H, VOCAB], 0)?;
+        want(g, "output_hc_base.weight", gguf::F32, &[HC], 0)?;
+        want(g, "output_hc_fn.weight", gguf::F32, &[4 * H, HC], 0)?;
+        want(g, "output_hc_scale.weight", gguf::F32, &[1], 0)?;
+        want(g, "output_norm.weight", gguf::F32, &[H], 0)?;
+        want(g, "token_embd.weight", gguf::Q8_0, &[H, VOCAB], 0)?;
+        want(g, "per_layer_token_embd.weight", gguf::F8, &[ENGRAM_ROW, ENGRAM_ROWS], 1)?;
+        for b in 0..BLOCKS { check_block(g, b)?; }
+        check_nextn(g)?;
+        check_offsets(g)?;
         Ok(())
+    }
+
+    /// The Engram table in its own shard, opened as rows on the drive.
+    pub fn table(g: &Gguf) -> Result<Rows, String> {
+        let x = g.tensor("per_layer_token_embd.weight")?;
+        if x.ty != gguf::F8 || x.dims.as_slice() != [ENGRAM_ROW, ENGRAM_ROWS] { return Err(format!("{}: expected F8 [{ENGRAM_ROW}, {ENGRAM_ROWS}], found type {} {:?}", x.name, x.ty, x.dims)); }
+        if x.file == 0 || x.file >= g.paths.len() { return Err("the Engram table is not in the second shard".into()); }
+        let len = std::fs::metadata(&g.paths[x.file]).map_err(|e| format!("{}: {e}", g.paths[x.file].display()))?.len();
+        let end = x.off.checked_add(x.bytes_of(x.count()) as u64).ok_or("the Engram table's end overflows")?;
+        if end > len { return Err(format!("the Engram table ends at {end}, past the shard's {len} bytes")); }
+        Rows::open(Place { path: g.paths[x.file].clone(), off: x.off, row: x.bytes_of(ENGRAM_ROW), rows: ENGRAM_ROWS })
+    }
+
+    pub fn load(g: &Gguf, threads: usize) -> Result<Model, String> {
+        Model::check(g)?;
+        let table = Table::load(g)?;
+        let rows = Model::table(g)?;
+        let mut l = Loader::new(g, false);
+        let Plan { blocks, head, output_norm, head_hc, kinds } = plan(&mut l)?;
+        let embed_bytes = VOCAB * H / 32 * 34;
+        for from in (0..VOCAB).step_by(4096) {
+            l.jobs.push(Job::Embed { from, rows: 4096.min(VOCAB - from) });
+        }
+        let t = std::time::Instant::now();
+        let (embed, embed_dev) = gpu_host(embed_bytes)?;
+        mem::told(embed_bytes, 0, t);
+        let (later, now) = std::mem::take(&mut l.jobs).into_iter().partition(|j| matches!(j, Job::Experts { .. }));
+        run_all(g, now, threads.max(1), &Store::none(), &kinds, embed, false)?;
+        let ctx = g.int("hy_v4_flash.context_length").unwrap_or(1 << 20) as usize;
+        let classes = Sizes::of(&kinds.iter().map(|&k| kq::used(k as usize)).collect::<Vec<_>>());
+        let vram = l.v.total;
+        Ok(Model { blocks, head, output_norm, head_hc, table, rows, store: Store::none(), classes, kinds, names: vec![], source: None, later, host: embed_bytes + crate::rows::CACHE, embed_dev, ctx, vram })
+    }
+
+    pub fn all(&self) -> usize { MOE_COUNT * EXPERTS }
+    pub fn moe_blocks(&self) -> Vec<usize> { (MOE_START..=BLOCKS).collect() }
+    pub fn places(&self) -> Sizes { self.classes.1.clone() }
+    pub fn class(&self, id: usize) -> u8 { self.classes.0[id / EXPERTS] }
+    pub fn size(&self, id: usize) -> usize { kq::used(self.kinds[id / EXPERTS] as usize) }
+    pub fn slot(&self) -> usize { self.classes.1.large() }
+    pub fn mark(&self) -> u32 { 0 }
+    pub fn cost(&self) -> (f64, f64) { kq::COST }
+    pub fn timed(&self) -> Option<(f64, f64)> { Some(kq::TIMED) }
+    pub fn usual() -> Option<Vec<f32>> { None }
+    pub fn weights(&self, id: usize) -> maths::E { maths::E { p: self.expert(id), kind: self.kinds[id / EXPERTS] as usize + 1, more: std::ptr::null() } }
+    pub fn expert(&self, id: usize) -> *const u8 { self.store.at(id) }
+
+    /// Loads the experts into `places` places in RAM; the ones with an address in `direct` end up there, in VRAM, and only there.
+    /// Those in `skip` stay on the SSD.
+    pub fn load_experts(&mut self, g: &Gguf, threads: usize, places: usize, direct: Vec<Ptr>, skip: &[bool]) -> Result<(), String> {
+        let (t, all) = (std::time::Instant::now(), direct.len());
+        let (sizes, class) = (self.places(), (0..all).map(|e| self.class(e)).collect());
+        let group = sizes.group() * if places < all { 1 } else { 8 };
+        self.store = Store::sized(sizes, class, places, group, 3, direct, skip.contains(&true))?;
+        mem::told(self.store.sizes.at(self.store.locked), self.store.places - self.store.locked, t);
+        let mut jobs = std::mem::take(&mut self.later);
+        if self.store.on_ssd {
+            self.source = Some(g.twin()?);
+            self.store.pieces = PIECES;
+            self.names = (0..MOE_COUNT * 3).map(|i| format!("blk.{}.ffn_{}_exps.weight", MOE_START + i / 3, EXPS[i % 3])).collect();
+            jobs = jobs.into_iter().flat_map(|j| match j {
+                Job::Experts { name, b, which, e0, e1 } => {
+                    let base = (b - MOE_START) * EXPERTS;
+                    (e0..e1).filter(|&e| !skip[base + e]).map(|e| Job::Experts { name: name.clone(), b, which, e0: e, e1: e + 1 }).collect()
+                }
+                j => vec![j],
+            }).collect();
+        }
+        run_all(g, jobs, threads.max(1), &self.store, &self.kinds, std::ptr::null_mut(), places < all)
+    }
+
+    /// Loads one matrix (`which`: 0 gate, 1 up, 2 down) of expert `id` into its place in RAM, for the SSD path.
+    pub fn load_part(&self, g: &Gguf, id: usize, which: usize, buf: &mut Aligned, s: &Stream) -> Result<(), String> {
+        let layer = id / EXPERTS;
+        let b = layer + MOE_START;
+        let e = id % EXPERTS;
+        let name = self.names.get(layer * 3 + which).cloned().filter(|x| !x.is_empty()).unwrap_or_else(|| format!("blk.{b}.ffn_{}_exps.weight", EXPS[which]));
+        let j = Job::Experts { name, b, which, e0: e, e1: e + 1 };
+        run(g, &j, buf, std::ptr::null_mut(), s, &self.store, &self.kinds, std::ptr::null_mut())
     }
 }
 
-pub struct Model;
+#[derive(Clone)]
+enum Job {
+    /// rows of a Q8_0 tensor -> rows of a Q8_0 device matrix
+    Q8 { name: String, from: usize, rows: usize, to: Mat },
+    /// one head of a TiledQ8 tensor
+    Tiled { name: String, head: usize, to: TiledQ8 },
+    /// rows of the BF16 output head
+    Head { name: &'static str, from: usize, rows: usize, to: Ptr, k: usize },
+    /// rows of the page-locked Q8_0 embedding matrix
+    Embed { from: usize, rows: usize },
+    /// experts e0..e1 of one MoE block; which: 0 gate, 1 up, 2 down
+    Experts { name: String, b: usize, which: usize, e0: usize, e1: usize },
+}
+fn job_name(j: &Job) -> &str {
+    match j { Job::Q8 { name, .. } | Job::Tiled { name, .. } | Job::Experts { name, .. } => name, Job::Head { name, .. } => name, Job::Embed { .. } => "token_embd.weight" }
+}
+
+struct Loader<'a> { g: &'a Gguf, jobs: Vec<Job>, v: crate::mem::Vram, s: Stream, dry: bool }
+impl Loader<'_> {
+    fn new(g: &Gguf, dry: bool) -> Loader<'_> {
+        Loader { g, jobs: vec![], v: if dry { crate::mem::Vram::counting() } else { crate::mem::Vram::new() }, s: if dry { Stream::nowhere() } else { Stream::new() }, dry }
+    }
+    fn dev<T>(&mut self, v: &[T]) -> Ptr {
+        let n = std::mem::size_of_val(v);
+        let p = self.v.get(n);
+        if !self.dry { self.s.copy_h2d(p, v.as_ptr() as _, n); self.s.sync(); }
+        p
+    }
+    fn floats(&mut self, name: &str, n: usize) -> Result<Ptr, String> {
+        let t = self.g.tensor(name)?;
+        if t.ty != gguf::F32 || t.count() != n { return Err(format!("{name}: expected F32 with {n} values, found type {} {}", t.ty, t.count())); }
+        if self.dry { return Ok(self.v.get(n * 4)); }
+        let v = self.g.floats(name)?;
+        Ok(self.dev(&v))
+    }
+    fn q8(&mut self, name: &str, k: usize, n: usize) -> Result<Mat, String> {
+        let t = self.g.tensor(name)?;
+        if t.ty != gguf::Q8_0 || t.dims.as_slice() != [k, n] { return Err(format!("{name}: expected Q8_0 [{k}, {n}], found type {} {:?}", t.ty, t.dims)); }
+        let w = self.v.get(n * k + n * k / 16);
+        let m = Mat { w, s: w + (n * k) as Ptr, k, n };
+        let step = ((8 << 20) / k.max(1)).max(1);
+        for from in (0..n).step_by(step) {
+            self.jobs.push(Job::Q8 { name: name.into(), from, rows: step.min(n - from), to: m });
+        }
+        Ok(m)
+    }
+    fn tiled(&mut self, name: &str, k: usize, n: usize, heads: usize) -> Result<TiledQ8, String> {
+        let t = self.g.tensor(name)?;
+        if t.ty != gguf::Q8_0 || t.dims.as_slice() != [k, n, heads] { return Err(format!("{name}: expected Q8_0 [{k}, {n}, {heads}], found type {} {:?}", t.ty, t.dims)); }
+        let each = heads * n * k;
+        let w = self.v.get(each + each / 16);
+        let m = TiledQ8 { w, s: w + each as Ptr, k, n, heads };
+        for head in 0..heads { self.jobs.push(Job::Tiled { name: name.into(), head, to: m }); }
+        Ok(m)
+    }
+    fn bf16(&mut self, name: &'static str, k: usize, n: usize) -> Result<Head, String> {
+        let t = self.g.tensor(name)?;
+        if t.ty != gguf::BF16 || t.dims.as_slice() != [k, n] { return Err(format!("{name}: expected BF16 [{k}, {n}], found type {} {:?}", t.ty, t.dims)); }
+        let w = self.v.get(n * k * 2);
+        let step = (STAGE / (2 * k)).max(1);
+        for from in (0..n).step_by(step) {
+            self.jobs.push(Job::Head { name, from, rows: step.min(n - from), to: w, k });
+        }
+        Ok(Head { w, k, n })
+    }
+}
+
+struct Plan { blocks: Vec<Block>, head: Head, output_norm: Ptr, head_hc: HeadMix, kinds: Vec<u16> }
+
+fn plan(l: &mut Loader) -> Result<Plan, String> {
+    let mut blocks = Vec::with_capacity(BLOCKS);
+    let mut kinds = Vec::with_capacity(MOE_COUNT);
+    for b in 0..BLOCKS {
+        let n = |s: &str| format!("blk.{b}.{s}");
+        let heads = head_count(b);
+        let hc_attn = Half { func: l.floats(&n("hc_attn_fn.weight"), 4 * H * HC_MIX)?, base: l.floats(&n("hc_attn_base.weight"), HC_MIX)?, scale: l.floats(&n("hc_attn_scale.weight"), 2)? };
+        let hc_ffn = Half { func: l.floats(&n("hc_ffn_fn.weight"), 4 * H * HC_MIX)?, base: l.floats(&n("hc_ffn_base.weight"), HC_MIX)?, scale: l.floats(&n("hc_ffn_scale.weight"), 2)? };
+        let indexer = if has_indexer(b) {
+            Some(Indexer {
+                attn_k: l.q8(&n("indexer.attn_k.weight"), H, INDEXER_KEY)?,
+                attn_q_b: l.q8(&n("indexer.attn_q_b.weight"), QR, INDEXER_HEADS * INDEXER_KEY)?,
+                k_norm: l.floats(&n("indexer.k_norm.weight"), INDEXER_KEY)?,
+                proj: l.floats(&n("indexer.proj.weight"), H * INDEXER_HEADS)?,
+                comp_ape: l.floats(&n("indexer_compressor_ape.weight"), INDEXER_KEY * KPOOL)?,
+                comp_gate: l.q8(&n("indexer_compressor_gate.weight"), INDEXER_KEY, INDEXER_KEY)?,
+                comp_norm: l.floats(&n("indexer_compressor_norm.weight"), INDEXER_KEY)?,
+                comp_value: l.q8(&n("indexer_compressor_value.weight"), INDEXER_KEY, INDEXER_KEY)?,
+            })
+        } else { None };
+        let attn = Attn {
+            norm: l.floats(&n("attn_norm.weight"), H)?,
+            q_a: l.q8(&n("attn_q_a.weight"), H, QR)?,
+            q_a_norm: l.floats(&n("attn_q_a_norm.weight"), QR)?,
+            q_b: l.q8(&n("attn_q_b.weight"), QR, heads * KEY_MLA)?,
+            kv_a_mqa: l.q8(&n("attn_kv_a_mqa.weight"), H, KEY_LEN)?,
+            kv_a_norm: l.floats(&n("attn_kv_a_norm.weight"), KVR)?,
+            k_b: l.tiled(&n("attn_k_b.weight"), NOPE, KVR, heads)?,
+            v_b: l.tiled(&n("attn_v_b.weight"), KVR, VAL_MLA, heads)?,
+            gate: l.q8(&n("attn_gate.weight"), H, heads * VAL_MLA)?,
+            output: l.q8(&n("attn_output.weight"), heads * VAL_MLA, H)?,
+            sinks: l.floats(&n("attn_sinks.weight"), heads)?,
+            post_norm: l.floats(&n("post_attention_norm.weight"), H)?,
+            indexer,
+        };
+        let ffn_norm = l.floats(&n("ffn_norm.weight"), H)?;
+        let post_ffw_norm = l.floats(&n("post_ffw_norm.weight"), H)?;
+        let ffn = if b == 0 {
+            Ffn::Dense {
+                gate: l.q8(&n("ffn_gate.weight"), H, DENSE_FFN)?,
+                up: l.q8(&n("ffn_up.weight"), H, DENSE_FFN)?,
+                down: l.q8(&n("ffn_down.weight"), DENSE_FFN, H)?,
+            }
+        } else {
+            let down_name = n("ffn_down_exps.weight");
+            let down_ty = l.g.tensor(&down_name)?.ty;
+            let kind = kq::KINDS.iter().position(|&(up, down)| up == gguf::Q4_K && down == down_ty)
+                .ok_or_else(|| format!("{down_name}: type {down_ty} is not one of the Hy4 routed expert kinds"))?;
+            kinds.push(kind as u16);
+            for (which, suffix) in EXPS.iter().enumerate() {
+                let name = n(&format!("ffn_{suffix}_exps.weight"));
+                for e0 in (0..EXPERTS).step_by(8) {
+                    l.jobs.push(Job::Experts { name: name.clone(), b, which, e0, e1: (e0 + 8).min(EXPERTS) });
+                }
+            }
+            Ffn::Moe(Box::new(Moe {
+                router: l.floats(&n("ffn_gate_inp.weight"), H * EXPERTS)?,
+                bias: l.floats(&n("exp_probs_b.bias"), EXPERTS)?,
+                routed_down: l.q8(&n("ffn_routed_down.weight"), H, LATENT)?,
+                routed_up: l.q8(&n("ffn_routed_up.weight"), LATENT, H)?,
+                shared_gate: l.q8(&n("ffn_gate_shexp.weight"), H, M)?,
+                shared_up: l.q8(&n("ffn_up_shexp.weight"), H, M)?,
+                shared_down: l.q8(&n("ffn_down_shexp.weight"), M, H)?,
+                kind: kind as u16,
+            }))
+        };
+        let engram = if engram_index(b).is_some() {
+            Some(Engram {
+                gate: l.floats(&n("engram_gate.weight"), H * HC)?,
+                hc_scale: l.floats(&n("engram_hc_scale.weight"), H * HC)?,
+                kv: l.q8(&n("engram_kv.weight"), LATENT, 5 * H)?,
+                kv_b: l.floats(&n("engram_kv_b.weight"), H * 5)?,
+                lookup_norm: l.floats(&n("engram_lookup_norm.weight"), ENGRAM_ROW * ENGRAM_COLS)?,
+                pre_gamma: l.floats(&n("engram_pre_gamma.weight"), H)?,
+            })
+        } else { None };
+        blocks.push(Block { hc_attn, hc_ffn, attn, ffn_norm, post_ffw_norm, ffn, engram });
+    }
+    let output_norm = l.floats("output_norm.weight", H)?;
+    let head_hc = HeadMix { func: l.floats("output_hc_fn.weight", 4 * H * HC)?, base: l.floats("output_hc_base.weight", HC)?, scale: l.floats("output_hc_scale.weight", 1)? };
+    let head = l.bf16("output.weight", H, VOCAB)?;
+    Ok(Plan { blocks, head, output_norm, head_hc, kinds })
+}
+
+/// Runs the jobs in file order, so the drive sees long sequential runs. `together`: expert by expert, if they need a place only until they are whole.
+fn run_all(g: &Gguf, mut jobs: Vec<Job>, threads: usize, store: &Store, kinds: &[u16], embed: *mut u8, together: bool) -> Result<(), String> {
+    if together {
+        jobs.sort_by_key(|j| if let Job::Experts { b, e0, which, .. } = j { (*b, *e0, *which) } else { (0, 0, 0) });
+    } else {
+        jobs.sort_by_cached_key(|j| {
+            let t = g.tensor(job_name(j)).unwrap();
+            let from = match j {
+                Job::Q8 { from, .. } | Job::Embed { from, .. } => *from,
+                Job::Tiled { head, to, .. } => *head * to.n * to.k,
+                Job::Head { from, k, .. } => *from * *k,
+                Job::Experts { b, which, e0, .. } => {
+                    let _ = (b, which);
+                    *e0 * super::sizes::H * super::sizes::M
+                }
+            };
+            (t.file, t.off, from)
+        });
+    }
+    let (next, err, em) = (AtomicUsize::new(0), Mutex::new(None), embed as usize);
+    std::thread::scope(|sc| for _ in 0..threads {
+        sc.spawn(|| {
+            crate::hip::bind_thread();
+            let s = Stream::new();
+            let stage = crate::hip::host_alloc(STAGE, false);
+            let mut buf = Aligned::new();
+            while let Some(j) = jobs.get(next.fetch_add(1, Relaxed)) {
+                if let Err(e) = run(g, j, &mut buf, stage, &s, store, kinds, em as *mut u8) { *err.lock().unwrap() = Some(e); break; }
+            }
+            s.sync();
+            crate::hip::host_free(stage);
+        });
+    });
+    match err.into_inner().unwrap() { Some(e) => Err(e), None => Ok(()) }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, store: &Store, kinds: &[u16], embed: *mut u8) -> Result<(), String> {
+    match j {
+        Job::Q8 { name, from, rows, to } => {
+            let t = g.tensor(name)?;
+            let k = to.k;
+            let d = g.read(t, from * k, rows * k, buf)?;
+            let nb = k / 32;
+            let sc = unsafe { stage.add(rows * k) };
+            for r in 0..*rows {
+                for b in 0..nb {
+                    let x = &d[(r * nb + b) * 34..];
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(x.as_ptr(), sc.add((r * nb + b) * 2), 2);
+                        std::ptr::copy_nonoverlapping(x.as_ptr().add(2), stage.add((r * nb + b) * 32), 32);
+                    }
+                }
+            }
+            s.copy_h2d(to.w + ((*from) * k) as Ptr, stage, rows * k);
+            s.copy_h2d(to.s + ((*from) * k / 16) as Ptr, sc, rows * k / 16);
+            s.sync();
+        }
+        Job::Tiled { name, head, to } => {
+            let t = g.tensor(name)?;
+            let (k, n, kb) = (to.k, to.n, to.k / 32);
+            let d = g.read(t, head * n * k, n * k, buf)?;
+            let sc = unsafe { stage.add(n * k) };
+            for r in 0..n {
+                for c in 0..kb {
+                    let x = &d[(r * kb + c) * 34..];
+                    let q = super::experts::place(r, c, kb);
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(x.as_ptr(), sc.add(q * 2), 2);
+                        std::ptr::copy_nonoverlapping(x.as_ptr().add(2), stage.add(q * 32), 32);
+                    }
+                }
+            }
+            s.copy_h2d(to.w + (head * n * k) as Ptr, stage, n * k);
+            s.copy_h2d(to.s + (head * n * k / 16) as Ptr, sc, n * k / 16);
+            s.sync();
+        }
+        Job::Head { name, from, rows, to, k } => {
+            let t = g.tensor(name)?;
+            let d = g.read(t, from * k, rows * k, buf)?;
+            for (i, c) in d.chunks(STAGE).enumerate() {
+                unsafe { std::ptr::copy_nonoverlapping(c.as_ptr(), stage, c.len()) };
+                s.copy_h2d(*to + ((from * k * 2 + i * STAGE) as Ptr), stage, c.len());
+                s.sync();
+            }
+        }
+        Job::Embed { from, rows } => {
+            let t = g.tensor("token_embd.weight")?;
+            let d = g.read(t, from * H, rows * H, buf)?;
+            unsafe { std::ptr::copy_nonoverlapping(d.as_ptr(), embed.add(from * H / 32 * 34), d.len()) };
+        }
+        Job::Experts { name, b, which, e0, e1 } => {
+            let n = super::sizes::H * super::sizes::M;
+            let t = g.tensor(name)?;
+            let d = g.read(t, e0 * n, (e1 - e0) * n, buf)?;
+            let kind = kinds[b - MOE_START] as usize;
+            for (i, x) in d.chunks_exact(t.bytes_of(256)).enumerate() {
+                let (e, pos) = (e0 + i * 256 / n, i * 256 % n);
+                let id = (b - MOE_START) * EXPERTS + e;
+                let to = kq::parts_of(store.load_to(id), std::ptr::null_mut(), kind, *which == 2);
+                let block = kq::read(t.ty, x);
+                unsafe { kq::store(t.ty, &block, to, kq::pair(*which, pos), |j| kq::seat(*which, pos + j * 32)) };
+            }
+            for e in *e0..*e1 { store.loaded((b - MOE_START) * EXPERTS + e, kq::used(kind), stage, s); }
+        }
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::gguf::Gguf;
+    use std::path::PathBuf;
 
-    fn valid() -> Gguf {
+    fn push(list: &mut Vec<Tensor>, name: String, ty: u32, dims: &[usize], file: usize) {
+        list.push(Tensor { name, ty, dims: dims.to_vec(), file, off: 0 });
+    }
+    fn synthetic_down(b: usize) -> u32 { if (1..=19).contains(&b) { gguf::Q6_K } else { gguf::Q4_K } }
+
+    /// A Gguf with all metadata and all 1416 tensors of the real two-shard model, without any file.
+    pub(crate) fn valid() -> Gguf {
         let mut g = Gguf::listed(vec![]);
         let m = &mut g.meta;
-        m.insert("general.architecture".into(), Value::Str(b"hy_v4_flash".to_vec()));
+        m.insert("general.architecture".into(), gguf::Value::Str(b"hy_v4_flash".to_vec()));
         for (k, v) in [
             ("block_count", ALL_BLOCKS as i64), ("embedding_length", H as i64), ("vocab_size", VOCAB as i64),
             ("context_length", 1_048_576), ("leading_dense_block_count", 1), ("nextn_predict_layers", 1),
@@ -170,87 +773,289 @@ mod tests {
             ("rope.dimension_count", ROT as i64), ("hyper_connection.count", HC as i64),
             ("embedding_length_per_layer_input", ENGRAM_ROW as i64), ("ple.ngram_size", ENGRAM_NGRAM as i64),
             ("ple.heads_per_ngram", ENGRAM_HEADS as i64), ("engram.pad_token_id", ENGRAM_PAD_ID as i64),
-        ] { m.insert(key(k), Value::Int(v)); }
+        ] { m.insert(key(k), gguf::Value::Int(v)); }
         for (k, v) in [
             ("attention.layer_norm_rms_epsilon", NORM_EPS), ("rope.freq_base", ROPE_BASE), ("rope.freq_base_swa", ROPE_BASE_SWA),
             ("hyper_connection.epsilon", HC_EPS), ("hyper_connection.magnitude", HC_MAG), ("expert_weights_scale", EXPERT_SCALE),
-        ] { m.insert(key(k), Value::Float(v)); }
-        m.insert(key("expert_weights_norm"), Value::Int(1));
-        m.insert(key("attention.indexer.kpool_select_tail"), Value::Int(1));
-        m.insert(key("attention.head_count"), Value::Ints((0..ALL_BLOCKS).map(|il| head_count(il) as i64).collect()));
-        m.insert(key("attention.sliding_window_pattern"), Value::Ints((0..ALL_BLOCKS).map(|il| is_swa(il) as i64).collect()));
-        m.insert(key("attention.indexer.types"), Value::Ints((0..BLOCKS).map(|il| has_indexer(il) as i64).collect()));
-        m.insert(key("swiglu_clamp_exp"), Value::Floats(vec![CLAMP; ALL_BLOCKS]));
-        m.insert(key("ple.layers"), Value::Ints(ENGRAM_LAYERS.iter().map(|&x| x as i64).collect()));
-        m.insert(key("ple.layer_multipliers"), Value::Ints(vec![1; ENGRAM_MODULES * ENGRAM_NGRAM]));
-        let sizes: Vec<i64> = (0..ENGRAM_MODULES * ENGRAM_COLS).map(|i| 100 + i as i64).collect();
-        let from: Vec<i64> = sizes.iter().scan(0i64, |at, &s| { let o = *at; *at += s; Some(o) }).collect();
-        m.insert(key("ple.head_vocab_sizes"), Value::Ints(sizes));
-        m.insert(key("ple.head_offsets"), Value::Ints(from));
-        m.insert(key("engram.token_map"), Value::Ints((0..VOCAB as i64).collect()));
+        ] { m.insert(key(k), gguf::Value::Float(v)); }
+        m.insert(key("expert_weights_norm"), gguf::Value::Int(1));
+        m.insert(key("attention.indexer.kpool_select_tail"), gguf::Value::Int(1));
+        m.insert(key("attention.head_count"), gguf::Value::Ints((0..ALL_BLOCKS).map(|il| head_count(il) as i64).collect()));
+        m.insert(key("attention.sliding_window_pattern"), gguf::Value::Ints((0..ALL_BLOCKS).map(|il| is_swa(il) as i64).collect()));
+        m.insert(key("attention.indexer.types"), gguf::Value::Ints((0..BLOCKS).map(|il| has_indexer(il) as i64).collect()));
+        m.insert(key("swiglu_clamp_exp"), gguf::Value::Floats(vec![CLAMP; ALL_BLOCKS]));
+        m.insert(key("ple.layers"), gguf::Value::Ints(ENGRAM_LAYERS.iter().map(|&x| x as i64).collect()));
+        m.insert(key("ple.layer_multipliers"), gguf::Value::Ints(vec![1; ENGRAM_MODULES * ENGRAM_NGRAM]));
+        // The real 64 sizes and cumulative offsets.
+        // Make the sizes sum to ENGRAM_ROWS exactly.
+        let mut sizes: Vec<i64> = (0..ENGRAM_MODULES * ENGRAM_COLS).map(|i| 10_000_000 + i as i64 * 17).collect();
+        let sum: i64 = sizes.iter().sum();
+        sizes[63] += ENGRAM_ROWS as i64 - sum;
+        m.insert(key("ple.head_vocab_sizes"), gguf::Value::Ints(sizes.clone()));
+        m.insert(key("ple.head_offsets"), gguf::Value::Ints(sizes.iter().scan(0i64, |at, &s| { let o = *at; *at += s; Some(o) }).collect()));
+        m.insert(key("engram.token_map"), gguf::Value::Ints((0..VOCAB as i64).collect()));
+
+        let mut list: Vec<Tensor> = vec![];
+        // top-level
+        push(&mut list, "output.weight".into(), gguf::BF16, &[H, VOCAB], 0);
+        push(&mut list, "output_hc_base.weight".into(), gguf::F32, &[HC], 0);
+        push(&mut list, "output_hc_fn.weight".into(), gguf::F32, &[4 * H, HC], 0);
+        push(&mut list, "output_hc_scale.weight".into(), gguf::F32, &[1], 0);
+        push(&mut list, "output_norm.weight".into(), gguf::F32, &[H], 0);
+        push(&mut list, "token_embd.weight".into(), gguf::Q8_0, &[H, VOCAB], 0);
+        push(&mut list, "per_layer_token_embd.weight".into(), gguf::F8, &[ENGRAM_ROW, ENGRAM_ROWS], 1);
+        for b in 0..BLOCKS {
+            let n = |s: &str| format!("blk.{b}.{s}");
+            let heads = head_count(b);
+            push(&mut list, n("attn_norm.weight"), gguf::F32, &[H], 0);
+            push(&mut list, n("post_attention_norm.weight"), gguf::F32, &[H], 0);
+            push(&mut list, n("post_ffw_norm.weight"), gguf::F32, &[H], 0);
+            push(&mut list, n("ffn_norm.weight"), gguf::F32, &[H], 0);
+            for what in ["attn", "ffn"] {
+                push(&mut list, n(&format!("hc_{what}_fn.weight")), gguf::F32, &[4 * H, HC_MIX], 0);
+                push(&mut list, n(&format!("hc_{what}_base.weight")), gguf::F32, &[HC_MIX], 0);
+                push(&mut list, n(&format!("hc_{what}_scale.weight")), gguf::F32, &[2], 0);
+            }
+            push(&mut list, n("attn_q_a.weight"), gguf::Q8_0, &[H, QR], 0);
+            push(&mut list, n("attn_q_a_norm.weight"), gguf::F32, &[QR], 0);
+            push(&mut list, n("attn_q_b.weight"), gguf::Q8_0, &[QR, heads * KEY_MLA], 0);
+            push(&mut list, n("attn_kv_a_mqa.weight"), gguf::Q8_0, &[H, KEY_LEN], 0);
+            push(&mut list, n("attn_kv_a_norm.weight"), gguf::F32, &[KVR], 0);
+            push(&mut list, n("attn_k_b.weight"), gguf::Q8_0, &[NOPE, KVR, heads], 0);
+            push(&mut list, n("attn_v_b.weight"), gguf::Q8_0, &[KVR, VAL_MLA, heads], 0);
+            push(&mut list, n("attn_gate.weight"), gguf::Q8_0, &[H, heads * VAL_MLA], 0);
+            push(&mut list, n("attn_output.weight"), gguf::Q8_0, &[heads * VAL_MLA, H], 0);
+            push(&mut list, n("attn_sinks.weight"), gguf::F32, &[heads], 0);
+            if has_indexer(b) {
+                push(&mut list, n("indexer.attn_k.weight"), gguf::Q8_0, &[H, INDEXER_KEY], 0);
+                push(&mut list, n("indexer.attn_q_b.weight"), gguf::Q8_0, &[QR, INDEXER_HEADS * INDEXER_KEY], 0);
+                push(&mut list, n("indexer.k_norm.weight"), gguf::F32, &[INDEXER_KEY], 0);
+                push(&mut list, n("indexer.proj.weight"), gguf::F32, &[H, INDEXER_HEADS], 0);
+                push(&mut list, n("indexer_compressor_ape.weight"), gguf::F32, &[INDEXER_KEY, KPOOL], 0);
+                push(&mut list, n("indexer_compressor_gate.weight"), gguf::Q8_0, &[INDEXER_KEY, INDEXER_KEY], 0);
+                push(&mut list, n("indexer_compressor_norm.weight"), gguf::F32, &[INDEXER_KEY], 0);
+                push(&mut list, n("indexer_compressor_value.weight"), gguf::Q8_0, &[INDEXER_KEY, INDEXER_KEY], 0);
+            }
+            if engram_index(b).is_some() {
+                push(&mut list, n("engram_gate.weight"), gguf::F32, &[H, HC], 0);
+                push(&mut list, n("engram_hc_scale.weight"), gguf::F32, &[H, HC], 0);
+                push(&mut list, n("engram_kv.weight"), gguf::Q8_0, &[LATENT, 5 * H], 0);
+                push(&mut list, n("engram_kv_b.weight"), gguf::F32, &[H, 5], 0);
+                push(&mut list, n("engram_lookup_norm.weight"), gguf::F32, &[ENGRAM_ROW, ENGRAM_COLS], 0);
+                push(&mut list, n("engram_pre_gamma.weight"), gguf::F32, &[H], 0);
+            }
+            if b == 0 {
+                push(&mut list, n("ffn_gate.weight"), gguf::Q8_0, &[H, DENSE_FFN], 0);
+                push(&mut list, n("ffn_up.weight"), gguf::Q8_0, &[H, DENSE_FFN], 0);
+                push(&mut list, n("ffn_down.weight"), gguf::Q8_0, &[DENSE_FFN, H], 0);
+            } else {
+                push(&mut list, n("ffn_gate_inp.weight"), gguf::F32, &[H, EXPERTS], 0);
+                push(&mut list, format!("blk.{b}.exp_probs_b.bias"), gguf::F32, &[EXPERTS], 0);
+                push(&mut list, n("ffn_routed_down.weight"), gguf::Q8_0, &[H, LATENT], 0);
+                push(&mut list, n("ffn_routed_up.weight"), gguf::Q8_0, &[LATENT, H], 0);
+                push(&mut list, n("ffn_gate_shexp.weight"), gguf::Q8_0, &[H, M], 0);
+                push(&mut list, n("ffn_up_shexp.weight"), gguf::Q8_0, &[H, M], 0);
+                push(&mut list, n("ffn_down_shexp.weight"), gguf::Q8_0, &[M, H], 0);
+                push(&mut list, n("ffn_gate_exps.weight"), gguf::Q4_K, &[LATENT, M, EXPERTS], 0);
+                push(&mut list, n("ffn_up_exps.weight"), gguf::Q4_K, &[LATENT, M, EXPERTS], 0);
+                push(&mut list, n("ffn_down_exps.weight"), synthetic_down(b), &[M, LATENT, EXPERTS], 0);
+            }
+        }
+        // block 42: nextn, BF16 matrices and F32 norms; no hc mixers
+        {
+            let b = NEXTN;
+            let n = |s: &str| format!("blk.{b}.{s}");
+            let heads = HEADS_SPARSE;
+            let bf = gguf::BF16;
+            let f32 = gguf::F32;
+            push(&mut list, n("attn_norm.weight"), f32, &[H], 0);
+            push(&mut list, n("attn_q_a.weight"), bf, &[H, QR], 0);
+            push(&mut list, n("attn_q_a_norm.weight"), f32, &[QR], 0);
+            push(&mut list, n("attn_q_b.weight"), bf, &[QR, heads * KEY_MLA], 0);
+            push(&mut list, n("attn_kv_a_mqa.weight"), bf, &[H, KEY_LEN], 0);
+            push(&mut list, n("attn_kv_a_norm.weight"), f32, &[KVR], 0);
+            push(&mut list, n("attn_k_b.weight"), bf, &[NOPE, KVR, heads], 0);
+            push(&mut list, n("attn_v_b.weight"), bf, &[KVR, VAL_MLA, heads], 0);
+            push(&mut list, n("attn_gate.weight"), bf, &[H, heads * VAL_MLA], 0);
+            push(&mut list, n("attn_output.weight"), bf, &[heads * VAL_MLA, H], 0);
+            push(&mut list, n("attn_sinks.weight"), f32, &[heads], 0);
+            push(&mut list, n("post_attention_norm.weight"), f32, &[H], 0);
+            push(&mut list, n("ffn_norm.weight"), f32, &[H], 0);
+            push(&mut list, n("ffn_gate_inp.weight"), f32, &[H, EXPERTS], 0);
+            push(&mut list, format!("blk.{b}.exp_probs_b.bias"), f32, &[EXPERTS], 0);
+            push(&mut list, n("ffn_routed_down.weight"), bf, &[H, LATENT], 0);
+            push(&mut list, n("ffn_routed_up.weight"), bf, &[LATENT, H], 0);
+            push(&mut list, n("ffn_gate_shexp.weight"), bf, &[H, M], 0);
+            push(&mut list, n("ffn_up_shexp.weight"), bf, &[H, M], 0);
+            push(&mut list, n("ffn_down_shexp.weight"), bf, &[M, H], 0);
+            push(&mut list, n("ffn_gate_exps.weight"), bf, &[LATENT, M, EXPERTS], 0);
+            push(&mut list, n("ffn_up_exps.weight"), bf, &[LATENT, M, EXPERTS], 0);
+            push(&mut list, n("ffn_down_exps.weight"), bf, &[M, LATENT, EXPERTS], 0);
+            push(&mut list, n("post_ffw_norm.weight"), f32, &[H], 0);
+            push(&mut list, n("indexer.attn_k.weight"), bf, &[H, INDEXER_KEY], 0);
+            push(&mut list, n("indexer.attn_q_b.weight"), bf, &[QR, INDEXER_HEADS * INDEXER_KEY], 0);
+            push(&mut list, n("indexer.k_norm.weight"), f32, &[INDEXER_KEY], 0);
+            push(&mut list, n("indexer.proj.weight"), bf, &[H, INDEXER_HEADS], 0);
+            push(&mut list, n("indexer_compressor_ape.weight"), f32, &[INDEXER_KEY, KPOOL], 0);
+            push(&mut list, n("indexer_compressor_gate.weight"), bf, &[INDEXER_KEY, INDEXER_KEY], 0);
+            push(&mut list, n("indexer_compressor_norm.weight"), f32, &[INDEXER_KEY], 0);
+            push(&mut list, n("indexer_compressor_value.weight"), bf, &[INDEXER_KEY, INDEXER_KEY], 0);
+            push(&mut list, "blk.42.nextn.eh_proj.weight".into(), bf, &[2 * H, H], 0);
+            push(&mut list, "blk.42.nextn.enorm.weight".into(), f32, &[H], 0);
+            push(&mut list, "blk.42.nextn.hnorm.weight".into(), f32, &[H], 0);
+            push(&mut list, "blk.42.nextn.shared_head_norm.weight".into(), f32, &[H], 0);
+        }
+        let mut next = [0u64; 2];
+        for t in &mut list {
+            next[t.file] = next[t.file].next_multiple_of(32);
+            t.off = next[t.file];
+            next[t.file] += t.try_bytes_of(t.count()).unwrap() as u64;
+        }
+        g.tensors = list.into_iter().map(|t| (t.name.clone(), t)).collect();
+        g.paths = vec![PathBuf::from("hy4-shard-1.gguf"), PathBuf::from("hy4-shard-2.gguf")];
         g
     }
 
-    #[test] fn accepts_the_geometry() {
-        assert!(Model::check(&valid()).is_ok());
+    #[test] fn accepts_the_geometry_and_tensors() {
+        let g = valid();
+        assert_eq!(g.tensors.len(), 1416);
+        assert!(Model::check(&g).is_ok());
     }
     #[test] fn rejects_a_wrong_architecture_or_geometry() {
         let mut g = valid();
-        g.meta.insert("general.architecture".into(), Value::Str(b"qwen4exp".to_vec()));
+        g.meta.insert("general.architecture".into(), gguf::Value::Str(b"qwen4exp".to_vec()));
         assert!(Model::check(&g).is_err());
         for (k, v) in [("hy_v4_flash.block_count", 42i64), ("hy_v4_flash.embedding_length", 2048), ("hy_v4_flash.expert_used_count", 8)] {
             let mut g = valid();
-            g.meta.insert(k.into(), Value::Int(v));
+            g.meta.insert(k.into(), gguf::Value::Int(v));
             assert!(Model::check(&g).is_err(), "{k}");
         }
         let mut g = valid();
-        g.meta.insert(key("expert_weights_norm"), Value::Int(0));
+        g.meta.insert(key("expert_weights_norm"), gguf::Value::Int(0));
         assert!(Model::check(&g).is_err());
         let mut g = valid();
-        g.meta.insert(key("attention.indexer.kpool_select_tail"), Value::Int(0));
+        g.meta.insert(key("attention.indexer.kpool_select_tail"), gguf::Value::Int(0));
         assert!(Model::check(&g).is_err());
         let mut g = valid();
-        g.meta.insert(key("expert_weights_scale"), Value::Float(1.0));
+        g.meta.insert(key("expert_weights_scale"), gguf::Value::Float(1.0));
         assert!(Model::check(&g).is_err());
         let mut g = valid();
-        g.meta.insert(key("attention.layer_norm_rms_epsilon"), Value::Float(1e-6));
+        g.meta.insert(key("attention.layer_norm_rms_epsilon"), gguf::Value::Float(1e-6));
         assert!(Model::check(&g).is_err());
     }
     #[test] fn rejects_wrong_per_layer_arrays() {
         let mut g = valid();
-        if let Some(Value::Ints(v)) = g.meta.get_mut(&key("attention.head_count")) { v[2] = 32; }
+        if let Some(gguf::Value::Ints(v)) = g.meta.get_mut(&key("attention.head_count")) { v[2] = 32; }
         assert!(Model::check(&g).is_err());
         let mut g = valid();
-        if let Some(Value::Ints(v)) = g.meta.get_mut(&key("attention.sliding_window_pattern")) { v[2] = 0; }
+        if let Some(gguf::Value::Ints(v)) = g.meta.get_mut(&key("attention.sliding_window_pattern")) { v[2] = 0; }
         assert!(Model::check(&g).is_err());
         let mut g = valid();
-        if let Some(Value::Ints(v)) = g.meta.get_mut(&key("attention.indexer.types")) { v[0] = 0; }
+        if let Some(gguf::Value::Ints(v)) = g.meta.get_mut(&key("attention.indexer.types")) { v[0] = 0; }
         assert!(Model::check(&g).is_err());
         let mut g = valid();
-        if let Some(Value::Floats(v)) = g.meta.get_mut(&key("swiglu_clamp_exp")) { v[0] = 9.0; }
+        if let Some(gguf::Value::Floats(v)) = g.meta.get_mut(&key("swiglu_clamp_exp")) { v[0] = 9.0; }
         assert!(Model::check(&g).is_err());
         let mut g = valid();
-        if let Some(Value::Ints(v)) = g.meta.get_mut(&key("attention.head_count")) { v.pop(); }
+        if let Some(gguf::Value::Ints(v)) = g.meta.get_mut(&key("attention.head_count")) { v.pop(); }
         assert!(Model::check(&g).is_err());
     }
     #[test] fn rejects_wrong_engram_metadata() {
         let mut g = valid();
-        if let Some(Value::Ints(v)) = g.meta.get_mut(&key("ple.layers")) { v[0] = 2; }
+        if let Some(gguf::Value::Ints(v)) = g.meta.get_mut(&key("ple.layers")) { v[0] = 2; }
         assert!(Model::check(&g).is_err());
         let mut g = valid();
-        if let Some(Value::Ints(v)) = g.meta.get_mut(&key("ple.layer_multipliers")) { v.pop(); }
+        if let Some(gguf::Value::Ints(v)) = g.meta.get_mut(&key("ple.layer_multipliers")) { v.pop(); }
         assert!(Model::check(&g).is_err());
         let mut g = valid();
-        if let Some(Value::Ints(v)) = g.meta.get_mut(&key("ple.head_vocab_sizes")) { v[0] = 1; }
+        if let Some(gguf::Value::Ints(v)) = g.meta.get_mut(&key("ple.head_vocab_sizes")) { v[0] -= 1; }
         assert!(Model::check(&g).is_err());
         let mut g = valid();
-        if let Some(Value::Ints(v)) = g.meta.get_mut(&key("ple.head_offsets")) { v[0] = i32::MAX as i64; }
+        if let Some(gguf::Value::Ints(v)) = g.meta.get_mut(&key("ple.head_offsets")) { v[1] += 1; }
         assert!(Model::check(&g).is_err());
         let mut g = valid();
-        g.meta.insert(key("engram.pad_token_id"), Value::Int(VOCAB as i64));
+        g.meta.insert(key("engram.pad_token_id"), gguf::Value::Int(VOCAB as i64));
         assert!(Model::check(&g).is_err());
         let mut g = valid();
-        if let Some(Value::Ints(v)) = g.meta.get_mut(&key("engram.token_map")) { v.pop(); }
+        if let Some(gguf::Value::Ints(v)) = g.meta.get_mut(&key("engram.token_map")) { v.pop(); }
         assert!(Model::check(&g).is_err());
+    }
+    #[test] fn rejects_bad_tensors_offsets_and_shards() {
+        // wrong table row count
+        let mut g = valid();
+        g.tensors.get_mut("per_layer_token_embd.weight").unwrap().dims = vec![ENGRAM_ROW, ENGRAM_ROWS - 1];
+        assert!(Model::check(&g).is_err());
+        // table in the first shard
+        let mut g = valid();
+        g.tensors.get_mut("per_layer_token_embd.weight").unwrap().file = 0;
+        assert!(Model::check(&g).is_err());
+        // wrong type of a dense matrix
+        let mut g = valid();
+        g.tensors.get_mut("blk.0.attn_q_a.weight").unwrap().ty = gguf::BF16;
+        assert!(Model::check(&g).is_err());
+        // wrong dims of a routed expert
+        let mut g = valid();
+        g.tensors.get_mut("blk.1.ffn_gate_exps.weight").unwrap().dims = vec![M, LATENT, EXPERTS - 1];
+        assert!(Model::check(&g).is_err());
+        // unsupported down type
+        let mut g = valid();
+        g.tensors.get_mut("blk.1.ffn_down_exps.weight").unwrap().ty = gguf::Q5_K;
+        assert!(Model::check(&g).is_err());
+        // missing nextn tensor
+        let mut g = valid();
+        g.tensors.remove("blk.42.nextn.eh_proj.weight");
+        assert!(Model::check(&g).is_err());
+        // overlapping offsets
+        let mut g = valid();
+        let a = g.tensors.get("blk.0.attn_q_a.weight").unwrap().off;
+        g.tensors.get_mut("blk.0.attn_q_a_norm.weight").unwrap().off = a;
+        assert!(Model::check(&g).is_err());
+        // wrong shard count
+        let mut g = valid();
+        g.paths.pop();
+        assert!(Model::check(&g).is_err());
+    }
+    #[test] fn plan_does_not_touch_nextn() {
+        let g = valid();
+        let mut l = Loader::new(&g, true);
+        let p = plan(&mut l).unwrap();
+        assert_eq!(p.blocks.len(), BLOCKS);
+        assert_eq!(p.kinds.len(), MOE_COUNT);
+        assert!(l.jobs.iter().all(|j| !job_name(j).starts_with("blk.42.") && !job_name(j).starts_with("nextn.")));
+        assert!(l.jobs.iter().any(|j| matches!(j, Job::Tiled { .. })));
+        assert!(l.jobs.iter().any(|j| matches!(j, Job::Q8 { .. })));
+        assert!(l.jobs.iter().any(|j| matches!(j, Job::Experts { .. })));
+        assert!(l.v.total > 0);
+        // classes scale with the two routed expert kinds
+        let sizes = Sizes::of(&p.kinds.iter().map(|&k| kq::used(k as usize)).collect::<Vec<_>>());
+        assert_eq!(sizes.1.classes(), 2);
+        assert!(sizes.1.large() > sizes.1.of_class(0));
+    }
+    #[test] #[ignore]
+    fn real_file() {
+        let path = PathBuf::from(std::env::var("PYROCLAST_HY4_FILE").expect("PYROCLAST_HY4_FILE is not set"));
+        let g = Gguf::open(&path).unwrap();
+        Model::check(&g).unwrap();
+        assert_eq!(g.paths.len(), 2);
+        assert_eq!(g.tensors.len(), 1416);
+        let table = Table::load(&g).unwrap();
+        assert_eq!(table.rows, ENGRAM_ROWS);
+        let x = g.tensor("per_layer_token_embd.weight").unwrap();
+        assert_eq!((x.ty, x.file, x.dims.as_slice()), (gguf::F8, 1, &[ENGRAM_ROW, ENGRAM_ROWS][..]));
+        let shard2 = std::fs::metadata(&g.paths[1]).unwrap().len();
+        assert_eq!(x.off + x.bytes_of(x.count()) as u64, shard2);
+        let mut spans: Vec<(u64, u64, &str)> = g.tensors.values().filter(|t| t.file == 0).map(|t| (t.off, t.off + t.bytes_of(t.count()) as u64, t.name.as_str())).collect();
+        spans.sort();
+        for w in spans.windows(2) { assert!(w[0].1 <= w[1].0, "{} overlaps {}", w[0].2, w[1].2); assert_eq!(w[1].0 % 32, 0, "{} offset", w[1].2); }
+        let shard1 = std::fs::metadata(&g.paths[0]).unwrap().len();
+        assert!(spans.last().unwrap().1 <= shard1);
+        // nextn is present and validated, but the default plan neither allocates nor reads it
+        let mut l = Loader::new(&g, true);
+        let p = plan(&mut l).unwrap();
+        assert_eq!(p.blocks.len(), BLOCKS);
+        assert!(l.jobs.iter().all(|j| !job_name(j).starts_with("blk.42.") && !job_name(j).starts_with("nextn.")));
+        // the second-shard F8 table opens through Rows and Place
+        let rows = Model::table(&g).unwrap();
+        assert_eq!(rows.row(), ENGRAM_ROW);
     }
 }

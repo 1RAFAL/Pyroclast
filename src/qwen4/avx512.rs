@@ -23,6 +23,16 @@ unsafe fn silu16(x: __m512) -> __m512 {
 pub unsafe fn glu(g: *const f32, u: *const f32, out: *mut f32, n: usize) {
     for i in (0..n).step_by(16) { _mm512_storeu_ps(out.add(i), _mm512_mul_ps(silu16(_mm512_loadu_ps(g.add(i))), _mm512_loadu_ps(u.add(i)))); }
 }
+/// The same with Hy4's routed-expert clamps: gate = min(gate, 10), up = clamp(up, -10, 10).
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+pub unsafe fn glu_clamp(g: *const f32, u: *const f32, out: *mut f32, n: usize) {
+    let s = |v: f32| _mm512_set1_ps(v);
+    for i in (0..n).step_by(16) {
+        let g = _mm512_min_ps(_mm512_loadu_ps(g.add(i)), s(10.0));
+        let u = _mm512_max_ps(_mm512_min_ps(_mm512_loadu_ps(u.add(i)), s(10.0)), s(-10.0));
+        _mm512_storeu_ps(out.add(i), _mm512_mul_ps(silu16(g), u));
+    }
+}
 /// Two blocks of 16 weights, not yet scaled.
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
