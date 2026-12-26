@@ -295,7 +295,7 @@ impl Engine {
             eprintln!("  KV streaming (--kv f16): window of {} blocks ({:.2} MiB of VRAM, {:.2} MiB blocks), spill of {} blocks ({:.2} GiB of page-locked RAM)", win, mib(window_bytes), mib(FULL_BLOCK), spill_blocks, gib(spill_bytes));
         }
         let main = Stream::new();
-        let spill_copy = Stream::new();
+        let spill_copy = if win > 0 { Stream::new() } else { Stream::nowhere() }; // one more stream would share a queue with the others
         let mut kept = vec![];
         let own_keys = kv.iter().enumerate().map(|(i, &x)| (x, if full(i) { if win > 0 { win * KV_POS } else { ctx } } else { ring }, KEYS));
         for (x, ring, width) in own_keys.chain(flash.iter().flat_map(|f: &Flash| f.kv.iter().map(|&x| (x, ring, DKEYS)))) {
