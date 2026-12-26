@@ -49,6 +49,7 @@ const USAGE: &str = "Pyroclast - NemoChonk Nano 95B, Qwen4 35B-A3B or Muse Glimm
                   [--hosts NAME,NAME]                                names under which a proxy on this PC is reached
                   [--bind ADDR]                                      address to listen on (default 127.0.0.1: this PC only; 0.0.0.0: the network)
                   [--lan on|off]                                     other devices in this PC's network may use it too (default off); the page can switch it while a model runs
+                  [--progress SEC]                                   print the speed every SEC seconds while reading and writing (default 0: only at the end)
   pyroclast ui [--port 8090] [--browser off] [--models DIR]           a page in the browser: start and stop models, settings, chat (also without the word ui)
   pyroclast chat TEXT [--file DOCUMENT] [--picture FILE] [--system TEXT] [--effort none|low|high|max]   one answer, printed as it is written
   pyroclast bench [--pp 4096] [--tg 256] [--rounds 3]                speed of reading and writing
@@ -745,6 +746,7 @@ fn tailscale_discovery() {
 fn serve(a: &Args) -> Result<(), String> {
     let ports: Vec<u16> = a.str("port").unwrap_or("8083,8082").split(',').map(|p| p.trim().parse().map_err(|_| format!("--port: '{p}' is not a port"))).collect::<Result<_, _>>()?;
     let hosts = a.str("hosts").unwrap_or("").split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect();
+    let progress = progress_interval(a)?;
     let lan = match a.str("lan") { None | Some("off") => false, Some("on") => true, Some(x) => return Err(format!("--lan {x}: it is on or off")) };
     let s = server::Server::open(&ports, { model_dir(a)?; family_guess(a).0 }, served_name(a)?, hosts, tailscale_host(a.str("tailscale"))?, a.str("bind").unwrap_or("127.0.0.1"), lan)?;
     // Without the engine nothing can be answered: if one of its threads fails, the whole program ends and says why.
@@ -754,11 +756,27 @@ fn serve(a: &Args) -> Result<(), String> {
     let (keep, files) = (a.num("keep-chats", 0.0f64)?, a.str("slot-save-path").map(PathBuf::from));
     match a.str("learn").unwrap_or("on") { "on" => habit::ON.store(true, std::sync::atomic::Ordering::Relaxed), "off" => {} x => return Err(format!("--learn {x}: it is on or off")) }
     let (mut e, tk) = load(a)?;
-    let x = server::Extras { turns, files: files.is_some(), keeper: keep::Keeper::open(&mut *e, keep, files)? };
+    let x = server::Extras { turns, progress, files: files.is_some(), keeper: keep::Keeper::open(&mut *e, keep, files)? };
     println!("listening on http://127.0.0.1:{}/v1", ports[0]);
     let eyes = eyes_file(a).filter(|f| match picture::usable(f, picture::Kind::for_model(tk.family), e.width()) { Ok(()) => true, Err(x) => { eprintln!("  no pictures: {x}"); false } });
     s.run(e, tk, eyes, x);
     Ok(())
+}
+
+fn progress_interval(a: &Args) -> Result<Option<std::time::Duration>, String> {
+    let secs: f64 = a.num("progress", 0.0)?;
+    if secs == 0.0 { return Ok(None); }
+    std::time::Duration::try_from_secs_f64(secs).ok().filter(|d| !d.is_zero()).map(Some).ok_or_else(|| "--progress must be a number of seconds, or 0".into())
+}
+
+#[test]
+fn validate_progress_interval() {
+    let parse = |s: &str| progress_interval(&Args::parse(s.split_whitespace().map(str::to_owned))?);
+    assert_eq!(parse("").unwrap(), None);
+    assert_eq!(parse("--progress 0").unwrap(), None);
+    assert_eq!(parse("--progress 2").unwrap(), Some(std::time::Duration::from_secs(2)));
+    assert_eq!(parse("--progress 0.5").unwrap(), Some(std::time::Duration::from_millis(500)));
+    for v in ["-1", "NaN", "inf", "1e300", "bad"] { assert!(parse(&format!("--progress {v}")).is_err()); }
 }
 
 fn main() {
