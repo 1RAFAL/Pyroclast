@@ -19,6 +19,7 @@
 cargo test --release                      # unit tests
 python tools\server_test.py               # a running server, from outside
 python tools\bench.py                     # the standard benchmark, with a running server
+python tools\bench.py --pause-seconds 5   # optional cooling time between requests, excluded from timings
 tools\run.ps1 "same --at 5000" 150        # guessing on and off give the same text
 tools\run.ps1 "same --json any" 150       # the same for JSON answers
 tools\run.ps1 "check --at 9000" 150       # writing one by one and reading in blocks agree
