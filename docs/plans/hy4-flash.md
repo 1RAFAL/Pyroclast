@@ -196,21 +196,21 @@ Legend: `[ ]` = not started, `[~]` = in progress, `[x]` = done. A row is `[x]` o
 | 47  | [x]  | 3     | Add the ignored real-file shape, offset, type and table-row test                       | `src/hy4/model.rs`                                                     | Medium   |
 | 48  | [x]  | 3     | Add table row-count and second-shard offset validation                                 | `src/hy4/model.rs`                                                     | High     |
 | 49  | [x]  | 3     | Add a loader test that nextn tensors are not allocated by default                      | `src/hy4/model.rs`                                                     | Medium   |
-| 50  | [ ]  | 4     | Add `kernels/hy4.cpp` skeleton and its build job                                       | `kernels/hy4.cpp`, `build.rs`                                          | High     |
-| 51  | [ ]  | 4     | Add the Hy4 code-object tuple entry and `hip.rs` accessor                              | `build.rs`, `src/hip.rs`                                               | High     |
-| 52  | [ ]  | 4     | Add RMSNorm and sandwich norm kernels                                                  | `kernels/hy4.cpp`                                                      | High     |
-| 53  | [ ]  | 4     | Add iHC pre, post and head kernels with identity comb                                  | `kernels/hy4.cpp`                                                      | High     |
-| 54  | [ ]  | 4     | Add F8 E4M3 row decode and engram delta kernels                                        | `kernels/hy4.cpp`                                                      | High     |
-| 55  | [ ]  | 4     | Add the four-module Engram look-ahead fetch runtime in graph                           | `src/hy4/graph.rs`                                                     | High     |
-| 56  | [ ]  | 4     | Add the sigmoid top-16 router kernel with exact bias, norm and scale                   | `kernels/hy4.cpp`                                                      | High     |
-| 57  | [ ]  | 4     | Add Q8 latent `routed_down` and `routed_up` kernels                                    | `kernels/hy4.cpp`                                                      | High     |
-| 58  | [ ]  | 4     | Add Q4_K/Q6_K routed expert kernels with clamp-10                                      | `kernels/hy4.cpp`                                                      | High     |
-| 59  | [ ]  | 4     | Add shared expert and dense layer 0 unclamped kernels                                  | `kernels/hy4.cpp`                                                      | High     |
-| 60  | [ ]  | 4     | Add output head norm and BF16 output linear kernel                                     | `kernels/hy4.cpp`                                                      | Medium   |
-| 61  | [ ]  | 4     | Add the `hy4-test` command and kernel test module                                      | `src/hy4/test.rs`, `src/main.rs`                                       | High     |
-| 62  | [ ]  | 4     | Add kernel tests for norms and iHC                                                     | `src/hy4/test.rs`                                                      | High     |
-| 63  | [ ]  | 4     | Add kernel tests for engram decode, delta and masks                                    | `src/hy4/test.rs`                                                      | High     |
-| 64  | [ ]  | 4     | Add kernel tests for router and clamp boundary                                         | `src/hy4/test.rs`                                                      | High     |
+| 50  | [x]  | 4     | Add `kernels/hy4.cpp` skeleton and its build job                                       | `kernels/hy4.cpp`, `build.rs`                                          | High     |
+| 51  | [x]  | 4     | Add the Hy4 code-object tuple entry and `hip.rs` accessor                              | `build.rs`, `src/hip.rs`                                               | High     |
+| 52  | [x]  | 4     | Add RMSNorm and sandwich norm kernels                                                  | `kernels/hy4.cpp`                                                      | High     |
+| 53  | [x]  | 4     | Add iHC pre, post and head kernels with identity comb                                  | `kernels/hy4.cpp`                                                      | High     |
+| 54  | [x]  | 4     | Add F8 E4M3 row decode and engram delta kernels                                        | `kernels/hy4.cpp`                                                      | High     |
+| 55  | [x]  | 4     | Add the four-module Engram look-ahead fetch runtime in graph                           | `src/hy4/graph.rs`                                                     | High     |
+| 56  | [x]  | 4     | Add the sigmoid top-16 router kernel with exact bias, norm and scale                   | `kernels/hy4.cpp`                                                      | High     |
+| 57  | [x]  | 4     | Add Q8 latent `routed_down` and `routed_up` kernels                                    | `kernels/hy4.cpp`                                                      | High     |
+| 58  | [x]  | 4     | Add Q4_K/Q6_K routed expert kernels with clamp-10                                      | `kernels/hy4.cpp`                                                      | High     |
+| 59  | [x]  | 4     | Add shared expert and dense layer 0 unclamped kernels                                  | `kernels/hy4.cpp`                                                      | High     |
+| 60  | [x]  | 4     | Add output head norm and BF16 output linear kernel                                     | `kernels/hy4.cpp`                                                      | Medium   |
+| 61  | [x]  | 4     | Add the `hy4-test` command and kernel test module                                      | `src/hy4/test.rs`, `src/main.rs`                                       | High     |
+| 62  | [x]  | 4     | Add kernel tests for norms and iHC                                                     | `src/hy4/test.rs`                                                      | High     |
+| 63  | [x]  | 4     | Add kernel tests for engram decode, delta and masks                                    | `src/hy4/test.rs`                                                      | High     |
+| 64  | [x]  | 4     | Add kernel tests for router and clamp boundary                                         | `src/hy4/test.rs`                                                      | High     |
 | 65  | [ ]  | 5     | Add latent KV layout, sparse caches and 512-slot SWA rings                             | `src/hy4/graph.rs`                                                     | High     |
 | 66  | [ ]  | 5     | Add indexer cache layout with value and gate, 256 values per token                     | `src/hy4/graph.rs`                                                     | High     |
 | 67  | [ ]  | 5     | Add the MLA prep kernel for q_a norm, q_b, kv_a_mqa, norm and rope                     | `kernels/hy4.cpp`                                                      | High     |
@@ -281,7 +281,7 @@ Legend: `[ ]` = not started, `[~]` = in progress, `[x]` = done. A row is `[x]` o
 | 1     | [x]  | Tokenizer, chat layout, answer parsing and server arms | 1-20    |
 | 2     | [x]  | Geometry, f64 reference, engram hashing and checks     | 21-32   |
 | 3     | [x]  | Loader, stores, sizes and expert math                  | 33-49   |
-| 4     | [ ]  | Decode kernels and kernel harness                      | 50-64   |
+| 4     | [x]  | Decode kernels and kernel harness                      | 50-64   |
 | 5     | [ ]  | Attention and pooled indexer                           | 65-77   |
 | 6     | [ ]  | Engine, decode path, commands and short smoke tests    | 78-88   |
 | 7     | [ ]  | Prompt kernels, long checks, memory and pace           | 89-97   |

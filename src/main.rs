@@ -774,6 +774,7 @@ fn main() {
         Some("share-test") => { let (mut e, _) = load(&a)?; println!("{}", e.share_test()?); Ok(()) }
         Some("nv-test") => { hip::init(gpu_wanted(&a)?)?; qwen4::engine::nv_test() }
         Some("deepseek-test") => { hip::init(gpu_wanted(&a)?)?; deepseek::test::run() }
+        Some("hy4-test") => { hip::init(gpu_wanted(&a)?)?; hy4::test::run() }
         Some("mix-test") => { hip::init(gpu_wanted(&a)?)?; if a.pos.get(1).is_some_and(|x| x == "speed") { muse::test::speed(a.pos.get(2).map(|x| x.as_str())) } else { muse::test::run(a.pos.get(1).map(|x| x.as_str())) } }
         Some("iq-test") => { hip::init(gpu_wanted(&a)?)?; qwen4::engine::iq_test() }
         Some("gdn-test") => { hip::init(gpu_wanted(&a)?)?; here!(gdn_test(a.pos.get(1).and_then(|n| n.parse().ok()).unwrap_or(37))) }

@@ -36,7 +36,7 @@ impl Table {
         Table::new(words.into_iter().map(|w| w as u32).collect(), pad, &mult, &sizes, &from)
     }
 
-    fn new(words: Vec<u32>, pad: u64, mult: &[u64], size: &[u64], from: &[u64]) -> Result<Table, String> {
+    pub(crate) fn new(words: Vec<u32>, pad: u64, mult: &[u64], size: &[u64], from: &[u64]) -> Result<Table, String> {
         if mult.len() != ENGRAM_MODULES * ENGRAM_NGRAM || size.len() != ENGRAM_MODULES * ENGRAM_COLS || from.len() != size.len() || words.is_empty() {
             return Err("the word table's arrays have the wrong lengths".into());
         }
