@@ -196,9 +196,9 @@ fn other_table(g: &mut gguf::Gguf, file: &str) -> Result<(), String> { g.adopt(s
 /// Says so if a draft model lies in another folder than the model's, `dir`.
 fn borrowed(dir: &std::path::Path, file: Option<PathBuf>) -> Option<PathBuf> { if let Some(f) = file.as_ref().filter(|f| f.parent() != Some(dir)) { eprintln!("  this model came without a draft model: guessing ahead with {}", f.display()); } file }
 
-/// Whether a model has a word table for the layers in a format that its kernels take. Only Qwen4 35B-A3B can use them all.
+/// Whether a model has a word table for the layers in a format that its kernels take. Only the Qwen models can use them all.
 fn table_fits(g: &gguf::Gguf) -> bool {
-    let qwen = matches!(g.meta.get("general.architecture"), Some(gguf::Value::Str(s)) if s == b"qwen4exp") && !is_next(g);
+    let qwen = matches!(g.meta.get("general.architecture"), Some(gguf::Value::Str(s)) if s == b"qwen4exp");
     g.tensor("per_layer_token_embd.weight").is_ok_and(|t| gguf::is_table(t.ty) || qwen && gguf::is_more_table(t.ty))
 }
 

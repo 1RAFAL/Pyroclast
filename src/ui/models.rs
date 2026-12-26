@@ -173,7 +173,7 @@ pub fn judge(mut g: Gguf) -> Verdict {
             let (h, experts) = if next { (crate::flash::model::H, crate::flash::model::EXPERTS) } else { (crate::qwen4::model::H, crate::qwen4::model::EXPERTS) };
             if !(has(&g, "embedding_length", h) && has(&g, "expert_count", experts)) { return another(kind); }
             if let Err(why) = word_table(&mut g) { return no(kind, why, "per_layer_token_embd.weight".into()); }
-            (kind, if next { next_formats(&g) } else { crate::qwen4::model::Model::formats(&g).map(|_| ()) })
+            (kind, if next { crate::flash::model::Model::formats(&g).map(|_| ()) } else { crate::qwen4::model::Model::formats(&g).map(|_| ()) })
         }
         "muse-glimmer" => {
             use crate::muse::{mixed, model::*};
@@ -221,19 +221,6 @@ fn only(g: &Gguf, end: &str, formats: &[u32]) -> Result<(), String> {
     found.dedup();
     let bad: Vec<String> = found.into_iter().filter(|t| !formats.contains(t)).map(format_name).collect();
     if bad.is_empty() { Ok(()) } else { Err(format!("{end} in {}", bad.join(", "))) }
-}
-/// The formats of the experts of a block: gate, up, down.
-fn experts(g: &Gguf, b: usize) -> Result<[u32; 3], String> {
-    let ty = |m: &str| g.tensor(&format!("blk.{b}.ffn_{m}_exps.weight")).map(|t| t.ty);
-    Ok([ty("gate")?, ty("up")?, ty("down")?])
-}
-fn unknown(b: usize, [g, u, d]: [u32; 3]) -> String { format!("experts of layer {b} in {}, {}, {}", format_name(g), format_name(u), format_name(d)) }
-fn next_formats(g: &Gguf) -> Result<(), String> {
-    use crate::flash::model::*;
-    Model::formats(g)?;
-    let sort = Model::sort(g);
-    for b in 0..BLOCKS { let e = experts(g, b)?; if e[0] != e[1] || sort.find(e[0], e[2]).is_none() { return Err(unknown(b, e)); } }
-    Ok(())
 }
 
 #[cfg(test)]

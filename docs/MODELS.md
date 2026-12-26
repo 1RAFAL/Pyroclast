@@ -2,9 +2,9 @@
 
 [← Start page](../README.md)
 
-[Which one?](#which-one) · [Folders](#folders) · [NemoChonk](#nemochonk-nano-95b) ([finetunes](#nemochonk-finetunes-and-other-files)) · [Qwen4](#qwen4-35b-a3b) ([finetunes](#qwen4-finetunes-and-other-files)) · [Muse Glimmer](#muse-glimmer-15-30b) · [Qwen3.8-Flash-Next](#qwen38-flash-next) · [DeepSeek](#deepseek-v41-flash) · [Pictures](#pictures)
+[Which one?](#which-one) · [Folders](#folders) · [NemoChonk](#nemochonk-nano-95b) ([finetunes](#nemochonk-finetunes-and-other-files)) · [Qwen4](#qwen4-35b-a3b) ([finetunes](#qwen4-finetunes-and-other-files)) · [Muse Glimmer](#muse-glimmer-15-30b) · [Qwen3.8-Flash-Next](#qwen38-flash-next) ([finetunes](#qwen38-flash-next-finetunes-and-other-files)) · [DeepSeek](#deepseek-v41-flash) · [Pictures](#pictures)
 
-One model runs at a time. Every model needs its own GPU code, so other models do not work. Finetunes do, if they are of [NemoChonk Nano 95B](#nemochonk-finetunes-and-other-files), [Qwen4 35B-A3B](#qwen4-finetunes-and-other-files) or [Muse Glimmer 1.5 30B](#muse-finetunes-and-other-files).
+One model runs at a time. Every model needs its own GPU code, so other models do not work. Finetunes do, if they are of [NemoChonk Nano 95B](#nemochonk-finetunes-and-other-files), [Qwen4 35B-A3B](#qwen4-finetunes-and-other-files), [Muse Glimmer 1.5 30B](#muse-finetunes-and-other-files) or [Qwen3.8-Flash-Next](#qwen38-flash-next-finetunes-and-other-files).
 
 ## Which one?
 
@@ -207,7 +207,7 @@ are among these. Every layer may have another mix, and the three matrices of an 
 
 | Part | Formats |
 | --- | --- |
-| Experts | Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, Q4_0, Q5_0, IQ3_S, IQ4_XS, Q2_0 |
+| Experts | Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_0, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS |
 | Other matrices | the same; also F16 and BF16, except for a few small ones that must be Q8_0, F16 or BF16 or are turned into 16 bits |
 | Word table for the layers | IQ4_NL, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, F16, BF16; if the file has none, see [below](#a-word-table-from-another-file) |
 
@@ -217,13 +217,14 @@ Name the file, `--model path/to/model.gguf`. A file that does not fit says which
 | --- | --- |
 | **Tested** | one finetune, [OpenUncensored Q4_K_M](https://huggingface.co/bartowski/OpenUncensored_Qwen4-35B-A3B-Uncensored-GGUF) (34.7 GiB, five kinds of experts), on an RX 7900 XTX: it reads and writes as fast as UD-Q4_K_XL, and the text is the same with and without guesses |
 | **Should work** | 101 of 104 files on Hugging Face by their headers, 13 of them with a word table from another file. The formats are tested one by one, these files were not run |
-| **Does not work** | IQ1 and IQ2 experts outside of [files with i-quants](#qwen4-files-with-experts-in-i-quants-gsq-rco), experts in 16 bits |
+| **Does not work** | experts in 16 bits |
 
 - **As fast as the listed files.** Files that had GPU code of their own before still use it. With `PYROCLAST_ANY=1` they take the general one instead: 4-bit Qwen4 then reads as fast,
   and a step of writing takes about 1.5% longer; 8-bit Qwen4 writes within 1%.
 - **Nothing is rounded, with one exception.** In a few files the small matrices that mix a layer's streams have 4 to 6 bits. They are turned into 16 bits, which rounds as the
   reading of prompts does anyway. A draft head may be rounded too: the model checks its guesses.
-- **Quality and memory** are the file's own: more bits are more exact, and leave room for fewer experts on the card.
+- **Quality and memory** are the file's own: more bits are more exact, and leave room for fewer experts on the card. Matrices in IQ1 and IQ2 are the exception: outside of
+  [files with i-quants](#qwen4-files-with-experts-in-i-quants-gsq-rco) they are kept with 4 bits per number, so they take more memory than on the disk. Their numbers stay the same.
 
 [Numbers and checks](bench-results/2026-12-26-qwen4-any-format/README.md)
 
@@ -436,9 +437,25 @@ move $to\MTP\*.gguf $to
 - **With 24 GB** of graphics memory, 4,336 of its experts are on the card.
 - **Exactness:** in a text of 4,000 tokens the distance from a full-precision calculation (mean KL divergence, last 500 positions) is 0.003. For Qwen4 35B-A3B it is
   [0.005 to 0.007](QUALITY.md), on other texts.
-- Other sizes from that page do not work.
+- **Other sizes** from that page: see [below](#qwen38-flash-next-finetunes-and-other-files).
 
 Numbers and checks: [0.5.8](bench-results/v0.5.8/README.md) · [0.5.7](bench-results/v0.5.7/README.md)
+
+### Qwen3.8-Flash-Next finetunes and other files
+
+Any finetune of Qwen3.8-Flash-Next can run, such as [Agent-Venus-125BA6B](https://huggingface.co/bartowski/Agent-Venus-125BA6B-GGUF), and any other file of it, in the formats that
+[Qwen4 35B-A3B](#qwen4-finetunes-and-other-files) can have. The second matrix of an expert (`ffn_down`) has rows of 640 numbers, which only Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_0 and IQ4_NL
+can hold; the makers of such files choose one of them by themselves. Name the file, `--model path/to/model.gguf`.
+
+| | |
+| --- | --- |
+| **Tested** | UD-Q4_K_XL through the GPU code for all these formats (`PYROCLAST_ANY=1`), and every format one by one with made-up numbers |
+| **Should work** | by their headers, all Agent-Venus files from bartowski and all files from Unsloth but the 16-bit ones. **None of them was run yet:** [tell us how it goes](https://github.com/AlienTekOrigin/Pyroclast/issues) |
+| **Does not work** | experts in 16 bits |
+
+- **Memory:** files up to about 105 GiB should fit like UD-Q4_K_XL on a PC with 96 GB of RAM. Of larger ones, the rarest experts stay on the SSD, which is slower.
+- **Small files save little RAM here:** matrices in IQ1 and IQ2 are kept with 4 bits per number.
+- **Draft head and picture reader:** those of the original fit. The page downloads them too if the file has none.
 
 ## DeepSeek V4.1 Flash
 

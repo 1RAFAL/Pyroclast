@@ -18,7 +18,7 @@ On this page you get models, start and stop them, change their settings, chat, a
 | **Status** | reading and writing speed, graphs of the last minute, every agent, what limits the speed right now, how busy the PC is and what fills the graphics memory. If a model does not start, it says why |
 | **Chat** | a simple chat with the running model |
 | **Models** | the GGUF files in the folder `models` and in one more that you can name. Each says whether Pyroclast can run it, and if not, why |
-| **Get models** | the tested models, whether they fit your PC, and a search for finetunes on Hugging Face |
+| **Get models** | a search on Hugging Face for the five models and their finetunes. It says whether a file can run and fits your PC |
 | **Settings** | how a model starts: longest chat, graphics memory left for other programs, agents at once and 16 more (fewer for Muse Glimmer), each one explained. [More](#settings) |
 | **Setup** | three steps for a first start (your PC, a model, start it), and a check of the graphics card, driver, HIP library, processor, RAM and room for models. It opens by itself as long as there is no model. [opencode](#opencode) is connected here too |
 
@@ -31,9 +31,9 @@ and, if the model can see them, pictures. Word, Excel and PDF files cannot be re
 
 ### Get models
 
-<img src="img/page-get.png" width="820" alt="The page Get models: a search for finetunes and the tested models with their size and whether they are on this PC">
+<img src="img/page-get.png" width="820" alt="The page Get models: a search for finetunes of Qwen3.8-Flash-Next, with the files of one project">
 
-- **Finetunes:** before anything large is downloaded, the first megabytes of a file are read, and the same check as at a start says whether it can run. A draft model and a picture reader
+- **Before the download** of anything large, the first megabytes of a file are read, and the same check as at a start says whether it can run. A draft model and a picture reader
   come along if the file has none and there is none on the PC.
 - **Downloads** can be paused, go on after a crash or a restart, and are compared with the checksum on Hugging Face. They need the program `curl`, which is part of Windows 10 and 11.
   Files that ask for a login are not supported.

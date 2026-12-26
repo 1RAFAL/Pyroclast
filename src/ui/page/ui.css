@@ -130,7 +130,6 @@ th:last-child, td:last-child { padding-right: 0; }
 .item .off { color: var(--warn); }
 .item.no h4 { color: var(--text); font-weight: 400; }
 #get a:not(.button), #steps a { color: var(--title); }
-#offers { margin-top: 12px; }
 #search { margin: 12px 0; align-items: end; }
 .fit.fits { color: var(--dim); }
 .fit.tight { color: var(--warn); }

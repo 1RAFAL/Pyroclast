@@ -1,8 +1,8 @@
-// "Get models": what can be downloaded from Hugging Face and what belongs to it. The models that were tested here have fixed lists of files.
+// "Get models": what can be downloaded from Hugging Face and what belongs to it. The models in OFFERS have fixed lists of files.
 // Of any other one the first megabytes are read before the download, which is where a file says what is in it: the same check as for the
 // files on this PC then says whether it can run.
 //
-// The page names a model of our list, or a project and one of the models in the list of its files. Every address and every file name on this
+// The page names a model of our list, which is what a first start suggests, or a project and one of the models in the list of its files. Every address and every file name on this
 // PC is made here.
 use super::fetch::{self, Item};
 use super::models::{self, Kind, Verdict};
@@ -30,6 +30,7 @@ const fn t(repo: &'static str, what: &'static str, to: &'static str, role: Role)
 const QWEN: &str = "unsloth/Qwen4-35B-A3B-GGUF";
 const QWEN_EYES: Take = t(QWEN, "mmproj-BF16.gguf", "Qwen4-35B-A3B-GGUF", Role::Eyes);
 const META: &str = "meta-models/Muse-Glimmer-1.5-30B-GGUF";
+const NEXT: &str = "unsloth/Qwen3.8-Flash-Next-GGUF";
 const OFFERS: [Offer; 10] = [
     Offer { id: "qwen4-4bit", file: "Qwen4-35B-A3B-UD-Q4_K_XL", kind: Kind::Qwen4, title: "Qwen4 35B-A3B", quant: "UD-Q4_K_XL", bits: 4, about: "Fast, and a good all-rounder for chat and code.",
         take: &[t(QWEN, "UD-Q4_K_XL/*.gguf", "Qwen4-35B-A3B-GGUF/UD-Q4_K_XL", Role::Model), QWEN_EYES] },
@@ -66,11 +67,29 @@ fn family(k: Kind) -> [Option<Take>; 3] {
         Kind::NemoChonk => [Some(NEMO_DRAFT), Some(NEMO_EYES), None],
         Kind::Qwen4 => [Some(t(QWEN, "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf", "", Role::Draft)), Some(QWEN_EYES), Some(t(QWEN, "engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file", "", Role::Table))],
         Kind::Muse => [Some(t(META, "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", "", Role::Draft)), Some(t(META, "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf", "", Role::Eyes)), None],
+        Kind::FlashNext => [Some(t(NEXT, "MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf", "", Role::Draft)), Some(t(NEXT, "mmproj-BF16.gguf", "", Role::Eyes)), None],
         _ => [None, None, None],
     }
 }
 /// What to search for: the names under which the families are found.
-const FAMILIES: [(&str, &str); 3] = [("qwen4", "Qwen4-35B-A3B"), ("nemochonk", "NemoChonk-Nano-95B"), ("muse", "Muse-Glimmer-1.5-30B")];
+const FAMILIES: [(&str, &str); 5] = [("qwen4", "Qwen4-35B-A3B"), ("nemochonk", "NemoChonk-Nano-95B"), ("muse", "Muse-Glimmer-1.5-30B"), ("flash-next", "Qwen3.8-Flash-Next"), ("deepseek", "DeepSeek-V4.1-Flash")];
+
+/// Whether a project found by other words is of a family, by what the site read from one of its files: the architecture and how many numbers
+/// it has. Qwen4 35B-A3B and Flash-Next have the same architecture: what is as large as the whole other model, or as its word table, is not
+/// of this one. The files themselves are looked at before a download.
+fn belongs(of: &str, arch: &str, total: f64) -> bool {
+    match of {
+        "qwen4" => arch == "qwen4exp" && total < 60e9 && total != 51_200_245_760.0,
+        "flash-next" => arch == "qwen4exp" && !(33e9..40e9).contains(&total) && !(52e9..60e9).contains(&total) && total != 20_480_458_752.0,
+        "nemochonk" => matches!(arch, "nemochonk" | "mistral5"),
+        "muse" => arch == "muse-glimmer",
+        "deepseek" => arch == "deepseek41",
+        _ => false,
+    }
+}
+
+/// The model of our list that this is, if any: then all that belongs to it is known.
+fn listed(repo: &str, key: &str) -> Option<&'static Offer> { OFFERS.iter().find(|o| o.take[0].repo == repo && key.rsplit('/').next() == Some(o.file)) }
 
 /// Whether a path fits a pattern with at most one *.
 fn fits(what: &str, path: &str) -> bool { match what.split_once('*') { None => what == path, Some((a, b)) => path.len() >= a.len() + b.len() && path.starts_with(a) && path.ends_with(b) && !path[a.len()..path.len() - b.len()].contains('/') } }
@@ -100,7 +119,10 @@ pub fn fit(kind: Kind, main: u64, draft: u64, card: f64, ram: f64) -> (Level, St
             else { (No, format!("Your PC has {ram:.0} GB of RAM. It was never run with less than 32 GB.")) }
         }
         Kind::FlashNext | Kind::DeepSeek => {
-            if ram >= 88.0 && card > 19.0 { (Good, "Your PC has the memory it was tested with.".into()) }
+            // Flash-Next was run with 104 GiB of files and 96 GB of RAM: its word table stays on the SSD, a part of the experts lies on the card.
+            // With less RAM for it, the rarest experts stayed on the SSD too
+            if ram >= 88.0 && card > 19.0 && kind == Kind::FlashNext && main > ram + 12.0 { (Slow, format!("Larger than what fits into your RAM ({ram:.0} GB): a part of it stays on the drive, which has to be an SSD. It runs, but slower.")) }
+            else if ram >= 88.0 && card > 19.0 { (Good, "Your PC has the memory it was tested with.".into()) }
             else { (No, format!("It was only tested with 96 GB of RAM and a card with 24 GB. Your PC has {ram:.0} and {card:.0} GB.")) }
         }
         Kind::Other => (Unknown, String::new()),
@@ -164,7 +186,7 @@ impl Hub {
         if v.is_empty() { Err(format!("{} is no longer in {} on Hugging Face.", k.what, k.repo)) } else { Ok(v) }
     }
 
-    /// Projects with files of a family, most downloaded first.
+    /// Projects with files of a family, most downloaded first: those with its name, then finetunes with a name of their own.
     pub fn search(&self, b: &J) -> Result<String, String> {
         let of = b.get("family").and_then(J::str).unwrap_or("");
         let words: String = b.get("text").and_then(J::str).unwrap_or("").chars().filter(|c| !c.is_control()).take(100).collect();
@@ -172,8 +194,19 @@ impl Hub {
         if let Some(r) = repo_name(words).filter(|_| words.contains('/')) { return Ok(format!("{{\"projects\":[{{\"id\":{},\"downloads\":null}}]}}", q(&r))); }
         let name = FAMILIES.iter().find(|f| f.0 == of).map_or("", |f| f.1);
         if name.is_empty() && words.is_empty() { return Err("Write what to look for.".into()); }
-        let j = J::parse(&fetch::text(&format!("{}/api/models?filter=gguf&sort=downloads&direction=-1&limit=60&search={}", site(), escaped(format!("{name} {words}").trim())))?)?;
-        let list: Vec<String> = j.arr().iter().filter_map(|m| { let id = repo_name(m.get("id")?.str()?)?; Some(format!("{{\"id\":{},\"downloads\":{}}}", q(&id), m.get("downloads").and_then(J::num).map_or("null".into(), |n| format!("{n:.0}")))) }).collect();
+        let ask = |what: &str, more: &str| J::parse(&fetch::text(&format!("{}/api/models?filter=gguf&sort=downloads&direction=-1&limit=60&search={}{more}", site(), escaped(what.trim())))?);
+        let (named, others) = std::thread::scope(|s| {
+            let others = (!name.is_empty() && !words.is_empty()).then(|| s.spawn(|| ask(words, "&expand%5B%5D=gguf&expand%5B%5D=downloads")));
+            (ask(&format!("{name} {words}"), ""), others.and_then(|o| o.join().ok()).and_then(Result::ok))
+        });
+        let (named, mut seen, mut list) = (named?, Vec::new(), Vec::new());
+        let others = others.iter().flat_map(|j| j.arr()).filter(|m| m.get("gguf").is_some_and(|g| belongs(of, g.get("architecture").and_then(J::str).unwrap_or(""), g.get("total").and_then(J::num).unwrap_or(0.0))));
+        for m in named.arr().iter().chain(others) {
+            let Some(id) = m.get("id").and_then(J::str).and_then(repo_name) else { continue };
+            if seen.contains(&id) { continue; }
+            list.push(format!("{{\"id\":{},\"downloads\":{}}}", q(&id), m.get("downloads").and_then(J::num).map_or("null".into(), |n| format!("{n:.0}"))));
+            seen.push(id);
+        }
         Ok(format!("{{\"projects\":[{}]}}", list.join(",")))
     }
     /// The models in a project: every quantization with its size.
@@ -186,7 +219,7 @@ impl Hub {
         Ok(format!("{{\"project\":{},\"models\":[{}]}}", q(&repo), list.join(",")))
     }
 
-    /// The tested models. Nothing is asked for on the internet, so the sizes are those of the files on the day they were tested.
+    /// The models of our list. Nothing is asked for on the internet, so the sizes are those of the files on the day they were tested.
     pub fn offers(card: f64, ram: f64) -> String {
         const SIZES: [(&str, u64, u64, u64); 10] = [("qwen4-4bit", 36_239_364_384, 0, 37_142_186_528), ("qwen4-3bit", 30_881_001_760, 0, 31_783_823_904), ("qwen4", 62_290_657_568, 2_006_805_984, 65_200_285_696), ("qwen4-unbound", 35_505_197_504, 0, 36_408_019_424),
             ("nemochonk", 53_382_543_904, 3_530_492_736, 60_288_515_360), ("muse-3bit", 12_627_774_976, 1_883_980_192, 16_176_048_928), ("muse-int4", 15_686_273_440, 1_883_980_192, 19_234_547_392), ("muse", 20_137_128_224, 1_573_620_736, 25_563_535_680),
@@ -205,7 +238,8 @@ impl Hub {
             Some(id) => self.plan_offer(OFFERS.iter().find(|o| o.id == id).ok_or("There is no such model in the list.")?, folder, card, ram)?,
             None => {
                 let repo = repo_name(b.get("project").and_then(J::str).unwrap_or("")).ok_or("This is not the name of a project.")?;
-                self.plan_other(&repo, b.get("key").and_then(J::str).unwrap_or(""), folder, card, ram)?
+                let key = b.get("key").and_then(J::str).unwrap_or("");
+                match listed(&repo, key) { Some(o) => self.plan_offer(o, folder, card, ram)?, None => self.plan_other(&repo, key, folder, card, ram)? }
             }
         };
         let n = { let mut c = self.count.lock().unwrap(); *c += 1; *c };
@@ -318,7 +352,7 @@ impl Hub {
             // a word table of its own takes the place of the model's, as `load` in main.rs does it
             let (tables, parts): (Vec<_>, Vec<_>) = here.into_iter().partition(|p| gguf::is_table_name(&p.0.file_name().unwrap().to_string_lossy()));
             let g = Gguf::beginnings([parts, tables].concat()).map_err(|e| format!("The file cannot be read as a GGUF model: {}", e.replace(&*dir.to_string_lossy(), "").trim_start_matches(['\\', '/'])))?;
-            let inside = [crate::nemochonk::model::BLOCKS, crate::qwen4::model::BLOCKS].iter().any(|b| g.tensors.contains_key(&format!("blk.{b}.nextn.eh_proj.weight")));
+            let inside = [crate::nemochonk::model::BLOCKS, crate::qwen4::model::BLOCKS, crate::flash::model::BLOCKS].iter().any(|b| g.tensors.contains_key(&format!("blk.{b}.nextn.eh_proj.weight")));
             Ok((models::judge(g), inside))
         })();
         let _ = std::fs::remove_dir_all(dir.ancestors().nth(2).unwrap());
@@ -343,6 +377,7 @@ fn draft_of(k: Kind, g: &Gguf) -> bool {
     match k {
         Kind::NemoChonk => head(crate::nemochonk::model::BLOCKS, crate::nemochonk::model::H),
         Kind::Qwen4 => head(crate::qwen4::model::BLOCKS, crate::qwen4::model::H),
+        Kind::FlashNext => head(crate::flash::model::BLOCKS, crate::flash::model::H),
         Kind::Muse => crate::muse::draft::Draft::fits(g),
         _ => false,
     }
@@ -390,6 +425,14 @@ mod tests {
         assert_eq!(address("a/b", "x y/ä#.gguf"), format!("{}/a/b/resolve/main/x%20y/%C3%A4%23.gguf", site()));
         assert!(ours(&address("a/b", "c.gguf")) && !ours("https://evil.example/a/b/resolve/main/c") && !ours("https://huggingface.co.evil.example/a/resolve/main/c"));
     }
+    #[test] fn families_of_projects() {
+        // as the site describes Agent-Venus-35BA3B, -125BA6B, the latter without and with nothing but its word table
+        for (total, small, large) in [(56_376_690_560.0, true, false), (179_551_050_368.0, false, true), (125_743_653_760.0, false, true), (51_200_245_760.0, false, true)] {
+            assert_eq!((belongs("qwen4", "qwen4exp", total), belongs("flash-next", "qwen4exp", total)), (small, large), "{total}");
+        }
+        assert!(belongs("muse", "muse-glimmer", 27_854_794_240.0) && belongs("nemochonk", "mistral5", 0.0) && belongs("deepseek", "deepseek41", 0.0));
+        assert!(!belongs("qwen4", "qwen35moe", 35e9) && !belongs("muse", "", 0.0) && !belongs("", "qwen4exp", 0.0));
+    }
     #[test] fn only_plain_paths() {
         for p in ["a.gguf", "UD-Q4_K_XL/a-00001-of-00002.gguf", "engram/x.gguf_file"] { assert!(safe(p), "{p}"); }
         for p in ["", "/a", "../a", "a/../b", "a//b", "C:/a", "a\\b", ".ssh/a", "a/.b", "-rf", "nul.gguf", "a/COM1.gguf", "a./b", "a /b", "a\nb", "a:b", "a*b"] { assert!(!safe(p), "{p}"); }
@@ -417,6 +460,8 @@ mod tests {
             assert_eq!(o.take[0].role, Role::Model);
             for k in o.take { assert!(repo_name(k.repo).is_some() && safe(&k.what.replace('*', "x")) && safe(k.to) && k.what.matches('*').count() < 2, "{}", o.id); }
         }
+        assert_eq!(listed(QWEN, "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL").map(|o| o.id), Some("qwen4-4bit"));
+        assert!(listed(QWEN, "Qwen4-35B-A3B-Q4_K_M").is_none() && listed("a/b", "Qwen4-35B-A3B-UD-Q4_K_XL").is_none());
         let j = J::parse(&Hub::offers(24.0, 96.0)).unwrap();
         assert!(j.arr().len() == OFFERS.len() && j.arr().iter().all(|o| o.get("fit").unwrap().str() == Some("good")));
     }
@@ -431,6 +476,9 @@ mod tests {
         assert_eq!(fit(Kind::Qwen4, g(33.7), 0, 12.0, 32.0).0, Level::Slow);
         assert_eq!(fit(Kind::NemoChonk, g(49.7), g(3.3), 16.0, 16.0).0, Level::No);
         assert_eq!(fit(Kind::DeepSeek, g(232.0), g(7.9), 24.0, 64.0).0, Level::No);
+        assert_eq!(fit(Kind::DeepSeek, g(232.0), g(7.9), 24.0, 94.0).0, Level::Good);
+        assert_eq!(fit(Kind::FlashNext, g(103.7), g(2.6), 24.0, 94.0).0, Level::Good);
+        assert_eq!(fit(Kind::FlashNext, g(178.4), g(2.6), 24.0, 94.0).0, Level::Slow);
         assert_eq!(fit(Kind::Qwen4, g(33.7), 0, 0.0, 64.0).0, Level::Unknown);
     }
 }

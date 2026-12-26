@@ -42,7 +42,7 @@ Layout:
 - `src/server.rs` OpenAI-compatible HTTP server (`/v1/chat/completions`, `/health`, `/stats`, `/props`);
   `src/prompt.rs` chat layout and tool calls; `src/tok.rs` tokenizer; `src/json.rs` JSON
 - `src/ui/` the page in the browser (`pyroclast ui`): it loads no model and never touches the card. `mod.rs` serves it and refuses everybody but the
-  page itself; `keeper.rs` the engine as a child process; `watch.rs` what `/health`, `/stats` and `/metrics` say; `hub.rs` the list of tested models, the search on Hugging Face and what belongs to a download; `jobs.rs` the queue of downloads; `fetch.rs` loads files through `curl` and checks them; `chats.rs` keeps the chats, one file each; `connect.rs` writes our section of opencode's settings, and must never change anything else in that file; `models.rs` finds GGUF files, and its
+  page itself; `keeper.rs` the engine as a child process; `watch.rs` what `/health`, `/stats` and `/metrics` say; `hub.rs` the search on Hugging Face, what belongs to a download, and the list of models a first start picks from; `jobs.rs` the queue of downloads; `fetch.rs` loads files through `curl` and checks them; `chats.rs` keeps the chats, one file each; `connect.rs` writes our section of opencode's settings, and must never change anything else in that file; `models.rs` finds GGUF files, and its
   `check` alone decides from the header whether one can run; `sensors.rs` reads the card and the processor, `insight.rs` says what limits the speed,
   `settings.rs` has the options. `page/` is built into the program; nothing is loaded from elsewhere. Without a card: set
   `PYROCLAST_UI_ENGINE` to another program that answers like the engine
@@ -50,7 +50,7 @@ Layout:
 - `kernels/formats.h` the formats of files in which every matrix has another one, for `mix.h` (Muse) and `iqn.h` (NemoChonk with i-quants: `nemochonk.cpp` with `-DIQ`, `nemochonki`).
   `iqn.h` has the same functions for these files as `anyn.h` and `anyx.h` for those with `-DANY`
 - `kernels/nemochonk.cpp`, `kernels/qwen4.cpp` (sharing `gemv.h`, `gemm.h`, `tiles.h`, `sample.h`; compiled five times: 8-bit files, `-DK4`
-  4-bit files, `-DK4 -DK3` 3-bit files, `-DK4 -DKM` files with mixed experts (Qwen4 Unbound), `-DNV4` NVFP4 files, `-DIQ` files with i-quants, `-DK4 -DANY` finetunes and other files in any common formats, see `kernels/any.h`), `kernels/probe.cpp` HIP kernels, compiled by `build.rs` with the ROCm 10.2 in `..\rocm-10.2`
+  4-bit files, `-DK4 -DK3` 3-bit files, `-DK4 -DKM` files with mixed experts (Qwen4 Unbound), `-DNV4` NVFP4 files, `-DIQ` files with i-quants, `-DK4 -DANY -DMORE` finetunes and other files in any common formats, see `kernels/any.h`; with `-DNEXT` Qwen3.8-Flash-Next: `-DK4` for UD-Q4_K_XL, `-DK4 -DANY -DMORE` for all others), `kernels/probe.cpp` HIP kernels, compiled by `build.rs` with the ROCm 10.2 in `..\rocm-10.2`
   (override with `PYROCLAST_ROCM`; without that folder also what `HIP_PATH` or `ROCM_PATH` name) once per chip: RDNA 2 (gfx1030 to 1032), 3 (gfx1100 to 1103), 3.5 (gfx1150 to 1153), 4 (gfx1200, 1201).
   `src/hip.rs` picks the card and its code. What differs on RDNA 4 is behind `RDNA4` in `kernels/prelude.h`,
   what replaces the matrix units on RDNA 2 behind `RDNA2` (`mmuls`)
@@ -68,7 +68,7 @@ Rules of the road:
   asked for, never the default, and said at the start. The kernels must write exactly what `kvq.rs` writes (`kv-test`) and read it as it is
   (`attn-test --kv`, also with `PYROCLAST_ATTN_OUTLIERS=1`).
 - Qwen4 files take the kernels made for their few formats first and `-DANY` only if none fit (`Model::way`, which plans the whole load without a card). `PYROCLAST_ANY=1` sends every
-  Qwen4 file through `-DANY`: `same` and `bench` must then give the same quality and speed. In `any.h` a format is chosen once before a loop, never inside it: that cost 5 to 14%.
+  Qwen4 file through `-DANY`, and Qwen3.8-Flash-Next's: `same` and `bench` must then give the same quality and speed. `-DMORE` are formats that NemoChonk's kernels do not have: theirs must stay the same, instruction for instruction. In `any.h` a format is chosen once before a loop, never inside it: that cost 5 to 14%.
 - NemoChonk has the same pair: `nemochonk.cpp` for MXFP4 experts with Q8_0 matrices, and with `-DANY` (`anyx.h`, `src/nemochonk/any.rs`) for everything else. `PYROCLAST_ANY=1` sends every file there,
   `PYROCLAST_ANY=mix` also turns the MXFP4 experts into other formats without changing a number. Never index an array of registers with a number known only at run time: it goes to scratch memory, six
   times as slow.

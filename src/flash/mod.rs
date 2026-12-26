@@ -1,4 +1,4 @@
-// Qwen3.8-Flash-Next (UD-Q4_K_XL). It is built like Qwen4 35B-A3B, only wider, with more experts: the files of src/qwen4, compiled once
+// Qwen3.8-Flash-Next and its finetunes. It is built like Qwen4 35B-A3B, only wider, with more experts: the files of src/qwen4, compiled once
 // more with the sizes in sizes.rs. `NEXT` marks the few places where more than a size differs.
 #![allow(dead_code)]
 pub mod chat;
@@ -11,7 +11,7 @@ pub mod chat;
 #[path = "../qwen4/maths.rs"] pub mod maths;
 #[path = "../qwen4/model.rs"] pub mod model;
 pub mod sizes;
-// formats that this model has no file in yet
+// formats that have no kernels of this model; iq.rs also reads the i-quants for kq.rs
 use crate::qwen4::{iq, kvq, nv};
 pub mod engine {
     include!("../engine.rs");

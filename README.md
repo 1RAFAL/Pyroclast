@@ -46,7 +46,7 @@ except that nothing leaves your computer.
 | **[NemoChonk Nano 95B](docs/MODELS.md#nemochonk-nano-95b)** | the original and [finetunes](docs/MODELS.md#nemochonk-finetunes-and-other-files) | 28 GiB of RAM (2-bit) to 47 GiB (4-bit), or 32 GB and an SSD | 1,048,576 tokens |
 | **[Qwen4 35B-A3B](docs/MODELS.md#qwen4-35b-a3b)** | the original and [finetunes](docs/MODELS.md#qwen4-finetunes-and-other-files) | 29 GiB of RAM (3-bit) to 53 GiB (8-bit), or 32 GB and an SSD | 675,840 tokens |
 | **[Muse Glimmer 1.5 30B](docs/MODELS.md#muse-glimmer-15-30b)** | the original and [finetunes](docs/MODELS.md#muse-finetunes-and-other-files) | a card with 16 GB (3-bit) to 24 GB (4-bit) | 761,856 tokens |
-| **[Qwen3.8-Flash-Next](docs/MODELS.md#qwen38-flash-next)** | one 4-bit file | 96 GB of RAM, a 24 GB card and an SSD | 262,144 tokens |
+| **[Qwen3.8-Flash-Next](docs/MODELS.md#qwen38-flash-next)** | the original and [finetunes](docs/MODELS.md#qwen38-flash-next-finetunes-and-other-files) | 96 GB of RAM, a 24 GB card and an SSD | 262,144 tokens |
 | **[DeepSeek V4.1 Flash](docs/MODELS.md#deepseek-v41-flash)** | one 2-bit file | 96 GB of RAM, a 24 GB card and a fast SSD | 1,048,576 tokens |
 
 All of them read pictures, call tools, answer in JSON and think before they answer, if you want. Finetunes run in the common formats; the page checks a file before you download it.

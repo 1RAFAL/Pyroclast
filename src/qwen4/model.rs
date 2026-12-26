@@ -1,4 +1,4 @@
-// Loading Qwen4 35B-A3B: dense weights to VRAM, all 10240 experts and the n-gram table to page-locked RAM.
+// Loading Qwen4 35B-A3B (and Qwen3.8-Flash-Next, see sizes.rs): dense weights to VRAM, all 10240 experts and the n-gram table to page-locked RAM.
 // Files with NVFP4 experts (made for the Ember engine) have them as in nv.rs, the n-gram table in FP8, and some dense weights apart or as bf16.
 // Files with mixed experts (4 to 8 bits, another in every block) have a part of them apart, see kq.rs, and their words in 8 bits.
 // Files that fit none of these, finetunes and dynamic files in the common formats, have every matrix as it is in the file, see any.rs (`Sort::Any`).
@@ -137,7 +137,7 @@ fn slot(four: bool, sort: Sort, nv: bool, iq: bool) -> usize { if iq { iq::SLOT 
 pub fn code(four: bool, sort: Sort, nv: bool, iq: bool) -> &'static [u8] { let g = hip::gpu(); if iq { g.qwen4i() } else if nv { g.qwen4n() } else if four { sort.code() } else { g.qwen4() } }
 fn is_k(t: &Tensor) -> bool { matches!(t.ty, gguf::Q4_K | gguf::Q5_K | gguf::Q6_K | gguf::IQ4_XS) }
 /// Formats whose numbers can be read here, so that a draft head may have them: it is rounded to what the file's kernels know.
-fn known(ty: u32) -> bool { any::fits(ty) || matches!(ty, gguf::IQ4_NL | gguf::Q5_1 | gguf::BF16 | gguf::F16 | gguf::F32) }
+fn known(ty: u32) -> bool { any::takes(ty) || matches!(ty, gguf::BF16 | gguf::F16 | gguf::F32) }
 fn is_float(ty: u32) -> bool { matches!(ty, gguf::BF16 | gguf::F16 | gguf::F32) }
 /// The numbers of whole blocks of a tensor in a known format.
 fn numbers(t: &Tensor, d: &[u8]) -> Vec<f32> {
@@ -259,7 +259,7 @@ impl Loader<'_> {
         let (mut at, step) = (0, (8 << 20) / k);
         for (name, rows) in parts {
             let t = self.g.tensor(name)?;
-            if !(any::held(t.ty) == ty || ty == gguf::Q8_0 && self.rounds(t)) || t.dims != [k, *rows] || k % 256 != 0 || n % 4 != 0 { return Err(format!("{name}: expected type {ty}, {k} x {rows}, found type {} {:?}", t.ty, t.dims)); }
+            if !(any::own(t.ty) == ty || ty == gguf::Q8_0 && self.rounds(t)) || t.dims != [k, *rows] || k % 256 != 0 && !is_float(ty) && (!any::short(ty) || k % 32 != 0 || *rows > step || k * rows % 256 != 0) || n % 4 != 0 { return Err(format!("{name}: expected type {ty}, {k} x {rows}, found type {} {:?}", t.ty, t.dims)); }
             for from in (0..*rows).step_by(step) { self.jobs.push(Job::Rows { name: name.clone(), from, rows: step.min(rows - from), to: w, n, at, ty }); }
             at += rows;
         }
@@ -268,7 +268,7 @@ impl Loader<'_> {
     /// Tensors one under the other, each in its own format: neighbours that have the same are one matrix.
     fn several<const N: usize>(&mut self, parts: &[(String, usize)], k: usize) -> Result<[Mat; N], String> {
         let mut out = [Mat::default(); N];
-        let types = parts.iter().map(|p| self.g.tensor(&p.0).map(|t| if is_float(t.ty) { gguf::F32 } else { any::held(t.ty) })).collect::<Result<Vec<_>, _>>()?;
+        let types = parts.iter().map(|p| self.g.tensor(&p.0).map(|t| if is_float(t.ty) { gguf::F32 } else { any::own(t.ty) })).collect::<Result<Vec<_>, _>>()?;
         let (mut i, mut m) = (0, 0);
         while i < parts.len() {
             let j = (i..parts.len()).find(|&j| types[j] != types[i]).unwrap_or(parts.len());
@@ -276,7 +276,7 @@ impl Loader<'_> {
             out[m] = match types[i] {
                 gguf::Q8_0 => self.stack(run, k)?,
                 gguf::F32 => self.half(&run.iter().map(|p| (p.0.clone(), p.1, Order::Plain)).collect::<Vec<_>>(), k)?,
-                ty if any::LIST.contains(&ty) => self.rows(run, k, ty)?,
+                ty if any::ALL.contains(&ty) => self.rows(run, k, ty)?,
                 ty => return Err(format!("{}: type {ty} is not supported", run[0].0)),
             };
             (i, m) = (j, m + 1);
@@ -434,7 +434,7 @@ fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, store: 
         Job::Words { from, rows } => {
             let t = g.tensor("token_embd.weight")?;
             let d = g.read(t, from * H, rows * H, buf)?;
-            let part = kq::parts(host[1] as *mut u8, VOCAB * H);
+            let part = kq::parts_in(t.ty, host[1] as *mut u8, VOCAB * H);
             for (i, b) in d.chunks_exact(t.bytes_of(256)).enumerate() { let i = from * H / 256 + i; unsafe { kq::store(t.ty, &kq::read(t.ty, b), part, i, |c| i * 8 + c) }; }
         }
         Job::Rows { name, from, rows, to, n, at, ty } => {
@@ -449,14 +449,14 @@ fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, store: 
                 }
                 return Ok(());
             }
-            let (own, mut from_ty) = (if any::held(t.ty) == *ty { vec![] } else { as_q8(t, d) }, t.ty);
+            let (own, mut from_ty) = (if any::own(t.ty) == *ty { vec![] } else { as_q8(t, d) }, t.ty);
             let d = if own.is_empty() { d } else { from_ty = *ty; &own };
-            let part = kq::parts(stage, rows * k);
+            let part = kq::parts_in(*ty, stage, rows * k);
             for (i, b) in d.chunks_exact(kq::bytes(from_ty)).enumerate() { unsafe { kq::store(*ty, &kq::read(from_ty, b), part, i, |c| i * 8 + c) }; }
             let (all, first) = (n * k, (at + from) * k);
-            // low bits, scales, the f16; then the upper bits, if the format has any
+            // low bits, scales, the f16 (per 256 weights, or per 32 if they are added); then the upper bits, if the format has any
             let upper = match kq::upper(*ty, 32) { 0 => 0, n => 32 / n };
-            for (i, (at, per)) in [(0, 2), (kq::sc_at(all), 16), (kq::sup_at(all), 64), (kq::ext_at(all), upper)].into_iter().enumerate() { if per != 0 { s.copy_h2d(*to + (at + first / per) as Ptr, part[i], rows * k / per); } }
+            for (i, (at, per)) in [(0, 2), (kq::sc_at(all), 16), (kq::sup_at(all), if kq::adds(*ty) { 16 } else { 64 }), (kq::ext_of(*ty, all), upper)].into_iter().enumerate() { if per != 0 { s.copy_h2d(*to + (at + first / per) as Ptr, part[i], rows * k / per); } }
             s.sync();
         }
         Job::Half { parts, order, to, k, id, exact } => {
@@ -546,7 +546,7 @@ fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, store: 
                 let ty = any::types(kind)[*which];
                 for (i, x) in d.chunks_exact(t.bytes_of(256)).enumerate() {
                     let (e, i) = (e0 + i * 256 / n, i * 256 % n);
-                    let block = if any::held(t.ty) == ty { kq::read(t.ty, x) } else { kq::round(ty, numbers(t, x)[..].try_into().unwrap()) };
+                    let block = if any::own(t.ty) == ty { kq::read(t.ty, x) } else { kq::round(ty, numbers(t, x)[..].try_into().unwrap()) };
                     unsafe { kq::store(ty, &block, any::parts_of(store.load_to(b * EXPERTS + e), kind, *which), i / 256, |j| any::seat(*which, i + j * 32)) };
                 }
                 for e in *e0..*e1 { store.loaded(b * EXPERTS + e, any::used(kind), stage, s); }
@@ -610,12 +610,12 @@ impl Model {
     /// i-quants it has 4 bits like a 4-bit file's); or why this table cannot be used.
     pub fn formats(g: &Gguf) -> Result<(bool, bool, bool, PleKind), String> { Ok(Self::way(g)?.0) }
     /// Which sort of a 3- or 4-bit file it is, or `Any`. Any other file: `Four`, which then means nothing.
-    pub fn sort(g: &Gguf) -> Sort { if NEXT { Sort::Next } else { Self::way(g).map_or(Sort::Four, |w| w.1) } }
+    pub fn sort(g: &Gguf) -> Sort { Self::way(g).map_or(if NEXT { Sort::Next } else { Sort::Four }, |w| w.1) }
     /// The formats and the sort. Kernels made for a few formats come first; a file that they cannot take, with every format it has,
     /// is `Any`. PYROCLAST_ANY=1 sends every file there, to compare the two.
     fn way(g: &Gguf) -> Result<((bool, bool, bool, PleKind), Sort), String> {
         let few = Self::few(g).and_then(|f| { let s = Self::few_sort(g); Self::fits(g, f, s).map(|_| (f, s)) });
-        if NEXT || few.is_ok() && std::env::var("PYROCLAST_ANY").as_deref() != Ok("1") { return few; }
+        if few.is_ok() && std::env::var("PYROCLAST_ANY").as_deref() != Ok("1") { return few; }
         let t = g.tensor("per_layer_token_embd.weight").map_err(|e| format!("{e}: if it is in a file of its own, name that with --ple"))?;
         if !(gguf::is_table(t.ty) && t.ty != gguf::F8 || gguf::is_more_table(t.ty)) || t.dims != [PLE_W, PLE_ROWS] { return Err(format!("{}: type {} {:?} is not supported", t.name, t.ty, t.dims)); }
         let f = (true, false, false, PleKind::Native);
@@ -627,6 +627,7 @@ impl Model {
         let ty = g.tensor("blk.0.ffn_gate_exps.weight")?.ty;
         let (nv, iq) = (ty == gguf::NVFP4, Self::iquants(g));
         let four = !nv && !iq && ty != gguf::Q8_0;
+        if NEXT && !four { return Err(format!("blk.0.ffn_gate_exps.weight: type {ty} is not supported here")); } // it has kernels for UD-Q4_K_XL, and those of any.rs
         let t = g.tensor("per_layer_token_embd.weight").map_err(|e| format!("{e}: if it is in a file of its own, name that with --ple"))?;
         let kind = ple_ty_ok(t.ty, four || iq, nv)?;
         if t.dims != [PLE_W, PLE_ROWS] { return Err(format!("per_layer_token_embd.weight: expected {PLE_W} x {PLE_ROWS}, found {:?}", t.dims)); }
@@ -768,7 +769,7 @@ impl Model {
         let rot = l.dev(&rot);
         let small = four && !mixed && !NEXT; // words in 4 bits
         let t = g.tensor("token_embd.weight")?;
-        let ty = if all && (any::LIST.contains(&t.ty) || matches!(t.ty, gguf::IQ4_NL | gguf::BF16 | gguf::F16)) { t.ty } else if iq { gguf::BF16 } else if small { gguf::IQ4_NL } else { gguf::Q8_0 };
+        let ty = if all && (any::ALL.contains(&t.ty) || matches!(t.ty, gguf::BF16 | gguf::F16)) { t.ty } else if iq { gguf::BF16 } else if small { gguf::IQ4_NL } else { gguf::Q8_0 };
         if t.ty != ty || t.dims != [H, VOCAB] { return Err(format!("token_embd.weight: expected type {ty}, {H} x {VOCAB}, found type {} {:?}", t.ty, t.dims)); }
         Ok(Plan { blocks, ple, head_mix, head, rot })
     }
@@ -872,7 +873,7 @@ impl Loader<'_> {
     /// `Sort::Any`: a shared expert's three matrices, each whole and in its own format. Gate and up are one `Mat`; the kernels get the
     /// formats in place of the factors.
     fn shared(&mut self, gate: &str, up: &str, down: &str) -> Result<(Mat, Mat), String> {
-        let ty = |name: &str| self.g.tensor(name).and_then(|t| if any::fits(t.ty) || matches!(t.ty, gguf::F16 | gguf::BF16) { Ok(any::held(t.ty)) } else if self.rounds(t) { Ok(gguf::Q8_0) } else { Err(format!("{name}: type {} is not supported", t.ty)) });
+        let ty = |name: &str| self.g.tensor(name).and_then(|t| if any::takes(t.ty) && (t.dims[0] % 256 == 0 || any::short(any::own(t.ty))) || matches!(t.ty, gguf::F16 | gguf::BF16) { Ok(any::own(t.ty)) } else if self.rounds(t) { Ok(gguf::Q8_0) } else { Err(format!("{name}: type {} is not supported", t.ty)) });
         let (g, u, d) = (ty(gate)?, ty(up)?, ty(down)?);
         let first = any::size(g, any::N);
         let w = self.v.get(first + any::size(u, any::N));
@@ -896,12 +897,12 @@ impl Loader<'_> {
         let (g, u, d) = (ty("gate")?, ty("up")?, ty("down")?);
         let round = |k: Option<usize>| k.or_else(|| if b == BLOCKS { nearest(self.sort, [g, u, d]) } else { None }).map(|k| k as u16);
         if self.sort == Sort::Any {
-            let own = |t: u32| if b == BLOCKS && !any::fits(t) && known(t) { any::ROUGH } else { any::held(t) };
-            return any::kind([own(g), own(u), own(d)]).map(|k| k as u16).ok_or_else(|| format!("block {b}: experts of types {g}, {u}, {d}: only {:?} and {} are supported", any::LIST, gguf::Q2_0));
+            let own = |t: u32| if b == BLOCKS && !any::takes(t) && known(t) { any::ROUGH } else { any::own(t) };
+            return any::kind([own(g), own(u), own(d)]).map(|k| k as u16).ok_or_else(|| format!("block {b}: experts of types {g}, {u}, {d}: only {:?}, {}, {}, {}, {} and {} are supported", any::ALL, gguf::Q2_0, gguf::IQ1_S, gguf::IQ1_M, gguf::IQ2_XXS, gguf::IQ2_XS));
         }
         if NEXT {
             if b == BLOCKS && ([g, u, d] == [gguf::Q8_0; 3] || [g, u, d] == [gguf::Q4_0; 3]) { return Ok(kq::NEXT as u16); } // see `run`: rounded into this kind
-            return round(Sort::Next.find(g, d).filter(|_| g == u)).ok_or_else(|| format!("block {b}: experts of types {g}, {u}, {d}. Of this model only UD-Q4_K_XL is supported"));
+            return round(Sort::Next.find(g, d).filter(|_| g == u)).ok_or_else(|| format!("block {b}: experts of types {g}, {u}, {d}. Not a file like UD-Q4_K_XL"));
         }
         // a draft head may be of another sort
         round(self.sort.find(g, d).filter(|_| g == u))

@@ -2,6 +2,19 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
+## Not published yet
+
+**New**
+- [Finetunes of Qwen3.8-Flash-Next](docs/MODELS.md#qwen38-flash-next-finetunes-and-other-files), and other files of it than UD-Q4_K_XL, in the common formats from IQ1_S to Q8_0. By their headers, all files of
+  Agent-Venus-125BA6B from bartowski can run but the 16-bit one; none was run yet.
+- Qwen4 finetunes may also have experts in Q4_1, Q5_1, IQ4_NL, IQ3_XXS, IQ2 and IQ1.
+
+**Better**
+- Get models: one search for all five models, in place of a list of tested ones. It also finds finetunes that have a name of their own.
+
+**Fixed**
+- Qwen4 files that write the sizes of a matrix with two more ones at the end (`[128, 160003584, 1, 1]`) were refused. That was the case for all files of Agent-Venus-35BA3B from bartowski.
+
 ## 0.6.21 - 2026-12-26
 
 **New**

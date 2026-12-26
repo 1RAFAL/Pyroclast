@@ -81,14 +81,10 @@
 
 <section id="get" class="page" hidden>
   <div class="panel" id="jobs-panel" hidden><h2>Downloads</h2><div class="jobs"></div></div>
-  <div class="panel" id="get-panel"><h2>Tested models</h2>
-    <p class="dim">These were tested with Pyroclast. They come from Hugging Face, and you see every file before the download starts.</p>
+  <div class="panel"><h2>Find a model</h2>
+    <p class="dim">The originals and their finetunes, from Hugging Face. Leave the words empty for the most downloaded ones. Whether a file runs here is checked before the download, and you see everything that belongs to it.</p>
     <p id="no-curl" class="off" hidden>Downloads need the program curl, which was not found on this PC.</p>
-    <div id="offers"></div>
-  </div>
-  <div class="panel" id="find-panel"><h2>Finetunes and other files</h2>
-    <p class="dim">Other versions of these models run too, if their numbers are stored in a format that Pyroclast knows. That is checked before the download.</p>
-    <form id="search" class="row"><label>Of <select id="family"><option value="qwen4">Qwen4 35B-A3B</option><option value="nemochonk">NemoChonk Nano 95B</option><option value="muse">Muse Glimmer 1.5 30B</option></select></label>
+    <form id="search" class="row"><label>Of <select id="family"><option value="qwen4">Qwen4 35B-A3B</option><option value="nemochonk">NemoChonk Nano 95B</option><option value="muse">Muse Glimmer 1.5 30B</option><option value="flash-next">Qwen3.8-Flash-Next</option><option value="deepseek">DeepSeek V4.1 Flash</option></select></label>
       <label class="wide">Words in its name, or the address of a project <input id="words" type="text" autocomplete="off" spellcheck="false" placeholder="uncensored, coder, owner/name ..."></label><button type="submit">Search</button></form>
     <div id="found"></div>
   </div>
