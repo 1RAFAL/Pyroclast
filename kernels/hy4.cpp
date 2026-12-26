@@ -299,6 +299,7 @@ KERNEL WG(32) void d_route(RouteArgs a) {
         merge(as_f32(xmask<4>(as_u32(bv))), xmask<4>(bi));
         merge(as_f32(xmask<8>(as_u32(bv))), xmask<8>(bi));
         merge(as_f32(swap16(as_u32(bv))), swap16(bi));
+        if (bi == 0xFFFFFFFFu) bi = 0; // all logits NaN: pick something inside the table rather than reading out of bounds
 #pragma unroll
         for (int j = 0; j < 16; ++j) if (bi == (u32)(lane + j * 32)) used |= 1u << j;
         const f32 ps = sigmoid(logits[bi]);
@@ -930,4 +931,42 @@ KERNEL WG(256) void d_indexer_topk(TopkArgs a) {
         }
         for (int j = 0; j < 4; ++j) a.out[N * 4 + j] = j < cnt ? uniq[j] : 0xFFFFFFFFu;
     }
+}
+
+// ================================================================ token embedding and small engine helpers
+// Q8_0 token table row [H] into all four residual streams.
+struct EmbedArgs { const u8* table; f32* y; u32 row; };
+KERNEL WG(128) void d_embed(EmbedArgs a) {
+    const int b = tid();
+    if (b >= H / 32) return;
+    const u8* blk = a.table + (i64)a.row * ((H / 32) * 34) + b * 34;
+    const f32 sc = (f32)*(const f16*)blk;
+    const u16* qp = (const u16*)(blk + 2);
+    const int base = b * 32;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const u16 w = qp[i];
+        const f32 v0 = (f32)(i32)(i8)(w & 255) * sc;
+        const f32 v1 = (f32)(i32)(i8)(w >> 8) * sc;
+        const int j = base + i * 2;
+        a.y[j] = v0; a.y[H + j] = v0; a.y[2 * H + j] = v0; a.y[3 * H + j] = v0;
+        a.y[j + 1] = v1; a.y[H + j + 1] = v1; a.y[2 * H + j + 1] = v1; a.y[3 * H + j + 1] = v1;
+    }
+}
+
+struct F32RowsArgs { const f32* w; const f32* x; f32* y; i32 k, rows; };
+KERNEL WG(256) void d_f32_rows(F32RowsArgs a) {
+    const int l = tid(), wave = l >> 5, lane = l & 31, row = gid() * 8 + wave;
+    if (row >= a.rows) return;
+    const f32* wr = a.w + (i64)row * a.k;
+    f32 acc = 0;
+    for (int i = lane; i < a.k; i += 32) acc += wr[i] * a.x[i];
+    acc = lane_sum<32>(acc);
+    if (lane == 0) a.y[row] = acc;
+}
+
+struct AddArgs { f32* a; const f32* b; i32 n; };
+KERNEL WG(256) void d_add(AddArgs a) {
+    const int i = gid() * 256 + tid();
+    if (i < a.n) a.a[i] += a.b[i];
 }

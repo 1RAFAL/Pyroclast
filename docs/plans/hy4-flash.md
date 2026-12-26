@@ -224,17 +224,17 @@ Legend: `[ ]` = not started, `[~]` = in progress, `[x]` = done. A row is `[x]` o
 | 75  | [x]  | 5     | Add attention and indexer kernel tests                                                 | `src/hy4/test.rs`                                                      | High     |
 | 76  | [x]  | 5     | Add `verify_indexer` implementation for `check`                                        | `src/hy4/test.rs`, `src/hy4/engine.rs`                                 | High     |
 | 77  | [x]  | 5     | Add tests for SWA window boundary, tail pool and masked-pool edge cases                | `src/hy4/test.rs`                                                      | High     |
-| 78  | [ ]  | 6     | Implement `run::Engine` for the decode path                                            | `src/hy4/engine.rs`                                                    | High     |
-| 79  | [ ]  | 6     | Add the `hy4` key to `model_dir` and a `family_guess` arm                              | `src/main.rs`                                                          | High     |
-| 80  | [ ]  | 6     | Add `Loaded::H` and the Hy4 engine construction arm                                    | `src/main.rs`                                                          | High     |
-| 81  | [ ]  | 6     | Add Hy4 branches to `ask`, `chat` and `tune`                                           | `src/main.rs`                                                          | High     |
-| 82  | [ ]  | 6     | Implement checkpoint, `split_at`, rollback and parked-chat switching                   | `src/hy4/engine.rs`                                                    | High     |
-| 83  | [ ]  | 6     | Implement stats, times, profile, timeline and output fields                            | `src/hy4/engine.rs`                                                    | Medium   |
-| 84  | [ ]  | 6     | Implement `verify_sampler` and `verify_experts` overrides                              | `src/hy4/engine.rs`                                                    | Medium   |
-| 85  | [ ]  | 6     | Implement `sources` and guess paths required by `same`                                 | `src/hy4/engine.rs`                                                    | High     |
-| 86  | [ ]  | 6     | Reject unsupported `--kv`, `--ple` and `--kv-spill` combinations for Hy4               | `src/main.rs`, `src/hy4/engine.rs`                                     | Medium   |
-| 87  | [ ]  | 6     | Add the `hy4.eprof` profile path in main                                               | `src/main.rs`                                                          | Low      |
-| 88  | [ ]  | 6     | Run short `chat`, `logits`, `check` and `same` smoke tests with an explicit model path | `src/main.rs`                                                          | High     |
+| 78  | [x]  | 6     | Implement `run::Engine` for the decode path                                            | `src/hy4/engine.rs`                                                    | High     |
+| 79  | [x]  | 6     | Add the `hy4` key to `model_dir` and a `family_guess` arm                              | `src/main.rs`                                                          | High     |
+| 80  | [x]  | 6     | Add `Loaded::H` and the Hy4 engine construction arm                                    | `src/main.rs`                                                          | High     |
+| 81  | [x]  | 6     | Add Hy4 branches to `ask`, `chat` and `tune`                                           | `src/main.rs`                                                          | High     |
+| 82  | [x]  | 6     | Implement checkpoint, `split_at`, rollback and parked-chat switching                   | `src/hy4/engine.rs`                                                    | High     |
+| 83  | [x]  | 6     | Implement stats, times, profile, timeline and output fields                            | `src/hy4/engine.rs`                                                    | Medium   |
+| 84  | [x]  | 6     | Implement `verify_sampler` and `verify_experts` overrides                              | `src/hy4/engine.rs`                                                    | Medium   |
+| 85  | [x]  | 6     | Implement `sources` and guess paths required by `same`                                 | `src/hy4/engine.rs`                                                    | High     |
+| 86  | [x]  | 6     | Reject unsupported `--kv`, `--ple` and `--kv-spill` combinations for Hy4               | `src/main.rs`, `src/hy4/engine.rs`                                     | Medium   |
+| 87  | [x]  | 6     | Add the `hy4.eprof` profile path in main                                               | `src/main.rs`                                                          | Low      |
+| 88  | [x]  | 6     | Run short `chat`, `logits`, `check` and `same` smoke tests with an explicit model path | `src/main.rs`                                                          | High     |
 | 89  | [ ]  | 7     | Add chunked prompt kernels for norms, iHC and Engram                                   | `kernels/hy4.cpp`, `src/hy4/graph.rs`                                  | High     |
 | 90  | [ ]  | 7     | Add chunked prompt kernels for MoE, dense layer 0 and router                           | `kernels/hy4.cpp`, `src/hy4/graph.rs`                                  | High     |
 | 91  | [ ]  | 7     | Add the chunked prompt path for MLA attention, SWA and sparse attention                | `src/hy4/graph.rs`, `kernels/hy4.cpp`                                  | High     |
@@ -283,7 +283,7 @@ Legend: `[ ]` = not started, `[~]` = in progress, `[x]` = done. A row is `[x]` o
 | 3     | [x]  | Loader, stores, sizes and expert math                  | 33-49   |
 | 4     | [x]  | Decode kernels and kernel harness                      | 50-64   |
 | 5     | [x]  | Attention and pooled indexer                           | 65-77   |
-| 6     | [ ]  | Engine, decode path, commands and short smoke tests    | 78-88   |
+| 6     | [x]  | Engine, decode path, commands and short smoke tests    | 78-88   |
 | 7     | [ ]  | Prompt kernels, long checks, memory and pace           | 89-97   |
 | 8     | [ ]  | Vision reader, M-RoPE and pictures                     | 98-113  |
 | 9     | [ ]  | Draft nextn head and limitation handling               | 114-118 |

@@ -454,7 +454,11 @@ impl Model {
         let (sizes, class) = (self.places(), (0..all).map(|e| self.class(e)).collect());
         let group = sizes.group() * if places < all { 1 } else { 8 };
         self.store = Store::sized(sizes, class, places, group, 3, direct, skip.contains(&true))?;
-        mem::told(self.store.sizes.at(self.store.locked), self.store.places - self.store.locked, t);
+        if self.store.locked == 0 && std::env::var("PYROCLAST_LOCK").ok().as_deref() == Some("0") {
+            eprintln!("  experts stay unlocked in RAM: {:.1} GiB in {:.1} s", self.store.sizes.at(self.store.places) as f64 / (1u64 << 30) as f64, t.elapsed().as_secs_f32());
+        } else {
+            mem::told(self.store.sizes.at(self.store.locked), self.store.places - self.store.locked, t);
+        }
         let mut jobs = std::mem::take(&mut self.later);
         if self.store.on_ssd {
             self.source = Some(g.twin()?);

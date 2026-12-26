@@ -525,6 +525,9 @@ fn runtime() -> Result<(), String> {
 #[repr(C)] #[derive(Clone, Copy)] struct IdxWArgs { w: Ptr, x: Ptr, out: Ptr, scale: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct IdxScoreArgs { q: Ptr, keys: Ptr, w: Ptr, mask: Ptr, out: Ptr, n: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct TopkArgs { scores: Ptr, pools: Ptr, tail: Ptr, out: Ptr, n: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct EmbedArgs { table: Ptr, y: Ptr, row: u32 }
+#[repr(C)] #[derive(Clone, Copy)] struct F32RowsArgs { w: Ptr, x: Ptr, y: Ptr, k: i32, rows: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct AddArgs { a: Ptr, b: Ptr, n: i32 }
 
 const IDX_F16: usize = 2 * INDEXER_KEY;
 const N_POOL_TEST: usize = 5;
@@ -1005,6 +1008,55 @@ pub fn verify_indexer() -> Result<String, String> {
     else { Err(format!("Hy4 pooled indexer mismatch: score off {e:.1e}, selected {selected} of {visible}")) }
 }
 
+fn engine_helpers(l: &mut Lab) {
+    println!("Embedding, F32 rows and add helpers");
+    // Q8_0 token table row decode into all four streams.
+    let rows = 2usize;
+    let mut table = vec![0u8; rows * (H / 32) * 34];
+    for r in 0..rows {
+        for b in 0..H / 32 {
+            let at = (r * (H / 32) + b) * 34;
+            let sc = f32_to_f16(0.01 + (l.next() % 100) as f32 * 0.0001);
+            table[at..at + 2].copy_from_slice(&sc.to_le_bytes());
+            for j in 0..32 { table[at + 2 + j] = (l.next() % 256) as u8; }
+        }
+    }
+    let pt = l.up(&table);
+    let py = l.room(4 * H * 4);
+    l.run("d_embed", (1, 1), 128, &EmbedArgs { table: pt, y: py, row: 1 });
+    let got = l.get::<f32>(py, 4 * H);
+    let mut one = vec![0f64; H];
+    for b in 0..H / 32 {
+        let at = ((H / 32) + b) * 34;
+        let sc = f16_to_f32(u16::from_le_bytes([table[at], table[at + 1]])) as f64;
+        for j in 0..32 { one[b * 32 + j] = (table[at + 2 + j] as i8 as f64) * sc; }
+    }
+    let want: Vec<f64> = (0..4).flat_map(|_| one.iter().copied()).collect();
+    l.near("d_embed: Q8 row in all four streams", &got, &want, 1e-7);
+    // F32 rows.
+    let k = 64usize;
+    let nr = 16usize;
+    let w = l.nums(nr * k, 1.0);
+    let x = l.nums(k, 1.0);
+    let pw = l.up(&w);
+    let px = l.up(&x);
+    let prow = l.room(nr * 4);
+    l.run("d_f32_rows", (nr / 8, 1), 256, &F32RowsArgs { w: pw, x: px, y: prow, k: k as i32, rows: nr as i32 });
+    let got = l.get::<f32>(prow, nr);
+    let want: Vec<f64> = (0..nr).map(|r| (0..k).map(|i| w[r * k + i] as f64 * x[i] as f64).sum()).collect();
+    l.near("d_f32_rows: router projection", &got, &want, 1e-6);
+    // Add.
+    let a = l.nums(300, 1.0);
+    let b = l.nums(300, 1.0);
+    let pa = l.up(&a);
+    let pb = l.up(&b);
+    l.run("d_add", (300usize.div_ceil(256), 1), 256, &AddArgs { a: pa, b: pb, n: 300 });
+    let got = l.get::<f32>(pa, 300);
+    let want: Vec<f64> = a.iter().zip(&b).map(|(x, y)| (*x + *y) as f64).collect();
+    l.near("d_add", &got, &want, 1e-7);
+    for p in [pt, py, pw, px, prow, pa, pb] { hip::free(p); }
+}
+
 pub fn run() -> Result<(), String> {
     let t0 = Instant::now();
     let mut l = Lab::new()?;
@@ -1019,6 +1071,7 @@ pub fn run() -> Result<(), String> {
     attention(&mut l);
     indexer(&mut l);
     selection(&mut l);
+    engine_helpers(&mut l);
     let r = runtime();
     let vi = super::engine::verify_indexer()?;
     println!("  {vi}");
