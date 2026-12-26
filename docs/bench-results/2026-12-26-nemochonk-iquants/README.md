@@ -59,6 +59,23 @@ No weight in few bits is rounded. The few matrices that the file has in 16 bits 
 **A loop at temperature 0.** The server test asks for a poem of 20 lines at temperature 0 and without a limit. With this file the model never stopped thinking about line 18. The calculation in 32 bits
 follows the same text just as closely (445 of 450 tokens the same as Pyroclast's choice), so it is the file, not the engine. With temperature 0.7 or 1 it finishes. The test now has a limit and then tries again with 0.7.
 
+## On 0.6.1
+
+The same PC and file. The formats and the arithmetic are those above; how the kernels are told what they read changed, to that of the files in any common formats.
+
+| | |
+| --- | --- |
+| Against the version above, `same --at 5000 --n 100 --ram 30`, the same text | the same answers at temperature 0, 0.7 and 1, token for token |
+| `iq-test` | pass |
+| `check` at 60, 1,500 and 3,000 tokens | passes, 2 to 8 tokens per pass identical to the last bit |
+| `same --at 5000` with 200 tokens, and with 100 and `--ram 20` (2,491 experts not in RAM), `PYROCLAST_SUMS=1` | identical, all experts have the bytes of the file |
+| Unsloth's file: `check`, `same --at 5000` | pass |
+| `tools/server_test.py` | all 49 checks pass, and with `--slots 4` the 9 for several chats at once |
+| Writes, `tune --set swaps --to 16,16,16`, two starts of each version in turns, mean of six | 119.4 tok/s, the version above 120.5: no difference beyond what two rounds differ by |
+
+Kernels of all 13 chips against 0.6.1: 151 of 169 files are the same instructions, among them all for gfx1100. The other 18 (Qwen4 on RDNA 4, DeepSeek on two chips, NemoChonk's for any formats on one) have the same source after
+the preprocessor, so the compiler does not always make the same of it. Not repeated: the distance from a full-precision calculation, `--features as-rdna2` and `as-rdna4`, the reading speed with `tools/bench.py`.
+
 ## Files
 
 - `iq3_s/`, `unsloth/`: `tools/bench.py`
