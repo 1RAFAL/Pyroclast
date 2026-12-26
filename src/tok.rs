@@ -138,7 +138,7 @@ impl Tokenizer {
         let mut out = Vec::with_capacity(text.len() / 3);
         let (mut i, mut part) = (0, 0);
         while i < cs.len() {
-            let j = match self.family { Family::Qwen => split_qwen(&cs, i), Family::DeepSeek => split_deepseek(&cs, i, &mut part), f => split(&cs, i, f == Family::Muse) };
+            let j = match self.family { Family::Qwen => split_qwen(&cs, i), Family::DeepSeek => split_deepseek(&cs, i, &mut part), f => split(&cs, i, f == Family::Muse, &mut part) };
             let end = if j < ch.len() { ch[j].0 } else { text.len() };
             self.bpe(&text.as_bytes()[ch[i].0..end], &mut out);
             i = j;
@@ -184,7 +184,7 @@ impl Tokenizer {
 
 /// End of the piece starting at `i`: the Tekken v15 pattern, alternative by alternative; `muse`: with GPT-4o's differences, which are
 /// that 's 't 're 've 'm 'll 'd belong to the word before them and that long numbers are cut from the left.
-fn split(s: &[(char, u8)], i: usize, muse: bool) -> usize {
+fn split(s: &[(char, u8)], i: usize, muse: bool, number_end: &mut usize) -> usize {
     let n = s.len();
     let upper = |k: usize| matches!(s[k].1, 1 | 3 | 4); // Lu Lt Lm Lo M
     let lower = |k: usize| matches!(s[k].1, 2 | 3 | 4); // Ll Lm Lo M
@@ -192,7 +192,15 @@ fn split(s: &[(char, u8)], i: usize, muse: bool) -> usize {
     let nl = |k: usize| matches!(s[k].0, '\r' | '\n');
     let ws = |k: usize| s[k].0.is_whitespace();
     let run = |mut k: usize, f: &dyn Fn(usize) -> bool| { while k < n && f(k) { k += 1; } k };
-    let prefix = !nl(i) && !letter(i) && s[i].1 != 5;
+    if s[i].1 == 5 {
+        // Tekken groups from the right, Muse from the left. Scan to the end of the run only once.
+        if i >= *number_end { *number_end = run(i, &|k| s[k].1 == 5); }
+        let all = *number_end - i;
+        if muse { return i + all.min(3); }
+        let r = all % 3;
+        return i + if r == 0 { 3 } else { r };
+    }
+    let prefix = !nl(i) && !letter(i);
     let word = |k: usize| if muse { k + short(s, k) } else { k };
     for start in [if prefix { i + 1 } else { i }, i] {
         let u = run(start, &upper);
@@ -204,12 +212,6 @@ fn split(s: &[(char, u8)], i: usize, muse: bool) -> usize {
     for start in [if prefix { i + 1 } else { i }, i] {
         let u = run(start, &upper);
         if u > start { return word(run(u, &lower)); }
-    }
-    if s[i].1 == 5 {
-        let all = run(i, &|k| s[k].1 == 5) - i;
-        if muse { return i + all.min(3); }
-        let r = all % 3;
-        return i + if r == 0 { 3 } else { r };
     }
     let start = if s[i].0 == ' ' { i + 1 } else { i };
     let j = run(start, &|k| !ws(k) && !letter(k) && s[k].1 != 5);
@@ -277,6 +279,32 @@ fn split_deepseek(s: &[(char, u8)], i: usize, part: &mut usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn number_groups() {
+        for muse in [false, true] {
+            let text = "12345 ١٢٣٤x7";
+            let s: Vec<_> = text.chars().map(|c| (c, class(c))).collect();
+            let (mut i, mut end, mut pieces) = (0, 0, vec![]);
+            while i < s.len() {
+                let j = split(&s, i, muse, &mut end);
+                pieces.push(s[i..j].iter().map(|x| x.0).collect::<String>());
+                i = j;
+            }
+            if muse { assert_eq!(pieces, ["123", "45", " ", "١٢٣", "٤", "x", "7"]); }
+            else { assert_eq!(pieces, ["12", "345", " ", "١", "٢٣٤", "x", "7"]); }
+
+            let s = vec![('7', class('7')); 32_768];
+            let (mut i, mut end) = (0, 0);
+            while i < s.len() {
+                let n = s.len() - i;
+                let width = if muse { n.min(3) } else { (n - 1) % 3 + 1 };
+                assert_eq!(split(&s, i, muse, &mut end), i + width);
+                assert_eq!(end, s.len());
+                i += width;
+            }
+        }
+    }
+
     #[test] fn deepseek_pieces() {
         let cut = |t: &str| { let s: Vec<(char, u8)> = t.chars().map(|c| (c, class(c))).collect(); let (mut i, mut part, mut out) = (0, 0, vec![]); while i < s.len() { let j = split_deepseek(&s, i, &mut part); assert_eq!(j, split_deepseek(&s, i, &mut 0)); out.push(s[i..j].iter().map(|x| x.0).collect::<String>()); i = j; } out };
         assert_eq!(cut("Hello world, it's 12345 x"), ["Hello", " world", ",", " it", "'s", " ", "123", "45", " x"]);
