@@ -167,18 +167,18 @@ Legend: `[ ]` = not started, `[~]` = in progress, `[x]` = done. A row is `[x]` o
 | 18  | [x]  | 1     | Add tokenizer round-trip, split, suffix and token-type tests                           | `src/tok.rs`                                                           | Medium   |
 | 19  | [x]  | 1     | Add chat fixture tests rendered from the GGUF embedded template                        | `src/hy4/chat.rs`                                                      | High     |
 | 20  | [x]  | 1     | Add answer-parser and memory-reuse tests for Hy4                                       | `src/prompt.rs`, `src/hy4/chat.rs`                                     | High     |
-| 21  | [ ]  | 2     | Write geometry constants and metadata checks from the GGUF keys                        | `src/hy4/model.rs`                                                     | High     |
-| 22  | [ ]  | 2     | Port the f64 reference for iHC and engram with exact eps, sign and masks               | `src/hy4/plain.rs`                                                     | High     |
-| 23  | [ ]  | 2     | Port the f64 reference for MLA attention, RoPE and M-RoPE                              | `src/hy4/plain.rs`                                                     | High     |
-| 24  | [ ]  | 2     | Port the f64 reference for pooled indexer, pool math and selection                     | `src/hy4/plain.rs`                                                     | High     |
-| 25  | [ ]  | 2     | Port the f64 reference for latent MoE, router, clamp-10 GLU and shared/dense           | `src/hy4/plain.rs`                                                     | High     |
-| 26  | [ ]  | 2     | Add plain tests for iHC pre, post and head with 4/8 mixes                              | `src/hy4/plain.rs`                                                     | Medium   |
-| 27  | [ ]  | 2     | Add plain tests for engram combine, dead masks, epsilon and sign zero                  | `src/hy4/plain.rs`                                                     | Medium   |
-| 28  | [ ]  | 2     | Write the engram hash for 4 modules and 16 columns with token map and padding          | `src/hy4/table.rs`                                                     | High     |
-| 29  | [ ]  | 2     | Test engram hash row ids and padding against llama.cpp values                          | `src/hy4/table.rs`                                                     | High     |
-| 30  | [ ]  | 2     | Add `Model::check` validation for `hy_v4_flash` including per-layer arrays             | `src/hy4/model.rs`                                                     | High     |
-| 31  | [ ]  | 2     | Add synthetic GGUF rejection tests for `Model::check`                                  | `src/hy4/model.rs`                                                     | Medium   |
-| 32  | [ ]  | 2     | Add plain tests for router bias, normalization clamp and expert scale                  | `src/hy4/plain.rs`                                                     | High     |
+| 21  | [x]  | 2     | Write geometry constants and metadata checks from the GGUF keys                        | `src/hy4/model.rs`                                                     | High     |
+| 22  | [x]  | 2     | Port the f64 reference for iHC and engram with exact eps, sign and masks               | `src/hy4/plain.rs`                                                     | High     |
+| 23  | [x]  | 2     | Port the f64 reference for MLA attention, RoPE and M-RoPE                              | `src/hy4/plain.rs`                                                     | High     |
+| 24  | [x]  | 2     | Port the f64 reference for pooled indexer, pool math and selection                     | `src/hy4/plain.rs`                                                     | High     |
+| 25  | [x]  | 2     | Port the f64 reference for latent MoE, router, clamp-10 GLU and shared/dense           | `src/hy4/plain.rs`                                                     | High     |
+| 26  | [x]  | 2     | Add plain tests for iHC pre, post and head with 4/8 mixes                              | `src/hy4/plain.rs`                                                     | Medium   |
+| 27  | [x]  | 2     | Add plain tests for engram combine, dead masks, epsilon and sign zero                  | `src/hy4/plain.rs`                                                     | Medium   |
+| 28  | [x]  | 2     | Write the engram hash for 4 modules and 16 columns with token map and padding          | `src/hy4/table.rs`                                                     | High     |
+| 29  | [x]  | 2     | Test engram hash row ids and padding against llama.cpp values                          | `src/hy4/table.rs`                                                     | High     |
+| 30  | [x]  | 2     | Add `Model::check` validation for `hy_v4_flash` including per-layer arrays             | `src/hy4/model.rs`                                                     | High     |
+| 31  | [x]  | 2     | Add synthetic GGUF rejection tests for `Model::check`                                  | `src/hy4/model.rs`                                                     | Medium   |
+| 32  | [x]  | 2     | Add plain tests for router bias, normalization clamp and expert scale                  | `src/hy4/plain.rs`                                                     | High     |
 | 33  | [ ]  | 3     | Add the Hy4 model loader skeleton and `check` invocation                               | `src/hy4/model.rs`                                                     | High     |
 | 34  | [ ]  | 3     | Load F32 small tensors and Q8_0 dense matrices with jobs                               | `src/hy4/model.rs`                                                     | High     |
 | 35  | [ ]  | 3     | Load the BF16 output head and page-locked Q8_0 `token_embd` rows                       | `src/hy4/model.rs`                                                     | High     |
@@ -279,7 +279,7 @@ Legend: `[ ]` = not started, `[~]` = in progress, `[x]` = done. A row is `[x]` o
 | Phase | Done | Scope                                                  | Rows    |
 | ----- | ---- | ------------------------------------------------------ | ------- |
 | 1     | [x]  | Tokenizer, chat layout, answer parsing and server arms | 1-20    |
-| 2     | [ ]  | Geometry, f64 reference, engram hashing and checks     | 21-32   |
+| 2     | [x]  | Geometry, f64 reference, engram hashing and checks     | 21-32   |
 | 3     | [ ]  | Loader, stores, sizes and expert math                  | 33-49   |
 | 4     | [ ]  | Decode kernels and kernel harness                      | 50-64   |
 | 5     | [ ]  | Attention and pooled indexer                           | 65-77   |
