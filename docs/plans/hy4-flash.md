@@ -1,6 +1,6 @@
 # Plan: Hy4.1 flash (hy_v4_flash) text backbone
 
-Status: In progress (Phases 1-8 done; Phase 9 next)
+Status: In progress (Phases 1-9 done; Phase 10 next)
 Scope: new `src/hy4/` module and `kernels/hy4.cpp`; wiring in `build.rs`, `src/hip.rs`, `src/main.rs`, `src/server.rs`, `src/tok.rs`, `src/prompt.rs`, `src/picture.rs`, `src/qwen4/kq.rs`, `src/qwen4/maths.rs`, `src/qwen4/experts.rs`, `src/qwen4/avx2.rs`, `src/qwen4/avx512.rs`, `tools/start.py`, `tools/monitor.py`, `tools/server_test.py`, `pyroclast.ps1` and docs; user-visible: `--model hy4` runs Hy4.1 flash Q4_K_M text chat, pictures after Phase 8; no behavior change to NemoChonk, Qwen4, Qwen3.8-Flash-Next, Muse Glimmer or DeepSeek.
 
 Legend: `[ ]` = not started, `[~]` = in progress, `[x]` = done. A row is `[x]` only after its tests pass and the phase gate is green.
@@ -141,6 +141,14 @@ Already present and reused before adding anything:
 
 **Tests** `python tools/server_test.py` against a Hy4 server; docs reviewed by inspection; benchmark run recorded with machine and settings.
 
+### F12 Nextn/MTP draft block and reference limitation
+
+**Problem** Block 42 is a native nextn/MTP layer present in the GGUF and metadata (`hy_v4_flash.nextn_predict_layers: 1`), but llama.cpp deliberately skips its weights and its reference graph throws `hy_v4_flash: the MTP block is not supported yet` (`src/models/hy-v4-flash.cpp:501-504`). The released HF `config.json` has `num_nextn_predict_layers: 0` and ships DFly2.1 as the serving drafter; DFly2.1 is a separate 5-layer KV/Index-Share drafter and stays out of scope. The native MTP block is nevertheless trained-compatible: AngelSpec `angelspec/models/draft/mtp.py` documents the exact Hy4 flash MTP layer (MLA + compressed indexer + latent MoE with sandwich norms) and its serving alignment: at draft position `j` it pairs `hnorm(target_hidden[j])` with `enorm(token[j+1])`, uses position `j` (not `j+1`), runs one decoder layer without hyper-connections, and applies `post_attention_norm` to the attention output and `post_ffw_norm` to the FFN output before residual adds. SGLang `hunyuan_v4_nextn.py` and vLLM `hy_v4/nvidia/mtp.py` confirm the same non-iHC stacked residual structure. The block's BF16 dense and expert tensors are converted to the existing Q8_0 kernel layouts so no new kernels are required; the draft cache is primed over each processed chunk at positions `0..len-1`, and `--draft on` is opt-in so default memory is unchanged. The remaining limitation is numeric verification: llama.cpp has no MTP graph, and the draft outputs are not compared bit-for-bit against an independent end-to-end reference; topology follows AngelSpec and all guesses are verified by the trunk via `same`.
+
+**Fix** Load block 42 behind `--draft on` (default off), add `Nextn` to `Model`, convert `nextn.eh_proj` as two column halves (`join_e`, `join_h`), convert nextn dense/tiled BF16 matrices to Q8_0, store nextn routed experts as Q8_0 in the `experts.rs` layout with `NEXTN_KIND`, reject other `--draft` values for Hy4, allocate per-token draft KV/indexer caches only when nextn is loaded, prime them from prompt chunks, and run the MTP step with sparse attention, pooled indexer, latent MoE and shared head. Add speculative verification to `generate` while preserving exact sampling semantics and `same` equality.
+
+**Tests** `nextn_loads_only_when_asked_and_costs_memory`, `nextn_bf16_experts_use_the_q8_layout`; short and long `same --draft on`; `hy4-test` unchanged because no kernels changed; default-off loader assertions and opt-out tests.
+
 ## Tasks
 
 Legend: `[ ]` = not started, `[~]` = in progress, `[x]` = done. A row is `[x]` only after its tests pass and the phase gate is green.
@@ -260,11 +268,11 @@ Legend: `[ ]` = not started, `[~]` = in progress, `[x]` = done. A row is `[x]` o
 | 111 | [x]  | 8     | Add `see` and `logits --picture` checks against mtmd/HF reference                      | `src/hy4/eyes.rs`, `kernels/hy4.cpp`                                   | Medium   |
 | 112 | [x]  | 8     | Add picture chat fixture tests for image token placement                               | `src/hy4/chat.rs`                                                      | Medium   |
 | 113 | [x]  | 8     | Add tests for position resampling and M-RoPE image positions                           | `src/hy4/eyes.rs`, `src/hy4/plain.rs`                                  | Medium   |
-| 114 | [ ]  | 9     | Load block 42 nextn tensors including `nextn.*` behind a flag                          | `src/hy4/model.rs`                                                     | Low      |
-| 115 | [ ]  | 9     | Add the MTP draft pass for nextn block 42                                              | `src/hy4/graph.rs`                                                     | Low      |
-| 116 | [ ]  | 9     | Add guess validation with `same` and record the reference limitation                   | `src/hy4/engine.rs`                                                    | Low      |
-| 117 | [ ]  | 9     | Add nextn memory cost and opt-out tests                                                | `src/hy4/model.rs`                                                     | Low      |
-| 118 | [ ]  | 9     | Compare draft outputs with a reference or mark them unverified                         | `src/hy4/test.rs`                                                      | Low      |
+| 114 | [x]  | 9     | Load block 42 nextn tensors including `nextn.*` behind `--draft on` (default off)    | `src/hy4/model.rs`, `src/main.rs`                                      | Low      |
+| 115 | [x]  | 9     | Add the MTP draft pass for nextn block 42                                              | `src/hy4/engine.rs`                                                    | Low      |
+| 116 | [x]  | 9     | Add guess validation with `same` and record the reference limitation                   | `src/hy4/engine.rs`, `docs/plans/hy4-flash.md`                         | Low      |
+| 117 | [x]  | 9     | Add nextn memory cost and opt-out tests                                                | `src/hy4/model.rs`                                                     | Low      |
+| 118 | [x]  | 9     | Compare draft topology with AngelSpec/SGLang/vLLM and mark numeric output unverified  | `src/hy4/model.rs`, `src/hy4/engine.rs`, `docs/plans/hy4-flash.md`     | Low      |
 | 119 | [ ]  | 10    | Add hy4 to `start.py` MODELS and `monitor.py` NAMES and OPTIONS                        | `tools/start.py`, `tools/monitor.py`                                   | Medium   |
 | 120 | [ ]  | 10    | Add hy4 to `pyroclast.ps1` ValidateSet, LABEL and FILE maps                            | `pyroclast.ps1`                                                        | Medium   |
 | 121 | [ ]  | 10    | Add hy4 arch and model-name branches to `server_test.py`                               | `tools/server_test.py`                                                 | Medium   |
@@ -283,6 +291,14 @@ Legend: `[ ]` = not started, `[~]` = in progress, `[x]` = done. A row is `[x]` o
 - Kernel gate: all 55 Hy4 kernels report `.vgpr_spill_count: 0` on gfx1030, gfx1100 and gfx1200; all non-Hy4 gfx1100 code objects match the previously recorded hashes.
 - SWA ring: kept at 16,384 slots (two maximum pictures plus the 512-token window); `open_eyes` rejects prompts whose picture tokens plus the text window exceed it, and the 16K context budget still fits.
 
+## Phase 9 verification
+
+- References: AngelSpec `angelspec/models/draft/mtp.py` and `angelspec/training/mtp_trainer.py` define the Hy4 flash MTP layer (sparse MLA + compressed indexer + latent MoE, sandwich post norms, no hyper-connections) and the serving alignment `raw_h[j] + token[j+1]` at position `j`; SGLang `hunyuan_v4_nextn.py` and vLLM `hy_v4/nvidia/mtp.py` confirm the same residual structure and top-k sharing. llama.cpp still skips block 42 and throws `the MTP block is not supported yet` (`hy-v4-flash.cpp:501-504`); the released HF config has `num_nextn_predict_layers: 0` and uses DFly2.1, which remains out of scope. The GGUF carries `nextn_predict_layers: 1` and a trained-looking block 42.
+- Loader and opt-out: `--draft on` is opt-in; default runs still report 7.16 GiB VRAM and 20,992 experts (85.3 GiB RAM). `--draft on` reports 7.30 GiB VRAM and 21,504 experts (88.9 GiB RAM): about 0.14 GiB extra VRAM for converted dense tensors and 3.6 GiB RAM for the 512 nextn experts. Default loader tests assert no `blk.42` jobs; nextn tests assert extra VRAM, the extra MoE class and exact Q8 expert block placement.
+- Tests: `cargo test --release` passes 251 tests (16 ignored), including `hy4::model::tests::nextn_loads_only_when_asked_and_costs_memory` and `hy4::model::tests::nextn_bf16_experts_use_the_q8_layout`. No kernel was changed, so the Phase 8 kernel spill/disassembly gate still applies.
+- Guess validation: `same --draft on --at 60 --n 8 --ctx 1024` gives control 8/8 and guessed 8/8 identical at temperatures 0, 0.7 and 1 (3 of 8 guesses right per temperature in that prompt). `same --draft on --at 5000 --n 20 --ctx 16384` gives control 20/20 and guessed 20/20 identical at temperatures 0, 0.7 and 1 (12, 13 and 10 passes; 8, 7 and 10 guesses right; 3 to 4 tok/s against 5 tok/s control).
+- Limitation: numeric draft logits/outputs are not compared bit-for-bit with an independent end-to-end reference because llama.cpp has no MTP graph; topology follows AngelSpec/vLLM/SGLang, `same` verifies every accepted guess with the trunk, and the draft path is slower than no guesses on these short tests. Block 42 is converted from BF16 to Q8_0 for the existing kernel layouts; this affects only guesses, which are verified. The full `--at 5000` run used `--n 20`; the server test waits for Phase 10 to add Hy4 branches to `tools/server_test.py`.
+
 ## Phase roll-up
 
 | Phase | Done | Scope                                                  | Rows    |
@@ -295,7 +311,7 @@ Legend: `[ ]` = not started, `[~]` = in progress, `[x]` = done. A row is `[x]` o
 | 6     | [x]  | Engine, decode path, commands and short smoke tests    | 78-88   |
 | 7     | [x]  | Prompt kernels, long checks, memory and pace           | 89-97   |
 | 8     | [x]  | Vision reader, M-RoPE and pictures                     | 98-113  |
-| 9     | [ ]  | Draft nextn head and limitation handling               | 114-118 |
+| 9     | [x]  | Draft nextn head and limitation handling               | 114-118 |
 | 10    | [ ]  | Tools, docs, server tests and benchmark                | 119-126 |
 
 ## Verification gate
@@ -340,4 +356,4 @@ Rules from `AGENTS.md` and corrected additions that every phase must honour:
 - Changelog entries, version bumps and regenerated README charts: the maintainer does these per `AGENTS.md`.
 - Real RDNA 2, RDNA 4 and Linux hardware runs: only the test builds run here.
 - Refactors of the existing engines to share code with hy4 beyond the small shared-helper and compile-unit bridge in tasks 41-45; their behaviour must not change.
-- MTP/nextn behaviour beyond the optional Phase 9 tasks because llama.cpp's Hy4.1 flash reference does not yet implement the MTP graph (`hy-v4-flash.cpp:501-504`).
+- MTP/nextn beyond the optional Phase 9 scope: DFly2.1 remains out of scope and llama.cpp still has no MTP graph, so block 42 numeric draft outputs remain unverified against an end-to-end reference.

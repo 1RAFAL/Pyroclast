@@ -55,7 +55,7 @@ const USAGE: &str = "Pyroclast - NemoChonk Nano 95B, Qwen4 35B-A3B or Muse Glimm
   pyroclast probe                                                    hardware checks, no model needed
   pyroclast --version                                                which version this is
 
-Common: --model nemochonk|qwen4|muse|DIR  --ple FILE (Qwen4: n-gram table from a separate GGUF)  --ctx N (longest chat in tokens; without it what the model was made for, if it fits)  --chunk 16384  --reserve GIB (VRAM left for others)  --swaps 16 (8-bit Qwen4: 32)  --guess 3 (tokens guessed per pass, 0 = off)  --draft DIR|off (draft head or draft model)
+Common: --model nemochonk|qwen4|muse|DIR  --ple FILE (Qwen4: n-gram table from a separate GGUF)  --ctx N (longest chat in tokens; without it what the model was made for, if it fits)  --chunk 16384  --reserve GIB (VRAM left for others)  --swaps 16 (8-bit Qwen4: 32)  --guess 3 (tokens guessed per pass, 0 = off)  --draft DIR|on|off (draft head or draft model; Hy4: on loads its nextn block)
         --gpu N (which graphics card, if there are several)  --card GIB (use no more VRAM than a card of this size has)  --ram GIB (use no more RAM than this)
         --ssd auto|on|off (whether the rarest experts may stay on the SSD: if they fit nowhere else, for a longer context too, or never)
         --table auto|ram|disk (Qwen4: whether its word table for the layers lies in RAM or stays on the SSD)
@@ -213,13 +213,17 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     let cpu_pace = ["prefill-cpu-cost", "prefill-cpu-cost-1k"].iter().any(|k| a.str(k).is_some()).then_some((1.0, 1.0));
     let mut g = gguf::Gguf::open(&model_dir(a)?)?;
     let tk = tok::Tokenizer::load(&g)?;
-    if tk.family == tok::Family::Hy4 {
+    let hy4_draft = if tk.family == tok::Family::Hy4 {
         let kv = a.str("kv").map_or(Ok(run::Kv::F16), run::Kv::parse)?;
         if kv != run::Kv::F16 { return Err(format!("--kv {}: Hy4 keeps its latent KV and indexer caches in f16 only", kv.name())); }
         if a.str("ple").is_some() { return Err("--ple is only for Qwen4 and DeepSeek models".into()); }
         if a.num("kv-spill", 0.0f64)? != 0.0 { return Err("--kv-spill is not supported for Hy4 models".into()); }
-        if a.str("draft").is_some_and(|d| d != "off") { return Err("--draft is not supported for Hy4 models yet".into()); }
-    }
+        match a.str("draft") {
+            None | Some("off") => false,
+            Some("on") => true,
+            Some(x) => return Err(format!("--draft {x}: Hy4 uses on or off; its nextn block is inside the model file")),
+        }
+    } else { false };
     let (qwen, deepseek) = (tk.family == tok::Family::Qwen, tk.family == tok::Family::DeepSeek);
     if let Some(file) = a.str("ple") {
         if !qwen && !deepseek { return Err("--ple is only for Qwen4 and DeepSeek models".into()); }
@@ -249,7 +253,7 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
         let v = m.vram + d.as_ref().map_or(0, |d| d.vram);
         (Loaded::M(m, d), v, None)
     } else if tk.family == tok::Family::Hy4 {
-        let m = hy4::model::Model::load(&g, 16)?;
+        let m = hy4::model::Model::load_draft(&g, 16, hy4_draft)?;
         let v = m.vram;
         (Loaded::H(m), v, None)
     } else if deepseek {

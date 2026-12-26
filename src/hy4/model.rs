@@ -1,6 +1,6 @@
 // Hy4.1 flash (hy_v4_flash): geometry, the loader of its trunk weights, its Engram table and its routed experts.
 #![allow(dead_code)]
-use super::{kq, maths};
+use super::{experts, kq, maths};
 use super::table::Table;
 use crate::gguf::{self, Aligned, Gguf, Tensor};
 use crate::hip::{Ptr, Stream};
@@ -64,6 +64,8 @@ pub const SPARSE_LAYERS: [usize; 13] = [0, 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 
 pub const MOE_START: usize = 1;
 pub const MOE_COUNT: usize = BLOCKS - MOE_START;
 pub const PIECES: [u8; 2] = [3, 3];
+/// Sentinel in `Model::kinds` for block 42's BF16-from-file Q8_0 experts (the `experts.rs` layout).
+pub const NEXTN_KIND: u16 = u16::MAX;
 const EXPS: [&str; 3] = ["gate", "up", "down"];
 const STAGE: usize = 24 << 20;
 
@@ -126,18 +128,25 @@ pub struct Block {
     pub ffn: Ffn,
     pub engram: Option<Engram>,
 }
+/// Block 42 (nextn/MTP) of a file loaded with its draft head enabled. It has no hyper-connection mixers.
+pub struct Nextn {
+    pub enorm: Ptr, pub hnorm: Ptr, pub join_e: Mat, pub join_h: Mat,
+    pub attn: Attn, pub ffn_norm: Ptr, pub post_ffw_norm: Ptr,
+    pub moe: Box<Moe>, pub head_norm: Ptr,
+}
 
 pub struct Model {
     pub blocks: Vec<Block>,
     pub head: Head,
     pub output_norm: Ptr,
     pub head_hc: HeadMix,
+    pub nextn: Option<Nextn>,
     pub table: Table,
     pub rows: Rows,
     pub store: Store,
     /// classes of the routed experts, by MoE layer (compact: layer 0 is block 1)
     classes: (Vec<u8>, Sizes),
-    /// kq::KINDS index for each MoE layer
+    /// kq::KINDS index for each MoE layer; `NEXTN_KIND` for block 42 when it is loaded
     pub kinds: Vec<u16>,
     names: Vec<String>,
     pub source: Option<Gguf>,
@@ -425,12 +434,15 @@ impl Model {
         Rows::open(Place { path: g.paths[x.file].clone(), off: x.off, row: x.bytes_of(ENGRAM_ROW), rows: ENGRAM_ROWS })
     }
 
-    pub fn load(g: &Gguf, threads: usize) -> Result<Model, String> {
+    /// Loads the trunk only: block 42 stays unallocated unless `--draft on` was asked for.
+    pub fn load(g: &Gguf, threads: usize) -> Result<Model, String> { Self::load_draft(g, threads, false) }
+
+    pub fn load_draft(g: &Gguf, threads: usize, with_nextn: bool) -> Result<Model, String> {
         Model::check(g)?;
         let table = Table::load(g)?;
         let rows = Model::table(g)?;
         let mut l = Loader::new(g, false);
-        let Plan { blocks, head, output_norm, head_hc, kinds } = plan(&mut l)?;
+        let Plan { blocks, head, output_norm, head_hc, kinds, nextn } = plan(&mut l, with_nextn)?;
         let embed_bytes = VOCAB * H / 32 * 34;
         for from in (0..VOCAB).step_by(4096) {
             l.jobs.push(Job::Embed { from, rows: 4096.min(VOCAB - from) });
@@ -441,23 +453,31 @@ impl Model {
         let (later, now) = std::mem::take(&mut l.jobs).into_iter().partition(|j| matches!(j, Job::Experts { .. }));
         run_all(g, now, threads.max(1), &Store::none(), &kinds, embed, false)?;
         let ctx = g.int("hy_v4_flash.context_length").unwrap_or(1 << 20) as usize;
-        let classes = Sizes::of(&kinds.iter().map(|&k| kq::used(k as usize)).collect::<Vec<_>>());
+        let layer_sizes: Vec<usize> = kinds.iter().map(|&k| if k == NEXTN_KIND { experts::SLOT } else { kq::used(k as usize) }).collect();
+        let classes = Sizes::of(&layer_sizes);
         let vram = l.v.total;
         let rope_sections = g.meta.contains_key(&key("rope.dimension_sections"));
-        Ok(Model { blocks, head, output_norm, head_hc, table, rows, store: Store::none(), classes, kinds, names: vec![], source: None, later, host: embed_bytes + crate::rows::CACHE, embed_dev, ctx, vram, rope_sections })
+        Ok(Model { blocks, head, output_norm, head_hc, nextn, table, rows, store: Store::none(), classes, kinds, names: vec![], source: None, later, host: embed_bytes + crate::rows::CACHE, embed_dev, ctx, vram, rope_sections })
     }
 
-    pub fn all(&self) -> usize { MOE_COUNT * EXPERTS }
+    pub fn all(&self) -> usize { self.kinds.len() * EXPERTS }
     pub fn moe_blocks(&self) -> Vec<usize> { (MOE_START..=BLOCKS).collect() }
     pub fn places(&self) -> Sizes { self.classes.1.clone() }
     pub fn class(&self, id: usize) -> u8 { self.classes.0[id / EXPERTS] }
-    pub fn size(&self, id: usize) -> usize { kq::used(self.kinds[id / EXPERTS] as usize) }
+    pub fn size(&self, id: usize) -> usize {
+        match self.kinds[id / EXPERTS] { NEXTN_KIND => experts::SLOT, k => kq::used(k as usize) }
+    }
     pub fn slot(&self) -> usize { self.classes.1.large() }
     pub fn mark(&self) -> u32 { 0 }
     pub fn cost(&self) -> (f64, f64) { kq::COST }
     pub fn timed(&self) -> Option<(f64, f64)> { Some(kq::TIMED) }
     pub fn usual() -> Option<Vec<f32>> { None }
-    pub fn weights(&self, id: usize) -> maths::E { maths::E { p: self.expert(id), kind: self.kinds[id / EXPERTS] as usize + 1, more: std::ptr::null() } }
+    pub fn weights(&self, id: usize) -> maths::E {
+        match self.kinds[id / EXPERTS] {
+            NEXTN_KIND => maths::E { p: self.expert(id), kind: 0, more: std::ptr::null() },
+            k => maths::E { p: self.expert(id), kind: k as usize + 1, more: std::ptr::null() },
+        }
+    }
     pub fn expert(&self, id: usize) -> *const u8 { self.store.at(id) }
 
     /// Loads the experts into `places` places in RAM; the ones with an address in `direct` end up there, in VRAM, and only there.
@@ -473,7 +493,7 @@ impl Model {
         if self.store.on_ssd {
             self.source = Some(g.twin()?);
             self.store.pieces = PIECES;
-            self.names = (0..MOE_COUNT * 3).map(|i| format!("blk.{}.ffn_{}_exps.weight", MOE_START + i / 3, EXPS[i % 3])).collect();
+            self.names = (0..self.kinds.len() * 3).map(|i| format!("blk.{}.ffn_{}_exps.weight", MOE_START + i / 3, EXPS[i % 3])).collect();
             jobs = jobs.into_iter().flat_map(|j| match j {
                 Job::Experts { name, b, which, e0, e1 } => {
                     let base = (b - MOE_START) * EXPERTS;
@@ -532,13 +552,17 @@ enum Job {
     Tiled { name: String, head: usize, to: TiledQ8 },
     /// rows of the BF16 output head
     Head { name: &'static str, from: usize, rows: usize, to: Ptr, k: usize },
+    /// rows of a BF16 tensor converted to a Q8_0 device matrix; `src_k` columns per row, from `col` on, `to.k` of them
+    Bf16 { name: String, from: usize, rows: usize, to: Mat, src_k: usize, col: usize },
+    /// one head of a BF16 tiled tensor converted to Q8_0
+    TiledBf16 { name: String, head: usize, to: TiledQ8 },
     /// rows of the page-locked Q8_0 embedding matrix
     Embed { from: usize, rows: usize },
     /// experts e0..e1 of one MoE block; which: 0 gate, 1 up, 2 down
     Experts { name: String, b: usize, which: usize, e0: usize, e1: usize },
 }
 fn job_name(j: &Job) -> &str {
-    match j { Job::Q8 { name, .. } | Job::Tiled { name, .. } | Job::Experts { name, .. } => name, Job::Head { name, .. } => name, Job::Embed { .. } => "token_embd.weight" }
+    match j { Job::Q8 { name, .. } | Job::Tiled { name, .. } | Job::Bf16 { name, .. } | Job::TiledBf16 { name, .. } | Job::Experts { name, .. } => name, Job::Head { name, .. } => name, Job::Embed { .. } => "token_embd.weight" }
 }
 
 struct Loader<'a> { g: &'a Gguf, jobs: Vec<Job>, v: crate::mem::Vram, s: Stream, dry: bool }
@@ -555,6 +579,14 @@ impl Loader<'_> {
     fn floats(&mut self, name: &str, n: usize) -> Result<Ptr, String> {
         let t = self.g.tensor(name)?;
         if t.ty != gguf::F32 || t.count() != n { return Err(format!("{name}: expected F32 with {n} values, found type {} {}", t.ty, t.count())); }
+        if self.dry { return Ok(self.v.get(n * 4)); }
+        let v = self.g.floats(name)?;
+        Ok(self.dev(&v))
+    }
+    /// A BF16/F32 small tensor taken as f32 on the device; block 42's indexer.proj is BF16 in the file.
+    fn floats_any(&mut self, name: &str, n: usize) -> Result<Ptr, String> {
+        let t = self.g.tensor(name)?;
+        if !matches!(t.ty, gguf::BF16 | gguf::F16 | gguf::F32) || t.count() != n { return Err(format!("{name}: expected F32/BF16/F16 with {n} values, found type {} {}", t.ty, t.count())); }
         if self.dry { return Ok(self.v.get(n * 4)); }
         let v = self.g.floats(name)?;
         Ok(self.dev(&v))
@@ -579,6 +611,27 @@ impl Loader<'_> {
         for head in 0..heads { self.jobs.push(Job::Tiled { name: name.into(), head, to: m }); }
         Ok(m)
     }
+    /// A BF16 matrix [src_k, n] converted to a Q8_0 device matrix [k, n] from columns `col` on.
+    fn q8_bf16(&mut self, name: &str, k: usize, n: usize, src_k: usize, col: usize) -> Result<Mat, String> {
+        let t = self.g.tensor(name)?;
+        if t.ty != gguf::BF16 || t.dims.as_slice() != [src_k, n] || col + k > src_k { return Err(format!("{name}: expected BF16 [{src_k}, {n}], found type {} {:?}", t.ty, t.dims)); }
+        let w = self.v.get(n * k + n * k / 16);
+        let m = Mat { w, s: w + (n * k) as Ptr, k, n };
+        let step = (((STAGE - STAGE / 16) / (k + k / 16)).max(1)).min(n);
+        for from in (0..n).step_by(step) {
+            self.jobs.push(Job::Bf16 { name: name.into(), from, rows: step.min(n - from), to: m, src_k, col });
+        }
+        Ok(m)
+    }
+    fn tiled_bf16(&mut self, name: &str, k: usize, n: usize, heads: usize) -> Result<TiledQ8, String> {
+        let t = self.g.tensor(name)?;
+        if t.ty != gguf::BF16 || t.dims.as_slice() != [k, n, heads] { return Err(format!("{name}: expected BF16 [{k}, {n}, {heads}], found type {} {:?}", t.ty, t.dims)); }
+        let each = heads * n * k;
+        let w = self.v.get(each + each / 16);
+        let m = TiledQ8 { w, s: w + each as Ptr, k, n, heads };
+        for head in 0..heads { self.jobs.push(Job::TiledBf16 { name: name.into(), head, to: m }); }
+        Ok(m)
+    }
     fn bf16(&mut self, name: &'static str, k: usize, n: usize) -> Result<Head, String> {
         let t = self.g.tensor(name)?;
         if t.ty != gguf::BF16 || t.dims.as_slice() != [k, n] { return Err(format!("{name}: expected BF16 [{k}, {n}], found type {} {:?}", t.ty, t.dims)); }
@@ -591,11 +644,11 @@ impl Loader<'_> {
     }
 }
 
-struct Plan { blocks: Vec<Block>, head: Head, output_norm: Ptr, head_hc: HeadMix, kinds: Vec<u16> }
+struct Plan { blocks: Vec<Block>, head: Head, output_norm: Ptr, head_hc: HeadMix, kinds: Vec<u16>, nextn: Option<Nextn> }
 
-fn plan(l: &mut Loader) -> Result<Plan, String> {
+fn plan(l: &mut Loader, with_nextn: bool) -> Result<Plan, String> {
     let mut blocks = Vec::with_capacity(BLOCKS);
-    let mut kinds = Vec::with_capacity(MOE_COUNT);
+    let mut kinds = Vec::with_capacity(MOE_COUNT + with_nextn as usize);
     for b in 0..BLOCKS {
         let n = |s: &str| format!("blk.{b}.{s}");
         let heads = head_count(b);
@@ -671,10 +724,111 @@ fn plan(l: &mut Loader) -> Result<Plan, String> {
         } else { None };
         blocks.push(Block { hc_attn, hc_ffn, attn, ffn_norm, post_ffw_norm, ffn, engram });
     }
+    let nextn = if with_nextn {
+        let b = NEXTN;
+        let n = |s: &str| format!("blk.{b}.{s}");
+        let heads = HEADS_SPARSE;
+        let qdim = heads * KEY_MLA;
+        let vdim = heads * VAL_MLA;
+        let indexer = Indexer {
+            attn_k: l.q8_bf16(&n("indexer.attn_k.weight"), H, INDEXER_KEY, H, 0)?,
+            attn_q_b: l.q8_bf16(&n("indexer.attn_q_b.weight"), QR, INDEXER_HEADS * INDEXER_KEY, QR, 0)?,
+            k_norm: l.floats(&n("indexer.k_norm.weight"), INDEXER_KEY)?,
+            proj: l.floats_any(&n("indexer.proj.weight"), H * INDEXER_HEADS)?,
+            comp_ape: l.floats(&n("indexer_compressor_ape.weight"), INDEXER_KEY * KPOOL)?,
+            comp_gate: l.q8_bf16(&n("indexer_compressor_gate.weight"), INDEXER_KEY, INDEXER_KEY, INDEXER_KEY, 0)?,
+            comp_norm: l.floats(&n("indexer_compressor_norm.weight"), INDEXER_KEY)?,
+            comp_value: l.q8_bf16(&n("indexer_compressor_value.weight"), INDEXER_KEY, INDEXER_KEY, INDEXER_KEY, 0)?,
+        };
+        let attn = Attn {
+            norm: l.floats(&n("attn_norm.weight"), H)?,
+            q_a: l.q8_bf16(&n("attn_q_a.weight"), H, QR, H, 0)?,
+            q_a_norm: l.floats(&n("attn_q_a_norm.weight"), QR)?,
+            q_b: l.q8_bf16(&n("attn_q_b.weight"), QR, qdim, QR, 0)?,
+            kv_a_mqa: l.q8_bf16(&n("attn_kv_a_mqa.weight"), H, KEY_LEN, H, 0)?,
+            kv_a_norm: l.floats(&n("attn_kv_a_norm.weight"), KVR)?,
+            k_b: l.tiled_bf16(&n("attn_k_b.weight"), NOPE, KVR, heads)?,
+            v_b: l.tiled_bf16(&n("attn_v_b.weight"), KVR, VAL_MLA, heads)?,
+            gate: l.q8_bf16(&n("attn_gate.weight"), H, vdim, H, 0)?,
+            output: l.q8_bf16(&n("attn_output.weight"), vdim, H, vdim, 0)?,
+            sinks: l.floats(&n("attn_sinks.weight"), heads)?,
+            post_norm: l.floats(&n("post_attention_norm.weight"), H)?,
+            indexer: Some(indexer),
+        };
+        let ffn_norm = l.floats(&n("ffn_norm.weight"), H)?;
+        let post_ffw_norm = l.floats(&n("post_ffw_norm.weight"), H)?;
+        for (which, suffix) in EXPS.iter().enumerate() {
+            let name = n(&format!("ffn_{suffix}_exps.weight"));
+            for e in 0..EXPERTS { l.jobs.push(Job::Experts { name: name.clone(), b, which, e0: e, e1: e + 1 }); }
+        }
+        kinds.push(NEXTN_KIND);
+        Some(Nextn {
+            enorm: l.floats(&n("nextn.enorm.weight"), H)?,
+            hnorm: l.floats(&n("nextn.hnorm.weight"), H)?,
+            join_e: l.q8_bf16(&n("nextn.eh_proj.weight"), H, H, 2 * H, 0)?,
+            join_h: l.q8_bf16(&n("nextn.eh_proj.weight"), H, H, 2 * H, H)?,
+            attn, ffn_norm, post_ffw_norm,
+            moe: Box::new(Moe {
+                router: l.floats(&n("ffn_gate_inp.weight"), H * EXPERTS)?,
+                bias: l.floats(&n("exp_probs_b.bias"), EXPERTS)?,
+                routed_down: l.q8_bf16(&n("ffn_routed_down.weight"), H, LATENT, H, 0)?,
+                routed_up: l.q8_bf16(&n("ffn_routed_up.weight"), LATENT, H, LATENT, 0)?,
+                shared_gate: l.q8_bf16(&n("ffn_gate_shexp.weight"), H, M, H, 0)?,
+                shared_up: l.q8_bf16(&n("ffn_up_shexp.weight"), H, M, H, 0)?,
+                shared_down: l.q8_bf16(&n("ffn_down_shexp.weight"), M, H, M, 0)?,
+                kind: NEXTN_KIND,
+            }),
+            head_norm: l.floats(&n("nextn.shared_head_norm.weight"), H)?,
+        })
+    } else { None };
     let output_norm = l.floats("output_norm.weight", H)?;
     let head_hc = HeadMix { func: l.floats("output_hc_fn.weight", 4 * H * HC)?, base: l.floats("output_hc_base.weight", HC)?, scale: l.floats("output_hc_scale.weight", 1)? };
     let head = l.bf16("output.weight", H, VOCAB)?;
-    Ok(Plan { blocks, head, output_norm, head_hc, kinds })
+    Ok(Plan { blocks, head, output_norm, head_hc, kinds, nextn })
+}
+
+/// One 32-wide BF16 block as Q8_0: an f16 scale and 32 signed bytes.
+fn q8_from_bf16(src: &[u8]) -> ([u8; 32], [u8; 2]) {
+    let mut v = [0f32; 32];
+    let mut mx = 0f32;
+    for i in 0..32 {
+        let x = gguf::bf16_to_f32(u16::from_le_bytes([src[i * 2], src[i * 2 + 1]]));
+        v[i] = x;
+        if x.abs() > mx { mx = x.abs(); }
+    }
+    let sh = gguf::f32_to_f16(mx / 127.0).to_le_bytes();
+    let scale = gguf::f16_to_f32(u16::from_le_bytes(sh));
+    let mut q = [0u8; 32];
+    if scale != 0.0 {
+        let up = scale.recip();
+        for i in 0..32 { q[i] = (v[i] * up).round().clamp(-127.0, 127.0) as i8 as u8; }
+    }
+    (q, sh)
+}
+
+/// Writes one BF16 expert matrix (`which`: 0 gate, 1 up, 2 down) as the Q8_0 `experts.rs` layout of block 42.
+fn store_bf16_expert(src: &[u8], dst: *mut u8, which: usize) {
+    let (h, m) = (super::sizes::H, super::sizes::M);
+    let kb = h / 32;
+    let w1 = 2 * m * h;
+    let s1 = w1 / 16;
+    let w2 = h * m;
+    let s2 = w2 / 16;
+    let out = unsafe { std::slice::from_raw_parts_mut(dst, w1 + s1 + w2 + s2) };
+    for r in 0..m {
+        for c in 0..kb {
+            let at = (r * h + c * 32) * 2;
+            let (q, sh) = q8_from_bf16(&src[at..at + 64]);
+            let (base, block) = if which < 2 {
+                (0usize, experts::place(experts::pair_row(which, r), c, kb))
+            } else {
+                (w1 + s1, experts::place(r, c, kb))
+            };
+            out[base + block * 32..base + block * 32 + 32].copy_from_slice(&q);
+            let sc = if which < 2 { w1 + block * 2 } else { w1 + s1 + w2 + block * 2 };
+            out[sc..sc + 2].copy_from_slice(&sh);
+        }
+    }
 }
 
 /// Runs the jobs in file order, so the drive sees long sequential runs. `together`: expert by expert, if they need a place only until they are whole.
@@ -685,8 +839,8 @@ fn run_all(g: &Gguf, mut jobs: Vec<Job>, threads: usize, store: &Store, kinds: &
         jobs.sort_by_cached_key(|j| {
             let t = g.tensor(job_name(j)).unwrap();
             let from = match j {
-                Job::Q8 { from, .. } | Job::Embed { from, .. } => *from,
-                Job::Tiled { head, to, .. } => *head * to.n * to.k,
+                Job::Q8 { from, .. } | Job::Bf16 { from, .. } | Job::Embed { from, .. } => *from,
+                Job::Tiled { head, to, .. } | Job::TiledBf16 { head, to, .. } => *head * to.n * to.k,
                 Job::Head { from, k, .. } => *from * *k,
                 Job::Experts { b, which, e0, .. } => {
                     let _ = (b, which);
@@ -754,6 +908,40 @@ fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, store: 
             s.copy_h2d(to.s + (head * n * k / 16) as Ptr, sc, n * k / 16);
             s.sync();
         }
+        Job::Bf16 { name, from, rows, to, src_k, col } => {
+            let t = g.tensor(name)?;
+            let d = g.read(t, from * src_k, rows * src_k, buf)?;
+            let (w, sc) = unsafe { (std::slice::from_raw_parts_mut(stage, rows * to.k), std::slice::from_raw_parts_mut(stage.add(rows * to.k), rows * to.k / 16)) };
+            for r in 0..*rows {
+                let row = &d[(r * src_k + col) * 2..][..to.k * 2];
+                for (c, chunk) in row.chunks_exact(64).enumerate() {
+                    let (q, sh) = q8_from_bf16(chunk);
+                    w[r * to.k + c * 32..r * to.k + c * 32 + 32].copy_from_slice(&q);
+                    sc[(r * to.k / 32 + c) * 2..(r * to.k / 32 + c) * 2 + 2].copy_from_slice(&sh);
+                }
+            }
+            s.copy_h2d(to.w + ((*from) * to.k) as Ptr, stage, rows * to.k);
+            s.copy_h2d(to.s + ((*from) * to.k / 16) as Ptr, unsafe { stage.add(rows * to.k) }, rows * to.k / 16);
+            s.sync();
+        }
+        Job::TiledBf16 { name, head, to } => {
+            let t = g.tensor(name)?;
+            let (k, n, kb) = (to.k, to.n, to.k / 32);
+            let d = g.read(t, head * n * k, n * k, buf)?;
+            let (w, sc) = unsafe { (std::slice::from_raw_parts_mut(stage, n * k), std::slice::from_raw_parts_mut(stage.add(n * k), n * k / 16)) };
+            for r in 0..n {
+                let row = &d[r * k * 2..][..k * 2];
+                for (c, chunk) in row.chunks_exact(64).enumerate() {
+                    let (q, sh) = q8_from_bf16(chunk);
+                    let qat = experts::place(r, c, kb);
+                    w[qat * 32..qat * 32 + 32].copy_from_slice(&q);
+                    sc[qat * 2..qat * 2 + 2].copy_from_slice(&sh);
+                }
+            }
+            s.copy_h2d(to.w + (head * n * k) as Ptr, stage, n * k);
+            s.copy_h2d(to.s + (head * n * k / 16) as Ptr, unsafe { stage.add(n * k) }, n * k / 16);
+            s.sync();
+        }
         Job::Head { name, from, rows, to, k } => {
             let t = g.tensor(name)?;
             let d = g.read(t, from * k, rows * k, buf)?;
@@ -772,15 +960,22 @@ fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, store: 
             let n = super::sizes::H * super::sizes::M;
             let t = g.tensor(name)?;
             let d = g.read(t, e0 * n, (e1 - e0) * n, buf)?;
-            let kind = kinds[b - MOE_START] as usize;
-            for (i, x) in d.chunks_exact(t.bytes_of(256)).enumerate() {
-                let (e, pos) = (e0 + i * 256 / n, i * 256 % n);
-                let id = (b - MOE_START) * EXPERTS + e;
-                let to = kq::parts_of(store.load_to(id), std::ptr::null_mut(), kind, *which == 2);
-                let block = kq::read(t.ty, x);
-                unsafe { kq::store(t.ty, &block, to, kq::pair(*which, pos), |j| kq::seat(*which, pos + j * 32)) };
+            let kind = kinds[b - MOE_START];
+            if kind == NEXTN_KIND {
+                for (i, x) in d.chunks_exact(n * 2).enumerate() {
+                    let id = (b - MOE_START) * EXPERTS + e0 + i;
+                    store_bf16_expert(x, store.load_to(id), *which);
+                }
+            } else {
+                for (i, x) in d.chunks_exact(t.bytes_of(256)).enumerate() {
+                    let (e, pos) = (e0 + i * 256 / n, i * 256 % n);
+                    let id = (b - MOE_START) * EXPERTS + e;
+                    let to = kq::parts_of(store.load_to(id), std::ptr::null_mut(), kind as usize, *which == 2);
+                    let block = kq::read(t.ty, x);
+                    unsafe { kq::store(t.ty, &block, to, kq::pair(*which, pos), |j| kq::seat(*which, pos + j * 32)) };
+                }
             }
-            for e in *e0..*e1 { store.loaded((b - MOE_START) * EXPERTS + e, kq::used(kind), stage, s); }
+            for e in *e0..*e1 { store.loaded((b - MOE_START) * EXPERTS + e, if kind == NEXTN_KIND { experts::SLOT } else { kq::used(kind as usize) }, stage, s); }
         }
     }
     Ok(())
@@ -1070,9 +1265,10 @@ mod tests {
     #[test] fn plan_does_not_touch_nextn() {
         let g = valid();
         let mut l = Loader::new(&g, true);
-        let p = plan(&mut l).unwrap();
+        let p = plan(&mut l, false).unwrap();
         assert_eq!(p.blocks.len(), BLOCKS);
         assert_eq!(p.kinds.len(), MOE_COUNT);
+        assert!(p.nextn.is_none());
         assert!(l.jobs.iter().all(|j| !job_name(j).starts_with("blk.42.") && !job_name(j).starts_with("nextn.")));
         assert!(l.jobs.iter().any(|j| matches!(j, Job::Tiled { .. })));
         assert!(l.jobs.iter().any(|j| matches!(j, Job::Q8 { .. })));
@@ -1082,6 +1278,54 @@ mod tests {
         let sizes = Sizes::of(&p.kinds.iter().map(|&k| kq::used(k as usize)).collect::<Vec<_>>());
         assert_eq!(sizes.1.classes(), 2);
         assert!(sizes.1.large() > sizes.1.of_class(0));
+    }
+    #[test] fn nextn_loads_only_when_asked_and_costs_memory() {
+        let g = valid();
+        let mut off = Loader::new(&g, true);
+        let p0 = plan(&mut off, false).unwrap();
+        let mut on = Loader::new(&g, true);
+        let p1 = plan(&mut on, true).unwrap();
+        assert_eq!(p0.kinds.len(), MOE_COUNT);
+        assert_eq!(p1.kinds.len(), MOE_COUNT + 1);
+        assert_eq!(p1.kinds[MOE_COUNT], NEXTN_KIND);
+        assert!(p1.nextn.is_some());
+        assert!(on.jobs.iter().any(|j| job_name(j) == "blk.42.nextn.eh_proj.weight"));
+        assert!(on.jobs.iter().any(|j| job_name(j) == "blk.42.ffn_gate_exps.weight"));
+        assert!(on.jobs.iter().any(|j| job_name(j) == "blk.42.attn_k_b.weight"));
+        assert!(on.jobs.iter().filter(|j| job_name(j).starts_with("blk.42.") || job_name(j).starts_with("nextn.")).all(|j| match j { Job::Experts { b, .. } => *b == NEXTN && job_name(j).starts_with("blk.42.ffn_"), _ => job_name(j).starts_with("blk.42.") }));
+        assert!(on.v.total > off.v.total);
+        let layers: Vec<usize> = p1.kinds.iter().map(|&k| if k == NEXTN_KIND { experts::SLOT } else { kq::used(k as usize) }).collect();
+        let sizes = Sizes::of(&layers);
+        assert_eq!(sizes.1.classes(), 3);
+        assert!(off.jobs.iter().all(|j| !job_name(j).starts_with("blk.42.") && !job_name(j).starts_with("nextn.")));
+    }
+    #[test] fn nextn_bf16_experts_use_the_q8_layout() {
+        let (h, m) = (crate::hy4::sizes::H, crate::hy4::sizes::M);
+        let n = h * m;
+        let mut seed = 0x1234_5678u32;
+        let mut next = move || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); ((seed >> 8) as f32 / 8388608.0) - 1.0 };
+        let enc = |s: &mut dyn FnMut() -> f32| -> Vec<u8> { (0..n).flat_map(|_| ((s().to_bits() >> 16) as u16).to_le_bytes()).collect() };
+        let src = [enc(&mut next), enc(&mut next), enc(&mut next)];
+        let mut dst = vec![0u8; experts::SLOT];
+        for which in 0..3 { store_bf16_expert(&src[which], dst.as_mut_ptr(), which); }
+        let kb = h / 32;
+        let w1 = 2 * m * h;
+        let s1 = w1 / 16;
+        let w2 = h * m;
+        let wb = |i: usize, c: usize, which: usize| -> (Vec<u8>, [u8; 2]) {
+            let at = (i * h + c * 32) * 2;
+            let (q, sh) = q8_from_bf16(&src[which][at..at + 64]);
+            (q.to_vec(), sh)
+        };
+        for which in 0..3 {
+            for &(r, c) in &[(0usize, 0usize), (1, 1), (17, 7), (255, 47), (m - 1, kb - 1)] {
+                let (q, sh) = wb(r, c, which);
+                let (row, base, sc_base) = if which < 2 { (experts::pair_row(which, r), 0, w1) } else { (r, w1 + s1, w1 + s1 + w2) };
+                let block = experts::place(row, c, kb);
+                assert_eq!(&dst[base + block * 32..base + block * 32 + 32], q.as_slice(), "which {which} r {r} c {c}");
+                assert_eq!(&dst[sc_base + block * 2..sc_base + block * 2 + 2], &sh, "scale which {which} r {r} c {c}");
+            }
+        }
     }
     #[test]
     fn unlocked_store_has_free_places_and_no_locks() {
@@ -1118,9 +1362,14 @@ mod tests {
         assert!(spans.last().unwrap().1 <= shard1);
         // nextn is present and validated, but the default plan neither allocates nor reads it
         let mut l = Loader::new(&g, true);
-        let p = plan(&mut l).unwrap();
+        let p = plan(&mut l, false).unwrap();
+        let off_vram = l.v.total;
         assert_eq!(p.blocks.len(), BLOCKS);
         assert!(l.jobs.iter().all(|j| !job_name(j).starts_with("blk.42.") && !job_name(j).starts_with("nextn.")));
+        let mut l = Loader::new(&g, true);
+        let p = plan(&mut l, true).unwrap();
+        assert!(p.nextn.is_some() && l.v.total > off_vram);
+        assert!(l.jobs.iter().any(|j| job_name(j) == "blk.42.nextn.eh_proj.weight"));
         // the second-shard F8 table opens through Rows and Place
         let rows = Model::table(&g).unwrap();
         assert_eq!(rows.row(), ENGRAM_ROW);
