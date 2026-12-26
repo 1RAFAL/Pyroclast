@@ -93,13 +93,13 @@ matrices of an expert may differ too:
 
 Name the file, `--model path/to/model.gguf`. A file that does not fit says which tensor is the reason. A file without a draft head uses the one in `models\NemoChonk-MTP`.
 
-- **Should work:** 39 of 75 files on Hugging Face by their headers. Most of the others have experts in IQ1, IQ2 or IQ3_XXS. Those need them in every layer, see [below](#nemochonk-in-3-bits-gsq-rco).
+- **Should work:** 39 of 75 files on Hugging Face by their headers. Most of the others have experts in IQ1, IQ2 or IQ3_XXS. Those need them in every layer, see [below](#nemochonk-in-2-and-3-bits-gsq-rco).
 - **No real finetune was run yet.** Tested was the listed file with its experts turned into five other mixes, layer by layer, without changing a number: it writes the same text.
 - **Files with MXFP4 experts and 8- or 16-bit matrices** use the same GPU code as before.
 
 [Numbers and checks](bench-results/2026-12-26-nemochonk-any-format/README.md)
 
-### NemoChonk in 3 bits (GSQ-RCO)
+### NemoChonk in 2 and 3 bits (GSQ-RCO)
 
 [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF) made files in which every matrix has the format that hurts it least, from 1.75 to 4.5 bits.
 
@@ -116,14 +116,18 @@ The draft head and the picture reader are found in the model's folder.
 | File | Works |
 | --- | --- |
 | IQ3_S (37.2 GiB) | yes, tested on one PC |
-| IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS | should, all their formats are supported, but nobody has tried them |
+| IQ2_XXS (26.2 GiB) | yes, tested on one PC |
+| IQ3_XXS, IQ2_S, IQ2_XS | should, all their formats are supported, but nobody has tried them |
 
-Beside Unsloth's 4-bit file on a PC with an RX 7900 XTX, a Ryzen 7 5800X3D and 64 GB of RAM:
+IQ3_S beside Unsloth's 4-bit file on a PC with an RX 7900 XTX, a Ryzen 7 5800X3D and 64 GB of RAM:
 
 - **8 GiB less RAM for the experts,** and with 24 GB of graphics memory about 6,100 experts on the card instead of 4,200.
 - **As fast at writing** (about 130 tokens per second), 4 to 6% slower at reading.
 - **As exact:** the distance from a full-precision calculation of the file (mean KL divergence) is 0.001 for code and 0.0025 for prose.
 - At temperature 0 it can get stuck in a loop while thinking. The file does that in full precision too; with 0.7 it did not.
+
+IQ2_XXS beside the 4-bit file on a PC with an RX 7900 XTX, a Ryzen 9 9950X3D and 96 GB of RAM: 27 instead of 46 GiB of RAM for the experts, 8,474 instead of about 4,000 experts on the card at the start,
+183 instead of 168 tokens per second in ordinary chats, 8% slower at reading. How much worse its answers are than those of the bigger files was not measured.
 
 [Numbers and checks](bench-results/2026-12-26-nemochonk-iquants/README.md)
 

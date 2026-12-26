@@ -76,6 +76,21 @@ The same PC and file. The formats and the arithmetic are those above; how the ke
 Kernels of all 13 chips against 0.6.1: 151 of 169 files are the same instructions, among them all for gfx1100. The other 18 (Qwen4 on RDNA 4, DeepSeek on two chips, NemoChonk's for any formats on one) have the same source after
 the preprocessor, so the compiler does not always make the same of it. Not repeated: the distance from a full-precision calculation, `--features as-rdna2` and `as-rdna4`, the reading speed with `tools/bench.py`.
 
+## IQ2_XXS on a second PC
+
+`NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS` (26.2 GiB) with version 0.6.2: Radeon RX 7900 XTX, Ryzen 9 9950X3D (16 cores, AVX-512), 96 GB of RAM, Windows 11. Beside it the MXFP4 file on the same PC.
+
+| | IQ2_XXS | MXFP4 |
+| --- | ---: | ---: |
+| Experts in VRAM at the start | 8,474 of 14,336 | about 4,000 of 14,336 |
+| Page-locked RAM for the experts | 27.2 GiB | 46.2 GiB |
+| Weights in VRAM besides the experts | 2.53 GiB | 4.64 GiB |
+| Reads 8,192 tokens (`bench`, mean of 4) | 4,615 tok/s | 5,025 tok/s |
+| Writes, four chats (`tune`, mean of 4 and of 10 rounds) | 183.2 tok/s | 168.0 tok/s |
+| Experts found in VRAM while writing | 94 to 95% | 79 to 82% |
+
+`check` passes (2 to 8 tokens per pass identical to the last bit), `same` is 120 of 120 identical for all six prompts, and all 49 checks of `tools/server_test.py` pass. How far its answers are from the original model was not measured.
+
 ## Files
 
 - `iq3_s/`, `unsloth/`: `tools/bench.py`
