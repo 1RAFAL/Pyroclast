@@ -157,10 +157,24 @@ fn open_part(path: &Path, whole: Option<u64>) -> Result<(File, HashMap<String, V
     Ok((f, meta, tensors))
 }
 
+/// A numbered GGUF stem, as in "Name-00002-of-00003". The name itself may contain "-of-".
+pub fn split_part(stem: &str) -> Option<(&str, usize, usize)> {
+    let (rest, of) = stem.rsplit_once("-of-")?;
+    let (name, n) = rest.rsplit_once('-')?;
+    let number = |s: &str| s.len() == 5 && s.bytes().all(|c| c.is_ascii_digit());
+    if !number(n) || !number(of) { return None; }
+    Some((name, n.parse().ok()?, of.parse().ok()?))
+}
+
+fn shard_key(path: &Path) -> Option<(&str, usize)> {
+    let (name, _, of) = split_part(path.file_stem()?.to_str()?)?;
+    Some((name, of))
+}
+
 /// Whether this is a separate n-gram table (--ple) and not a part of the model. The second half of a split model may hold just the
 /// table as well (Unsloth's Qwen4 files do): numbered parts always belong to the model.
 fn ple_only(path: &Path) -> bool {
-    if path.file_name().is_none_or(|n| n.to_string_lossy().contains("-of-")) { return false; }
+    if shard_key(path).is_some() { return false; }
     // how many tensors there are is at the very beginning; only a file with one is worth reading
     let one = |f: File| { let mut r = Rd::new(&f); Ok::<bool, String>(r.bytes(4)? == b"GGUF" && r.u32()? == 3 && r.u64()? == 1) };
     open_raw(path).is_ok_and(|f| one(f).unwrap_or(false)) && open_one(path).is_ok_and(|(_, _, t)| t[0].name == "per_layer_token_embd.weight")
@@ -208,15 +222,17 @@ fn name_of(p: &Path) -> String { p.file_name().map(|n| n.to_string_lossy().into_
 
 /// The parts of a model given a .gguf file or a folder.
 fn shards(path: &Path) -> Result<Vec<PathBuf>, String> {
-    let dir = if path.is_dir() { path } else { path.parent().unwrap_or(Path::new(".")) };
-    if path.is_file() && !path.to_string_lossy().contains("-of-") { return Ok(vec![path.into()]); }
+    // Only an existing numbered file selects siblings. A missing path must not open another model.
+    let meta = path.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
+    let gguf = |p: &Path| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("gguf"));
+    let (dir, key) = if meta.is_file() {
+        let Some(k) = shard_key(path).filter(|_| gguf(path)) else { return Ok(vec![path.into()]); };
+        (path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new(".")), Some(k))
+    } else { (path, None) };
     let mut v: Vec<PathBuf> = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?
-        .filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "gguf")).filter(|p| !ple_only(p)).collect();
-    if path.is_file() {
-        let n = path.file_name().unwrap().to_string_lossy().into_owned();
-        let stem = n[..n.find("-of-").unwrap() - 5].to_string();
-        v.retain(|p| p.file_name().unwrap().to_string_lossy().starts_with(&stem));
-    } else if v.iter().any(|p| !is_companion(&name_of(p))) {
+        .filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| gguf(p) && p.is_file())
+        .filter(|p| match key { Some(k) => shard_key(p) == Some(k), None => !ple_only(p) }).collect();
+    if key.is_none() && v.iter().any(|p| !is_companion(&name_of(p))) {
         v.retain(|p| !is_companion(&name_of(p)));
     }
     v.sort();
@@ -461,6 +477,40 @@ mod tests {
     }
 
     #[test]
+    fn missing_path_does_not_select_its_neighbours() {
+        let d = temp_dir("missing");
+        File::create(d.join("mmproj-BF16.gguf")).unwrap();
+        for name in ["UD-Q3_K_XL", "missing.gguf", "model-00001-of-00002.gguf"] {
+            assert!(shards(&d.join(name)).is_err());
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn only_a_numbered_suffix_selects_other_files() {
+        let d = temp_dir("pair-of-models");
+        for name in ["model.gguf", "a-of-b.gguf", "a-00001-of-final.gguf"] {
+            let p = d.join(name);
+            File::create(&p).unwrap();
+            assert_eq!(shards(&p).unwrap(), [p]);
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn numbered_parts_match_the_model_and_the_total() {
+        let d = temp_dir("parts");
+        let file = |name| { let p = d.join(name); File::create(&p).unwrap(); p };
+        let a = file("mix-of-é-00001-of-00002.gguf");
+        let b = file("mix-of-é-00002-of-00002.GGUF");
+        file("mix-of-é-large-00001-of-00002.gguf");
+        file("mix-of-é-00001-of-00003.gguf");
+        file("mix-of-é-0000x-of-00002.gguf");
+        assert_eq!(shards(&b).unwrap(), [a, b]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn numbered_shards_unchanged() {
         let d = temp_dir("numbered");
         let a = d.join("qwen-00001-of-00002.gguf");
@@ -475,6 +525,7 @@ mod tests {
         for x in [&m, &n] { std::fs::remove_file(x).unwrap(); }
         let ple = d.join("qwen-PLE.gguf");
         write_gguf(&ple, &[], &[T { name: "per_layer_token_embd.weight", ty: F8, dims: &[4], data: &[9, 10, 11, 12] }]);
+        File::create(d.join("qwen-00001-of-00003.gguf")).unwrap();
         assert_eq!(shards(&a).unwrap(), vec![a.clone(), b.clone()]);
         let g = Gguf::open(&a).unwrap();
         assert!(g.tensor("a.weight").is_ok() && g.tensor("b.weight").is_ok());
