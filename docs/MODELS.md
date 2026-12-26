@@ -302,9 +302,22 @@ A picture reader (`mmproj-*.gguf`) beside the file is found by itself. Without o
 
 [Numbers and checks](bench-results/2026-12-22-iquants-on-main/README.md)
 
+### Fewer bits for Muse's context
+
+`--kv int8`, `--kv k6v4` and `--kv q4_0` round the keys and values of the 13 blocks that see the whole chat. The other 39 keep a window of 2,048 tokens and stay `f16`, like the draft model. **This is not exact**, so it is off unless you set it.
+
+| `--kv` | Keys, values | 128K tokens take | Mean KL against `f16` | Same most likely token |
+| --- | --- | ---: | ---: | ---: |
+| `f16` (default) | 16, 16 bits | 1.63 GiB | 0 | 100% |
+| `int8` | 8, 8 bits | 0.86 GiB | 0.00018 | 99.2% |
+| `k6v4` | 6, 4 bits | 0.56 GiB | 0.0015 | 99.6% |
+| `q4_0` | 4, 4 bits | 0.46 GiB | 0.0031 | 98.8% |
+
+It saves graphics memory, not time: with 64K tokens before it, a pass took 33.5 ms with `k6v4` and 33.7 ms with `f16`, and reading was up to 2% slower. On a 24 GB card `f16` already holds a full 262K chat, so it is for smaller cards and longer chats. Before they are rounded, the 128 numbers of a head are turned by a Hadamard matrix, which spreads large ones over all. [Measurements](bench-results/2026-12-26-muse-kv-bits/README.md)
+
 ## Streamed KV for contexts larger than VRAM
 
-`--kv-spill GIB` moves old KV blocks out of VRAM into page-locked RAM and `--kv-window N` sets how many 4,096-position blocks stay resident. Both default off. NemoChonk and Muse Glimmer stream `f16` blocks only; Qwen4 streams every `--kv` format. For Muse Glimmer only the 13 blocks that look at the whole chat are streamed; the other 39 keep their 2,048-token sliding window in VRAM.
+`--kv-spill GIB` moves old KV blocks out of VRAM into page-locked RAM and `--kv-window N` sets how many 4,096-position blocks stay resident. Both default off. NemoChonk streams `f16` blocks only; Qwen4 and Muse Glimmer stream every `--kv` format they have. For Muse Glimmer only the 13 blocks that look at the whole chat are streamed; the other 39 keep their 2,048-token sliding window in VRAM.
 
 | Model and KV | Full block | Finished indexer stack, stays in VRAM | K/V block, window or spill |
 | --- | ---: | ---: | ---: |
