@@ -2,6 +2,12 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
+## Unreleased
+
+**New**
+- [Connect opencode](docs/USAGE.md#opencode): a switch on the page, under Setup, that puts your models into opencode's list with the right chat length and keeps it up to date. It changes only its own section of opencode's
+  settings and saves a copy first. It is off until you switch it on.
+
 ## 0.6.2 - 2026-12-26
 
 **Fixed**

@@ -47,7 +47,7 @@ function turn() {
   if (page === "models") loadModels();
   if (page === "get") loadModels().then(loadShop).then(watchJobs);
   if (page === "settings") loadModels().then(drawSettings);
-  if (page === "setup") { check(); loadModels().then(loadShop).then(watchJobs); }
+  if (page === "setup") { check(); drawLink(); loadModels().then(loadShop).then(watchJobs); }
   draw();
 }
 addEventListener("hashchange", turn);
@@ -382,7 +382,35 @@ async function check() {
     $("checks").replaceChildren(...all.map(c => el("li", c.state, el("span", "mark", MARK[c.state]), el("strong", "", c.name), el("div", "", el("p", "", c.found), c.todo ? el("p", "dim", c.todo) : null))));
   } catch (e) { complain(GONE); }
 }
-$("recheck").onclick = () => act($("recheck"), check);
+$("recheck").onclick = () => act($("recheck"), async () => { await check(); await drawLink(); });
+
+// ---------------------------------------------------------------- opencode
+let linkWait = 0;
+async function drawLink() {
+  clearTimeout(linkWait);
+  let l;
+  try { l = await get("/api/opencode"); } catch (e) { return; }
+  const list = l.models || [], ours = list.filter(m => !m.by), by = [...new Set(list.filter(m => m.by).map(m => m.by))];
+  const many = (n, one) => `${n} ${one}${n === 1 ? "" : "s"}`;
+  put($("link-text"), !l.found ? "opencode was not found on this PC. If you install it, Pyroclast can put your models into its list."
+    : l.on ? `Connected. Your models are in opencode's list under "Pyroclast (local)", new downloads too. Start a model here before you pick it there.`
+    : `Pyroclast can put your models into opencode's list, with the right chat length, and keep it up to date. It changes only its own section of opencode's settings and saves a copy of the file first.`);
+  put($("link-trouble"), l.trouble || ""); show($("link-trouble"), !!l.trouble);
+  $("link-models").replaceChildren(...(l.found ? [...ours.map(m => el("li", "", m.title, el("span", "dim", m.ctx ? `  ·  chats up to ${num(m.ctx)} tokens` : "  ·  chat length after its first start"))),
+    ...by.map(b => el("li", "dim", `${many(list.filter(m => m.by === b).length, "model")} already in opencode under "${b}": left as they are`))] : []));
+  if (l.found && !l.busy && !list.length) $("link-models").replaceChildren(el("li", "dim", "There is no model yet that can run."));
+  const s = $("link-switch");
+  show(s, l.found && (l.on || !l.trouble)); put(s, l.on ? "Disconnect" : "Connect opencode"); s.className = l.on ? "" : "main";
+  s.onclick = () => act(s, async () => { await post("/api/opencode", { on: !l.on }); await drawLink(); });
+  put($("link-note"), l.busy ? "Looking for models ..." : l.on && l.copy ? `Copy of the old settings: ${l.copy}` : "");
+  show($("link-more"), !!l.text && !l.on || !!l.trouble && !!l.text);
+  put($("link-json"), l.text || ""); put($("link-file"), l.file ? `Belongs in ${l.file}` : "");
+  if (l.busy && page === "setup") linkWait = setTimeout(drawLink, 1000);
+}
+$("link-copy").onclick = async () => {
+  try { await navigator.clipboard.writeText($("link-json").textContent); put($("link-copy"), "Copied"); } catch (e) { getSelection().selectAllChildren($("link-json")); put($("link-copy"), "Press Ctrl+C"); }
+  setTimeout(() => put($("link-copy"), "Copy"), 2000);
+};
 
 // ---------------------------------------------------------------- the banner: a field of experts
 // The harder the graphics card works, the more of them glow. While a prompt is read a wave runs through them, while Pyroclast writes
