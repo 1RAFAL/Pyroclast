@@ -9,6 +9,9 @@ static constexpr int H = 3072, STREAMS = 4, WIDE = STREAMS * H;
 static constexpr int LAT = 1536, XM = 1536;              // routed expert input/output latent and middle width
 static constexpr int EXPERTS = 512, KX = 16;
 static constexpr int E_HEADS = 16, E_ROW = 96, E_DIM = E_HEADS * E_ROW;
+static constexpr int QR = 1024, KVR = 512, ROT = 64, NOPE = 192, KEY_MLA = 256, KEY_LEN = KVR + ROT, VAL_MLA = 256;
+static constexpr int HEADS_SWA = 64, HEADS_SPARSE = 32, SWA_SLOTS = 512;
+static constexpr int INDEXER_HEADS = 16, INDEXER_KEY = 128, KPOOL = 4, TOP_K_CELLS = 2048, IDX_ROW = 2 * INDEXER_KEY;
 static constexpr f32 NORM_EPS = 1e-5f, HC_EPS = 1e-6f, HC_MAG = 2.0f, ENGRAM_EPS = 1.1920929e-7f;
 static constexpr f32 NORM_CLAMP = 6.103515625e-5f, EXPERT_SCALE = 3.998f, CLAMP = 10.0f;
 
@@ -476,4 +479,455 @@ KERNEL WG(256) void d_head_bf16(HeadArgs a) {
     for (int j = lane; j < a.k; j += 32) acc += as_f32((u32)wr[j] << 16) * a.x[j];
     acc = lane_sum<32>(acc);
     if (lane == 0) a.y[row] = acc * a.scale;
+}
+
+// ================================================================ RoPE, MLA preparation and attention
+extern "C" __attribute__((device)) float __ocml_sin_f32(float);
+extern "C" __attribute__((device)) float __ocml_cos_f32(float);
+
+static constexpr f32 KQ_SCALE = 1.0f / 16.0f;
+
+// RoPE frequencies come from turns[i] = base^(-2 i / ROT), prepared on the host.
+struct Turn { f32 c, s; };
+DEV Turn turn_at(const double* turns, int pair, i32 pos) {
+    const double t = (double)pos * turns[pair];
+    const f32 angle = (f32)(t - __builtin_floor(t)) * 6.283185307179586f;
+    return {__ocml_cos_f32(angle), __ocml_sin_f32(angle)};
+}
+DEV void rot_pair(f32& a, f32& b, Turn t) { const f32 x = a * t.c - b * t.s, y = a * t.s + b * t.c; a = x; b = y; }
+DEV i32 rope_pos(const i32* p, int v, i32 fallback) { return p ? p[(i64)v * 3] : fallback; }
+DEV i32 mrope_pos_sel(const i32* p, int v, i32 p0, i32 p1, i32 p2, int pair) {
+    const int sec = pair % 32;
+    if (sec % 3 == 1 && sec < 30) return p ? p[(i64)v * 3 + 1] : p1;
+    if (sec % 3 == 2 && sec < 30) return p ? p[(i64)v * 3 + 2] : p2;
+    return p ? p[(i64)v * 3] : p0;
+}
+
+// Rotate the trailing `rot` (64) values of n vectors of `stride` floats, at element `off`.
+// Text mode keeps consecutive pairs; M-RoPE converts interleaved pairs to NeoX halves (out[i], out[32+i]).
+struct RopeArgs { f32* x; const double* turns; const i32* pos; i32 p0, p1, p2, n, stride, off, mrope; };
+KERNEL WG(32) void d_rope(RopeArgs a) {
+    LDS f32 t0[32], t1[32];
+    const int lane = tid(), v = gid();
+    if (v >= a.n) return;
+    f32* x = a.x + (i64)v * a.stride + a.off;
+    const f32 a0 = x[lane * 2], a1 = x[lane * 2 + 1];
+    Turn tr;
+    if (a.mrope) {
+        const int sec = lane;
+        const i32 pos = mrope_pos_sel(a.pos, v, a.p0, a.p1, a.p2, sec);
+        tr = turn_at(a.turns, lane, pos);
+    } else {
+        tr = turn_at(a.turns, lane, rope_pos(a.pos, v, a.p0));
+    }
+    const f32 r0 = a0 * tr.c - a1 * tr.s, r1 = a0 * tr.s + a1 * tr.c;
+    if (a.mrope) {
+        t0[lane] = r0; t1[lane] = r1;
+        barrier();
+        x[lane] = t0[lane]; x[32 + lane] = t1[lane];
+    } else {
+        x[lane * 2] = r0; x[lane * 2 + 1] = r1;
+    }
+}
+
+// kv_a_mqa raw [n * 576] -> RMSNorm first 512 with weight, rope tail k_pe, write f16 n * 576 cache rows.
+struct MlaKvArgs { const f32* raw; const f32* norm; u8* out; const double* turns; const i32* pos; i32 p0, p1, p2, n, mrope; };
+KERNEL WG(256) void d_mla_kv(MlaKvArgs a) {
+    LDS f32 sums[8];
+    const int l = tid(), lane = l & 31, wave = l >> 5, t = gid();
+    if (t >= a.n) return;
+    const f32* raw = a.raw + (i64)t * KEY_LEN;
+    f16* out = (f16*)(a.out + (i64)t * KEY_LEN * 2);
+    f32 ss = 0;
+    for (int i = l; i < KVR; i += 256) { const f32 v = raw[i]; ss += v * v; }
+    ss = lane_sum<32>(ss);
+    if (lane == 0) sums[wave] = ss;
+    barrier();
+    f32 tot = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) tot += sums[i];
+    const f32 r = rsqrt(tot * (1.0f / KVR) + NORM_EPS);
+    for (int i = l; i < KVR; i += 256) out[i] = (f16)(raw[i] * r * a.norm[i]);
+    if (l < 32) {
+        const f32 a0 = raw[KVR + l * 2], a1 = raw[KVR + l * 2 + 1];
+        Turn tr;
+        if (a.mrope) {
+            const i32 pos = mrope_pos_sel(a.pos, t, a.p0, a.p1, a.p2, l);
+            tr = turn_at(a.turns, l, pos);
+        } else {
+            tr = turn_at(a.turns, l, rope_pos(a.pos, t, a.p0));
+        }
+        const f32 r0 = a0 * tr.c - a1 * tr.s, r1 = a0 * tr.s + a1 * tr.c;
+        if (a.mrope) { out[KVR + l] = (f16)r0; out[KVR + 32 + l] = (f16)r1; }
+        else { out[KVR + l * 2] = (f16)r0; out[KVR + l * 2 + 1] = (f16)r1; }
+    }
+}
+
+// q_b raw [heads * 256] with roped q_pe; absorb q_nope (192) through tiled attn_k_b (512 rows) -> [heads * 576].
+DEV f32 tiled_q8_row(const u8* w, const u8* s, int row, int k, const f32* x, int lane) {
+    const int kb = k / 32;
+    const f16* sc = (const f16*)s;
+    f32 acc = 0;
+    for (int c = 0; c < kb; ++c) {
+        const int q = (row / 256) * 256 * kb + (c / 2) * 512 + (row % 256) * 2 + (c % 2);
+        acc += (f32)(i32)(i8)w[q * 32 + lane] * x[c * 32 + lane] * (f32)sc[q];
+    }
+    return lane_sum<32>(acc);
+}
+struct AbsorbArgs { const f32* qraw; f32* qcur; const u8* kw; const u8* ks; i32 heads; };
+KERNEL WG(256) void d_absorb_q(AbsorbArgs a) {
+    const int l = tid(), wave = l >> 5, lane = l & 31, grp = gid();
+    const int per = KVR / 8, head = grp / per, rg = grp % per;
+    if (head >= a.heads) return;
+    const int row = rg * 8 + wave;
+    const f32* qr = a.qraw + (i64)head * KEY_MLA;
+    const u8* kw = a.kw + (i64)head * KVR * NOPE;
+    const u8* ks = a.ks + (i64)head * (KVR * NOPE / 16);
+    const f32 v = tiled_q8_row(kw, ks, row, NOPE, qr, lane);
+    if (lane == 0) a.qcur[(i64)head * KEY_LEN + row] = v;
+    if (rg == 0 && l < ROT) a.qcur[(i64)head * KEY_LEN + KVR + l] = qr[NOPE + l];
+}
+
+struct GateArgs { f32* a; const f32* g; i32 n; };
+KERNEL WG(256) void d_gate_mul(GateArgs a) {
+    const int i = gid() * 256 + tid();
+    if (i < a.n) a.a[i] *= sigmoid(a.g[i]);
+}
+
+DEV f32 warp_max(f32 v) {
+    f32 o;
+    o = as_f32(xmask<1>(as_u32(v))); v = v > o ? v : o;
+    o = as_f32(xmask<2>(as_u32(v))); v = v > o ? v : o;
+    o = as_f32(xmask<4>(as_u32(v))); v = v > o ? v : o;
+    o = as_f32(xmask<8>(as_u32(v))); v = v > o ? v : o;
+    o = as_f32(swap16(as_u32(v))); v = v > o ? v : o;
+    return v;
+}
+DEV f32 block_max(f32 v, f32* red, int lane, int wave) {
+    v = warp_max(v);
+    if (lane == 0) red[wave] = v;
+    barrier();
+    f32 m = red[0];
+#pragma unroll
+    for (int i = 1; i < 8; ++i) if (red[i] > m) m = red[i];
+    barrier();
+    return m;
+}
+DEV f32 block_sum(f32 v, f32* red, int lane, int wave) {
+    v = lane_sum<32>(v);
+    if (lane == 0) red[wave] = v;
+    barrier();
+    f32 s = red[0];
+#pragma unroll
+    for (int i = 1; i < 8; ++i) s += red[i];
+    barrier();
+    return s;
+}
+
+// SWA attention: 64 heads, 512-slot ring of f16 [576] rows, sinks, then per-head attn_v_b (tiled Q8 [256][512]).
+struct AttnSwaArgs { const f32* q; const u8* ring; const f32* sinks; const u8* vw; const u8* vs; f32* out; i32 pos; };
+KERNEL WG(256) void d_attn_swa(AttnSwaArgs a) {
+    LDS f32 ql[KEY_LEN];
+    LDS f32 logits[SWA_SLOTS];
+    LDS f32 lat[KVR];
+    LDS f32 red[8];
+    const int l = tid(), lane = l & 31, wave = l >> 5, head = gid();
+    const f32* qh = a.q + (i64)head * KEY_LEN;
+    for (int i = l; i < KEY_LEN; i += 256) ql[i] = qh[i];
+    barrier();
+    const int n = a.pos + 1 < SWA_SLOTS ? a.pos + 1 : SWA_SLOTS;
+    const int start = a.pos + 1 - n;
+    for (int i = wave; i < n; i += 8) {
+        const int slot = (start + i) & (SWA_SLOTS - 1);
+        const f16* key = (const f16*)(a.ring + (i64)slot * KEY_LEN * 2);
+        f32 acc = 0;
+        for (int k = lane; k < KEY_LEN; k += 32) acc += ql[k] * (f32)key[k];
+        acc = lane_sum<32>(acc) * KQ_SCALE;
+        if (lane == 0) logits[i] = acc;
+    }
+    barrier();
+    f32 mx = -__builtin_inff();
+    for (int i = l; i < n; i += 256) { const f32 v = logits[i]; if (v > mx) mx = v; }
+    mx = block_max(mx, red, lane, wave);
+    const f32 sk = a.sinks[head];
+    if (sk > mx) mx = sk;
+    f32 ss = 0;
+    for (int i = l; i < n; i += 256) { const f32 w = __ocml_exp_f32(logits[i] - mx); logits[i] = w; ss += w; }
+    ss = block_sum(ss, red, lane, wave) + __ocml_exp_f32(sk - mx);
+    barrier();
+    const f32 invz = 1.0f / ss;
+    for (int half = 0; half < 2; ++half) {
+        const int d = l + half * 256;
+        f32 acc = 0;
+        for (int i = 0; i < n; ++i) {
+            const int slot = (start + i) & (SWA_SLOTS - 1);
+            const f16* row = (const f16*)(a.ring + (i64)slot * KEY_LEN * 2);
+            acc += logits[i] * invz * (f32)row[d];
+        }
+        lat[d] = acc;
+    }
+    barrier();
+    const u8* vw = a.vw + (i64)head * VAL_MLA * KVR;
+    const u8* vs = a.vs + (i64)head * (VAL_MLA * KVR / 16);
+    for (int row = wave; row < VAL_MLA; row += 8) {
+        const f32 v = tiled_q8_row(vw, vs, row, KVR, lat, lane);
+        if (lane == 0) a.out[(i64)head * VAL_MLA + row] = v;
+    }
+}
+
+// Sparse attention: 32 heads, selected cells (u32; 0xFFFFFFFF skips), sparse f16 cache [ctx][576], sinks and attn_v_b.
+struct AttnSparseArgs { const f32* q; const u8* cache; const u32* cells; const f32* sinks; const u8* vw; const u8* vs; f32* out; i32 n_cells; };
+KERNEL WG(256) void d_attn_sparse(AttnSparseArgs a) {
+    LDS f32 ql[KEY_LEN];
+    LDS f32 logits[TOP_K_CELLS];
+    LDS f32 lat[KVR];
+    LDS f32 red[8];
+    const int l = tid(), lane = l & 31, wave = l >> 5, head = gid();
+    const f32* qh = a.q + (i64)head * KEY_LEN;
+    for (int i = l; i < KEY_LEN; i += 256) ql[i] = qh[i];
+    barrier();
+    const int nc = a.n_cells;
+    for (int c = wave; c < nc; c += 8) {
+        const u32 cell = a.cells[c];
+        if (cell == 0xFFFFFFFFu) { if (lane == 0) logits[c] = -__builtin_inff(); continue; }
+        const f16* key = (const f16*)(a.cache + (i64)cell * KEY_LEN * 2);
+        f32 acc = 0;
+        for (int k = lane; k < KEY_LEN; k += 32) acc += ql[k] * (f32)key[k];
+        acc = lane_sum<32>(acc) * KQ_SCALE;
+        if (lane == 0) logits[c] = acc;
+    }
+    barrier();
+    f32 mx = -__builtin_inff();
+    for (int c = l; c < nc; c += 256) { const f32 v = logits[c]; if (v > mx) mx = v; }
+    mx = block_max(mx, red, lane, wave);
+    const f32 sk = a.sinks[head];
+    if (sk > mx) mx = sk;
+    f32 ss = 0;
+    for (int c = l; c < nc; c += 256) { const f32 w = __ocml_exp_f32(logits[c] - mx); logits[c] = w; ss += w; }
+    ss = block_sum(ss, red, lane, wave) + __ocml_exp_f32(sk - mx);
+    barrier();
+    const f32 invz = ss > 0.0f ? 1.0f / ss : 0.0f;
+    for (int half = 0; half < 2; ++half) {
+        const int d = l + half * 256;
+        f32 acc = 0;
+        for (int c = 0; c < nc; ++c) {
+            const u32 cell = a.cells[c];
+            if (cell == 0xFFFFFFFFu) continue;
+            const f16* row = (const f16*)(a.cache + (i64)cell * KEY_LEN * 2);
+            acc += logits[c] * invz * (f32)row[d];
+        }
+        lat[d] = acc;
+    }
+    barrier();
+    const u8* vw = a.vw + (i64)head * VAL_MLA * KVR;
+    const u8* vs = a.vs + (i64)head * (VAL_MLA * KVR / 16);
+    for (int row = wave; row < VAL_MLA; row += 8) {
+        const f32 v = tiled_q8_row(vw, vs, row, KVR, lat, lane);
+        if (lane == 0) a.out[(i64)head * VAL_MLA + row] = v;
+    }
+}
+
+// ================================================================ pooled lightning indexer
+// Cache write: comp_value and comp_gate are Q8 [128][128]; out is 256 f16: value[128], gate[128].
+struct IdxStoreArgs { const f32* ik; const u8* vw; const u8* vs; const u8* gw; const u8* gs; u8* out; };
+KERNEL WG(256) void d_indexer_store(IdxStoreArgs a) {
+    const int l = tid(), wave = l >> 5, lane = l & 31, row = gid() * 8 + wave;
+    if (row >= IDX_ROW) return;
+    const bool gate = row >= INDEXER_KEY;
+    const int r = gate ? row - INDEXER_KEY : row;
+    const u8* w = gate ? a.gw : a.vw;
+    const u8* s = gate ? a.gs : a.vs;
+    const f32 v = q8_warp(w + r * INDEXER_KEY, s + r * (INDEXER_KEY / 16), a.ik, INDEXER_KEY, lane);
+    if (lane == 0) ((f16*)a.out)[row] = (f16)v;
+}
+
+// Pool builder: groups of 4 cells, per-channel softmax over gate + APE, weighted sum of values -> raw f32 [n][128].
+struct IdxPoolArgs { const u8* cache; const u32* cells; const f32* ape; f32* out; i32 n; };
+KERNEL WG(256) void d_indexer_pool(IdxPoolArgs a) {
+    const int l = tid(), lane = l & 31, wave = l >> 5, p = gid() * 8 + wave;
+    if (p >= a.n) return;
+    const u32* cells = a.cells + (i64)p * KPOOL;
+    const u32 c0 = cells[0], c1 = cells[1], c2 = cells[2], c3 = cells[3];
+    const f16* r0 = (const f16*)(a.cache + (i64)c0 * IDX_ROW * 2);
+    const f16* r1 = (const f16*)(a.cache + (i64)c1 * IDX_ROW * 2);
+    const f16* r2 = (const f16*)(a.cache + (i64)c2 * IDX_ROW * 2);
+    const f16* r3 = (const f16*)(a.cache + (i64)c3 * IDX_ROW * 2);
+    f32* out = a.out + (i64)p * INDEXER_KEY;
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const int c = lane + q * 32;
+        const f32 l0 = (f32)r0[INDEXER_KEY + c] + a.ape[INDEXER_KEY * 0 + c];
+        const f32 l1 = (f32)r1[INDEXER_KEY + c] + a.ape[INDEXER_KEY * 1 + c];
+        const f32 l2 = (f32)r2[INDEXER_KEY + c] + a.ape[INDEXER_KEY * 2 + c];
+        const f32 l3 = (f32)r3[INDEXER_KEY + c] + a.ape[INDEXER_KEY * 3 + c];
+        f32 mx = l0 > l1 ? l0 : l1; mx = l2 > mx ? l2 : mx; mx = l3 > mx ? l3 : mx;
+        const f32 e0 = __ocml_exp_f32(l0 - mx), e1 = __ocml_exp_f32(l1 - mx), e2 = __ocml_exp_f32(l2 - mx), e3 = __ocml_exp_f32(l3 - mx);
+        const f32 z = (e0 + e1) + (e2 + e3);
+        const f32 v0 = (f32)r0[c], v1 = (f32)r1[c], v2 = (f32)r2[c], v3 = (f32)r3[c];
+        out[c] = ((e0 * v0 + e1 * v1) + (e2 * v2 + e3 * v3)) / z;
+    }
+}
+
+// Pooled key RMSNorm over 128 values per pool.
+struct PoolNormArgs { const f32* x; const f32* w; f32* y; i32 n; };
+KERNEL WG(256) void d_pool_norm(PoolNormArgs a) {
+    const int l = tid(), lane = l & 31, wave = l >> 5, p = gid() * 8 + wave;
+    if (p >= a.n) return;
+    const f32* x = a.x + (i64)p * INDEXER_KEY;
+    f32* y = a.y + (i64)p * INDEXER_KEY;
+    const f32 v0 = x[lane], v1 = x[lane + 32], v2 = x[lane + 64], v3 = x[lane + 96];
+    f32 ss = lane_sum<32>((v0 * v0 + v1 * v1) + (v2 * v2 + v3 * v3));
+    const f32 r = rsqrt(ss * (1.0f / INDEXER_KEY) + NORM_EPS);
+    y[lane] = v0 * r * a.w[lane]; y[lane + 32] = v1 * r * a.w[lane + 32];
+    y[lane + 64] = v2 * r * a.w[lane + 64]; y[lane + 96] = v3 * r * a.w[lane + 96];
+}
+
+struct IdxWArgs { const f32* w; const f32* x; f32* out; f32 scale; };
+KERNEL WG(256) void d_indexer_weights(IdxWArgs a) {
+    const int l = tid(), lane = l & 31, wave = l >> 5;
+    for (int r = wave; r < INDEXER_HEADS; r += 8) {
+        const f32* wr = a.w + (i64)r * H;
+        f32 acc = 0;
+        for (int i = lane; i < H; i += 32) acc += wr[i] * a.x[i];
+        acc = lane_sum<32>(acc);
+        if (lane == 0) a.out[r] = acc * a.scale;
+    }
+}
+
+struct IdxScoreArgs { const f32* q; const f32* keys; const f32* w; const f32* mask; f32* out; i32 n; };
+KERNEL WG(256) void d_indexer_score(IdxScoreArgs a) {
+    const int l = tid(), lane = l & 31, wave = l >> 5, p = gid() * 8 + wave;
+    if (p >= a.n) return;
+    const f32* k = a.keys + (i64)p * INDEXER_KEY;
+    f32 acc = 0;
+#pragma unroll
+    for (int h = 0; h < INDEXER_HEADS; ++h) {
+        const f32* qh = a.q + h * INDEXER_KEY;
+        f32 d = 0;
+        for (int i = lane; i < INDEXER_KEY; i += 32) d += qh[i] * k[i];
+        d = lane_sum<32>(d);
+        if (d < 0.0f) d = 0.0f;
+        acc += d * a.w[h];
+    }
+    f32 s = acc;
+    if (a.mask) s += a.mask[p];
+    if (lane == 0) a.out[p] = s;
+}
+
+DEV u32 warp_before(u32& sum) {
+    const int lane = tid() & 31;
+    u32 pre = 0, o;
+    o = xmask<1>(sum); if (lane & 1) pre += o; sum += o;
+    o = xmask<2>(sum); if (lane & 2) pre += o; sum += o;
+    o = xmask<4>(sum); if (lane & 4) pre += o; sum += o;
+    o = xmask<8>(sum); if (lane & 8) pre += o; sum += o;
+    o = swap16(sum); if (lane & 16) pre += o; sum += o;
+    return pre;
+}
+DEV u32 score_key(f32 f) {
+    if (!(f > -__builtin_inff())) return 0;
+    const u32 u = as_u32(f);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+// Select the top 511 pools by score (ties to the lower pool index), expand to cells, append the deduplicated tail pool.
+// Scores <= -inf are masked: they become sentinel cells 0xffffffff, and unused pool slots are sentinels too.
+struct TopkArgs { const f32* scores; const u32* pools; const u32* tail; u32* out; i32 n; };
+KERNEL WG(256) void d_indexer_topk(TopkArgs a) {
+    LDS u32 hb[2048];
+    LDS u32 sel[2];
+    LDS u32 c[256][2];
+    LDS u32 selp[512];
+    const int l = tid(), n = a.n;
+    constexpr int N = 511;
+    if (n <= N) {
+        for (int i = l; i < N; i += 256) {
+            if (i < n) { const u32 k = score_key(a.scores[i]); selp[i] = k ? (u32)i : 0xFFFFFFFFu; }
+            else selp[i] = 0xFFFFFFFFu;
+        }
+    } else {
+        const int run = ((n + 255) / 256 + 15) & ~15;
+        const int i0 = l * run, i1 = i0 + run < n ? i0 + run : n;
+        u32 pre = 0, rem = N;
+#pragma unroll 1
+        for (int level = 0; level < 3; ++level) {
+#pragma unroll
+            for (int i = l; i < 2048; i += 256) hb[i] = 0;
+            barrier();
+            const int sh = level == 0 ? 21 : level == 1 ? 10 : 0;
+            const u32 mask = level == 0 ? 0u : ~0u << (level == 1 ? 21 : 10);
+            const u32 dm = level == 2 ? 1023 : 2047;
+#pragma unroll 1
+            for (int i = i0; i < i1; i += 16) {
+                u32 k[16];
+#pragma unroll
+                for (int j = 0; j < 16; ++j) k[j] = score_key(a.scores[i + j < n ? i + j : n - 1]);
+#pragma unroll
+                for (int j = 0; j < 16; ++j) if (i + j < n && (k[j] & mask) == pre) __atomic_fetch_add(&hb[(k[j] >> sh) & dm], 1u, __ATOMIC_RELAXED);
+            }
+            barrier();
+            if (l < 32) {
+                u32 s = 0;
+#pragma unroll
+                for (int i = 0; i < 64; ++i) s += hb[2047 - l * 64 - i];
+                u32 all = s;
+                const u32 p = warp_before(all);
+                if (p < rem && p + s >= rem) { sel[0] = l; sel[1] = rem - p; }
+            }
+            barrier();
+            const u32 first = 2047 - sel[0] * 64, r = sel[1];
+            barrier();
+            if (l < 32) {
+                const u32 b0 = hb[first - 2 * l], b1 = hb[first - 2 * l - 1];
+                u32 all = b0 + b1;
+                const u32 p = warp_before(all);
+                if (p < r && p + b0 >= r) { sel[0] = first - 2 * l; sel[1] = r - p; }
+                else if (p + b0 < r && p + b0 + b1 >= r) { sel[0] = first - 2 * l - 1; sel[1] = r - p - b0; }
+            }
+            barrier();
+            pre |= sel[0] << sh; rem = sel[1];
+            barrier();
+        }
+        u32 gt = 0, eq = 0;
+#pragma unroll 1
+        for (int i = i0; i < i1; ++i) {
+            const u32 k = score_key(a.scores[i]);
+            gt += k > pre; eq += k == pre;
+        }
+        u32 gw = gt, ew = eq;
+        const u32 gp = warp_before(gw), ep = warp_before(ew);
+        if ((l & 31) == 0) { c[l >> 5][0] = gw; c[l >> 5][1] = ew; }
+        barrier();
+        u32 g = gp, e = ep;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) if (w < (l >> 5)) { g += c[w][0]; e += c[w][1]; }
+        if (gt | eq)
+#pragma unroll 1
+            for (int i = i0; i < i1; ++i) {
+                const u32 k = score_key(a.scores[i]);
+                if (k > pre) { selp[g + (e < rem ? e : rem)] = (u32)i; ++g; }
+                else if (k == pre) {
+                    if (e < rem) selp[g + e] = pre == 0 ? 0xFFFFFFFFu : (u32)i;
+                    ++e;
+                }
+            }
+    }
+    barrier();
+    for (int s = l; s < N; s += 256) {
+        const u32 p = selp[s];
+        u32* o = a.out + (i64)s * 4;
+        if (p == 0xFFFFFFFFu) { o[0] = o[1] = o[2] = o[3] = 0xFFFFFFFFu; }
+        else { const u32* pc = a.pools + (i64)p * 4; o[0] = pc[0]; o[1] = pc[1]; o[2] = pc[2]; o[3] = pc[3]; }
+    }
+    if (l == 0) {
+        u32 uniq[4];
+        int cnt = 0;
+        for (int j = 0; j < 4; ++j) {
+            const u32 v = a.tail[j];
+            bool dup = false;
+            for (int q = 0; q < cnt; ++q) if (uniq[q] == v) dup = true;
+            if (!dup) uniq[cnt++] = v;
+        }
+        for (int j = 0; j < 4; ++j) a.out[N * 4 + j] = j < cnt ? uniq[j] : 0xFFFFFFFFu;
+    }
 }

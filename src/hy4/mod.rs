@@ -1,6 +1,7 @@
 // Hy4.1 flash (hy_v4_flash): its chat layout and, in time, its weights, graph and picture reader.
 #![allow(dead_code, unused_imports)]
 pub mod chat;
+pub mod engine;
 pub mod graph;
 pub mod model;
 pub mod plain;

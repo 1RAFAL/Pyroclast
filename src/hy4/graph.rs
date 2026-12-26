@@ -1,9 +1,9 @@
 // Hy4.1 flash: the Engram row look-ahead. Four modules, sixteen columns of 96 F8 bytes each: 6,144 bytes per token.
 // The rows stay on the SSD; the engine asks for a token's rows as early as its history is known.
 #![allow(dead_code)]
-use super::model::{ENGRAM_COLS, ENGRAM_MODULES, ENGRAM_NGRAM, ENGRAM_ROW};
+use super::model::{BLOCKS, ENGRAM_COLS, ENGRAM_MODULES, ENGRAM_NGRAM, ENGRAM_ROW, INDEXER_KEY, INDEXER_LAYERS, KEY_LEN, ROT, SWA};
 use super::table::Table;
-use crate::hip;
+use crate::hip::{self, Ptr};
 use crate::rows::{Batch, Rows};
 use std::cell::Cell;
 use std::sync::Arc;
@@ -84,3 +84,82 @@ pub fn chunk(tokens: usize) -> *mut u8 {
     hip::host_alloc(tokens.checked_mul(NEAR_BYTES).expect("the Engram chunk is too large"), true)
 }
 pub fn chunk_free(p: *mut u8) { hip::host_free(p); }
+
+// ---------------------------------------------------------------- latent KV, SWA rings and indexer caches
+/// Latent MLA key/value row: 512 kv_cmpr plus 64 roped k_pe, f16 (1152 bytes). A row's first 512 values are its value.
+pub const KV_F16: usize = KEY_LEN;
+pub const KV_BYTES: usize = KEY_LEN * 2;
+pub const SWA_RING: usize = SWA;
+pub const SWA_LAYERS: usize = BLOCKS - INDEXER_LAYERS.len();
+pub const SPARSE_LAYERS: usize = INDEXER_LAYERS.len();
+/// Indexer cache row: 128 value f16 and 128 gate f16, 512 bytes per token per sparse layer.
+pub const IDX_F16: usize = 2 * INDEXER_KEY;
+pub const IDX_BYTES: usize = IDX_F16 * 2;
+pub const IDX_VALUE_OFF: usize = 0;
+pub const IDX_GATE_OFF: usize = INDEXER_KEY;
+pub const SWA_BYTES: usize = SWA_LAYERS * SWA_RING * KV_BYTES;
+pub const ROPE_TURNS: usize = ROT / 2;
+
+/// The SWA layer's index in the 512-slot ring array (in block order), or None for a sparse block.
+pub fn swa_index(il: usize) -> Option<usize> {
+    if il >= BLOCKS || INDEXER_LAYERS.contains(&il) { return None; }
+    Some((0..il).filter(|&b| !INDEXER_LAYERS.contains(&b)).count())
+}
+/// The sparse layer's index in the latent KV and indexer cache arrays, or None for a SWA block.
+pub fn sparse_index(il: usize) -> Option<usize> { INDEXER_LAYERS.iter().position(|&b| b == il) }
+
+/// The visible part of the 512-token SWA window at `pos`: (first position, count).
+pub fn swa_visible(pos: usize) -> (usize, usize) {
+    let n = (pos + 1).min(SWA_RING);
+    (pos + 1 - n, n)
+}
+pub fn swa_slot(pos: usize) -> usize { pos % SWA_RING }
+
+pub fn sparse_bytes(ctx: usize) -> usize { SPARSE_LAYERS * ctx * KV_BYTES }
+pub fn indexer_bytes(ctx: usize) -> usize { SPARSE_LAYERS * ctx * IDX_BYTES }
+
+/// RoPE turns (cycles per position) for the 32 pairs of a 64-wide rope: `base^(-2i/64) / (2 pi)`. Kernels take these as f64.
+pub fn rope_turns(base: f64) -> Vec<f64> { (0..ROPE_TURNS).map(|i| base.powf(-2.0 * i as f64 / ROT as f64) / (2.0 * std::f64::consts::PI)).collect() }
+
+/// Device pointers of the three cache regions and their per-layer/per-position offsets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CacheLayout { pub swa: Ptr, pub sparse: Ptr, pub indexer: Ptr, pub ctx: usize }
+impl CacheLayout {
+    pub fn new(swa: Ptr, sparse: Ptr, indexer: Ptr, ctx: usize) -> CacheLayout { CacheLayout { swa, sparse, indexer, ctx } }
+    pub fn swa_base(&self, il: usize) -> Option<Ptr> { swa_index(il).map(|i| self.swa + (i * SWA_RING * KV_BYTES) as Ptr) }
+    pub fn swa_slot(&self, il: usize, pos: usize) -> Option<Ptr> { self.swa_base(il).map(|b| b + (swa_slot(pos) * KV_BYTES) as Ptr) }
+    pub fn sparse_slot(&self, il: usize, pos: usize) -> Option<Ptr> {
+        sparse_index(il).map(|i| { assert!(pos < self.ctx, "sparse KV position {pos} is outside the {}-token cache", self.ctx); self.sparse + ((i * self.ctx + pos) * KV_BYTES) as Ptr })
+    }
+    pub fn indexer_slot(&self, il: usize, pos: usize) -> Option<Ptr> {
+        sparse_index(il).map(|i| { assert!(pos < self.ctx, "indexer position {pos} is outside the {}-token cache", self.ctx); self.indexer + ((i * self.ctx + pos) * IDX_BYTES) as Ptr })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn layouts_do_not_overlap() {
+        let c = CacheLayout::new(0x1000, 0x2000, 0x3000, 16);
+        assert_eq!(c.swa_base(0), None);
+        assert_eq!(c.sparse_slot(0, 0), Some(0x2000));
+        assert_eq!(c.sparse_slot(0, 1), Some(0x2000 + KV_BYTES as Ptr));
+        assert_eq!(c.indexer_slot(0, 1), Some(0x3000 + IDX_BYTES as Ptr));
+        let first_swa = (0..BLOCKS).find_map(|b| c.swa_base(b).map(|p| (b, p))).unwrap();
+        assert!(first_swa.0 > 0);
+        assert_eq!(first_swa.1, 0x1000);
+        assert_eq!(SWA_LAYERS, 30);
+        assert_eq!(SPARSE_LAYERS, 12);
+        let last = (0..BLOCKS).filter_map(swa_index).max().unwrap();
+        assert_eq!(last, 29);
+        assert_eq!(swa_visible(0), (0, 1));
+        assert_eq!(swa_visible(510), (0, 511));
+        assert_eq!(swa_visible(511), (0, 512));
+        assert_eq!(swa_visible(512), (1, 512));
+        assert_eq!(swa_slot(511), 511);
+        assert_eq!(swa_slot(512), 0);
+        let turns = rope_turns(10_000.0);
+        assert_eq!(turns.len(), 32);
+        assert!((turns[0] - 1.0 / (2.0 * std::f64::consts::PI)).abs() < 1e-15);
+    }
+}

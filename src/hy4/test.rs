@@ -1,5 +1,5 @@
 // `pyroclast hy4-test`: every Hy4 decode kernel alone, on made-up numbers, against plain.rs. No model needed.
-use super::graph::{Near, NearWords, NEAR_BYTES, ROWS_PER_TOKEN, row_ids};
+use super::graph::{Near, NearWords, NEAR_BYTES, ROWS_PER_TOKEN, rope_turns, row_ids};
 use super::kq;
 use super::model::*;
 use super::plain;
@@ -512,6 +512,499 @@ fn runtime() -> Result<(), String> {
     if ok && ring_ok { Ok(()) } else { Err("the Engram look-ahead fetch returned wrong rows".into()) }
 }
 
+// ---------------------------------------------------------------- Phase 5: MLA, attention and pooled indexer
+#[repr(C)] #[derive(Clone, Copy)] struct RopeArgs { x: Ptr, turns: Ptr, pos: Ptr, p0: i32, p1: i32, p2: i32, n: i32, stride: i32, off: i32, mrope: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct MlaKvArgs { raw: Ptr, norm: Ptr, out: Ptr, turns: Ptr, pos: Ptr, p0: i32, p1: i32, p2: i32, n: i32, mrope: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct AbsorbArgs { qraw: Ptr, qcur: Ptr, kw: Ptr, ks: Ptr, heads: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct GateArgs { a: Ptr, g: Ptr, n: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct AttnSwaArgs { q: Ptr, ring: Ptr, sinks: Ptr, vw: Ptr, vs: Ptr, out: Ptr, pos: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct AttnSparseArgs { q: Ptr, cache: Ptr, cells: Ptr, sinks: Ptr, vw: Ptr, vs: Ptr, out: Ptr, n_cells: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct IdxStoreArgs { ik: Ptr, vw: Ptr, vs: Ptr, gw: Ptr, gs: Ptr, out: Ptr }
+#[repr(C)] #[derive(Clone, Copy)] struct IdxPoolArgs { cache: Ptr, cells: Ptr, ape: Ptr, out: Ptr, n: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct PoolNormArgs { x: Ptr, w: Ptr, y: Ptr, n: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct IdxWArgs { w: Ptr, x: Ptr, out: Ptr, scale: f32 }
+#[repr(C)] #[derive(Clone, Copy)] struct IdxScoreArgs { q: Ptr, keys: Ptr, w: Ptr, mask: Ptr, out: Ptr, n: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct TopkArgs { scores: Ptr, pools: Ptr, tail: Ptr, out: Ptr, n: i32 }
+
+const IDX_F16: usize = 2 * INDEXER_KEY;
+const N_POOL_TEST: usize = 5;
+
+fn f16_vec_bits(v: &[f32]) -> Vec<u16> { v.iter().map(|&x| f32_to_f16(x)).collect() }
+fn f16_bits_to_f32(v: &[u16]) -> Vec<f32> { v.iter().map(|&x| f16_to_f32(x)).collect() }
+fn tile_place(r: usize, c: usize, kb: usize) -> usize { r / 256 * 256 * kb + c / 2 * 512 + r % 256 * 2 + c % 2 }
+
+fn tiled_q8_make(l: &mut Lab, heads: usize, n: usize, k: usize) -> Vec<u8> {
+    let total_w = heads * n * k;
+    let mut v = vec![0u8; total_w + heads * (n * k / 16)];
+    let kb = k / 32;
+    for head in 0..heads {
+        let wb = head * n * k;
+        let sb = total_w + head * (n * k / 16);
+        for r in 0..n {
+            for c in 0..kb {
+                let q = tile_place(r, c, kb);
+                let sc = f32_to_f16(1e-4 + (l.next() % 100) as f32 * 1e-6);
+                v[sb + q * 2..sb + q * 2 + 2].copy_from_slice(&sc.to_le_bytes());
+                for lane in 0..32 { v[wb + q * 32 + lane] = ((l.next() % 201) as i32 - 100) as i8 as u8; }
+            }
+        }
+    }
+    v
+}
+fn q8_dequant_row_major(slot: &[u8], rows: usize, k: usize) -> Vec<f64> {
+    let (w, s) = (&slot[..rows * k], &slot[rows * k..]);
+    each(rows, |r| (0..k).map(|c| {
+        let b = c / 32;
+        let at = r * (k / 16) + b * 2;
+        let sc = f16_to_f32(u16::from_le_bytes([s[at], s[at + 1]])) as f64;
+        (w[r * k + c] as i8 as f64) * sc
+    }).collect::<Vec<f64>>()).into_iter().flatten().collect()
+}
+fn tiled_q8_dequant(slot: &[u8], heads: usize, n: usize, k: usize) -> Vec<f64> {
+    let total_w = heads * n * k;
+    let kb = k / 32;
+    each(heads * n, |rr| {
+        let (head, r) = (rr / n, rr % n);
+        let w = &slot[head * n * k..(head + 1) * n * k];
+        let s = &slot[total_w + head * (n * k / 16)..total_w + (head + 1) * (n * k / 16)];
+        (0..k).map(|c| {
+            let q = tile_place(r, c / 32, kb);
+            let sc = f16_to_f32(u16::from_le_bytes([s[q * 2], s[q * 2 + 1]])) as f64;
+            (w[q * 32 + c % 32] as i8 as f64) * sc
+        }).collect::<Vec<f64>>()
+    }).into_iter().flatten().collect()
+}
+fn tiled_q8_times(slot: &[u8], heads: usize, head: usize, n: usize, k: usize, x: &[f64]) -> Vec<f64> {
+    let total_w = heads * n * k;
+    let kb = k / 32;
+    let w = &slot[head * n * k..(head + 1) * n * k];
+    let s = &slot[total_w + head * (n * k / 16)..total_w + (head + 1) * (n * k / 16)];
+    each(n, |r| {
+        let mut acc = 0f64;
+        for c in 0..kb {
+            let q = tile_place(r, c, kb);
+            let sc = f16_to_f32(u16::from_le_bytes([s[q * 2], s[q * 2 + 1]])) as f64;
+            for lane in 0..32 { acc += (w[q * 32 + lane] as i8 as f64) * x[c * 32 + lane] * sc; }
+        }
+        acc
+    })
+}
+
+fn rope(l: &mut Lab) {
+    println!("RoPE");
+    let turns = rope_turns(ROPE_BASE);
+    let pt = l.up(&turns);
+    let x = l.nums(2 * ROT, 1.0);
+    let px = l.up(&x);
+    l.run("d_rope", (2, 1), 32, &RopeArgs { x: px, turns: pt, pos: 0, p0: 7, p1: 0, p2: 0, n: 2, stride: ROT as i32, off: 0, mrope: 0 });
+    let got = l.get::<f32>(px, 2 * ROT);
+    let want: Vec<f64> = (0..2).flat_map(|v| { let mut a = wide(&x[v * ROT..(v + 1) * ROT]); plain::rope_norm(&mut a, 7.0, ROPE_BASE); a }).collect();
+    l.near("d_rope: text consecutive pairs", &got, &want, 1e-5);
+    // M-RoPE with sections [12, 10, 10] over 32 pairs, NeoX output.
+    let x2 = l.nums(2 * ROT, 1.0);
+    let px2 = l.up(&x2);
+    let pos3: Vec<i32> = vec![3, 5, 11, 2, 4, 9];
+    let pp = l.up(&pos3);
+    l.run("d_rope", (2, 1), 32, &RopeArgs { x: px2, turns: pt, pos: pp, p0: 0, p1: 0, p2: 0, n: 2, stride: ROT as i32, off: 0, mrope: 1 });
+    let got2 = l.get::<f32>(px2, 2 * ROT);
+    let ps = [[3.0, 5.0, 11.0], [2.0, 4.0, 9.0]];
+    let want2: Vec<f64> = (0..2).flat_map(|v| { let mut a = wide(&x2[v * ROT..(v + 1) * ROT]); plain::rope_imrope(&mut a, ps[v], ROPE_BASE); a }).collect();
+    l.near("d_rope: M-RoPE sections and NeoX layout", &got2, &want2, 1e-5);
+    for p in [pt, px, px2, pp] { hip::free(p); }
+}
+
+fn mla_prep(l: &mut Lab) {
+    println!("MLA preparation");
+    let heads = 2usize;
+    let pos = 5usize;
+    let cur = l.nums(H, 1.0);
+    let qa_norm = l.nums(QR, 1.0);
+    let kv_norm = l.nums(KVR, 1.0);
+    let qa_slot = q8_make(l, QR, H);
+    let qb_slot = q8_make(l, heads * KEY_MLA, QR);
+    let kb_slot = tiled_q8_make(l, heads, KVR, NOPE);
+    let kv_slot = q8_make(l, KEY_LEN, H);
+    let qa_deq = q8_dequant_row_major(&qa_slot, QR, H);
+    let qb_deq = q8_dequant_row_major(&qb_slot, heads * KEY_MLA, QR);
+    let kb_deq = tiled_q8_dequant(&kb_slot, heads, KVR, NOPE);
+    let kv_deq = q8_dequant_row_major(&kv_slot, KEY_LEN, H);
+    let pcur = l.up(&cur);
+    let pqa_norm = l.up(&qa_norm);
+    let pkv_norm = l.up(&kv_norm);
+    let pqa = l.up(&qa_slot);
+    let pqb = l.up(&qb_slot);
+    let pkb = l.up(&kb_slot);
+    let pkv = l.up(&kv_slot);
+    let turns = rope_turns(ROPE_BASE);
+    let pturns = l.up(&turns);
+    let qr_raw = l.room(QR * 4);
+    let qr = l.room(QR * 4);
+    l.run("d_q8", (QR / 8, 1), 256, &Q8Args { w: pqa, s: pqa + (QR * H) as Ptr, x: pcur, y: qr_raw, k: H as i32, rows: QR as i32, scale: 1.0, bias: 0 });
+    l.run("d_rms_norm", (1, 1), 256, &RmsArgs { x: qr_raw, w: pqa_norm, y: qr, n: QR as i32, rows: 1, eps: NORM_EPS_ });
+    let qraw = l.room(heads * KEY_MLA * 4);
+    l.run("d_q8", ((heads * KEY_MLA) / 8, 1), 256, &Q8Args { w: pqb, s: pqb + (heads * KEY_MLA * QR) as Ptr, x: qr, y: qraw, k: QR as i32, rows: (heads * KEY_MLA) as i32, scale: 1.0, bias: 0 });
+    l.run("d_rope", (heads, 1), 32, &RopeArgs { x: qraw, turns: pturns, pos: 0, p0: pos as i32, p1: 0, p2: 0, n: heads as i32, stride: KEY_MLA as i32, off: NOPE as i32, mrope: 0 });
+    let qcur = l.room(heads * KEY_LEN * 4);
+    let kb_total = heads * KVR * NOPE;
+    l.run("d_absorb_q", (heads * (KVR / 8), 1), 256, &AbsorbArgs { qraw, qcur, kw: pkb, ks: pkb + kb_total as Ptr, heads: heads as i32 });
+    let got_q = l.get::<f32>(qcur, heads * KEY_LEN);
+    let want_q = plain::mla_q(&wide(&cur), &qa_deq, &wide(&qa_norm), &qb_deq, &kb_deq, heads, plain::Rope::Text(pos as f64), ROPE_BASE);
+    l.near("MLA q: q_a norm, q_b, rope and attn_k_b absorption", &got_q, &want_q, 3e-5);
+
+    // KV path: kv_a_mqa projection is d_q8; norm + rope + f16 cache layout is d_mla_kv.
+    let kvraw = l.room(KEY_LEN * 4);
+    l.run("d_q8", (KEY_LEN / 8, 1), 256, &Q8Args { w: pkv, s: pkv + (KEY_LEN * H) as Ptr, x: pcur, y: kvraw, k: H as i32, rows: KEY_LEN as i32, scale: 1.0, bias: 0 });
+    let kcur = l.room(KEY_LEN * 2);
+    l.run("d_mla_kv", (1, 1), 256, &MlaKvArgs { raw: kvraw, norm: pkv_norm, out: kcur, turns: pturns, pos: 0, p0: pos as i32, p1: 0, p2: 0, n: 1, mrope: 0 });
+    let got_k_bits = l.get::<u16>(kcur, KEY_LEN);
+    let got_k: Vec<f32> = f16_bits_to_f32(&got_k_bits);
+    let (k_ref, _v_ref) = plain::mla_kv(&wide(&cur), &kv_deq, &wide(&kv_norm), plain::Rope::Text(pos as f64), ROPE_BASE);
+    l.near("d_mla_kv: kv_a norm, k_pe rope and f16 cache row", &got_k, &k_ref, 2e-3);
+    // Same with M-RoPE positions.
+    let kcur2 = l.room(KEY_LEN * 2);
+    let (mp0, mp1, mp2) = (5i32, 7i32, 11i32);
+    l.run("d_mla_kv", (1, 1), 256, &MlaKvArgs { raw: kvraw, norm: pkv_norm, out: kcur2, turns: pturns, pos: 0, p0: mp0, p1: mp1, p2: mp2, n: 1, mrope: 1 });
+    let got_k2: Vec<f32> = f16_bits_to_f32(&l.get::<u16>(kcur2, KEY_LEN));
+    let (k_ref2, _v_ref2) = plain::mla_kv(&wide(&cur), &kv_deq, &wide(&kv_norm), plain::Rope::M([mp0 as f64, mp1 as f64, mp2 as f64]), ROPE_BASE);
+    l.near("d_mla_kv: M-RoPE cache row", &got_k2, &k_ref2, 2e-3);
+    for p in [pcur, pqa_norm, pkv_norm, pqa, pqb, pkb, pkv, pturns, qr_raw, qr, qraw, qcur, kvraw, kcur, kcur2] { hip::free(p); }
+}
+
+fn attn_ref(q: &[f32], heads: usize, keys: &[Vec<f64>], vals: &[Vec<f64>], sinks: &[f32], v_slot: &[u8]) -> Vec<f64> {
+    let attn = plain::mla_attend(&wide(q), keys, vals, &wide(sinks), heads, 1.0 / 16.0);
+    let mut out = Vec::with_capacity(heads * VAL_MLA);
+    for h in 0..heads {
+        let ah = &attn[h * KVR..(h + 1) * KVR];
+        out.extend(tiled_q8_times(v_slot, heads, h, VAL_MLA, KVR, ah));
+    }
+    out
+}
+
+fn attention(l: &mut Lab) {
+    println!("MLA attention");
+    // SWA: 64 heads over a 512-slot ring, sinks, then attn_v_b.
+    let cache_bits = f16_vec_bits(&l.nums(SWA * KEY_LEN, 1.0));
+    let pcache = l.up(&cache_bits);
+    let q = l.nums(HEADS_SWA * KEY_LEN, 1.0);
+    let pq = l.up(&q);
+    let sinks = l.nums(HEADS_SWA, 0.7);
+    let psinks = l.up(&sinks);
+    let v_slot = tiled_q8_make(l, HEADS_SWA, VAL_MLA, KVR);
+    let v_total = HEADS_SWA * VAL_MLA * KVR;
+    let pv = l.up(&v_slot);
+    let pout = l.room(HEADS_SWA * VAL_MLA * 4);
+    for pos in [0usize, 510, 511, 512] {
+        l.run("d_attn_swa", (HEADS_SWA, 1), 256, &AttnSwaArgs { q: pq, ring: pcache, sinks: psinks, vw: pv, vs: pv + v_total as Ptr, out: pout, pos: pos as i32 });
+        let got = l.get::<f32>(pout, HEADS_SWA * VAL_MLA);
+        let n = (pos + 1).min(SWA);
+        let start = pos + 1 - n;
+        let mut keys = Vec::with_capacity(n);
+        let mut vals = Vec::with_capacity(n);
+        for i in 0..n {
+            let slot = (start + i) % SWA;
+            let row = &cache_bits[slot * KEY_LEN..(slot + 1) * KEY_LEN];
+            let k64: Vec<f64> = row.iter().map(|&b| f16_to_f32(b) as f64).collect();
+            vals.push(k64[..KVR].to_vec());
+            keys.push(k64);
+        }
+        let want = attn_ref(&q, HEADS_SWA, &keys, &vals, &sinks, &v_slot);
+        l.near(&format!("d_attn_swa pos {pos} (window {} + sinks + v_b)", n), &got, &want, 5e-5);
+    }
+    // Sparse: 32 heads, selected cells with sentinels.
+    let ctx = 8usize;
+    let sparse_bits = f16_vec_bits(&l.nums(ctx * KEY_LEN, 1.0));
+    let psparse = l.up(&sparse_bits);
+    let qs = l.nums(HEADS_SPARSE * KEY_LEN, 1.0);
+    let pqs = l.up(&qs);
+    let cells_sel = [5u32, 0, 7, 2];
+    let mut cells = vec![u32::MAX; TOP_K];
+    for (i, &c) in cells_sel.iter().enumerate() { cells[i] = c; }
+    let pcells = l.up(&cells);
+    let ssinks = l.nums(HEADS_SPARSE, 0.7);
+    let pssinks = l.up(&ssinks);
+    let sv_slot = tiled_q8_make(l, HEADS_SPARSE, VAL_MLA, KVR);
+    let sv_total = HEADS_SPARSE * VAL_MLA * KVR;
+    let psv = l.up(&sv_slot);
+    let psout = l.room(HEADS_SPARSE * VAL_MLA * 4);
+    l.run("d_attn_sparse", (HEADS_SPARSE, 1), 256, &AttnSparseArgs { q: pqs, cache: psparse, cells: pcells, sinks: pssinks, vw: psv, vs: psv + sv_total as Ptr, out: psout, n_cells: TOP_K as i32 });
+    let got_s = l.get::<f32>(psout, HEADS_SPARSE * VAL_MLA);
+    let mut skeys = Vec::new();
+    let mut svals = Vec::new();
+    for &c in &cells_sel {
+        let row = &sparse_bits[c as usize * KEY_LEN..(c as usize + 1) * KEY_LEN];
+        let k64: Vec<f64> = row.iter().map(|&b| f16_to_f32(b) as f64).collect();
+        svals.push(k64[..KVR].to_vec());
+        skeys.push(k64);
+    }
+    let want_s = attn_ref(&qs, HEADS_SPARSE, &skeys, &svals, &ssinks, &sv_slot);
+    l.near("d_attn_sparse: 32 heads, selected cells, sentinels, v_b", &got_s, &want_s, 5e-5);
+
+    // Gate + output projection + post-attention norm (smaller head count keeps the test fast).
+    let n_heads = 2usize;
+    let dim = n_heads * VAL_MLA;
+    let attn = l.nums(dim, 1.0);
+    let cur = l.nums(H, 1.0);
+    let gate_slot = q8_make(l, dim, H);
+    let out_slot = q8_make(l, H, dim);
+    let post_norm = l.nums(H, 1.0);
+    let pattn = l.up(&attn);
+    let pcur = l.up(&cur);
+    let pgate = l.up(&gate_slot);
+    let poutw = l.up(&out_slot);
+    let ppost = l.up(&post_norm);
+    let pgate_logits = l.room(dim * 4);
+    let poutv = l.room(H * 4);
+    let pnormed = l.room(H * 4);
+    l.run("d_q8", (dim.div_ceil(8), 1), 256, &Q8Args { w: pgate, s: pgate + (dim * H) as Ptr, x: pcur, y: pgate_logits, k: H as i32, rows: dim as i32, scale: 1.0, bias: 0 });
+    l.run("d_gate_mul", (dim.div_ceil(256), 1), 256, &GateArgs { a: pattn, g: pgate_logits, n: dim as i32 });
+    l.run("d_q8", (H.div_ceil(8), 1), 256, &Q8Args { w: poutw, s: poutw + (H * dim) as Ptr, x: pattn, y: poutv, k: dim as i32, rows: H as i32, scale: 1.0, bias: 0 });
+    l.run("d_rms_norm", (1, 1), 256, &RmsArgs { x: poutv, w: ppost, y: pnormed, n: H as i32, rows: 1, eps: NORM_EPS_ });
+    let gate_ref = q8_times(&gate_slot, dim, H, &wide(&cur));
+    let gated: Vec<f64> = wide(&attn).iter().zip(&gate_ref).map(|(&a, &g)| a * plain::sigmoid(g)).collect();
+    let out_ref = q8_times(&out_slot, H, dim, &gated);
+    let want_norm = plain::norm(&out_ref, &wide(&post_norm), NORM_EPS);
+    let got_norm = l.get::<f32>(pnormed, H);
+    l.near("d_gate_mul + output Q8 + post_attention_norm", &got_norm, &want_norm, 3e-5);
+    for p in [pcache, pq, psinks, pv, pout, psparse, pqs, pcells, pssinks, psv, psout, pattn, pcur, pgate, poutw, ppost, pgate_logits, poutv, pnormed] { hip::free(p); }
+}
+
+fn indexer(l: &mut Lab) {
+    println!("Pooled indexer");
+    // Cache write: indexer.attn_k -> RMSNorm -> comp_value / comp_gate into one f16 row.
+    let cur = l.nums(H, 1.0);
+    let k_norm = l.nums(INDEXER_KEY, 1.0);
+    let ak_slot = q8_make(l, INDEXER_KEY, H);
+    let cv_slot = q8_make(l, INDEXER_KEY, INDEXER_KEY);
+    let cg_slot = q8_make(l, INDEXER_KEY, INDEXER_KEY);
+    let ak_deq = q8_dequant_row_major(&ak_slot, INDEXER_KEY, H);
+    let cv_deq = q8_dequant_row_major(&cv_slot, INDEXER_KEY, INDEXER_KEY);
+    let cg_deq = q8_dequant_row_major(&cg_slot, INDEXER_KEY, INDEXER_KEY);
+    let (val_ref, gate_ref) = plain::indexer_key(&wide(&cur), &ak_deq, &wide(&k_norm), &cv_deq, &cg_deq);
+    let pcur = l.up(&cur);
+    let pkn = l.up(&k_norm);
+    let pak = l.up(&ak_slot);
+    let pcv = l.up(&cv_slot);
+    let pcg = l.up(&cg_slot);
+    let ikraw = l.room(INDEXER_KEY * 4);
+    let ik = l.room(INDEXER_KEY * 4);
+    let idxrow = l.room(IDX_F16 * 2);
+    l.run("d_q8", (INDEXER_KEY / 8, 1), 256, &Q8Args { w: pak, s: pak + (INDEXER_KEY * H) as Ptr, x: pcur, y: ikraw, k: H as i32, rows: INDEXER_KEY as i32, scale: 1.0, bias: 0 });
+    l.run("d_rms_norm", (1, 1), 256, &RmsArgs { x: ikraw, w: pkn, y: ik, n: INDEXER_KEY as i32, rows: 1, eps: NORM_EPS_ });
+    l.run("d_indexer_store", (IDX_F16.div_ceil(8), 1), 256, &IdxStoreArgs { ik, vw: pcv, vs: pcv + (INDEXER_KEY * INDEXER_KEY) as Ptr, gw: pcg, gs: pcg + (INDEXER_KEY * INDEXER_KEY) as Ptr, out: idxrow });
+    let ik_ref = plain::norm(&plain::mul(&ak_deq, &wide(&cur)), &wide(&k_norm), NORM_EPS);
+    let got_ik = l.get::<f32>(ik, INDEXER_KEY);
+    l.near("indexer attn_k RMSNorm", &got_ik, &ik_ref, 2e-5);
+    let got_bits = l.get::<u16>(idxrow, IDX_F16);
+    let got_row = f16_bits_to_f32(&got_bits);
+    let want_row: Vec<f64> = val_ref.iter().chain(&gate_ref).copied().collect();
+    l.near("d_indexer_store: value and gate f16 row", &got_row, &want_row, 2e-3);
+    for p in [pcur, pkn, pak, pcv, pcg, ikraw, ik, idxrow] { hip::free(p); }
+
+    // Pool builder, pooled RMSNorm and pooled rope (text and M-RoPE) vs plain::indexer_pool.
+    let n_pool = N_POOL_TEST;
+    let n_rows = 30usize;
+    let cache_vals = l.nums(n_rows * IDX_F16, 1.0);
+    let cache_bits = f16_vec_bits(&cache_vals);
+    let cells: Vec<u32> = (0..n_pool * KPOOL).map(|i| ((i * 7 + 3) % n_rows) as u32).collect();
+    let ape = l.nums(KPOOL * INDEXER_KEY, 1.0);
+    let comp_norm = l.nums(INDEXER_KEY, 1.0);
+    let pcache = l.up(&cache_bits);
+    let pcells = l.up(&cells);
+    let pape = l.up(&ape);
+    let pcn = l.up(&comp_norm);
+    let turns = rope_turns(ROPE_BASE);
+    let pturns = l.up(&turns);
+    let raw = l.room(n_pool * INDEXER_KEY * 4);
+    let norm = l.room(n_pool * INDEXER_KEY * 4);
+    let norm2 = l.room(n_pool * INDEXER_KEY * 4);
+    l.run("d_indexer_pool", (n_pool.div_ceil(8), 1), 256, &IdxPoolArgs { cache: pcache, cells: pcells, ape: pape, out: raw, n: n_pool as i32 });
+    // Reference pooled values from the f16 cache rows.
+    let mut values = Vec::new();
+    let mut gates = Vec::new();
+    let mut first_pos = Vec::new();
+    for p in 0..n_pool {
+        let mut pv = Vec::with_capacity(KPOOL);
+        let mut pg = Vec::with_capacity(KPOOL);
+        for m in 0..KPOOL {
+            let cell = cells[p * KPOOL + m] as usize;
+            let row = &cache_bits[cell * IDX_F16..(cell + 1) * IDX_F16];
+            pv.push(row[..INDEXER_KEY].iter().map(|&b| f16_to_f32(b) as f64).collect::<Vec<f64>>());
+            pg.push(row[INDEXER_KEY..].iter().map(|&b| f16_to_f32(b) as f64).collect::<Vec<f64>>());
+        }
+        values.push(pv);
+        gates.push(pg);
+        first_pos.push(cells[p * KPOOL] as i32);
+    }
+    l.run("d_pool_norm", (n_pool.div_ceil(8), 1), 256, &PoolNormArgs { x: raw, w: pcn, y: norm, n: n_pool as i32 });
+    let pos3: Vec<i32> = (0..n_pool).flat_map(|p| [first_pos[p], 0, 0]).collect();
+    let ppos = l.up(&pos3);
+    l.run("d_rope", (n_pool, 1), 32, &RopeArgs { x: norm, turns: pturns, pos: ppos, p0: 0, p1: 0, p2: 0, n: n_pool as i32, stride: INDEXER_KEY as i32, off: (INDEXER_KEY - ROT) as i32, mrope: 0 });
+    let got_pool = l.get::<f32>(norm, n_pool * INDEXER_KEY);
+    let want_pool: Vec<f64> = (0..n_pool).flat_map(|p| plain::indexer_pool(&values[p], &gates[p], &wide(&ape), &wide(&comp_norm), plain::Rope::Text(first_pos[p] as f64), ROPE_BASE)).collect();
+    l.near("d_indexer_pool + d_pool_norm + pooled rope (text)", &got_pool, &want_pool, 3e-5);
+
+    // M-RoPE pooled key: positions of the first member are 3D.
+    let pos3m: Vec<i32> = (0..n_pool).flat_map(|p| [first_pos[p], (p as i32 * 3 + 4), (p as i32 * 5 + 2)]).collect();
+    let pposm = l.up(&pos3m);
+    l.run("d_pool_norm", (n_pool.div_ceil(8), 1), 256, &PoolNormArgs { x: raw, w: pcn, y: norm2, n: n_pool as i32 });
+    l.run("d_rope", (n_pool, 1), 32, &RopeArgs { x: norm2, turns: pturns, pos: pposm, p0: 0, p1: 0, p2: 0, n: n_pool as i32, stride: INDEXER_KEY as i32, off: (INDEXER_KEY - ROT) as i32, mrope: 1 });
+    let got_pool2 = l.get::<f32>(norm2, n_pool * INDEXER_KEY);
+    let want_pool2: Vec<f64> = (0..n_pool).flat_map(|p| plain::indexer_pool(&values[p], &gates[p], &wide(&ape), &wide(&comp_norm), plain::Rope::M([first_pos[p] as f64, pos3m[p * 3 + 1] as f64, pos3m[p * 3 + 2] as f64]), ROPE_BASE)).collect();
+    l.near("pooled M-RoPE key (sections [12, 10, 10])", &got_pool2, &want_pool2, 3e-5);
+    for p in [pcache, pcells, pape, pcn, pturns, raw, norm, norm2, ppos, pposm] { hip::free(p); }
+
+    // Indexer query: attn_q_b * qr, then trailing-64 rope; weights; lightning score with mask.
+    let qr = l.nums(QR, 1.0);
+    let qb_slot = q8_make(l, INDEXER_HEADS * INDEXER_KEY, QR);
+    let pqr = l.up(&qr);
+    let pqb = l.up(&qb_slot);
+    let piq = l.room(INDEXER_HEADS * INDEXER_KEY * 4);
+    l.run("d_q8", (INDEXER_HEADS * INDEXER_KEY / 8, 1), 256, &Q8Args { w: pqb, s: pqb + (INDEXER_HEADS * INDEXER_KEY * QR) as Ptr, x: pqr, y: piq, k: QR as i32, rows: (INDEXER_HEADS * INDEXER_KEY) as i32, scale: 1.0, bias: 0 });
+    l.run("d_rope", (INDEXER_HEADS, 1), 32, &RopeArgs { x: piq, turns: pturns, pos: 0, p0: 11, p1: 0, p2: 0, n: INDEXER_HEADS as i32, stride: INDEXER_KEY as i32, off: (INDEXER_KEY - ROT) as i32, mrope: 0 });
+    let got_iq = l.get::<f32>(piq, INDEXER_HEADS * INDEXER_KEY);
+    let raw_iq = q8_times(&qb_slot, INDEXER_HEADS * INDEXER_KEY, QR, &wide(&qr));
+    let mut want_iq = Vec::new();
+    for h in 0..INDEXER_HEADS {
+        let mut v = raw_iq[h * INDEXER_KEY..(h + 1) * INDEXER_KEY].to_vec();
+        plain::indexer_rope(&mut v, plain::Rope::Text(11.0), ROPE_BASE);
+        want_iq.extend(v);
+    }
+    l.near("indexer query: attn_q_b and trailing-64 rope", &got_iq, &want_iq, 2e-5);
+
+    let proj = l.nums(INDEXER_HEADS * H, 1.0);
+    let wcur = l.nums(H, 1.0);
+    let pproj = l.up(&proj);
+    let pwcur = l.up(&wcur);
+    let pw = l.room(INDEXER_HEADS * 4);
+    let scale = 1.0f32 / ((INDEXER_KEY * INDEXER_HEADS) as f32).sqrt();
+    l.run("d_indexer_weights", (1, 1), 256, &IdxWArgs { w: pproj, x: pwcur, out: pw, scale });
+    let got_w = l.get::<f32>(pw, INDEXER_HEADS);
+    let want_w = plain::indexer_weights(&wide(&wcur), &wide(&proj));
+    l.near("d_indexer_weights: projection scaled by 1/sqrt(128*16)", &got_w, &want_w, 1e-5);
+
+    let np = 6usize;
+    let q_i = l.nums(INDEXER_HEADS * INDEXER_KEY, 1.0);
+    let keys_i = l.nums(np * INDEXER_KEY, 1.0);
+    let weights_i = l.nums(INDEXER_HEADS, 0.9);
+    let mask_i = vec![0f32, 0.0, f32::NEG_INFINITY, 0.0, 0.0, 0.0];
+    let pqi = l.up(&q_i);
+    let pki = l.up(&keys_i);
+    let pwi = l.up(&weights_i);
+    let pmi = l.up(&mask_i);
+    let pscore = l.room(np * 4);
+    l.run("d_indexer_score", (np.div_ceil(8), 1), 256, &IdxScoreArgs { q: pqi, keys: pki, w: pwi, mask: pmi, out: pscore, n: np as i32 });
+    let got_score = l.get::<f32>(pscore, np);
+    let keys_vec: Vec<Vec<f64>> = (0..np).map(|p| wide(&keys_i[p * INDEXER_KEY..(p + 1) * INDEXER_KEY])).collect();
+    let want_score = plain::indexer_score(&wide(&q_i), &keys_vec, &wide(&weights_i), &wide(&mask_i));
+    let got_fin: Vec<f32> = got_score.iter().enumerate().filter(|(i, _)| mask_i[*i].is_finite()).map(|(_, &v)| v).collect();
+    let want_fin: Vec<f64> = want_score.iter().enumerate().filter(|(i, _)| mask_i[*i].is_finite()).map(|(_, &v)| v).collect();
+    let mut scored_ok = got_score[2].is_infinite() && got_score[2].is_sign_negative() && want_score[2].is_infinite() && want_score[2].is_sign_negative();
+    scored_ok &= off(&got_fin, &want_fin) < 2e-5;
+    l.told("d_indexer_score: lightning score and mask", scored_ok, format!("off by {:.1e}, masked pool {}", off(&got_fin, &want_fin), got_score[2]));
+    for p in [pqr, pqb, piq, pproj, pwcur, pw, pqi, pki, pwi, pmi, pscore] { hip::free(p); }
+}
+
+fn topk_run(l: &Lab, scores: &[f32], pools: &[u32], tail: [u32; 4]) -> Vec<u32> {
+    let ps = if scores.is_empty() { 0 } else { l.up(scores) };
+    let pp = if pools.is_empty() { 0 } else { l.up(pools) };
+    let pt = l.up(&tail);
+    let ppout = l.room(TOP_K * 4);
+    l.run("d_indexer_topk", (1, 1), 256, &TopkArgs { scores: ps, pools: pp, tail: pt, out: ppout, n: scores.len() as i32 });
+    let out = l.get::<u32>(ppout, TOP_K);
+    for p in [ps, pp, pt, ppout] { if p != 0 { hip::free(p); } }
+    out
+}
+fn eq_slice(a: &[u32], b: &[u32]) -> bool { a == b }
+
+fn selection(l: &mut Lab) {
+    println!("Indexer top-k selection");
+    let mu = u32::MAX;
+    // Short history: one masked pool, one finite pool, duplicated tail cells.
+    let out = topk_run(l, &[0.5, f32::NEG_INFINITY, 2.0], &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], [12, 12, 13, 12]);
+    let mut ok = eq_slice(&out[0..4], &[0, 1, 2, 3]);
+    ok &= eq_slice(&out[4..8], &[mu; 4]);
+    ok &= eq_slice(&out[8..12], &[8, 9, 10, 11]);
+    ok &= eq_slice(&out[2044..2048], &[12, 13, mu, mu]);
+    l.told("d_indexer_topk: short history, masked pool, dedup tail", ok, format!("head {:?} tail {:?}", &out[0..12], &out[2044..2048]));
+    // All masked: only the tail remains.
+    let out = topk_run(l, &[f32::NEG_INFINITY; 5], &[0u32; 20], [7, 7, 7, 7]);
+    let ok = out[0..2044].iter().all(|&x| x == mu) && eq_slice(&out[2044..2048], &[7, mu, mu, mu]);
+    l.told("d_indexer_topk: all pools masked keeps only the tail", ok, format!("tail {:?}", &out[2044..2048]));
+    // Own complete pool is masked; the tail already carries its cells, so the current token must not be duplicated.
+    let out = topk_run(l, &[f32::NEG_INFINITY], &[0, 1, 2, 3], [0, 1, 2, 3]);
+    let ok = out[0..2044].iter().all(|&x| x == mu) && eq_slice(&out[2044..2048], &[0, 1, 2, 3]);
+    l.told("d_indexer_topk: masked own pool and tail overlap once", ok, format!("tail {:?}", &out[2044..2048]));
+    // Radix path with fewer than 511 visible pools and 638 total pools containing many -inf masks.
+    let np = 638usize;
+    let mut scores = l.nums(300, 2.0);
+    scores.extend(std::iter::repeat_n(f32::NEG_INFINITY, np - 300));
+    let pools: Vec<u32> = (0..(np * KPOOL) as u32).collect();
+    let out = topk_run(l, &scores, &pools, [10000, 10000, 10001, 10000]);
+    let mut got_fin: Vec<u32> = out.iter().copied().filter(|&x| x != mu).collect();
+    got_fin.sort();
+    let mut want_fin: Vec<u32> = (0..(300 * KPOOL) as u32).collect();
+    want_fin.push(10000); want_fin.push(10001);
+    want_fin.sort();
+    let sent = out.iter().filter(|&&x| x == mu).count();
+    let ok = got_fin == want_fin && sent == TOP_K - want_fin.len() && eq_slice(&out[2044..2048], &[10000, 10001, mu, mu]);
+    l.told("d_indexer_topk: 638 pools, 300 visible, masked rest -> sentinels", ok, format!("{} finite cells, {sent} sentinels, tail {:?}", got_fin.len(), &out[2044..2048]));
+    // Ties at the threshold go to the lower pool index.
+    let np = 600usize;
+    let scores = vec![1.0f32; np];
+    let pools: Vec<u32> = (0..(np * KPOOL) as u32).collect();
+    let out = topk_run(l, &scores, &pools, [5000, 5000, 5000, 5000]);
+    let mut ok = true;
+    for p in 0..511 { let base = (p * 4) as u32; ok &= eq_slice(&out[p * 4..p * 4 + 4], &[base, base + 1, base + 2, base + 3]); }
+    ok &= eq_slice(&out[2044..2048], &[5000, mu, mu, mu]);
+    l.told("d_indexer_topk: equal scores keep lower pool indices", ok, format!("last picked pool {:?} tail {:?}", &out[2040..2044], &out[2044..2048]));
+    // Distinct scores: the selected pool indices are the 511 highest, emitted in index order.
+    let scores: Vec<f32> = (0..np).map(|i| (((i * 37) % np) as f32) * 0.1).collect();
+    let out = topk_run(l, &scores, &pools, [6000, 6000, 6000, 6000]);
+    let mut order: Vec<usize> = (0..np).collect();
+    order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
+    order.truncate(511);
+    order.sort();
+    let mut ok = true;
+    for (k, &p) in order.iter().enumerate() {
+        let base = (p * 4) as u32;
+        ok &= eq_slice(&out[k * 4..k * 4 + 4], &[base, base + 1, base + 2, base + 3]);
+    }
+    ok &= eq_slice(&out[2044..2048], &[6000, mu, mu, mu]);
+    l.told("d_indexer_topk: 600 distinct scores, 511 picks in index order", ok, format!("first picked pools {:?}", &order[..4]));
+}
+
+pub fn verify_indexer() -> Result<String, String> {
+    let mut l = Lab::new()?;
+    // A compact GPU-vs-plain round of the score and top-k selection kernels.
+    let np = 16usize;
+    let q = l.nums(INDEXER_HEADS * INDEXER_KEY, 1.0);
+    let keys = l.nums(np * INDEXER_KEY, 1.0);
+    let w = l.nums(INDEXER_HEADS, 0.9);
+    let mask: Vec<f32> = (0..np).map(|i| if i % 5 == 4 { f32::NEG_INFINITY } else { 0.0 }).collect();
+    let pq = l.up(&q);
+    let pk = l.up(&keys);
+    let pw = l.up(&w);
+    let pm = l.up(&mask);
+    let ps = l.room(np * 4);
+    l.run("d_indexer_score", (np.div_ceil(8), 1), 256, &IdxScoreArgs { q: pq, keys: pk, w: pw, mask: pm, out: ps, n: np as i32 });
+    let got = l.get::<f32>(ps, np);
+    let keys_vec: Vec<Vec<f64>> = (0..np).map(|p| wide(&keys[p * INDEXER_KEY..(p + 1) * INDEXER_KEY])).collect();
+    let want = plain::indexer_score(&wide(&q), &keys_vec, &wide(&w), &wide(&mask));
+    let got_fin: Vec<f32> = got.iter().enumerate().filter(|(i, _)| mask[*i].is_finite()).map(|(_, &v)| v).collect();
+    let want_fin: Vec<f64> = want.iter().enumerate().filter(|(i, _)| mask[*i].is_finite()).map(|(_, &v)| v).collect();
+    let e = off(&got_fin, &want_fin);
+    let masked_ok = (0..np).all(|i| if mask[i].is_finite() { true } else { got[i].is_infinite() && got[i].is_sign_negative() && want[i].is_infinite() && want[i].is_sign_negative() });
+    let pools: Vec<u32> = (0..(np * KPOOL) as u32).collect();
+    let cells = topk_run(&l, &got, &pools, [99, 99, 99, 99]);
+    let mut ok = e < 2e-5 && masked_ok;
+    let mut visible = 0; let mut selected = 0;
+    for p in 0..np { if mask[p] > f32::NEG_INFINITY { visible += 1; for k in 0..4 { if cells.contains(&(p as u32 * 4 + k as u32)) { selected += 1; } } } }
+    ok &= selected == visible * 4 && cells[2044] == 99 && cells[2045] == u32::MAX;
+    for p in [pq, pk, pw, pm, ps] { hip::free(p); }
+    if ok { Ok(format!("Hy4 pooled indexer: score off {e:.1e}, {selected} cells selected from {visible} pools, mask and tail agree")) }
+    else { Err(format!("Hy4 pooled indexer mismatch: score off {e:.1e}, selected {selected} of {visible}")) }
+}
+
 pub fn run() -> Result<(), String> {
     let t0 = Instant::now();
     let mut l = Lab::new()?;
@@ -521,7 +1014,14 @@ pub fn run() -> Result<(), String> {
     q8_kernels(&mut l);
     experts(&mut l);
     head(&mut l);
+    rope(&mut l);
+    mla_prep(&mut l);
+    attention(&mut l);
+    indexer(&mut l);
+    selection(&mut l);
     let r = runtime();
+    let vi = super::engine::verify_indexer()?;
+    println!("  {vi}");
     println!("{} s", t0.elapsed().as_secs());
     if !l.fail { r } else { Err("a kernel does not compute what it should".into()) }
 }

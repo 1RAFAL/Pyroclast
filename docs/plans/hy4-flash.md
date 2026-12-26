@@ -211,19 +211,19 @@ Legend: `[ ]` = not started, `[~]` = in progress, `[x]` = done. A row is `[x]` o
 | 62  | [x]  | 4     | Add kernel tests for norms and iHC                                                     | `src/hy4/test.rs`                                                      | High     |
 | 63  | [x]  | 4     | Add kernel tests for engram decode, delta and masks                                    | `src/hy4/test.rs`                                                      | High     |
 | 64  | [x]  | 4     | Add kernel tests for router and clamp boundary                                         | `src/hy4/test.rs`                                                      | High     |
-| 65  | [ ]  | 5     | Add latent KV layout, sparse caches and 512-slot SWA rings                             | `src/hy4/graph.rs`                                                     | High     |
-| 66  | [ ]  | 5     | Add indexer cache layout with value and gate, 256 values per token                     | `src/hy4/graph.rs`                                                     | High     |
-| 67  | [ ]  | 5     | Add the MLA prep kernel for q_a norm, q_b, kv_a_mqa, norm and rope                     | `kernels/hy4.cpp`                                                      | High     |
-| 68  | [ ]  | 5     | Add SWA decode attention kernel for 64 heads, 512-token window, sinks and attn_v_b     | `kernels/hy4.cpp`                                                      | High     |
-| 69  | [ ]  | 5     | Add the indexer cache write kernel                                                     | `kernels/hy4.cpp`                                                      | High     |
-| 70  | [ ]  | 5     | Add the pool builder kernel with per-channel softmax and APE                           | `kernels/hy4.cpp`                                                      | High     |
-| 71  | [ ]  | 5     | Add pooled key RMSNorm and rope kernels                                                | `kernels/hy4.cpp`                                                      | High     |
-| 72  | [ ]  | 5     | Add indexer query weights and lightning-indexer score kernel                           | `kernels/hy4.cpp`                                                      | High     |
-| 73  | [ ]  | 5     | Add top-k selection kernel for 511 pools plus the tail pool                            | `kernels/hy4.cpp`                                                      | High     |
-| 74  | [ ]  | 5     | Add sparse decode attention kernel for 32 heads and selected cells                     | `kernels/hy4.cpp`                                                      | High     |
-| 75  | [ ]  | 5     | Add attention and indexer kernel tests                                                 | `src/hy4/test.rs`                                                      | High     |
-| 76  | [ ]  | 5     | Add `verify_indexer` implementation for `check`                                        | `src/hy4/test.rs`, `src/hy4/engine.rs`                                 | High     |
-| 77  | [ ]  | 5     | Add tests for SWA window boundary, tail pool and masked-pool edge cases                | `src/hy4/test.rs`                                                      | High     |
+| 65  | [x]  | 5     | Add latent KV layout, sparse caches and 512-slot SWA rings                             | `src/hy4/graph.rs`                                                     | High     |
+| 66  | [x]  | 5     | Add indexer cache layout with value and gate, 256 values per token                     | `src/hy4/graph.rs`                                                     | High     |
+| 67  | [x]  | 5     | Add the MLA prep kernel for q_a norm, q_b, kv_a_mqa, norm and rope                     | `kernels/hy4.cpp`                                                      | High     |
+| 68  | [x]  | 5     | Add SWA decode attention kernel for 64 heads, 512-token window, sinks and attn_v_b     | `kernels/hy4.cpp`                                                      | High     |
+| 69  | [x]  | 5     | Add the indexer cache write kernel                                                     | `kernels/hy4.cpp`                                                      | High     |
+| 70  | [x]  | 5     | Add the pool builder kernel with per-channel softmax and APE                           | `kernels/hy4.cpp`                                                      | High     |
+| 71  | [x]  | 5     | Add pooled key RMSNorm and rope kernels                                                | `kernels/hy4.cpp`                                                      | High     |
+| 72  | [x]  | 5     | Add indexer query weights and lightning-indexer score kernel                           | `kernels/hy4.cpp`                                                      | High     |
+| 73  | [x]  | 5     | Add top-k selection kernel for 511 pools plus the tail pool                            | `kernels/hy4.cpp`                                                      | High     |
+| 74  | [x]  | 5     | Add sparse decode attention kernel for 32 heads and selected cells                     | `kernels/hy4.cpp`                                                      | High     |
+| 75  | [x]  | 5     | Add attention and indexer kernel tests                                                 | `src/hy4/test.rs`                                                      | High     |
+| 76  | [x]  | 5     | Add `verify_indexer` implementation for `check`                                        | `src/hy4/test.rs`, `src/hy4/engine.rs`                                 | High     |
+| 77  | [x]  | 5     | Add tests for SWA window boundary, tail pool and masked-pool edge cases                | `src/hy4/test.rs`                                                      | High     |
 | 78  | [ ]  | 6     | Implement `run::Engine` for the decode path                                            | `src/hy4/engine.rs`                                                    | High     |
 | 79  | [ ]  | 6     | Add the `hy4` key to `model_dir` and a `family_guess` arm                              | `src/main.rs`                                                          | High     |
 | 80  | [ ]  | 6     | Add `Loaded::H` and the Hy4 engine construction arm                                    | `src/main.rs`                                                          | High     |
@@ -282,7 +282,7 @@ Legend: `[ ]` = not started, `[~]` = in progress, `[x]` = done. A row is `[x]` o
 | 2     | [x]  | Geometry, f64 reference, engram hashing and checks     | 21-32   |
 | 3     | [x]  | Loader, stores, sizes and expert math                  | 33-49   |
 | 4     | [x]  | Decode kernels and kernel harness                      | 50-64   |
-| 5     | [ ]  | Attention and pooled indexer                           | 65-77   |
+| 5     | [x]  | Attention and pooled indexer                           | 65-77   |
 | 6     | [ ]  | Engine, decode path, commands and short smoke tests    | 78-88   |
 | 7     | [ ]  | Prompt kernels, long checks, memory and pace           | 89-97   |
 | 8     | [ ]  | Vision reader, M-RoPE and pictures                     | 98-113  |
