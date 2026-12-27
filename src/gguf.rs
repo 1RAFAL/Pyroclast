@@ -172,6 +172,8 @@ fn ple_only(path: &Path) -> bool {
 pub fn is_table(ty: u32) -> bool { matches!(ty, IQ4_NL | Q8_0 | BF16 | F8) }
 /// Those that Qwen4 35B-A3B and Qwen3.8-Flash-Next can use besides, see qwen4/any.rs.
 pub fn is_more_table(ty: u32) -> bool { matches!(ty, Q4_0 | Q4_1 | Q5_0 | Q5_1 | F16) }
+/// Those that only DeepSeek's can have: its rows are read one by one and have 256 numbers.
+pub fn is_k_table(ty: u32) -> bool { matches!(ty, Q2_K | Q3_K | Q4_K | Q5_K | Q6_K) }
 /// Whether a file is called an n-gram table: some makers write engram, others ngram, which is in both.
 pub fn is_table_name(name: &str) -> bool { name.to_lowercase().contains("ngram") }
 /// A separate n-gram table for a model that has none, or one in a format that cannot be used: a file with such a name (*.gguf or

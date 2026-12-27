@@ -527,7 +527,8 @@ template <int KV, int N> DEV void keys_of(const u8* rec, int d0, int half, Opera
 // a token's result has the same bits whatever else is in its pass. `window` holds the unit there.
 DEV int far_units(const AttnArgs& a) { return a.pos / a.window; }
 DEV int all_units(const AttnArgs& a) { return (a.pos + a.T - 1) / a.window + 1; }
-template <int FA_W, bool NEAR, int KV = KV_F16> DEV void one_token(const AttnArgs& a, int group, int t, f32 (&ex)[2][FA_W][32][8]) {
+// WHO: a kernel that calls it with a number of its own gets a copy of its own, so that the others keep their instructions.
+template <int FA_W, bool NEAR, int KV = KV_F16, int WHO = 0> DEV void one_token(const AttnArgs& a, int group, int t, f32 (&ex)[2][FA_W][32][8]) {
     constexpr int FA_S = HD / FA_W / 16;
     const int g = group & 3, sp = group >> 2, l = tid(), w = l >> 5, n = l & 31, r = n & 15, half = n >> 4;
     const bool tree = a.tree.on;
@@ -1086,6 +1087,7 @@ KERNEL WG(128) void a_sum_back(AttnArgs a) { join<true>(a, FA_SPLIT); }
 KERNEL WG(128) void a_long_sum_back(AttnArgs a) { join<true>(a, all_units(a)); }
 KERNEL WG(128) void p_sum_back(AttnArgs a) { join<true>(a, PA_SPLIT); }
 
+#include "musejoint.h"
 #include "dflash.h"
 #include "mix.h"
 #include "museeyes.h"

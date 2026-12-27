@@ -27,6 +27,8 @@ pub struct Found {
     pub id: String,
     /// The file or its first part.
     pub file: PathBuf,
+    /// All its parts, with their sizes.
+    pub parts: Vec<(PathBuf, u64)>,
     /// As the server reports it: the file's name without the number of the part.
     pub name: String,
     pub title: String, pub quant: String, pub bits: Option<u32>, pub bytes: u64,
@@ -117,7 +119,7 @@ pub fn scan(folders: &[PathBuf]) -> Vec<Found> {
         let (base, quant, bits) = quant(&name);
         let missing: Vec<usize> = (1..=of).filter(|i| !parts.iter().any(|p| p.0 == *i)).collect();
         let verdict = with_parts(check(&file), &missing, of);
-        let mut f = Found { id: id(&file), known: None, title: base, quant, bits, bytes: parts.iter().map(|p| p.2).sum(), pictures: false, verdict, file, name };
+        let mut f = Found { id: id(&file), known: None, title: base, quant, bits, bytes: parts.iter().map(|p| p.2).sum(), parts: parts.into_iter().map(|p| (p.1, p.2)).collect(), pictures: false, verdict, file, name };
         if f.verdict.ok {
             if let Some((k, title)) = short { f.known = Some(k); f.title = title.split(", ").next().unwrap_or(title).into(); }
             f.pictures = args(&f.model()).and_then(|a| crate::eyes_file(&a)).is_some();
@@ -185,7 +187,7 @@ pub fn judge(mut g: Gguf) -> Verdict {
             use crate::deepseek::model::*;
             if !(has(&g, "embedding_length", H) && has(&g, "block_count", BLOCKS) && has(&g, "expert_count", EXPERTS)) { return another(Kind::DeepSeek); }
             if let Err(why) = word_table(&mut g) { return no(Kind::DeepSeek, why, "per_layer_token_embd.weight".into()); }
-            (Kind::DeepSeek, only(&g, "_exps.weight", &[gguf::IQ1_M, gguf::IQ2_XXS, gguf::IQ2_XS]))
+            (Kind::DeepSeek, Model::formats(&g).map(|_| ()))
         }
         _ => return no(Kind::Other, "Pyroclast has no GPU code for this kind of model. It runs NemoChonk Nano 95B, Qwen4 35B-A3B, Muse Glimmer 1.5 30B, Qwen3.8-Flash-Next and DeepSeek V4.1 Flash.", format!("architecture {arch}")),
     };

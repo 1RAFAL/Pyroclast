@@ -1,6 +1,6 @@
 // The OpenAI-compatible HTTP server. One thread owns the engine and answers one request after another; every connection has
 // its own thread that reads the request, builds the prompt and passes the answer on as it is written.
-use crate::run::{Engine, Pen, Penalty, Sampling, Told};
+use crate::run::{Engine, Pen, Penalty, ProgressCallback, Sampling, Told};
 use crate::grammar::{Rules, Words};
 use crate::json::{q, J};
 use crate::picture::{Album, Kind, Picture};
@@ -30,9 +30,10 @@ const MAX_CONNECTIONS: usize = 64;
 
 /// The most chats at once (--slots).
 pub const MOST_SLOTS: usize = 16;
-/// What a slot is doing, for those who watch (/stats): one of DOING, the prompt's tokens, how many of them are known, and those written.
+/// What a slot is doing, for those who watch (/stats): one of DOING, the prompt's tokens, how many of them are known, and those written;
+/// `had`: how many were known from before, `ms`: how long the others have taken so far.
 #[derive(Default)]
-struct Lane { doing: AtomicUsize, prompt: AtomicUsize, read: AtomicUsize, written: AtomicUsize }
+struct Lane { doing: AtomicUsize, prompt: AtomicUsize, read: AtomicUsize, written: AtomicUsize, had: AtomicUsize, ms: AtomicUsize }
 const DOING: [&str; 4] = ["idle", "reading", "writing", "waiting"];
 const IDLE: usize = 0;
 const READS: usize = 1;
@@ -48,6 +49,7 @@ pub struct Shared {
     reading: AtomicUsize,
     slots: AtomicUsize,
     lanes: [Lane; MOST_SLOTS],
+    front: AtomicUsize, // the slot whose prompt is being read, or was last
     tokens: AtomicU64,
     pp_tokens: AtomicU64,
     pp_us: AtomicU64,
@@ -71,10 +73,24 @@ pub struct Shared {
     hosts: Vec<String>, // names besides this PC's own that requests may carry
 }
 impl Shared {
+    fn new(name: String, kind: usize, hosts: Vec<String>, https_host: Option<String>) -> Shared {
+        Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), reading: AtomicUsize::new(0), slots: AtomicUsize::new(1), lanes: Default::default(), front: AtomicUsize::new(0), tokens: AtomicU64::new(0), pp_tokens: AtomicU64::new(0), pp_us: AtomicU64::new(0), tg_tokens: AtomicU64::new(0), tg_us: AtomicU64::new(0), cached: AtomicU64::new(0), last_prompt: AtomicU64::new(0), last_gen: AtomicU64::new(0), last: Mutex::new("null".into()), read: Mutex::default(), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind), name, album: Album::default(), words: OnceLock::new(), hosts, https_host }
+    }
     /// The slots as JSON; none with one slot, where the other numbers say it all.
     fn agents(&self) -> String {
         let n = self.slots.load(SeqCst);
         (0..if n > 1 { n } else { 0 }).map(|i| { let l = &self.lanes[i]; format!("{{\"slot\":{i},\"state\":\"{}\",\"prompt\":{},\"read\":{},\"written\":{}}}", DOING[l.doing.load(SeqCst)], l.prompt.load(SeqCst), l.read.load(SeqCst), l.written.load(SeqCst)) }).collect::<Vec<_>>().join(",")
+    }
+    /// How far the prompt is that is being read: tokens that are known, all, those known from before, and milliseconds so far.
+    fn prompt(&self) -> String {
+        let l = &self.lanes[self.front.load(SeqCst)];
+        if l.doing.load(SeqCst) != READS { return "null".into(); }
+        format!("[{},{},{},{}]", l.read.load(SeqCst), l.prompt.load(SeqCst), l.had.load(SeqCst), l.ms.load(SeqCst))
+    }
+    /// A prompt gets a slot. What of it is known already turns out when it is read.
+    fn takes(&self, slot: usize, prompt: usize) {
+        let l = &self.lanes[slot];
+        for (x, n) in [(&l.prompt, prompt), (&l.read, 0), (&l.had, 0), (&l.ms, 0), (&l.written, 0), (&l.doing, READS)] { x.store(n, SeqCst); }
     }
     fn did_read(&self, tokens: usize, ms: f64) { let mut r = self.read.lock().unwrap(); (r.0, r.1) = (r.0 + tokens as u64, r.1 + ms); }
     /// Requests that wait for a slot.
@@ -83,8 +99,28 @@ impl Shared {
         self.active.load(SeqCst).saturating_sub(run)
     }
 }
-struct Job { seen: usize, begun: Vec<u32>, schemas: Vec<(String, J)>, ids: Vec<u32>, base: usize, start: prompt::Start, stops: Vec<String>, one_call: bool, tools: Vec<String>, max: usize, sp: Sampling, rules: Option<Rules>, pictures: Vec<(usize, Arc<Picture>)>, to: Sender<Event>, cancel: Arc<AtomicBool> }
-enum Event { Piece(Piece), Done(Report), Failed(String) }
+struct Job { seen: usize, begun: Vec<u32>, schemas: Vec<(String, J)>, ids: Vec<u32>, base: usize, start: prompt::Start, stops: Vec<String>, one_call: bool, tools: Vec<String>, max: usize, sp: Sampling, rules: Option<Rules>, pictures: Vec<(usize, Arc<Picture>)>, to: Sender<Event>, cancel: Arc<AtomicBool>, return_progress: bool }
+#[derive(Clone, Copy)]
+struct Progress { total: usize, cache: usize, processed: usize, time_ms: f64 }
+enum Event { Piece(Piece), Progress(Progress), Done(Report), Failed(String) }
+fn send_progress(to: &Sender<Event>, total: usize, since: Instant, cache: usize, processed: usize) {
+    let _ = to.send(Event::Progress(Progress { total, cache, processed: processed.min(total), time_ms: since.elapsed().as_secs_f64() * 1000.0 }));
+}
+/// Those who asked for it hear of a prompt no more often than this.
+const NEWS: std::time::Duration = std::time::Duration::from_millis(100);
+/// Follows a prompt for /stats, and for the client if it wants that (`to`). `before`: milliseconds its earlier portions took.
+fn progress_callback(sh: Arc<Shared>, slot: usize, to: Option<Sender<Event>>, total: usize, since: Instant, mut cache: Option<usize>, before: f64) -> ProgressCallback {
+    let (begun, mut told) = (Instant::now(), None::<Instant>);
+    sh.front.store(slot, SeqCst);
+    Box::new(move |c, processed| {
+        let cache = *cache.get_or_insert(c);
+        let l = &sh.lanes[slot];
+        l.had.store(cache, SeqCst);
+        l.ms.store((before + begun.elapsed().as_secs_f64() * 1000.0) as usize, SeqCst);
+        l.read.store(processed.min(total), SeqCst);
+        if let Some(to) = to.as_ref().filter(|_| told.is_none_or(|t| t.elapsed() >= NEWS)) { told = Some(Instant::now()); send_progress(to, total, since, cache, processed); }
+    })
+}
 #[derive(Clone)]
 /// drafted/accepted: tokens guessed ahead and kept (MTP head and repeated text together), llama.cpp's draft_n / draft_n_accepted.
 struct Report { finish: &'static str, prompt: usize, cached: usize, written: usize, thought: usize, drafted: usize, accepted: usize, read_ms: f64, write_ms: f64 }
@@ -110,7 +146,7 @@ pub struct Server { shared: Arc<Shared>, jobs: Receiver<Job> }
 impl Server {
     /// Takes the ports. Requests that come in while the model is loading wait for it.
     pub fn open(ports: &[u16], family: Family, name: String, hosts: Vec<String>, https_host: Option<String>, bind: &str) -> Result<Server, String> {
-        let shared = Arc::new(Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), reading: AtomicUsize::new(0), slots: AtomicUsize::new(1), lanes: Default::default(), tokens: AtomicU64::new(0), pp_tokens: AtomicU64::new(0), pp_us: AtomicU64::new(0), tg_tokens: AtomicU64::new(0), tg_us: AtomicU64::new(0), cached: AtomicU64::new(0), last_prompt: AtomicU64::new(0), last_gen: AtomicU64::new(0), last: Mutex::new("null".into()), read: Mutex::default(), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind(family)), name, album: Album::default(), words: OnceLock::new(), hosts, https_host });
+        let shared = Arc::new(Shared::new(name, kind(family), hosts, https_host));
         let (tx, jobs) = channel();
         // By default this PC only: nothing is reachable from the network. --bind lifts that, and there is no password.
         let ip: std::net::IpAddr = bind.parse().map_err(|e| format!("bind {bind}: {e}"))?;
@@ -149,7 +185,13 @@ impl Server {
             e.passing(job.passing(&tk));
             let swapped = e.switch_to(&job.ids);
             // what the answer may copy is made ready meanwhile, so that it does not hold up the first word
+            self.shared.takes(0, job.ids.len());
+            e.set_progress(Some(progress_callback(self.shared.clone(), 0, job.return_progress.then(|| job.to.clone()), job.ids.len(), t, None, 0.0)));
             let ((cached, _), texts) = std::thread::scope(|s| { let texts = s.spawn(|| sources.of(&tk, &job.ids)); (e.prepare(&job.ids), texts.join().unwrap_or_default()) });
+            e.set_progress(None);
+            self.shared.lanes[0].doing.store(IDLE, SeqCst); // with one slot this only says whether a prompt is being read
+            // The engine leaves the last token for generation; close the bar at the full prompt length.
+            if job.return_progress { send_progress(&job.to, job.ids.len(), t, cached, job.ids.len()); }
             e.sources(texts);
             let read_ms = t.elapsed().as_secs_f64() * 1000.0;
             if job.cancel.load(SeqCst) { println!("{} request cancelled while reading ({} tokens)", clock(), job.ids.len()); continue; }
@@ -173,7 +215,7 @@ impl Server {
     /// written go on in between; those get their tokens in shared passes. What there is no slot or no room for waits in line.
     fn run_many(self, mut e: Box<dyn Engine>, tk: Arc<Tokenizer>, eyes: Option<std::path::PathBuf>) {
         /// A prompt that is being read.
-        struct Prompt { job: Job, slot: usize, rules: Option<Rules>, cached: Option<usize>, swapped: bool, since: Instant, serial: u64 }
+        struct Prompt { job: Job, slot: usize, rules: Option<Rules>, cached: Option<usize>, swapped: bool, since: Instant, serial: u64, read_ms: f64 }
         struct Talking<'a> { talk: Talk, slot: usize, rules: Option<Rules>, serial: u64, _d: Count<'a> }
         let sh = self.shared.clone();
         let (mut waiting, mut reading, mut talks): (VecDeque<(Job, Instant)>, Vec<Prompt>, Vec<Talking>) = Default::default();
@@ -210,9 +252,8 @@ impl Server {
                 e.passing(job.passing(&tk));
                 e.sources(sources.of(&tk, &job.ids));
                 serial += 1;
-                let l = &sh.lanes[slot];
-                (l.prompt.store(job.ids.len(), SeqCst), l.read.store(e.tokens().len().min(job.ids.len()), SeqCst), l.written.store(0, SeqCst), l.doing.store(READS, SeqCst));
-                reading.push(Prompt { rules: job.rules.take(), job, slot, cached: None, swapped, since, serial });
+                sh.takes(slot, job.ids.len());
+                reading.push(Prompt { rules: job.rules.take(), job, slot, cached: None, swapped, since, serial, read_ms: 0.0 });
             }
             sh.reading.store(reading.len(), SeqCst);
 
@@ -228,16 +269,21 @@ impl Server {
             if let Some(p) = reading.last_mut().filter(|p| go.contains(&p.slot)) {
                 e.select(p.slot);
                 let (t, had) = (Instant::now(), e.tokens().len());
+                e.set_progress(Some(progress_callback(sh.clone(), p.slot, p.job.return_progress.then(|| p.job.to.clone()), p.job.ids.len(), p.since, p.cached, p.read_ms)));
                 let (cached, _, done) = e.read(&p.job.ids, if talks.is_empty() { ALONE } else { PORTION });
+                e.set_progress(None);
                 let from = if p.cached.is_none() { cached } else { had };
                 p.cached.get_or_insert(cached);
                 let now = e.tokens().len().min(p.job.ids.len());
                 sh.lanes[p.slot].read.store(now, SeqCst);
-                sh.did_read(if done { p.job.ids.len() } else { now }.saturating_sub(from), t.elapsed().as_secs_f64() * 1000.0);
+                let read_ms = t.elapsed().as_secs_f64() * 1000.0;
+                p.read_ms += read_ms;
+                sh.did_read(if done { p.job.ids.len() } else { now }.saturating_sub(from), read_ms);
                 if done && !p.job.cancel.load(SeqCst) {
+                    if p.job.return_progress { send_progress(&p.job.to, p.job.ids.len(), p.since, p.cached.unwrap_or(cached), p.job.ids.len()); }
                     let p = reading.pop().unwrap();
                     e.begin(*p.job.ids.last().unwrap(), p.job.max, &p.job.sp);
-                    talks.push(Talking { talk: Talk::new(p.job, &tk, p.cached.unwrap(), p.swapped, p.since.elapsed().as_secs_f64() * 1000.0), slot: p.slot, rules: p.rules, serial: p.serial, _d: Count::new(&sh.decoding) });
+                    talks.push(Talking { talk: Talk::new(p.job, &tk, p.cached.unwrap(), p.swapped, p.read_ms), slot: p.slot, rules: p.rules, serial: p.serial, _d: Count::new(&sh.decoding) });
                     talks.last_mut().unwrap().talk.slot = Some(p.slot);
                     sh.lanes[p.slot].read.store(sh.lanes[p.slot].prompt.load(SeqCst), SeqCst);
                     sh.lanes[p.slot].doing.store(WRITES, SeqCst);
@@ -458,7 +504,7 @@ fn serve(mut s: TcpStream, sh: &Shared, jobs: &Sender<Job>) -> std::io::Result<(
             }
             ("GET", "/stats") => {
                 let r = *sh.read.lock().unwrap();
-                let b = format!("{{\"active\":{},\"decoding\":{},\"slots\":{},\"queued\":{},\"agents\":[{}],\"tokens_total\":{},\"read\":[{},{:.1}],\"last\":{},\"now\":{:.3}}}", sh.active.load(SeqCst), sh.decoding.load(SeqCst), sh.slots.load(SeqCst), sh.queued(), sh.agents(), sh.tokens.load(SeqCst), r.0, r.1, sh.last.lock().unwrap(), now());
+                let b = format!("{{\"active\":{},\"decoding\":{},\"slots\":{},\"queued\":{},\"agents\":[{}],\"prompt\":{},\"tokens_total\":{},\"read\":[{},{:.1}],\"last\":{},\"now\":{:.3}}}", sh.active.load(SeqCst), sh.decoding.load(SeqCst), sh.slots.load(SeqCst), sh.queued(), sh.agents(), sh.prompt(), sh.tokens.load(SeqCst), r.0, r.1, sh.last.lock().unwrap(), now());
                 reply(&mut s, Some(&rq), 200, &b)?
             }
             ("GET", "/status") => {
@@ -596,7 +642,8 @@ fn chat(s: &mut TcpStream, rq: &Request, sh: &Shared, jobs: &Sender<Job>, respon
     let cancel = Arc::new(AtomicBool::new(false));
     let (to, events) = channel();
     let stream = b.get("stream").is_some_and(|x| x.is_true());
-    if jobs.send(Job { seen: p.pictures.len(), begun: p.begun, schemas: p.schemas, ids: p.ids, base: p.base, start: p.start, stops, one_call, tools: p.tools, max, sp, rules, pictures: p.pictures, to, cancel: cancel.clone() }).is_err() { reply(s, Some(rq), 500, &fail("engine_error", "the engine has stopped"))?; return Ok(false); }
+    let return_progress = !responses && stream && b.get("return_progress").is_some_and(|x| x.is_true());
+    if jobs.send(Job { seen: p.pictures.len(), begun: p.begun, schemas: p.schemas, ids: p.ids, base: p.base, start: p.start, stops, one_call, tools: p.tools, max, sp, rules, pictures: p.pictures, to, cancel: cancel.clone(), return_progress }).is_err() { reply(s, Some(rq), 500, &fail("engine_error", "the engine has stopped"))?; return Ok(false); }
     let r = if responses { answer(s, rq, &events, &mut crate::responses::Writer::new(stream, id.rsplit("pyro").next().unwrap_or(&id), made, &model)) }
         else if stream { streamed(s, rq, &b, &events, &id, made, &model) } else { whole(s, rq, &events, &id, made, &model) };
     if !matches!(r, Ok(Some(_))) { cancel.store(true, SeqCst); } // the client left or cannot be written to
@@ -615,12 +662,22 @@ fn call_json(index: Option<usize>, id: &str, n: usize, name: &str, args: &str) -
     format!("{{{}\"id\":\"call_{tail}-{n}\",\"type\":\"function\",\"function\":{{\"name\":{},\"arguments\":{}}}}}", index.map_or(String::new(), |i| format!("\"index\":{i},")), q(name), q(args))
 }
 
+fn progress_chunk(head: &str, p: &Progress) -> String {
+    let body = format!("{{\"total\":{},\"cache\":{},\"processed\":{},\"time_ms\":{:.1}}}", p.total, p.cache, p.processed, p.time_ms);
+    format!("data: {head},\"choices\":[],\"prompt_progress\":{body}}}\n\n")
+}
+
+fn progress_advances(last: Option<usize>, processed: usize) -> bool {
+    last.is_none_or(|last| processed > last)
+}
+
 fn streamed(s: &mut TcpStream, rq: &Request, b: &J, ev: &Receiver<Event>, id: &str, made: u64, model: &str) -> std::io::Result<Option<bool>> {
     s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n{}Connection: close\r\n\r\n", cors(Some(rq))).as_bytes())?;
     let head = format!("{{\"id\":\"{id}\",\"object\":\"chat.completion.chunk\",\"created\":{made},\"model\":{}", q(model));
     let chunk = |delta: &str, finish: &str, more: &str| format!("data: {head},\"choices\":[{{\"index\":0,\"delta\":{delta},\"finish_reason\":{finish}}}]{more}}}\n\n");
     s.write_all(chunk("{\"role\":\"assistant\",\"content\":\"\"}", "null", "").as_bytes())?;
     let (mut seen, mut n) = (Instant::now(), 0);
+    let mut last_processed = None;
     loop {
         let Some(mut e) = next(s, ev, &mut seen) else { return Ok(None) };
         // everything that is already there goes out in one write
@@ -630,6 +687,13 @@ fn streamed(s: &mut TcpStream, rq: &Request, b: &J, ev: &Receiver<Event>, id: &s
                 Event::Piece(Piece::Think(t)) => o += &chunk(&format!("{{\"reasoning_content\":{}}}", q(&t)), "null", ""),
                 Event::Piece(Piece::Text(t)) => o += &chunk(&format!("{{\"content\":{}}}", q(&t)), "null", ""),
                 Event::Piece(Piece::Call { name, args }) => { o += &chunk(&format!("{{\"tool_calls\":[{}]}}", call_json(Some(n), id, n, &name, &args)), "null", ""); n += 1; }
+                Event::Progress(p) => {
+                    // A new portion can repeat the last position; keep the stream monotonic.
+                    if progress_advances(last_processed, p.processed) {
+                        o += &progress_chunk(&head, &p);
+                        last_processed = Some(p.processed);
+                    }
+                }
                 Event::Failed(x) => { s.write_all(format!("{o}data: {}\n\n", fail("engine_error", &x)).as_bytes())?; return Ok(Some(false)); }
                 Event::Done(r) => {
                     o += &chunk("{}", &q(r.finish), &format!(",\"timings\":{}", r.timings()));
@@ -655,6 +719,7 @@ fn answer(s: &mut TcpStream, rq: &Request, ev: &Receiver<Event>, w: &mut crate::
         loop {
             match e {
                 Event::Piece(p) => o += &w.piece(p),
+                Event::Progress(_) => {},
                 Event::Failed(x) if w.stream => { s.write_all((o + &w.failed(&x)).as_bytes())?; return Ok(Some(false)); }
                 Event::Failed(x) => { reply(s, Some(rq), 500, &fail("engine_error", &x))?; return Ok(Some(rq.keep)); }
                 Event::Done(r) => {
@@ -679,6 +744,7 @@ fn whole(s: &mut TcpStream, rq: &Request, ev: &Receiver<Event>, id: &str, made: 
             Some(Event::Piece(Piece::Think(t))) => think += &t,
             Some(Event::Piece(Piece::Text(t))) => text += &t,
             Some(Event::Piece(Piece::Call { name, args })) => calls.push(call_json(None, id, calls.len(), &name, &args)),
+            Some(Event::Progress(_)) => {},
             Some(Event::Failed(x)) => { reply(s, Some(rq), 500, &fail("engine_error", &x))?; return Ok(Some(rq.keep)); }
             Some(Event::Done(r)) => {
                 let mut m = format!("{{\"role\":\"assistant\",\"content\":{}", if text.is_empty() && !calls.is_empty() { "null".into() } else { q(&text) });
@@ -693,7 +759,9 @@ fn whole(s: &mut TcpStream, rq: &Request, ev: &Receiver<Event>, id: &str, made: 
 
 #[cfg(test)]
 mod tests {
-    use super::{welcome, Report};
+    use super::{progress_advances, progress_callback, progress_chunk, welcome, Event, Progress, Report, Shared};
+    use std::sync::{mpsc::channel, Arc};
+    use std::time::Instant;
 
     #[test]
     fn timings_carries_draft_tokens() {
@@ -702,6 +770,44 @@ mod tests {
         assert!(t.contains("\"draft_n\":12"), "{t}");
         assert!(t.contains("\"draft_n_accepted\":7"), "{t}");
         assert!(t.contains("\"predicted_per_second\""), "{t}");
+    }
+
+    #[test]
+    fn progress_is_a_top_level_sse_field() {
+        let p = Progress { total: 100, cache: 40, processed: 70, time_ms: 12.5 };
+        assert_eq!(progress_chunk("HEAD", &p),
+            "data: HEAD,\"choices\":[],\"prompt_progress\":{\"total\":100,\"cache\":40,\"processed\":70,\"time_ms\":12.5}}\n\n");
+    }
+
+    #[test]
+    fn progress_is_strictly_increasing() {
+        assert!(progress_advances(None, 0));
+        assert!(progress_advances(Some(0), 1));
+        assert!(!progress_advances(Some(1), 1));
+        assert!(!progress_advances(Some(2), 1));
+    }
+
+    #[test]
+    fn progress_callback_keeps_the_original_cache() {
+        let (tx, rx) = channel();
+        let sh = Arc::new(Shared::new("x".into(), 0, vec![], None));
+        assert_eq!(sh.prompt(), "null");
+        sh.takes(2, 100);
+        let mut f = progress_callback(sh.clone(), 2, Some(tx), 100, Instant::now(), None, 5000.0);
+        f(40, 40);
+        f(40, 50); // too soon for the client, but /stats has it
+        assert!(sh.prompt().starts_with("[50,100,40,50"), "{}", sh.prompt());
+        std::thread::sleep(super::NEWS);
+        f(50, 70);
+        match (rx.try_recv().unwrap(), rx.try_recv().unwrap()) {
+            (Event::Progress(a), Event::Progress(b)) => {
+                assert_eq!((a.total, a.cache, a.processed), (100, 40, 40));
+                assert_eq!((b.total, b.cache, b.processed), (100, 40, 70));
+            }
+            _ => panic!("expected progress events"),
+        }
+        sh.lanes[2].doing.store(super::IDLE, super::SeqCst);
+        assert_eq!(sh.prompt(), "null");
     }
 
     #[test]

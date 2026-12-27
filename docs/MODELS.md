@@ -88,16 +88,20 @@ matrices of an expert may differ too:
 
 | Part | Formats |
 | --- | --- |
-| Experts | MXFP4, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, Q4_0, Q5_0, IQ3_S, IQ4_XS |
-| Other matrices, words and output layer | the same, F16 and BF16 |
+| Experts | MXFP4, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS; in files without IQ1, IQ2 and IQ3_XXS also Q4_0 and Q5_0 |
+| Other matrices, words and output layer | the same, F16 and BF16; in files with IQ1, IQ2 or IQ3_XXS also IQ4_NL, Q4_1 and Q5_1 |
+
+In files with IQ1, IQ2 or IQ3_XXS the words and some matrices that are not experts are turned into 8 bits, which is finer than what they had.
 
 Name the file, `--model path/to/model.gguf`. A file that does not fit says which tensor is the reason. A file without a draft head uses the one in `models\NemoChonk-MTP`.
 
-- **Should work:** 39 of 75 files on Hugging Face by their headers. Most of the others have experts in IQ1, IQ2 or IQ3_XXS. Those need them in every layer, see [below](#nemochonk-in-2-and-3-bits-gsq-rco).
-- **No real finetune was run yet.** Tested was the listed file with its experts turned into five other mixes, layer by layer, without changing a number: it writes the same text.
+- **Should work:** 71 of 75 files on Hugging Face by their headers.
+- **Really run,** on an RX 7900 XTX: [Heretic IQ3_XXS](https://huggingface.co/synthetic0x/NemoChonk-Nano-95B-A7B-Heretic-GGUF) (36.1 GiB, writes 190 tok/s) and
+  [Uncensored IQ1_S](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF) (21.9 GiB, 205 tok/s; one bit is too little for it: it often thinks in circles, in llama.cpp too).
+  The listed file writes 214 tok/s there. The other formats were tested one by one.
 - **Files with MXFP4 experts and 8- or 16-bit matrices** use the same GPU code as before.
 
-[Numbers and checks](bench-results/2026-12-26-nemochonk-any-format/README.md)
+[Numbers and checks](bench-results/2026-12-26-nemochonk-any-format/README.md) · [files that were run](bench-results/2026-12-27-other-files/README.md)
 
 ### NemoChonk in 2 and 3 bits (GSQ-RCO)
 
@@ -215,8 +219,8 @@ Name the file, `--model path/to/model.gguf`. A file that does not fit says which
 
 | | |
 | --- | --- |
-| **Tested** | one finetune, [OpenUncensored Q4_K_M](https://huggingface.co/bartowski/OpenUncensored_Qwen4-35B-A3B-Uncensored-GGUF) (34.7 GiB, five kinds of experts), on an RX 7900 XTX: it reads and writes as fast as UD-Q4_K_XL, and the text is the same with and without guesses |
-| **Should work** | 101 of 104 files on Hugging Face by their headers, 13 of them with a word table from another file. The formats are tested one by one, these files were not run |
+| **Tested** | one finetune, [OpenUncensored Q4_K_M](https://huggingface.co/bartowski/OpenUncensored_Qwen4-35B-A3B-Uncensored-GGUF) (34.7 GiB, five kinds of experts), on an RX 7900 XTX: it reads and writes as fast as UD-Q4_K_XL, and the text is the same with and without guesses. Also Unsloth's UD-IQ2_M (301 tok/s) and [Agent-Venus-35BA3B Q5_K_M](https://huggingface.co/bartowski/Agent-Venus-35BA3B-GGUF) (224 tok/s: its guesses are right less often) |
+| **Should work** | 101 of 104 files on Hugging Face by their headers, 13 of them with a word table from another file. The formats are tested one by one |
 | **Does not work** | experts in 16 bits |
 
 - **As fast as the listed files.** Files that had GPU code of their own before still use it. With `PYROCLAST_ANY=1` they take the general one instead: 4-bit Qwen4 then reads as fast,
@@ -226,7 +230,7 @@ Name the file, `--model path/to/model.gguf`. A file that does not fit says which
 - **Quality and memory** are the file's own: more bits are more exact, and leave room for fewer experts on the card. Matrices in IQ1 and IQ2 are the exception: outside of
   [files with i-quants](#qwen4-files-with-experts-in-i-quants-gsq-rco) they are kept with 4 bits per number, so they take more memory than on the disk. Their numbers stay the same.
 
-[Numbers and checks](bench-results/2026-12-26-qwen4-any-format/README.md)
+[Numbers and checks](bench-results/2026-12-26-qwen4-any-format/README.md) · [files that were run](bench-results/2026-12-27-other-files/README.md)
 
 ### A word table from another file
 
@@ -409,7 +413,9 @@ The larger IQ3_S [passed `check` on an RX 9060 XT](https://github.com/AlienTekOr
 ### Muse finetunes and other files
 
 Any finetune of Muse Glimmer 1.5 30B can run, in all formats from 1 to 8 bits: name its file. Its matrices may have different formats, and its words may too. A finetune
-without a draft model uses the one of another Muse folder beside it. Tested with [AtomicChat's Uncensored Q3_K_M](https://huggingface.co/AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF).
+without a draft model uses the one of another Muse folder beside it. Tested with
+[AtomicChat's Uncensored](https://huggingface.co/AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF) in Q3_K_M and IQ2_M (235 tok/s), [mradermacher's i1-IQ4_XS](https://huggingface.co/mradermacher/Muse-Glimmer-1.5-30B-Uncensored-i1-GGUF) (206)
+and [bartowski's Q5_K_M](https://huggingface.co/bartowski/Muse-Glimmer-1.5-30B-GGUF) (173). [All numbers](bench-results/2026-12-27-other-files/README.md)
 
 ## Qwen3.8-Flash-Next
 
@@ -449,8 +455,8 @@ can hold; the makers of such files choose one of them by themselves. Name the fi
 
 | | |
 | --- | --- |
-| **Tested** | UD-Q4_K_XL through the GPU code for all these formats (`PYROCLAST_ANY=1`), and every format one by one with made-up numbers |
-| **Should work** | by their headers, all Agent-Venus files from bartowski and all files from Unsloth but the 16-bit ones. **None of them was run yet:** [tell us how it goes](https://github.com/AlienTekOrigin/Pyroclast/issues) |
+| **Tested** | [Agent-Venus-125BA6B IQ2_XS](https://huggingface.co/bartowski/Agent-Venus-125BA6B-GGUF) (75.0 GiB, with pictures): writes 96 tok/s, reads up to 3,271. Unsloth's UD-IQ3_XXS (77.9 GiB): 101 tok/s, but it can think without an end. UD-Q4_K_XL wrote 89 in the same night. [All numbers](bench-results/2026-12-27-other-files/README.md) |
+| **Should work** | by their headers, all Agent-Venus files from bartowski and all files from Unsloth but the 16-bit ones. Every format was tested one by one. Did you try another? [Tell us how it goes](https://github.com/AlienTekOrigin/Pyroclast/issues) |
 | **Does not work** | experts in 16 bits |
 
 - **Memory:** files up to about 105 GiB should fit like UD-Q4_K_XL on a PC with 96 GB of RAM. Of larger ones, the rarest experts stay on the SSD, which is slower.
@@ -484,6 +490,22 @@ hf download ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF --include "*IQ2_XX
 - **It is slower than the other models,** because the processor calculates many of its experts and some have to come from the SSD first.
 - Nothing is ever written to the drive.
 - Two bits per number is little. GSQ-RCO spreads them so that it hurts least, but the original model is better.
+
+### DeepSeek finetunes and other files
+
+Any finetune of DeepSeek V4.1 Flash can run, and any other file of it, such as [those from Unsloth](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF) from UD-IQ1_S to UD-Q8_K_XL.
+
+| Part of the model | Formats it can have |
+| --- | --- |
+| Experts, another one in every block if need be | IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, Q2_K, Q3_K, MXFP4 |
+| All other matrices, the output and the words | those, IQ4_XS, IQ4_NL, Q4_0, Q4_1, Q4_K, Q5_0, Q5_1, Q5_K, Q6_K, Q8_0, BF16 and F16 |
+| Word table for the layers | IQ4_NL, Q2_K, Q3_K, Q4_0, Q4_1, Q4_K, Q5_0, Q5_1, Q5_K, Q6_K, Q8_0, F8 (MXFP8), BF16, F16 |
+
+- **Within a block,** the first two matrices of its experts have to have the same format.
+- **The original's experts are in MXFP4,** so Q8_0 and UD-Q8_K_XL have them exactly as DeepSeek made them. Files with experts in 8 or 16 bits cannot run: the page says so before a download.
+- **The word table is needed too.** It is the last part of the model, or a file with "engram" in its name that belongs beside it. That of another file of the same model fits as well, in any of these formats.
+- **Really run:** UD-IQ1_S from Unsloth (114 GiB and the word table), on an RX 7900 XTX with 96 GB of RAM: it writes 52 tok/s, the listed file 46 in the same night. [All numbers](bench-results/2026-12-27-other-files/README.md)
+- **Larger files keep more experts on the SSD,** and that costs a lot: every expert that is not in memory takes 2 ms or more to fetch.
 
 Numbers and checks: [0.5.9](bench-results/v0.5.9/README.md) · [0.5.7](bench-results/v0.5.7/README.md)
 

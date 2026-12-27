@@ -99,6 +99,8 @@ pub struct Model {
     pub any: bool,
     /// its experts are i-quants, so other kernels read it (kernels/iqn.h); `any` is set as well
     pub iq: bool,
+    /// then: some are not, or their prompts meet MXFP4, so the kernels are those that know more formats
+    more: bool,
     /// then: of each layer's experts, the draft head's last, their kind in any.rs or iq.rs; and the sizes of their places
     pub kinds: Vec<u16>,
     classes: (Vec<u8>, Sizes),
@@ -116,7 +118,7 @@ enum Job {
     /// rows of a tensor -> rows from `at` on of a part of `n` rows that lies as in kq.rs, in format `ty`
     Rows { name: String, from: usize, rows: usize, to: Ptr, n: usize, at: usize, ty: u32 },
     /// the same for a part that lies as in muse/mixed.rs
-    Few { name: String, from: usize, rows: usize, to: Ptr, n: usize },
+    Few { name: String, from: usize, rows: usize, to: Ptr, n: usize, at: usize },
     /// the words as a matrix that lies the same way
     Words { from: usize, rows: usize },
 }
@@ -131,7 +133,9 @@ fn compare() -> bool { matches!(std::env::var("PYROCLAST_ANY").as_deref(), Ok("1
 enum Way { Own, Any, Iq }
 /// Formats of large matrices with 1 to 6 bits per weight, in blocks of 256.
 fn few_bits(ty: u32) -> bool { mixed::ALL.contains(&ty) && ty != gguf::Q8_0 && ty != gguf::Q2_0 }
-/// Those of them that the kernels for i-quants read (`iq_pick` in iqn.h); the others are rounded to 8 bits there.
+/// Formats of large matrices that become 8 bits per weight where the kernels only take that.
+fn to_eight(t: &gguf::Tensor) -> bool { few_bits(t.ty) && t.dims[0] % 256 == 0 || any::fits(t.ty) || matches!(t.ty, gguf::IQ4_NL | gguf::Q4_1 | gguf::Q5_1) }
+/// Those that the kernels for i-quants read (`iq_pick` in iqn.h); the others are rounded to 8 bits there.
 fn kept(ty: u32) -> bool { few_bits(ty) && !matches!(ty, gguf::Q2_K | gguf::Q3_K | gguf::Q5_K | gguf::Q6_K) }
 
 struct Loader<'a> { g: &'a Gguf, jobs: Vec<Job>, v: Vram, s: Stream, way: Way, /// matrices in 16 bits become Q8_0, as with `Way::Own`
@@ -172,7 +176,7 @@ impl Loader<'_> {
             // The official MXFP4 file keeps its dense weights at BF16; other files may use F16 or F32.
             // Small F32 tensors convert synchronously here. BF16/F16 can far exceed KEEP16, so they convert in chunks via Job::Q8 (see run()).
             let convert = t.ty == gguf::F32 && t.count() <= KEEP16;
-            let chunked = t.ty == gguf::Q8_0 || t.ty == gguf::BF16 || t.ty == gguf::F16 || self.way == Way::Iq && few_bits(t.ty) && k % 256 == 0;
+            let chunked = t.ty == gguf::Q8_0 || t.ty == gguf::BF16 || t.ty == gguf::F16 || self.way == Way::Iq && to_eight(t);
             if t.dims[0] != k || t.count() != k * rows || (!convert && !chunked) {
                 return Err(format!("{name}: expected Q8_0, BF16 or F16 (F32 up to KEEP16) {k} x {rows}, found type {} {:?}", t.ty, t.dims));
             }
@@ -227,15 +231,23 @@ impl Loader<'_> {
         if self.way != Way::Iq || !names.iter().any(|x| few(self.g, &x.0)) { return self.mat(names, k); }
         let (mut all, mut i, mut from) = (Parts::default(), 0, 0);
         while i < names.len() {
-            let (name, rows) = &names[i];
+            let name = &names[i].0;
             let part = if few(self.g, name) {
-                let t = self.g.tensor(name)?;
-                if t.dims[0] != k || t.count() != k * rows { return Err(format!("{name}: expected {k} x {rows}, found {:?}", t.dims)); }
-                let w = self.v.get(mixed::size(t.ty, k * rows));
-                let step = (8 << 20) / k;
-                for f in (0..*rows).step_by(step) { self.jobs.push(Job::Few { name: name.clone(), from: f, rows: step.min(rows - f), to: w, n: *rows }); }
-                i += 1;
-                Part { w, from: from as i32, rows: *rows as i32, ty: mixed::kernel_format(t.ty) as i32, pad: 0 }
+                let ty = self.g.tensor(name)?.ty;
+                // a part begins at a multiple of 128 rows, so the few of ssm_alpha and ssm_beta are one if they can
+                let same = |x: &(String, usize)| x.1 < 128 && self.g.tensor(&x.0).is_ok_and(|t| t.ty == ty);
+                let end = if same(&names[i]) { (i..names.len()).find(|&i| !same(&names[i])).unwrap_or(names.len()) } else { i + 1 };
+                let n: usize = names[i..end].iter().map(|x| x.1).sum();
+                let w = self.v.get(mixed::size(ty, k * n));
+                let (step, mut at) = ((8 << 20) / k, 0);
+                for (name, rows) in &names[i..end] {
+                    let t = self.g.tensor(name)?;
+                    if t.dims[0] != k || t.count() != k * rows { return Err(format!("{name}: expected {k} x {rows}, found {:?}", t.dims)); }
+                    for f in (0..*rows).step_by(step) { self.jobs.push(Job::Few { name: name.clone(), from: f, rows: step.min(rows - f), to: w, n, at }); }
+                    at += rows;
+                }
+                i = end;
+                Part { w, from: from as i32, rows: n as i32, ty: mixed::kernel_format(ty) as i32, pad: 0 }
             } else {                                       // neighbours in 8 bits are one part
                 let end = (i..names.len()).find(|&i| few(self.g, &names[i].0)).unwrap_or(names.len());
                 let m = self.mat(&names[i..end], k)?;
@@ -287,8 +299,7 @@ impl Loader<'_> {
         let kind = match self.way {
             Way::Own => (ty == [gguf::MXFP4; 2]).then_some(0),
             Way::Any => mix::trial(mi).filter(|_| ty == [gguf::MXFP4; 2]).or_else(|| mix::kind(ty)),
-            // the kernels for i-quants take MXFP4 only while writing, for the draft head
-            Way::Iq => iq::kind(ty).or_else(|| mix::kind(ty).filter(|_| mi == MOE && ty == [gguf::MXFP4; 2])),
+            Way::Iq => iq::kind(ty),
         }.ok_or_else(|| format!("{}: experts of types {} and {} are not supported{}", names[0], ty[0], ty[1], if self.way == Way::Iq { " beside i-quants of 1 to 3 bits" } else { "" }))?;
         if self.way != Way::Own { self.kinds.push(kind as u16); }
         for (which, name) in names.iter().enumerate() { for e0 in (0..EXPERTS).step_by(8) { self.jobs.push(Job::Experts { name: name.clone(), mi, e0, e1: e0 + 8, which, kind }); } }
@@ -375,7 +386,9 @@ impl Model {
         let draft = match draft { None => None, Some(g) => { let (mut d, n, jobs, kinds) = Draft::load(g, threads, way, l.round)?; l.kinds.extend(kinds); vram += n; later[1] = jobs; if roomy { d.few = Some(if any || few_bits && head.s & FEW_BITS != 0 { few_of(&l.s, l.g, threads, &mut vram)? } else { few(&l.s, &head, threads, &mut vram) }); } Some(d) } };
         let eps = match g.meta.get("nemochonk.attention.layer_norm_rms_epsilon") { Some(gguf::Value::Float(f)) => *f as f32, _ => 1e-5 };
         let ctx = g.int("nemochonk.context_length").unwrap_or(1 << 20) as usize;
-        Ok(Model { draft, blocks, head, head_read, embed_dev, store: Store::none(), names: vec![], source: None, later, host, eps, ctx, vram, any: any || few_bits, iq: few_bits, classes: if few_bits { classes(&l.kinds) } else if any { Sizes::of(&l.kinds.iter().map(|&k| mix::used(k as usize)).collect::<Vec<_>>()) } else { (vec![], Sizes::one(SLOT)) }, kinds: l.kinds })
+        // the draft head's experts are used for writing alone, where all of these kernels know MXFP4
+        let more = few_bits && l.kinds.iter().enumerate().any(|(i, &k)| iq::more(k as usize) && (i < MOE || iq::is(k as usize)));
+        Ok(Model { more, draft, blocks, head, head_read, embed_dev, store: Store::none(), names: vec![], source: None, later, host, eps, ctx, vram, any: any || few_bits, iq: few_bits, classes: if few_bits { classes(&l.kinds) } else if any { Sizes::of(&l.kinds.iter().map(|&k| mix::used(k as usize)).collect::<Vec<_>>()) } else { (vec![], Sizes::one(SLOT)) }, kinds: l.kinds })
     }
     /// The plan of the blocks, the head and what the head reads; `l` then has the jobs that load it all.
     fn plan(l: &mut Loader) -> Result<(Vec<Block>, Mat, ReadOp), String> {
@@ -417,7 +430,7 @@ impl Model {
         let head = l.few_mat(&[("output.weight".into(), VOCAB)], H)?;
         let head_read = l.read("hc_head_read.weight", "output_norm.weight")?;
         let t = g.tensor("token_embd.weight")?;
-        if t.dims[0] != H || t.count() != VOCAB * H || if any { held(t.ty).is_none() } else { ![gguf::Q8_0, gguf::BF16, gguf::F16, gguf::F32].contains(&t.ty) } {
+        if t.dims[0] != H || t.count() != VOCAB * H || if any { held(t.ty).is_none() } else { ![gguf::Q8_0, gguf::BF16, gguf::F16, gguf::F32].contains(&t.ty) && !(l.way == Way::Iq && to_eight(t)) } {
             return Err(format!("token_embd.weight: type {} {:?} is not supported", t.ty, t.dims));
         }
         for from in (0..VOCAB).step_by(4096) { l.jobs.push(if any { Job::Words { from, rows: 4096 } } else { Job::Embed { from, rows: 4096 } }); }
@@ -477,7 +490,7 @@ impl Model {
     /// How many experts there are, the draft head's included.
     pub fn all(&self) -> usize { (MOE + self.draft.is_some() as usize) * EXPERTS }
     pub fn moe_blocks(&self) -> Vec<usize> { self.blocks.iter().enumerate().filter(|b| matches!(b.1.ffn, Ffn::Moe(_))).map(|b| b.0).collect() }
-    pub fn code(&self) -> &'static [u8] { let g = crate::hip::gpu(); if self.iq { g.nemochonki() } else if self.any { g.nemochonka() } else { g.nemochonk() } }
+    pub fn code(&self) -> &'static [u8] { let g = crate::hip::gpu(); if self.iq && self.more { g.nemochonkm() } else if self.iq { g.nemochonki() } else if self.any { g.nemochonka() } else { g.nemochonk() } }
     /// Bytes of the largest expert's place.
     pub fn slot(&self) -> usize { self.classes.1.large() }
     pub fn places(&self) -> Sizes { self.classes.1.clone() }
@@ -586,11 +599,11 @@ fn few_of(s: &Stream, g: &Gguf, threads: usize, vram: &mut usize) -> Result<(Ptr
     *vram += v.total;
     Ok(at)
 }
-/// The numbers of whole blocks of a tensor in a format that `held` or `few_bits` knows.
+/// The numbers of whole blocks of a tensor in a format that `held` or `to_eight` knows.
 fn numbers(ty: u32, d: &[u8]) -> Vec<f32> {
     match ty {
         gguf::F32 | gguf::F16 | gguf::BF16 => (0..d.len() / if ty == gguf::F32 { 4 } else { 2 }).map(|i| dec_el(ty, d, i)).collect(),
-        _ if !any::fits(ty) => d.chunks_exact(mixed::bytes(ty)).flat_map(|b| mixed::weights(ty, b)).map(|v| v as f32).collect(),
+        _ if !any::fits(ty) && few_bits(ty) => d.chunks_exact(mixed::bytes(ty)).flat_map(|b| mixed::weights(ty, b)).map(|v| v as f32).collect(),
         _ => d.chunks_exact(kq::bytes(ty)).flat_map(|b| kq::values(ty, b)).collect(),
     }
 }
@@ -648,7 +661,7 @@ fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, store: 
                         std::ptr::copy_nonoverlapping(d.as_ptr().add(b * 34 + 2), stage.add(b * 32), 32);
                     }
                 }
-            } else if few_bits(t.ty) {
+            } else if to_eight(t) {
                 for (i, v) in numbers(t.ty, d).chunks_exact(32).enumerate() {
                     let (sf, q) = q8_block(v.try_into().unwrap());
                     unsafe {
@@ -695,7 +708,7 @@ fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, store: 
             for (i, (at, per)) in [(0, 2), (kq::sc_at(all), 16), (kq::sup_at(all), 64), (kq::ext_at(all), upper)].into_iter().enumerate() { if per != 0 { s.copy_h2d(*to + (at + first / per) as Ptr, part[i], rows * k / per); } }
             s.sync();
         }
-        Job::Few { name, from, rows, to, n } => {
+        Job::Few { name, from, rows, to, n, at } => {
             let t = g.tensor(name)?;
             let (k, ty) = (t.dims[0], mixed::kernel_format(t.ty));
             let d = g.read(t, from * k, rows * k, buf)?;
@@ -704,7 +717,7 @@ fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, store: 
             for (i, b) in d.chunks_exact(mixed::bytes(t.ty)).enumerate() { unsafe { mixed::store(ty, &mixed::read(t.ty, b), part, i, |c| i * 8 + c) }; }
             for i in 0..4 {
                 let len = mine[i + 1] - mine[i];
-                if len > 0 { s.copy_h2d(*to + (all[i] + from * len / rows) as Ptr, part[i], len); }
+                if len > 0 { s.copy_h2d(*to + (all[i] + (at + from) * len / rows) as Ptr, part[i], len); }
             }
             s.sync();
         }
@@ -728,7 +741,7 @@ fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, store: 
             if iq::is(*kind) {
                 for (e, src) in (*e0..*e1).zip(d.chunks_exact(d.len() / (e1 - e0))) {
                     let id = mi * EXPERTS + e;
-                    unsafe { iq::pack(t.ty, src, store.load_to(id).add(if *which == 0 { 0 } else { iq::second_at(*kind) })) };
+                    unsafe { iq::pack(*which, t.ty, src, store.load_to(id).add(if *which == 0 { 0 } else { iq::second_at(*kind) })) };
                     store.loaded(id, iq::used(*kind), stage, s);
                 }
                 return Ok(());
@@ -756,6 +769,14 @@ fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, store: 
             let out = unsafe { embed.add(from * 96 * 34) };
             if t.ty == gguf::Q8_0 {
                 unsafe { std::ptr::copy_nonoverlapping(d.as_ptr(), out, d.len()) };
+            } else if to_eight(t) {
+                for (b, v) in numbers(t.ty, d).chunks_exact(32).enumerate() {
+                    let (sf, q) = q8_block(v.try_into().unwrap());
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(sf.to_le_bytes().as_ptr(), out.add(b * 34), 2);
+                        std::ptr::copy_nonoverlapping(q.as_ptr() as *const u8, out.add(b * 34 + 2), 32);
+                    }
+                }
             } else {
                 // BF16 / F32 / F16 token_embd: decode and quantize each block into the Q8_0-row layout
                 let mut vals = [0f32; 32];

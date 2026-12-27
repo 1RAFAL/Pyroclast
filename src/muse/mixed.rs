@@ -8,7 +8,7 @@ pub const ALL: [u32; 15] = [Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ1_S, IQ1_M, IQ
 /// The format the kernels are told.
 pub fn kernel_format(ty: u32) -> u32 { if ty == IQ1_S { IQ1_M } else { ty } }
 /// Bytes of A, B and C per 32 weights, and of S per 256: MIX_A .. MIX_S in kernels/mix.h.
-pub fn sizes(ty: u32) -> [usize; 4] {
+pub const fn sizes(ty: u32) -> [usize; 4] {
     match ty {
         Q8_0 => [32, 0, 2, 0], Q2_K => [8, 0, 2, 4], Q3_K => [8, 4, 2, 2], Q4_K => [16, 0, 2, 4], Q5_K => [16, 4, 2, 4], Q6_K => [16, 8, 2, 2], IQ4_XS => [16, 0, 1, 2],
         IQ2_XXS => [8, 0, 0, 2], IQ2_XS => [8, 0, 1, 2], IQ2_S => [8, 0, 2, 2], IQ3_XXS => [8, 4, 0, 2], IQ3_S => [8, 4, 2, 2], IQ1_S | IQ1_M => [4, 2, 1, 2], Q2_0 => [8, 0, 2, 0],

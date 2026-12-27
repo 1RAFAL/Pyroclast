@@ -233,7 +233,7 @@ fn prompt_kind() -> Prompt {
     })
 }
 /// GPU groups for the second matrices of a token's experts: rows of i-quants are read whole, 16 per group; of the others only the columns that count.
-fn second_groups(kind: usize) -> u32 { (KX * if super::iq::is(kind) { L / 16 } else { 6 }) as u32 }
+fn second_groups(kind: usize) -> u32 { (KX * if super::iq::whole(kind) { L / 16 } else { 6 }) as u32 }
 
 /// Bytes that `p_gdp_blocks` writes per 16 tokens.
 const BLOCK: usize = 24 * 4768 * 2;
@@ -769,12 +769,15 @@ pub fn chats_test() -> Result<(), String> {
 }
 
 /// Part of `pyroclast iq-test`: the kernels for files with experts in i-quants, and the processor's, on made-up experts against f64.
-pub fn iq_test() -> Result<(), String> {
+pub fn iq_test() -> Result<(), String> { iq_test_of(false)?; iq_test_of(true) }
+/// `more`: the kernels for files that have experts in other formats beside i-quants.
+fn iq_test_of(more: bool) -> Result<(), String> {
     use super::experts::{pack2, SLOT, W_SCL};
     use super::model::{Part, Parts};
     use super::{any as mix, iq};
-    use crate::gguf::{f16_to_f32, f32_to_f16, IQ1_M, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, MXFP4};
-    let module = Module::load(hip::gpu().nemochonki())?;
+    use crate::gguf::{f16_to_f32, f32_to_f16, IQ1_M, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, MXFP4, Q2_K, Q3_K, Q5_K, Q6_K};
+    let module = Module::load(if more { hip::gpu().nemochonkm() } else { hip::gpu().nemochonki() })?;
+    println!("kernels: {}", if more { "nemochonkm" } else { "nemochonki" });
     let s = Stream::new();
     let up = |v: *const u8, n: usize| { let p = hip::malloc(n); s.copy_h2d(p, v, n); s.sync(); p };
     let mut seed = 0x2545_F491_4F6C_DD1Du64;
@@ -803,7 +806,9 @@ pub fn iq_test() -> Result<(), String> {
     let (ey, part, sy, inter, st) = (hip::malloc(VT * KX * I * 4), hip::malloc(N * KX * L * 4), hip::malloc(VT * I * 4), hip::malloc(N * I * 2), hip::malloc((CONV + SSM) * 2));
     let act = |v: f64| if v > 0.0 { (16.0 * (v / 16.0).tanh()).powi(2) } else { 0.0 };
     let kinds = [(IQ3_S, IQ3_XXS), (IQ3_XXS, IQ3_S), (IQ3_S, IQ2_S), (IQ2_XXS, IQ1_M), (IQ2_XS, IQ2_XXS), (IQ2_S, IQ2_XS), (IQ1_M, IQ3_S)].map(|(a, d)| iq::kind([a, d]).unwrap());
-    for k in kinds.into_iter().chain(mix::kind([MXFP4; 2])) {
+    use crate::gguf::{IQ4_XS as X4, Q4_K as K4, Q8_0 as K8};
+    let others = [(IQ1_M, Q2_K), (Q2_K, IQ2_XXS), (Q3_K, Q3_K), (Q3_K, K4), (K4, Q5_K), (Q5_K, Q6_K), (Q6_K, X4), (X4, K8), (K8, MXFP4), (MXFP4, IQ3_S), (IQ3_XXS, MXFP4), (MXFP4, Q2_K)].map(|(a, d)| iq::kind([a, d]).unwrap());
+    for k in kinds.into_iter().chain(others.into_iter().filter(|_| more)).chain(mix::kind([MXFP4; 2])) {
         let (quants, bytes) = (iq::is(k), if iq::is(k) { iq::used(k) } else { mix::used(k) });
         println!("experts: types {:?}", if quants { iq::types(k) } else { mix::types(k) });
         let mut b = vec![0u8; (PAGE + 1) * 4096 + bytes + 4096];
@@ -817,10 +822,11 @@ pub fn iq_test() -> Result<(), String> {
             let v: Vec<f32> = file.chunks_exact(17).flat_map(|b| { let u = f32::from_bits((b[0] as u32) << 23); (0..32).map(move |i| super::experts::LUT[(b[1 + i % 16] >> (i / 16 * 4) & 15) as usize] * u).collect::<Vec<_>>() }).collect();
             (w1, w2) = (v[..I * L].to_vec(), v[I * L..].to_vec());
         } else {
-            for (ty, at, w) in [(iq::types(k)[0], 0, &mut w1), (iq::types(k)[1], iq::second_at(k), &mut w2)] {
-                let file: Vec<u8> = (0..I * L / 256).flat_map(|_| crate::muse::mixed::made_up(ty, &mut small)).collect();
-                w.extend(file.chunks_exact(crate::muse::mixed::bytes(ty)).flat_map(|b| crate::muse::mixed::weights(ty, b)).map(|v| v as f32));
-                unsafe { iq::pack(ty, &file, e.add(at)) };
+            for (i, at, w) in [(0, 0, &mut w1), (1, iq::second_at(k), &mut w2)] {
+                let ty = iq::types(k)[i];
+                let (file, v) = iq::made_up(ty, &mut small);
+                w.extend(v.into_iter().map(|v| v as f32));
+                unsafe { iq::pack(i, ty, &file, e.add(at)) };
             }
         }
         let room = hip::malloc(b.len());
@@ -858,7 +864,7 @@ pub fn iq_test() -> Result<(), String> {
             if floats(ey, t * KX * I).iter().zip(&mid).any(|(a, b)| a.to_bits() != b.to_bits()) { return Err(format!("iq-test: kind {k}, {t} tokens: other bits beside the mixer")); }
         }
         if alone.iter().any(|a| *a != alone[0]) { return Err(format!("iq-test: kind {k}: a token's numbers depend on the others")); }
-        if quants {
+        if quants || more {
             // prompt: 100 tokens, all of them with this expert at rank 3
             #[repr(C)] struct G { e: Ptr, off: u32, cnt: u32 }
             let tasks = up((0..N as u32).map(|t| t * KX as u32 + 3).collect::<Vec<_>>().as_ptr() as _, N * 4);
@@ -906,7 +912,7 @@ pub fn iq_test() -> Result<(), String> {
     let dot = |w: &[f64], t: usize| w.iter().zip(&xw[t * w.len()..]).map(|(a, b)| a * *b as f64).sum::<f64>();
     for (ty, name) in [(Q4_K, "Q4_K"), (IQ4_XS, "IQ4_XS"), (IQ3_S, "IQ3_S"), (IQ3_XXS, "IQ3_XXS"), (IQ2_S, "IQ2_S"), (IQ2_XS, "IQ2_XS"), (IQ2_XXS, "IQ2_XXS"), (IQ1_M, "IQ1_M"), (IQ1_S, "IQ1_S")] {
         println!("large matrices in {name}");
-        for (k, parts) in [(3072usize, vec![(IQ3_S, 128usize), (ty, 256), (Q4_K, 128), (Q8_0, 96)]), (1536, vec![(ty, 256)])] {
+        for (k, parts) in [(3072usize, vec![(IQ3_S, 128usize), (ty, 256), (Q4_K, 128), (Q8_0, 96)]), (1536, vec![(ty, 256)]), (3072, vec![(Q8_0, 128), (ty, 96)])] {
             let (mut all, mut n, mut want) = (Parts::default(), 0, vec![vec![]; N]);
             for (i, &(ty, rows)) in parts.iter().enumerate() {
                 let (file, p) = part_of(ty, rows, k);
@@ -1980,6 +1986,7 @@ impl Engine {
         if let Some(&(_, l0)) = attn_layers.first() { self.prefetch_layer(l0, 0); }
         let mut attn_at = 0usize;
         for (b, blk) in m.blocks.iter().enumerate() {
+            self.report_layer(b, m.blocks.len(), t);
             let mut seq = 0;
             if let Ffn::Moe(q) = &blk.ffn {
                 let sc = &self.sc;

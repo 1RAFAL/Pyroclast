@@ -79,11 +79,42 @@ DEV Turn turn_of(const double* turns, int i, int pos) {
 }
 DEV void rotate(f32& a, f32& b, Turn t) { const f32 x = a * t.c - b * t.s, y = a * t.s + b * t.c; a = x; b = y; }
 
+#ifdef MORE
+// These kernels, built once more, are for all files but the first one. There a matrix, the words and the rows of the table may have any
+// of the common formats. A matrix' address is a multiple of 256: if it does not have a usual format for its place, the lower bits have the
+// number of its format, and it lies as any.h wants it. The words' address and that of the table's results have the format in the same way.
+static constexpr int ALL_WORDS = 129280, A_F8 = 43;
+DEV bool is_tagged(const void* w) { return ((u64)w & 255u) != 0; }
+DEV AnyM tagged(const u8* w) { const int f = (int)((u64)w & 255u); return {w - f, f}; }
+// `gemm` with such a matrix of `rows` rows, with TWO with gate and up, which lie one after the other. bf16 keeps its smallest numbers.
+template <bool TWO, int NW, int KS, class RowAt, class M, class XRow> DEV void gemm_any(M& m, const u8* w, int K, int r0, i64 rows, int cnt, XRow x, Acc<4, 4>& c, RowAt at) {
+    const AnyM a = tagged(w);
+    if (a.f == A_BF16) {
+        gemm<BFW, 2, NW, 4, 4, KS>(m, a.w, 0, K, r0, (int)(TWO ? 2 * rows : rows), cnt, x, c, 0, at);
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) c.c[j][i] = c.c[j][i] * 0.0625f;
+        return;
+    }
+    const AnyM b = {TWO ? a.w + any_size(a.f, rows * K) : a.w, a.f};
+    gemm<ANYT, 2, NW, 4, 4, KS>(m, a.w, 0, K, r0, (int)rows, cnt, x, c, 0, AnyRows<TWO, false>{a, b, rows, K, r0});
+}
+#endif
+
 // ================================================================ the four residual streams
 // A token's words: from the page-locked Q8_0 table in host memory (34 bytes per 32 values). They enter all four streams alike.
 struct EmbedArgs { const u8* table; const u32* ids; f32* u; };
 KERNEL WG(160) void d_embed(EmbedArgs a) {
     const int t = gid(), b = tid();
+#ifdef MORE
+    if (is_tagged(a.table)) {
+        const AnyWord w = any_word(a.table, a.ids[t], b, ALL_WORDS, H);
+#pragma unroll
+        for (int i = 0; i < 32; ++i) a.u[(i64)t * H + b * 32 + i] = w.v[i];
+        return;
+    }
+#endif
     const u16* blk = (const u16*)(a.table + ((u64)a.ids[t] * (H / 32) + b) * 34);
     const f32 sc = (f32) * (const f16*)blk;
     f32* u = a.u + (i64)t * H + b * 32;
@@ -279,8 +310,69 @@ KERNEL WG(256) void d_engram(EngramArgs a) {
 // 24 rows of that table as the file has them (IQ4_NL: 18 bytes per 32 numbers), one after the other, from host memory.
 struct NearArgs { const u8* rows; void* y; };
 DEV f32 nl(u32 c) { c &= 15; return (f32)(i32)(i8)((c < 8 ? 0xF6EADDCFBFAD9881ull : 0x7159453526190D01ull) >> ((c & 7) * 8)); }
+#ifdef MORE
+// Bytes of a row, 256 numbers.
+DEV constexpr int near_size(int f) { return f == A_Q5K || f == A_Q50 ? 176 : f == A_Q6K ? 210 : f == A_F8 ? 256 : f == A_Q80 ? 272 : f == A_F16 || f == A_BF16 ? 512 : f == A_Q41 ? 160 : f == A_Q51 ? 192 : f == A_Q2K ? 84 : f == A_Q3K ? 110 : 144; }
+// Numbers 32c .. 32c + 31 of the row at p, in any format that a table may have.
+DEV void near_any(const u8* p, int f, int c, f32 (&y)[32]) {
+    if (f == A_F8) {
+        const u16* q = (const u16*)(p + c * 32);
+        u16 v[16];
+#pragma unroll
+        for (int i = 0; i < 16; ++i) v[i] = q[i];
+#pragma unroll
+        for (int i = 0; i < 32; ++i) { const u32 b = (u32)v[i >> 1] >> (i & 1) * 8 & 255u; const f32 z = e4m3_value(b); y[i] = b & 128u ? -z : z; }
+        return;
+    }
+    if (f == A_Q2K || f == A_Q3K) {
+        const Raw r = f == A_Q2K ? raw_block<7>(p, c) : raw_block<8>(p, c);
+#pragma unroll
+        for (int i = 0; i < 32; ++i) y[i] = __builtin_fmaf((f32)(i32)(i8)(r.g.w[i >> 2] >> (i & 3) * 8), r.s[i >> 4], -r.o[i >> 4]);
+        return;
+    }
+    if (f == A_Q4K || f == A_Q5K || f == A_Q6K) {                            // as in the file: see `read` in src/qwen4/kq.rs
+        const bool six = f == A_Q6K;
+        const u16* lo = (const u16*)(p + (six ? (c >> 2) * 64 + (c & 1) * 32 : (f == A_Q5K ? 48 : 16) + (c >> 1) * 32));
+        const u16* up = (const u16*)(p + (six ? 128 + (c >> 2) * 32 : 16));
+        const int s0 = six ? (c >> 1 & 1) * 4 : (c & 1) * 4, s1 = six ? (c & 3) * 2 : c, m1 = six ? 3 : f == A_Q5K ? 1 : 0;
+        u16 l[16], h[16];
+#pragma unroll
+        for (int i = 0; i < 16; ++i) { l[i] = lo[i]; h[i] = up[i]; }
+        f32 a0, a1, o;
+        if (six) {
+            const f32 d = (f32) * (const f16*)(p + 208);
+            const u32 sc = *(const u16*)(p + 192 + c * 2);
+            a0 = d * (f32)(i32)(i8)sc; a1 = d * (f32)(i32)(i8)(sc >> 8); o = 0;
+        } else {
+            const u8* s = p + 4;
+            const int j = c & 3;
+            const u32 x = s[j], z = s[j + 4], w = s[j + 8];
+            const u32 sc = c < 4 ? x & 63u : (w & 15u) | x >> 6 << 4, low = c < 4 ? z & 63u : w >> 4 | z >> 6 << 4;
+            a0 = a1 = (f32)((const f16*)p)[0] * (f32)sc; o = (f32)((const f16*)p)[1] * (f32)low;
+        }
+#pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            const int q = (int)((u32)l[i >> 1] >> (i & 1) * 8 >> s0 & 15u) + ((int)((u32)h[i >> 1] >> (i & 1) * 8 >> s1) & m1) * 16 - (six ? 32 : 0);
+            y[i] = __builtin_fmaf((f32)q, i < 16 ? a0 : a1, -o);
+        }
+        return;
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) { const f32x4 v = any_table(p, f, c * 32 + i * 4); y[i * 4] = v.x; y[i * 4 + 1] = v.y; y[i * 4 + 2] = v.z; y[i * 4 + 3] = v.w; }
+}
+#endif
 template <class Y> DEV void near_rows(const NearArgs& a) {
     const int t = gid(), b = tid();
+#ifdef MORE
+    if (const int f = (int)((u64)a.y & 255u)) {
+        f32 v[32];
+        near_any(a.rows + ((i64)t * 24 + (b >> 3)) * near_size(f), f, b & 7, v);
+        Y* y = (Y*)((u8*)a.y - f) + (i64)t * 6144 + b * 32;
+#pragma unroll
+        for (int i = 0; i < 32; ++i) y[i] = (Y)v[i];
+        return;
+    }
+#endif
     const u16* p = (const u16*)(a.rows + ((i64)t * 192 + b) * 18);
     const f32 sc = (f32) * (const f16*)p;
     u16 q[8];
@@ -317,14 +409,31 @@ template <int FMT, int T, int K, int LPR, int NW, int RW> DEV void part_mul(cons
         for (int j = tid(); j < R * T; j += NW * 32) if (r0 + j / T < p.n) y[(i64)(j % T) * stride + p.at + r0 + j / T] = sum(j / T, j % T);
     });
 }
+#ifdef MORE
+template <int T, int K, int LPR, int NW> DEV void any_mul(const Part& p, int g, const f32* x, f32* y, i64 stride) {
+    constexpr int R = 4 * (32 / LPR);                                        // the matrices' rows are a multiple of this
+    const AnyM m = tagged(p.w);
+    const i64 r0 = (i64)g * R;
+    mulv_any<T, LPR, NW, 4, false>(x, K, m, m, p.n, r0, [&](auto sum) {
+#pragma unroll
+        for (int j = tid(); j < R * T; j += NW * 32) y[(i64)(j % T) * stride + p.at + r0 + j / T] = sum(j / T, j % T);
+    });
+}
+#endif
 template <int T> DEV void in(const InArgs& a) {
     const int g = gid(), n = (a.a.n + 3) / 4;
+#ifdef MORE
+    if (is_tagged(g < n ? a.a.w : a.b.w)) { any_mul<T, H, 32, 5>(g < n ? a.a : a.b, g < n ? g : g - n, a.x, a.y, a.stride); return; }
+#endif
     if (g < n) part_mul<Q8, T, H, 32, 5, 4>(a.a, g, a.x, a.y, a.stride);
     else part_mul<BF16P, T, H, 32, 5, 4>(a.b, g - n, a.x, a.y, a.stride);
 }
 // The query of attention (Q5_K) and that of the search (bf16) from the squeezed one.
 template <int T> DEV void qb(const InArgs& a) {
     const int g = gid(), n = (a.a.n + 15) / 16;
+#ifdef MORE
+    if (is_tagged(g < n ? a.a.w : a.b.w)) { any_mul<T, QR, 8, 5>(g < n ? a.a : a.b, g < n ? g : g - n, a.x, a.y, a.stride); return; }
+#endif
     if (g < n) part_mul<KR5, T, QR, 8, 5, 4>(a.a, g, a.x, a.y, a.stride);
     else part_mul<BF16P, T, QR, 8, 5, 4>(a.b, g - n, a.x, a.y, a.stride);
 }
@@ -332,6 +441,16 @@ template <int T> DEV void qb(const InArgs& a) {
 struct MulArgs { const u8* w; const f32* x; f32* y; i32 n, stride; };
 template <int T> DEV void outa(const MulArgs& a) {
     const i64 r0 = (i64)gid() * 4;
+#ifdef MORE
+    if (is_tagged(a.w)) {
+        const AnyM m = tagged(a.w);
+        mulv_any<T, 32, 4, 4, false>(a.x + (r0 >> 10) * 4096, HEADS * HD, m, m, a.n, r0, [&](auto sum) {
+            const int j = tid();
+            if (j < 4 * T) a.y[(i64)(j % T) * a.stride + r0 + j / T] = sum(j / T, j % T);
+        });
+        return;
+    }
+#endif
     mulv<KR5, T, 32, 4, 4>(a.x + (r0 >> 10) * 4096, HEADS * HD, [&](int q) { return part_row<KR5, 4096>(a.w, a.n, r0 + q); }, [&](auto sum) {
         const int j = tid();
         if (j < 4 * T) a.y[(i64)(j % T) * a.stride + r0 + j / T] = sum(j / T, j % T);
@@ -340,6 +459,16 @@ template <int T> DEV void outa(const MulArgs& a) {
 template <int T, int NW> DEV void rows5(const MulArgs& a) {
     constexpr int K = NW * 1024;
     const i64 r0 = (i64)gid() * 4;
+#ifdef MORE
+    if (is_tagged(a.w)) {
+        const AnyM m = tagged(a.w);
+        mulv_any<T, 32, NW, 4, false>(a.x, K, m, m, a.n, r0, [&](auto sum) {
+            const int j = tid();
+            if (j < 4 * T) a.y[(i64)(j % T) * a.stride + r0 + j / T] = sum(j / T, j % T);
+        });
+        return;
+    }
+#endif
     mulv<KR5, T, 32, NW, 4>(a.x, K, [&](int q) { return part_row<KR5, K>(a.w, a.n, r0 + q); }, [&](auto sum) {
         const int j = tid();
         if (j < 4 * T) a.y[(i64)(j % T) * a.stride + r0 + j / T] = sum(j / T, j % T);
@@ -350,6 +479,18 @@ DEV f32 meet(f32 g, f32 u) { return silu(g < 10.0f ? g : 10.0f) * clampf(u, 10.0
 struct GateArgs { const u8* gate; const u8* w; const f32* x; f32* logits; f32* mid; };
 template <int T> DEV void gates(const GateArgs& a) {
     const int g = gid();
+#ifdef MORE
+    if (g < EXPERTS / 4 && is_tagged(a.gate)) { any_mul<T, H, 32, 5>(Part{a.gate, EXPERTS, 0}, g, a.x, a.logits, EXPERTS); return; }
+    if (g >= EXPERTS / 4 && is_tagged(a.w)) {                                // gate and up are two matrices, one after the other
+        const AnyM m = tagged(a.w), up = {m.w + any_size(m.f, (i64)XM * H), m.f};
+        const i64 r0 = (i64)(g - EXPERTS / 4) * 2;
+        mulv_any<T, 32, 5, 4, true>(a.x, H, m, up, XM, r0, [&](auto sum) {
+            const int j = tid();
+            if (j < 2 * T) a.mid[(i64)(j % T) * XM + r0 + j / T] = meet(sum(j / T, j % T), sum(j / T + 2, j % T));
+        });
+        return;
+    }
+#endif
     if (g < EXPERTS / 4) { part_mul<BF16P, T, H, 32, 5, 4>(Part{a.gate, EXPERTS, 0}, g, a.x, a.logits, EXPERTS); return; }
     const i64 r0 = (i64)(g - EXPERTS / 4) * 2;
     mulv<KR5, T, 32, 5, 4>(a.x, H, [&](int q) { return part_row<KR5, H>(a.w, 2 * XM, (q & 1 ? XM : 0) + r0 + (q >> 1)); }, [&](auto sum) {
@@ -373,6 +514,9 @@ template <int FMT, int ROWS = 128> DEV void pmul(const PMulArgs& a, const u8* s,
     LDS Tile<128, ROWS, 32> m;
     const int t0 = (a.rows ? gidy() : gid()) * 128, r0 = (a.rows ? gid() : gidy()) * ROWS;
     Acc<4, 4> c;
+#ifdef MORE
+    if (is_tagged(a.w)) { gemm_any<false, ROWS / 64, 32>(m, a.w, a.K, r0, a.N, a.T - t0, [&](int t) { return a.x + (i64)(t0 + t) * a.K; }, c, SameRow{}); scale = 1.0f; } else
+#endif
     gemm<FMT, 2, ROWS / 64, 4, 4, 32>(m, a.w, s, a.K, r0, a.N, a.T - t0, [&](int t) { return a.x + (i64)(t0 + t) * a.K; }, c);
     gemm_out<2, 4, 4>(c, [&](int t, int r, f32 v) { if (t0 + t < a.T && r0 + r < a.N) a.y[(i64)(t0 + t) * a.stride + r0 + r] = v * scale; });
 }
@@ -384,6 +528,9 @@ template <int ROWS> DEV void pouta(const PMulArgs& a) {      // y is f16 here
     LDS Tile<128, ROWS, 32> m;
     const int t0 = (a.rows ? gidy() : gid()) * 128, r0 = (a.rows ? gid() : gidy()) * ROWS;
     Acc<4, 4> c;
+#ifdef MORE
+    if (is_tagged(a.w)) gemm_any<false, ROWS / 64, 32>(m, a.w, 4096, r0, a.N, a.T - t0, [&](int t) { return a.x + (i64)(t0 + t) * (HEADS * HD) + (r0 >> 10) * 4096; }, c, SameRow{}); else
+#endif
     gemm<KR5, 2, ROWS / 64, 4, 4, 32>(m, a.w, 0, 4096, r0, a.N, a.T - t0, [&](int t) { return a.x + (i64)(t0 + t) * (HEADS * HD) + (r0 >> 10) * 4096; }, c);
     gemm_out<2, 4, 4>(c, [&](int t, int r, f32 v) { if (t0 + t < a.T) ((f16*)a.y)[(i64)(t0 + t) * a.stride + r0 + r] = (f16)v; });
 }
@@ -487,6 +634,19 @@ KERNEL WG(256) void d_latent(LatentArgs a) {
     {
         const u32* w = (const u32*)a.find + (l >> 1) * (HD / 2) + (l & 1) * 128;
         f32 d = 0;
+#ifdef MORE
+        if (is_tagged(a.find)) {                           // f32, if it was neither
+            const f32* w = (const f32*)tagged(a.find).w + (l >> 1) * HD + (l & 1) * 256;
+#pragma unroll 1
+            for (int b = 0; b < 256; b += 16) {
+                f32 q[16];
+#pragma unroll
+                for (int i = 0; i < 16; ++i) q[i] = w[b + i];
+#pragma unroll
+                for (int i = 0; i < 16; ++i) d += q[i] * v[(l & 1) * 256 + b + i];
+            }
+        } else
+#endif
 #pragma unroll 1
         for (int b = 0; b < 128; b += 16) {
             u32 q[16];
@@ -1205,6 +1365,12 @@ template <int FORM, int LPR, int NW, int RW, class At, class Fin> DEV void rawv(
     f32x4 xv[8];
 #pragma unroll
     for (int i = 0; i < 8; ++i) xv[i] = ((const f32x4*)(x + blk * 32))[i];
+#ifdef MORE
+    f32 xs[2] = {0, 0};
+    if constexpr (FORM == 7)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) xs[i >> 2] += (xv[i].x + xv[i].y) + (xv[i].z + xv[i].w);
+#endif
 #pragma unroll 1
     for (int r = 0; r < RW; ++r) {
         const int q = r * PER + lane / LPR;
@@ -1215,7 +1381,13 @@ template <int FORM, int LPR, int NW, int RW, class At, class Fin> DEV void rawv(
             const u32 w = b.g.w[j];
             d[j >> 2] += (f32)(i32)(i8)w * xv[j].x; d[j >> 2] += (f32)(i32)(i8)(w >> 8) * xv[j].y; d[j >> 2] += (f32)(i32)(i8)(w >> 16) * xv[j].z; d[j >> 2] += (f32)((i32)w >> 24) * xv[j].w;
         }
+#ifdef MORE
+        f32 all = d[0] * b.s[0] + d[1] * b.s[1];
+        if constexpr (FORM == 7) all -= xs[0] * b.o[0] + xs[1] * b.o[1];
+        const f32 v = lane_sum<LPR>(all);
+#else
         const f32 v = lane_sum<LPR>(d[0] * b.s[0] + d[1] * b.s[1]);
+#endif
         if (sub == 0) part[wave][q] = v;
     }
     barrier();
@@ -1226,7 +1398,14 @@ template <int FORM, int LPR, int NW, int RW, class At, class Fin> DEV void rawv(
         return v;
     });
 }
-// The experts in VRAM that the tokens chose. `kind`: the form of gate and up, and three times that of down.
+// The experts in VRAM that the tokens chose. `kind`: the form of gate and up, and FORMS times that of down. With MORE, for files that have one
+// of seven more formats, there are ten; the kernels for the usual three stay as they are.
+#ifdef MORE
+#define FORMS 10
+#define EVERY_FORM(M) M(0) M(1) M(2) M(3) M(4) M(5) M(6) M(7) M(8) M(9)
+#else
+#define FORMS 3
+#endif
 struct FfnArgs { const u8* arena; const Route* route; const f32* x; f32* y; const u8* w; const f32* mid; f32* u; i64 slot; i32 kind, t; };
 template <int FORM> DEV void ffn1(const FfnArgs& a) {
     const int g = gid(), e = g / (XM / 2), r0 = g % (XM / 2) * 2, t = e / KX;
@@ -1239,14 +1418,20 @@ template <int FORM> DEV void ffn1(const FfnArgs& a) {
     });
 }
 KERNEL WG(160) void d_ffn1(FfnArgs a) {
+#ifdef MORE
+#define ONE(F) case F: ffn1<F>(a); break;
+    switch (a.kind % FORMS) { EVERY_FORM(ONE) }
+#undef ONE
+#else
     switch (a.kind % 3) { case 0: ffn1<0>(a); break; case 1: ffn1<1>(a); break; default: ffn1<2>(a); }
+#endif
 }
 // Their second layers, 16 rows per group, and the same of the expert that every token uses (w, mid, u; Q5_K).
 template <int FORM> DEV void ffn2(const FfnArgs& a, int g) {
     const int e = g / (H / 16), r0 = g % (H / 16) * 16, t = e / KX;
     const i32 slot = a.route[t].slots[e % KX];
     if (slot < 0) return;
-    const u8* p = a.arena + slot * a.slot + 2 * raw_size(a.kind % 3);
+    const u8* p = a.arena + slot * a.slot + 2 * raw_size(a.kind % FORMS);
     rawv<FORM, 8, 9, 4>(a.x + (i64)e * XM, [&](int q) { return p + (i64)(r0 + q) * (XM / 256 * raw_bytes(FORM)); }, [&](auto sum) {
         const int j = tid();
         if (j < 16) a.y[(i64)e * H + r0 + j] = sum(j);
@@ -1257,6 +1442,16 @@ KERNEL WG(288) void d_ffn2(FfnArgs a) {
     if (g < a.t * (H / 16)) {
         const i64 r0 = (i64)(g % (H / 16)) * 16;
         const int t = g / (H / 16);
+#ifdef MORE
+        if (is_tagged(a.w)) {
+            const AnyM m = tagged(a.w);
+            mulv_any<1, 8, 9, 4, false>(a.mid + (i64)t * XM, XM, m, m, H, r0, [&](auto sum) {
+                const int j = tid();
+                if (j < 16) a.u[(i64)t * H + r0 + j] = sum(j, 0);
+            });
+            return;
+        }
+#endif
         mulv<KR5, 1, 8, 9, 4>(a.mid + (i64)t * XM, XM, [&](int q) { return part_row<KR5, XM>(a.w, H, r0 + q); }, [&](auto sum) {
             const int j = tid();
             if (j < 16) a.u[(i64)t * H + r0 + j] = sum(j, 0);
@@ -1264,7 +1459,13 @@ KERNEL WG(288) void d_ffn2(FfnArgs a) {
         return;
     }
     g -= a.t * (H / 16);
+#ifdef MORE
+#define ONE(F) case F: ffn2<F>(a, g); break;
+    switch (a.kind / FORMS) { EVERY_FORM(ONE) }
+#undef ONE
+#else
     switch (a.kind / 3) { case 0: ffn2<0>(a, g); break; case 1: ffn2<1>(a, g); break; default: ffn2<2>(a, g); }
+#endif
 }
 // All experts of a token together. If some are not in VRAM, the GPU waits here for the CPU's sum; nothing else ever waits for the host.
 struct MergeArgs { const Route* route; const f32* part; const volatile u32* flag; const f32* cpu; f32* u; u32 seq, pad; };
@@ -1326,6 +1527,9 @@ KERNEL WG(128) void p_shared1(PSharedArgs a) {
     LDS Tile<128, 128, 32> m;
     const int g = gid(), t0 = gidy() * 128;
     Acc<4, 4> c;
+#ifdef MORE
+    if (is_tagged(a.w)) gemm_any<true, 2, 32>(m, a.w, H, g * 64, XM, a.T - t0, [&](int t) { return a.x + (i64)(t0 + t) * H; }, c, GateUp{}); else
+#endif
     gemm<KR5, 2, 2, 4, 4, 32>(m, a.w, 0, H, g * 64, 2 * XM, a.T - t0, [&](int t) { return a.x + (i64)(t0 + t) * H; }, c, 0, GateUp{});
     meet_out(c, [&](int t, int r, f32 v) { if (t0 + t < a.T) a.y[(i64)(t0 + t) * XM + g * 64 + r] = (f16)v; });
 }
@@ -1341,11 +1545,17 @@ KERNEL WG(256) void p_expert1(ExpertArgs a) {
     if (tid() < g.cnt) token[tid()] = a.tasks[g.off + tid()] / KX;
     barrier();
     const auto x = [&](int t) { return a.x + (i64)token[t] * H; };
+#ifdef MORE
+#define ONE(F) case F: gemm<(F < 3 ? RAW0 + F : RAW3 + F - 3), 2, 4, 4, 4, 64>(m, g.expert, 0, H, y * 128, 2 * XM, g.cnt, x, c, 0, GateUp{}); break;
+    switch (a.kind % FORMS) { EVERY_FORM(ONE) }
+#undef ONE
+#else
     switch (a.kind % 3) {
         case 0: gemm<RAW0, 2, 4, 4, 4, 64>(m, g.expert, 0, H, y * 128, 2 * XM, g.cnt, x, c, 0, GateUp{}); break;
         case 1: gemm<RAW1, 2, 4, 4, 4, 64>(m, g.expert, 0, H, y * 128, 2 * XM, g.cnt, x, c, 0, GateUp{}); break;
         default: gemm<RAW2, 2, 4, 4, 4, 64>(m, g.expert, 0, H, y * 128, 2 * XM, g.cnt, x, c, 0, GateUp{});
     }
+#endif
     meet_out(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.inter[(i64)(g.off + t) * XM + y * 128 + r] = (f16)v; });
 }
 KERNEL WG(256) void p_expert2(ExpertArgs a) {
@@ -1354,12 +1564,18 @@ KERNEL WG(256) void p_expert2(ExpertArgs a) {
     const int r0 = gid() * 256;
     Acc<4, 4> c;
     const auto x = [&](int t) { return a.inter + (i64)(g.off + t) * XM; };
-    const u8* w = g.expert + 2 * raw_size(a.kind % 3);
+    const u8* w = g.expert + 2 * raw_size(a.kind % FORMS);
+#ifdef MORE
+#define ONE(F) case F: gemm<(F < 3 ? RAW0 + F : RAW3 + F - 3), 2, 4, 4, 4, 64>(m, w, 0, XM, r0, H, g.cnt, x, c); break;
+    switch (a.kind / FORMS) { EVERY_FORM(ONE) }
+#undef ONE
+#else
     switch (a.kind / 3) {
         case 0: gemm<RAW0, 2, 4, 4, 4, 64>(m, w, 0, XM, r0, H, g.cnt, x, c); break;
         case 1: gemm<RAW1, 2, 4, 4, 4, 64>(m, w, 0, XM, r0, H, g.cnt, x, c); break;
         default: gemm<RAW2, 2, 4, 4, 4, 64>(m, w, 0, XM, r0, H, g.cnt, x, c);
     }
+#endif
     gemm_out<2, 4, 4>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * H + r0 + r] = (f16)v; });
 }
 // Adds a token's experts to u, which has the one that all use: those of the GPU by their weights, then the CPU's sum of its own.

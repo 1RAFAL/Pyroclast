@@ -2,6 +2,33 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
+## 0.6.24 - 2026-12-27
+
+**New**
+- **Several agents at once with Muse Glimmer,** with `--slots` or **Agents at once** in the settings: eight agents get [about 2.4 times as much in total](docs/bench-results/2026-12-27-muse-several-chats/README.md) as one, and each gets
+  the text it would get alone. It works with chat memory in fewer bits (`--kv`) too, but not with `--kv-spill`.
+
+## 0.6.23 - 2026-12-27
+
+**New**
+- **The chat can use the internet,** if you switch on **Web** below the message: the model opens pages, follows links and searches by itself, without an account or a key, and you see each step. Off at first. [More](docs/USAGE.md#looking-things-up-on-the-internet).
+- **How far a long prompt is:** the Status page and the chat show a bar with the share that is read, the tokens and the time left.
+- **Prompt progress for other programs:** streamed chat requests with `"return_progress": true` hear how far their prompt is, the way llama.cpp does it, for
+  example for the bar of [pi-prefill](https://github.com/eliaskg/pi-prefill). [More](docs/USAGE.md#api). By [kraptor](https://github.com/kraptor) (#91).
+- **Models can be deleted** on the Models page. It first shows which files that means and how much room they take.
+- **Filters** on Get models: bits per number, whether it fits your PC, all families at once, and the order (downloads, likes, last change, newest).
+- **DeepSeek V4.1 Flash:** finetunes and [files in all common formats](docs/MODELS.md#deepseek-finetunes-and-other-files), such as those from Unsloth from UD-IQ1_S to UD-Q8_K_XL.
+- **NemoChonk:** [files with IQ1, IQ2 or IQ3_XXS](docs/MODELS.md#nemochonk-finetunes-and-other-files) beside other formats, so finetunes in 1 to 3 bits run too.
+- [Eleven more files and finetunes were run](docs/bench-results/2026-12-27-other-files/README.md), at least one of every model, among them Agent-Venus-125BA6B: speeds, and which of them are too small to be good.
+- **Chat:** copy an answer or its code, have the last answer written again, change an earlier message, search earlier chats, and start a model right there.
+
+**Better**
+- The chat has a new design. It fills the window: the list of chats and the box for your message stay in place while the messages scroll.
+- Answers show lists inside lists, code inside lists, quotes, italics and plain links as such, and code in colours.
+
+**Fixed**
+- Pictures: a finetune whose folder does not say which model it is could be given the picture reader of another model, and then had none.
+
 ## 0.6.22 - 2026-12-27
 
 **New**

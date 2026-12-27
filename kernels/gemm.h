@@ -161,8 +161,8 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
             }
 #endif
 #ifdef RAW
-        } else if constexpr (FMT == RAW0 || FMT == RAW1 || FMT == RAW2) { // as in the file, row after row: see raw.h
-            constexpr int FORM = FMT - RAW0;
+        } else if constexpr (FMT == RAW0 || FMT == RAW1 || FMT == RAW2 || FMT >= RAW3) { // as in the file, row after row: see raw.h
+            constexpr int FORM = FMT >= RAW3 ? FMT - RAW3 + 3 : FMT - RAW0;
 #pragma unroll
             for (int q = l; q < NN * (KS / 32); q += NT) {
                 const int r = q / (KS / 32), off = (q % (KS / 32)) * 32, row = row0 + at_row(r), c = (k0 + off) >> 5;
@@ -176,7 +176,11 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
                         // the byte weight + 128 below 0x64 is the f16 number 1152 + weight; one multiply-add then gives the weight, rounded to f16 once
                         const u32 b = g.g.w[j] ^ 0x80808080u;
                         const f16x2 x = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0x64646464u, b, 0x04010400u)), y = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0x64646464u, b, 0x04030402u));
+#ifdef MORE
+                        const f32 a = g.s[j >> 2], o = -1152.0f * a - g.o[j >> 2];
+#else
                         const f32 a = g.s[j >> 2], o = -1152.0f * a;
+#endif
                         f16x8& d = e[j >> 1];
                         const int at = (j & 1) * 4;
                         d[at] = (f16)((f32)x.x * a + o); d[at + 1] = (f16)((f32)x.y * a + o); d[at + 2] = (f16)((f32)y.x * a + o); d[at + 3] = (f16)((f32)y.y * a + o);

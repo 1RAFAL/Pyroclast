@@ -15,24 +15,50 @@ On this page you get models, start and stop them, change their settings, chat, a
 
 | | |
 | --- | --- |
-| **Status** | reading and writing speed, graphs of the last minute, every agent, what limits the speed right now, how busy the PC is and what fills the graphics memory. If a model does not start, it says why |
-| **Chat** | a simple chat with the running model |
-| **Models** | the GGUF files in the folder `models` and in one more that you can name. Each says whether Pyroclast can run it, and if not, why |
-| **Get models** | a search on Hugging Face for the five models and their finetunes. It says whether a file can run and fits your PC |
+| **Status** | reading and writing speed, how far a long prompt is, graphs of the last minute, every agent, what limits the speed right now, how busy the PC is and what fills the graphics memory. If a model does not start, it says why |
+| **Chat** | a chat with the running model, which can [look things up on the internet](#looking-things-up-on-the-internet) if you let it |
+| **Models** | the GGUF files in the folder `models` and in one more that you can name. Each says whether Pyroclast can run it, and if not, why. They can be [deleted](#delete-a-model) here too |
+| **Get models** | a search on Hugging Face for the five models and their finetunes. It says whether a file can run and fits your PC, and can be filtered by that and by bits |
 | **Settings** | how a model starts: longest chat, graphics memory left for other programs, agents at once and 16 more (fewer for Muse Glimmer), each one explained. [More](#settings) |
 | **Setup** | three steps for a first start (your PC, a model, start it), and a check of the graphics card, driver, HIP library, processor, RAM and room for models. It opens by itself as long as there is no model. [opencode](#opencode) is connected here too |
 
 ### Chat
 
-<img src="img/page-chat.png" width="820" alt="The Chat page: earlier chats at the side, an answer with Python code, and its speed below">
+<img src="img/page-chat.png" width="820" alt="The Chat page: earlier chats at the side, what the model looked up on the internet, its answer with the sources, and its speed below">
 
 Earlier chats are at the side. They are kept in the folder `chats` beside `pyroclast.ps1`, on this PC only, until you delete them. You can attach text files (code, notes, CSV, up to 4 MiB)
 and, if the model can see them, pictures. Word, Excel and PDF files cannot be read.
 
+- **Below a message** are buttons to copy it, to have the last answer written again, and to change one of your own messages. A changed message replaces the old one and everything after it.
+- **Code** has a button to copy it.
+- **Without a model** the page offers to start one.
+
+#### Looking things up on the internet
+
+The switch **Web** below the message lets the model open web pages, follow their links and search while it answers. It is off until you switch it on, and works with every model.
+Above the answer you see each search and each page, with links to what was found. Long pages are read in parts, and one answer can look up ten things at most.
+
+- **No account and no key:** Pyroclast opens the pages itself. If the model knows a site that has the answer, it goes straight there. Only a search needs somebody's index of the web, and that is
+  DuckDuckGo's. It sometimes refuses programs. Pyroclast then leaves it alone for 15 minutes and searches only Wikipedia; naming the site in your question helps.
+- **What leaves your PC:** the words of a search go to [DuckDuckGo](https://duckduckgo.com) (to Wikipedia if DuckDuckGo does not answer), and the sites that are opened see your internet address, as they would in a browser. The model picks
+  the words of a search, and they can come from your chat or your files. With Web off, the chat asks nothing on the internet.
+- **It may open any public site,** but nothing on your PC or in your own network.
+- **Be careful with secrets.** A web page can try to talk a model into things, for example into opening an address that has something from your chat in it. The model is told not to, but that is no guarantee.
+  You see each address it opens. For chats with passwords or private files, leave Web off.
+- **Limits:** pages that show their text only with scripts, that want a login, or that keep programs out cannot be read, and neither can PDF files. Pages can be wrong, and so can the model about them.
+- **Other programs** that use Pyroclast's API do not get this: they bring tools of their own.
+
+### Delete a model
+
+**Delete** on the Models page first shows the files that belong to the model, with their sizes, and deletes them only after you confirm. A draft model, picture reader or word table beside it goes too, unless another
+model of the same family is on the PC: that one may use it. A running model is stopped first. The files do not go to the recycle bin, so this cannot be undone.
+
 ### Get models
 
-<img src="img/page-get.png" width="820" alt="The page Get models: a search for finetunes of Qwen3.8-Flash-Next, with the files of one project">
+<img src="img/page-get.png" width="820" alt="The page Get models: projects with 4-bit files that fit this PC, and the files of one of them">
 
+- **Filters:** by family, words in the name, bits per number, and whether a file fits your PC. The list can be ordered by downloads, likes, last change or age. Nothing is asked on the internet before your first search.
+- **"Fits this PC"** goes by the sizes that were tested. In the list of projects it is an estimate from the bits in the file names; the check before a download is exact.
 - **Before the download** of anything large, the first megabytes of a file are read, and the same check as at a start says whether it can run. A draft model and a picture reader
   come along if the file has none and there is none on the PC.
 - **Downloads** can be paused, go on after a crash or a restart, and are compared with the checksum on Hugging Face. They need the program `curl`, which is part of Windows 10 and 11.
@@ -157,7 +183,7 @@ For `pyroclast serve`, `chat` and the other commands. Most of them are also on t
 | `--gpu` | the largest supported card | which graphics card to use, by number |
 | `--prefill-cpu-cost` | measured | how expensive the processor's part of reading a prompt is taken to be. Higher: the graphics card fetches more of the missing experts instead. Without this option Pyroclast [times the processor at the start](bench-results/2026-12-22-processor-timing/README.md), which is usually best. A number switches that off: 1 stands for a Ryzen 9 9950X3D. Not for Muse; Qwen4 files with NVFP4 experts always count as 1 |
 | `--prefill-cpu-cost-1k` | off | the same per 1,024 new tokens, at most `--prefill-cpu-cost`: with 64 and 4 it is 4 up to 1K tokens, 16 at 4K and 64 from 16K on |
-| `--slots` | 1 | answers written at the same time, up to 16, for [several agents](#several-agents-at-once). Not for Muse, and not together with `--kv-spill` |
+| `--slots` | 1 | answers written at the same time, up to 16, for [several agents](#several-agents-at-once). Not together with `--kv-spill` |
 | `--threads` | the processor's cores, at most 16 | processor threads for the experts |
 | `--simd` | the best there is | `avx2` or `avx512`: instructions for the experts on the processor |
 | `--card` | all there is | use no more graphics memory than a card with this many GiB has |
@@ -204,22 +230,21 @@ like opencode can then run several agents side by side instead of one after anot
 All agents share each pass through the model, so together they are faster and each one alone is slower. Tokens per second on an RX 7900 XTX, short
 questions on different topics:
 
-| Agents | NemoChonk | Qwen4, 4-bit | Qwen3.8-Flash-Next |
-| ---: | ---: | ---: | ---: |
-| 1 | 145 | 198 | 64 |
-| 2 | 204 | 299 | 77 |
-| 4 | 262 | 361 | 82 |
-| 6 | 281 | 422 | 79 |
-| 8 | 269 | 390 | |
+| Agents | NemoChonk | Qwen4, 4-bit | Qwen3.8-Flash-Next | Muse Glimmer, INT4 |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 145 | 198 | 64 | 114 |
+| 2 | 204 | 299 | 77 | 145 |
+| 4 | 262 | 361 | 82 | 201 |
+| 6 | 281 | 422 | 79 | 243 |
+| 8 | 269 | 390 | | 273 |
 
 - **The text does not change.** Every agent gets what it would get alone.
 - **Long prompts** are read in portions, so the others go on writing meanwhile. Instructions that all agents share are read once.
 - **Memory** for chats is shared. If the chats outgrow the graphics card, a new one waits, or one steps aside in the middle of its answer and goes on later.
-- **More than six** take turns, six in each pass.
-- DeepSeek and chat memory with fewer bits (`--kv`) take turns too: that is no faster, but nobody waits for a long answer to end. Muse Glimmer writes one answer
-  at a time.
+- **More than six** take turns, six in each pass. With Muse Glimmer all of them share every pass.
+- DeepSeek takes turns too, and so do Qwen4, NemoChonk and Flash-Next with chat memory in fewer bits (`--kv`): that is no faster, but nobody waits for a long answer to end.
 
-`/stats` and the page show what each agent does. [Measurements](bench-results/2026-12-26-several-chats/README.md).
+`/stats` and the page show what each agent does. Measurements: [most models](bench-results/2026-12-26-several-chats/README.md), [Muse Glimmer](bench-results/2026-12-27-muse-several-chats/README.md).
 
 ## API
 
@@ -250,3 +275,9 @@ Muse Glimmer also takes `medium` and `xhigh` as `reasoning_effort`; without it, 
 **Pictures** go into user messages or tool results as base64 `data:` URLs; links are not fetched. [What a picture costs](MODELS.md#pictures).
 
 Answers carry OpenAI's `usage` and llama.cpp's `timings`.
+
+**Prompt progress.** With `"stream": true` and `"return_progress": true`, `/v1/chat/completions` says how far the prompt is, the way
+[llama.cpp does](https://github.com/ggml-org/llama.cpp/commit/d7302849d26676f2a9f4b8f70c2e7e70c1b5da69): chunks with a `prompt_progress` of `total` (tokens
+of the prompt), `cache` (known from before), `processed` (known by now, `cache` included) and `time_ms` (since the request came). `processed` only
+rises, at most ten times a second, and ends at `total`. `/stats` has the same for the prompt that is being read: `"prompt": [known, all, known from
+before, milliseconds of reading]`, or `null`.

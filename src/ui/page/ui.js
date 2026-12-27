@@ -36,13 +36,15 @@ async function act(b, go) {
 
 // ---------------------------------------------------------------- pages
 const PAGES = ["status", "chat", "models", "get", "settings", "setup"];
-let page = "";
+let page = "", slim = false;
 function turn() {
   const want = location.hash.slice(1);
   page = PAGES.includes(want) ? want : "status";
   for (const p of PAGES) show($(p), p === page);
   for (const a of document.querySelectorAll("nav a")) { if (a.hash === "#" + page) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current"); }
   show($("strip"), page !== "status");
+  // the chat fills the window and scrolls inside, under a smaller banner
+  if (document.body.classList.toggle("chatting", page === "chat") !== slim) { slim = !slim; lay(); }
   window.scrollTo(0, 0);
   if (page === "models") loadModels();
   if (page === "get") loadModels().then(loadShop).then(watchJobs);
@@ -102,6 +104,43 @@ function keep(at, list, make, fill) {
 }
 const bar = () => el("div", "bar", el("i"));
 function fillBar(b, part, cls) { b.className = "bar " + (cls || ""); b.firstChild.style.width = `${Math.max(0, Math.min(100, 100 * part))}%`; }
+/// Whether something may be shown as it is now: only when it has been that way for as long as `waits` says (ms), so that what comes and
+/// goes in a moment does not flicker. The first one counts at once.
+const calm = new Map();
+function settled(key, what, waits) {
+  const now = performance.now(), c = calm.get(key);
+  if (!c) { calm.set(key, { shown: what, seen: what, since: now }); return true; }
+  if (c.seen !== what) { c.seen = what; c.since = now; }
+  if (c.shown !== what && now - c.since >= (waits[what] ?? waits.else ?? 0)) c.shown = what;
+  return c.shown === what;
+}
+const CALM = { reading: 600, idle: 1300, waiting: 1000 };
+/// How far a prompt is, as [known, all, known from before, seconds]: what was there already darker, then what is new, how much, and how long the
+/// rest takes at the speed so far, or how long it took. Prompts of less than two seconds do not count: an agent sends one after the other, and the bar would only flicker.
+const paceOf = p => p[3] >= .3 && p[0] > p[2] ? (p[0] - p[2]) / p[3] : 0;
+const isLong = p => p && p[1] - p[2] >= 1000 && p[3] >= .4 && (p[3] >= 2 || paceOf(p) > 0 && (p[1] - p[2]) / paceOf(p) >= 2);
+function drawFar(at, p, over) {
+  if (!at.children.length) at.append(el("span", "bar two-part", el("i"), el("i")), el("b"), el("span", "dim"), el("span", "dim rest"));
+  const [track, much, tokens, rest] = at.children, percent = Math.min(100, Math.floor(100 * p[0] / p[1])), left = paceOf(p) ? (p[1] - p[0]) / paceOf(p) : 0;
+  track.children[0].style.width = `${100 * p[2] / p[1]}%`; track.children[1].style.width = `${100 * Math.max(0, p[0] - p[2]) / p[1]}%`;
+  at.classList.toggle("over", !!over);
+  put(much, `${percent}%`); put(tokens, `${count(p[0])} of ${count(p[1])}`); put(rest, over ? (p[3] > 0 ? `in ${time(p[3])}` : "") : left < 59 ? `${Math.max(1, Math.ceil(left))} s left` : `${time(left)} left`);
+  if (at.getAttribute("role") === "progressbar") at.setAttribute("aria-valuenow", percent);
+}
+/// The line in the panel for reading. It is always there: the last long prompt stays, full, until the next one comes.
+let far = null, farGone = 0, farLast = "";
+function drawReading(s) {
+  const l = s.last, last = l.read && l.read[0] >= 1000 && l.read[2] >= 2 ? [l.read[1], l.read[1], l.read[1] - l.read[0], l.read[2]] : null;
+  if (far && far.name !== s.name) { far = null; farLast = ""; }
+  if (isLong(s.prompt)) { far = { p: s.prompt, live: true, name: s.name }; farGone = 0; }
+  else if (!s.prompt && far && far.live && ++farGone >= 2) far = { p: [far.p[1], far.p[1], far.p[2], far.p[3]], live: false, name: s.name };
+  // its exact time comes with the end of the answer
+  if (last && `${last}` !== farLast) { farLast = `${last}`; if (!far || !far.live) far = { p: last, live: false, name: s.name }; }
+  const pace = far && far.live ? paceOf(far.p) : 0;
+  big($("read-big"), pace || readSpeed(l), !(far && far.live));
+  show($("read-now"), !!far); show($("read-text"), !far);
+  if (far) drawFar($("read-now"), far.p, !far.live);
+}
 /// Lines with a bar: [name, part, text, class]. Without a number there is no line.
 function meters(at, list) {
   keep(at, list.filter(x => x && x[1] != null && !isNaN(x[1])), x => el("div", "", el("dt", "", x[0]), el("dd", "", bar()), el("dd")), (e, x) => { fillBar(e.children[1].firstChild, x[1], x[3]); put(e.children[2], x[2]); });
@@ -168,6 +207,7 @@ for (const o of PASTS) {
 function drawAgents(s) {
   const most = Math.max(40, ...s.agents.map(a => a.speed)), busy = s.agents.filter(a => a.state !== "idle").length;
   keep($("agents"), s.agents.map(a => [`${a.slot}`, a]), () => el("div", "", el("span"), el("span", "doing"), bar(), el("span", "fast"), el("span", "more dim")), (e, [, a]) => {
+    if (!settled(`agent ${a.slot}`, a.state, CALM)) return;
     const part = a.read / Math.max(1, a.prompt), [name, doing, much, fast, more] = e.children;
     const [what, long, right, say] = a.state === "writing" ? ["writing", a.speed / most, `${speed(a.speed)} tok/s`, `${count(a.written)} written, chat of ${count(a.prompt + a.written)}`]
       : a.state === "reading" ? ["reading", part, `${Math.round(100 * part)}%`, `${count(a.read)} of ${count(a.prompt)} tokens`]
@@ -185,7 +225,7 @@ function drawDetails(s) {
   show($("pasts"), live);
   // while it loads, the panel at the top says all there is
   show($("verdict"), live && !!s.verdict);
-  if (live && s.verdict) {
+  if (live && s.verdict && settled("verdict", s.verdict[1], { else: 1500 })) {
     const [how, title, why] = s.verdict, [head, first, second] = $("verdict").children;
     if ($("verdict").dataset.key !== title) { $("verdict").dataset.key = title; if (!still.matches) for (const x of [first, second]) x.animate([{ opacity: 0 }, { opacity: 1 }], 400); }
     $("verdict").className = "panel " + how;
@@ -234,8 +274,11 @@ function draw() {
     if (page === "models") drawList();
     return;
   }
-  put($("state-word"), s.engine === "ready" && s.doing !== "idle" ? (writing ? "Writing" : "Reading") : WORDS[s.engine]);
-  put($("state-time"), s.engine === "loading" && s.since != null ? `${s.stage || "Starting"}, ${time(s.since)}` : s.engine === "ready" && s.doing === "writing" ? `${num(s.tokens)} tokens in ${time(s.busy || 0)}` : s.engine === "ready" && s.doing === "reading" ? `the prompt, for ${time(s.busy || 0)}` : s.engine === "ready" && s.up != null ? `running for ${span(s.up)}${s.answers == null ? "" : `, ${num(s.answers)} answer${s.answers === 1 ? "" : "s"}`}` : "");
+  // between two short prompts of an agent it does not say Ready, and not Reading for a blink
+  if (settled("doing", s.engine === "ready" ? s.doing : s.engine, CALM)) {
+    put($("state-word"), s.engine === "ready" && s.doing !== "idle" ? (writing ? "Writing" : "Reading") : WORDS[s.engine]);
+    put($("state-time"), s.engine === "loading" && s.since != null ? `${s.stage || "Starting"}, ${time(s.since)}` : s.engine === "ready" && s.doing === "writing" ? `${num(s.tokens)} tokens in ${time(s.busy || 0)}` : s.engine === "ready" && s.doing === "reading" ? `the prompt, for ${time(s.busy || 0)}` : s.engine === "ready" && s.up != null ? `running for ${span(s.up)}${s.answers == null ? "" : `, ${num(s.answers)} answer${s.answers === 1 ? "" : "s"}`}` : "");
+  }
   const mine = modelOf(s), about = s.engine === "ready" ? [mine && mine.bits ? `${mine.bits}-bit` : null, s.ctx ? `${Math.round(s.ctx / 1024)}K tokens of chat` : null, s.pictures ? "reads pictures" : null, s.slots < 2 && s.active > 1 ? `${s.active - 1} more waiting` : null].filter(x => x) : [];
   put($("model-about"), about.join(" · ")); show($("model-about"), about.length > 0);
   put($("model-name"), s.engine === "none" ? (s.name ? "" : "Choose a model to start.") : nameNow());
@@ -253,8 +296,8 @@ function draw() {
   show($("stop"), s.own); show($("choose"), !foreign()); show($("away"), s.engine === "crashed");
   put($("choose"), running() || can ? "Choose another model" : "Choose a model");
 
-  big($("read-big"), readSpeed(l), !reading);
-  put($("read-text"), reading ? "Reading a prompt now." : l.read ? `Last prompt: ${num(l.read[0])} new tokens${l.read[1] > l.read[0] ? ` of ${num(l.read[1])}` : ""}${l.read[2] > 0 ? ` in ${time(l.read[2])}` : ""}${s.slots > 1 && l.read[0] >= 1000 && l.read[0] / l.read[2] < readSpeed(l) * .8 ? ", between the words of others" : ""}` : "");
+  drawReading(s);
+  put($("read-text"), l.read ? `Last prompt: ${num(l.read[0])} new tokens` : "");
   const now = writing && s.speed > 0;
   big($("write-big"), now ? s.speed : l.write ? l.write[1] : 0, !now);
   put($("write-text"), writing ? `Now: ${num(s.tokens)} tokens` : l.write ? `Last answer: ${num(l.write[0])} tokens` : "");
@@ -291,10 +334,30 @@ async function loadModels() {
   drawShop(); drawJobs(); drawSteps(); // in get.js: they show which models are there
   if (scanning) waiting = setTimeout(async () => { await loadModels(); if (page === "settings" && !scanning) drawSettings(); }, 700);
 }
+/// What is about to be deleted, { id, look }: first the program says which files that means, and what the button deletes is that list.
+let parting = null;
+async function part(m) {
+  const mine = parting = { id: m.id, look: null };
+  show($("parted"), false); drawList();
+  try { mine.look = await post("/api/models/look", { id: m.id }); } catch (e) { complain(e instanceof TypeError ? GONE : e.message); if (parting === mine) parting = null; }
+  drawList();
+}
+function partBox(m, l) {
+  const box = el("div", "plan parting");
+  if (!l) { box.append(el("p", "dim", "Looking at its files ...")); return box; }
+  const keep = button("Keep it", "", () => { parting = null; drawList(); });
+  box.append(...[el("p", "", el("strong", "", `Delete ${title(m)} from this PC?`)), el("ul", "", ...l.files.map(f => el("li", "", el("span", "", f.name), el("span"), el("span", "right", size(f.bytes))))),
+    l.stays.length ? el("p", "dim", `Stays, because another model may use it: ${l.stays.join(", ")}`) : null,
+    el("p", "off", `${l.runs ? "It is running and will be stopped first. " : ""}This cannot be undone. To have it again you would have to download it again.`),
+    el("p", "buttons", button(`Delete ${size(l.bytes)}`, "danger", e => act(e.target, async () => {
+      try { await post("/api/models/delete", { id: m.id, ticket: l.ticket }); put($("parted"), `${title(m)} was deleted. ${size(l.bytes)} are free again.`); show($("parted"), true); } finally { parting = null; await loadModels(); }
+    })), keep)].filter(x => x));
+  return box;
+}
 let drawn = "";
 /// Only when something has changed, so that the keyboard's place in the list stays.
 function drawList() {
-  const key = JSON.stringify([models, scanning, state && [state.engine, state.own, state.id, state.name]]);
+  const key = JSON.stringify([models, scanning, parting, state && [state.engine, state.own, state.id, state.name]]);
   if (key === drawn) return;
   drawn = key;
   const fine = models.filter(m => m.ok).length;
@@ -312,7 +375,8 @@ function drawList() {
       if (state.own) right.append(button("Stop", "", e => act(e.target, () => post("/api/stop"))));
     } else if (m.ok && !foreign()) right.append(button(running() ? "Switch to it" : "Start", "main", e => act(e.target, async () => { await post("/api/start", { id: m.id }); location.hash = "#status"; })));
     if (m.ok && m.who !== "-") right.append(button("Settings", "", () => { which = m.id; location.hash = "#settings"; }));
-    out.push(el("div", m.ok ? "item" : "item no", left, right));
+    right.append(button("Delete", "", () => part(m)));
+    out.push(el("div", m.ok ? "item" : "item no", left, right, parting && parting.id === m.id ? partBox(m, parting.look) : null));
   }
   if (foreign()) out.unshift(el("p", "dim", "A model is running that was started in another way. Stop it there before you start one here."));
   if (!models.length && !scanning) out.push(el("p", "", "No models were found. Pyroclast looks for .gguf files in the folders below."));

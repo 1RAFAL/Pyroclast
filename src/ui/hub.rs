@@ -71,8 +71,13 @@ fn family(k: Kind) -> [Option<Take>; 3] {
         _ => [None, None, None],
     }
 }
-/// What to search for: the names under which the families are found.
-const FAMILIES: [(&str, &str); 5] = [("qwen4", "Qwen4-35B-A3B"), ("nemochonk", "NemoChonk-Nano-95B"), ("muse", "Muse-Glimmer-1.5-30B"), ("flash-next", "Qwen3.8-Flash-Next"), ("deepseek", "DeepSeek-V4.1-Flash")];
+/// What to search for: the names under which the families are found. The number: how many numbers such a model has, in billions.
+const FAMILIES: [(&str, &str, Kind, f64); 5] = [("qwen4", "Qwen4-35B-A3B", Kind::Qwen4, 56.4), ("nemochonk", "NemoChonk-Nano-95B", Kind::NemoChonk, 95.0), ("muse", "Muse-Glimmer-1.5-30B", Kind::Muse, 27.9), ("flash-next", "Qwen3.8-Flash-Next", Kind::FlashNext, 179.6), ("deepseek", "DeepSeek-V4.1-Flash", Kind::DeepSeek, 500.0)];
+/// The orders the page offers, as the site calls them.
+const ORDERS: [&str; 4] = ["downloads", "likes", "lastModified", "createdAt"];
+/// A project in the list of a search. `bits`: of the models in it, by the names of its files, each with how it would fit this PC.
+#[derive(Debug, PartialEq)]
+struct Project { id: String, of: &'static str, downloads: f64, likes: f64, changed: String, made: String, bits: Vec<(u32, Level)>, models: usize }
 
 /// Whether a project found by other words is of a family, by what the site read from one of its files: the architecture and how many numbers
 /// it has. Qwen4 35B-A3B and Flash-Next have the same architecture: what is as large as the whole other model, or as its word table, is not
@@ -122,6 +127,8 @@ pub fn fit(kind: Kind, main: u64, draft: u64, card: f64, ram: f64) -> (Level, St
             // Flash-Next was run with 104 GiB of files and 96 GB of RAM: its word table stays on the SSD, a part of the experts lies on the card.
             // With less RAM for it, the rarest experts stayed on the SSD too
             if ram >= 88.0 && card > 19.0 && kind == Kind::FlashNext && main > ram + 12.0 { (Slow, format!("Larger than what fits into your RAM ({ram:.0} GB): a part of it stays on the drive, which has to be an SSD. It runs, but slower.")) }
+            // DeepSeek's smallest file, 241 GiB, 103 of them its word table, holds two thirds of its experts in memory. Of a larger one most stay on the SSD
+            else if ram >= 88.0 && card > 19.0 && kind == Kind::DeepSeek && main > 255.0 { (Slow, format!("Much larger than your RAM ({ram:.0} GB) and card together: a large part of it is read from the SSD for every word. It runs, but slowly.")) }
             else if ram >= 88.0 && card > 19.0 { (Good, "Your PC has the memory it was tested with.".into()) }
             else { (No, format!("It was only tested with 96 GB of RAM and a card with 24 GB. Your PC has {ram:.0} and {card:.0} GB.")) }
         }
@@ -187,34 +194,46 @@ impl Hub {
     }
 
     /// Projects with files of a family, most downloaded first: those with its name, then finetunes with a name of their own.
-    pub fn search(&self, b: &J) -> Result<String, String> {
+    pub fn search(&self, b: &J, card: f64, ram: f64) -> Result<String, String> {
         let of = b.get("family").and_then(J::str).unwrap_or("");
+        let order = b.get("order").and_then(J::str).and_then(|o| ORDERS.iter().find(|x| **x == o)).unwrap_or(&ORDERS[0]);
         let words: String = b.get("text").and_then(J::str).unwrap_or("").chars().filter(|c| !c.is_control()).take(100).collect();
         let words = words.trim();
         if let Some(r) = repo_name(words).filter(|_| words.contains('/')) { return Ok(format!("{{\"projects\":[{{\"id\":{},\"downloads\":null}}]}}", q(&r))); }
-        let name = FAMILIES.iter().find(|f| f.0 == of).map_or("", |f| f.1);
-        if name.is_empty() && words.is_empty() { return Err("Write what to look for.".into()); }
-        let ask = |what: &str, more: &str| J::parse(&fetch::text(&format!("{}/api/models?filter=gguf&sort=downloads&direction=-1&limit=60&search={}{more}", site(), escaped(what.trim())))?);
+        let wanted: Vec<_> = FAMILIES.iter().filter(|f| of.is_empty() || f.0 == of).collect();
+        if wanted.is_empty() { return Err("There is no such family.".into()); }
+        let ask = |what: &str, more: &str| J::parse(&fetch::text(&format!("{}/api/models?filter=gguf&sort={order}&direction=-1&limit=100&search={}&expand%5B%5D=downloads&expand%5B%5D=likes&expand%5B%5D=lastModified&expand%5B%5D=createdAt&expand%5B%5D=siblings{more}", site(), escaped(what.trim())))?);
         let (named, others) = std::thread::scope(|s| {
-            let others = (!name.is_empty() && !words.is_empty()).then(|| s.spawn(|| ask(words, "&expand%5B%5D=gguf&expand%5B%5D=downloads")));
-            (ask(&format!("{name} {words}"), ""), others.and_then(|o| o.join().ok()).and_then(Result::ok))
+            let others = (!words.is_empty()).then(|| s.spawn(|| ask(words, "&expand%5B%5D=gguf")));
+            let named: Vec<_> = wanted.iter().map(|f| (f.0, s.spawn(|| ask(&format!("{} {words}", f.1), "")))).collect();
+            (named.into_iter().map(|(of, t)| Ok((of, t.join().unwrap_or(Err("the search broke off".into()))?))).collect::<Result<Vec<_>, String>>(), others.and_then(|o| o.join().ok()).and_then(Result::ok))
         });
-        let (named, mut seen, mut list) = (named?, Vec::new(), Vec::new());
-        let others = others.iter().flat_map(|j| j.arr()).filter(|m| m.get("gguf").is_some_and(|g| belongs(of, g.get("architecture").and_then(J::str).unwrap_or(""), g.get("total").and_then(J::num).unwrap_or(0.0))));
-        for m in named.arr().iter().chain(others) {
-            let Some(id) = m.get("id").and_then(J::str).and_then(repo_name) else { continue };
-            if seen.contains(&id) { continue; }
-            list.push(format!("{{\"id\":{},\"downloads\":{}}}", q(&id), m.get("downloads").and_then(J::num).map_or("null".into(), |n| format!("{n:.0}"))));
-            seen.push(id);
+        let mut list: Vec<Project> = vec![];
+        for (of, j) in named?.iter() { for m in j.arr() { add(&mut list, of, m, card, ram); } }
+        for m in others.iter().flat_map(|j| j.arr()) {
+            let g = m.get("gguf");
+            let (arch, total) = (g.and_then(|g| g.get("architecture")).and_then(J::str).unwrap_or(""), g.and_then(|g| g.get("total")).and_then(J::num).unwrap_or(0.0));
+            if let Some(f) = wanted.iter().find(|f| belongs(f.0, arch, total)) { add(&mut list, f.0, m, card, ram); }
         }
-        Ok(format!("{{\"projects\":[{}]}}", list.join(",")))
+        match *order {
+            "likes" => list.sort_by(|a, b| b.likes.total_cmp(&a.likes)),
+            "lastModified" => list.sort_by(|a, b| b.changed.cmp(&a.changed)),
+            "createdAt" => list.sort_by(|a, b| b.made.cmp(&a.made)),
+            _ => list.sort_by(|a, b| b.downloads.total_cmp(&a.downloads)),
+        }
+        Ok(format!("{{\"projects\":[{}]}}", list.iter().map(Project::json).collect::<Vec<_>>().join(",")))
     }
     /// The models in a project: every quantization with its size.
-    pub fn project(&self, b: &J) -> Result<String, String> {
+    pub fn project(&self, b: &J, card: f64, ram: f64) -> Result<String, String> {
         let repo = repo_name(b.get("project").and_then(J::str).unwrap_or("")).ok_or("This is not the name of a project.")?;
+        // the family that the search found it for, or else the one its name speaks of; a word table in another file is not counted here
+        let of = b.get("family").and_then(J::str).unwrap_or("");
+        let kind = FAMILIES.iter().find(|f| f.0 == of).or(FAMILIES.iter().find(|f| repo.to_lowercase().contains(&f.1.to_lowercase()))).map_or(Kind::Other, |f| f.2);
         let list: Vec<String> = groups(&self.list(&repo)?).into_iter().map(|(key, files)| {
-            let (_, quant, bits) = models::quant(key.rsplit('/').next().unwrap());
-            format!("{{\"key\":{},\"quant\":{},\"bits\":{},\"bytes\":{}}}", q(&key), q(&quant), bits.map_or("null".into(), |b| b.to_string()), files.iter().map(|f| f.bytes).sum::<u64>())
+            let name = key.rsplit('/').next().unwrap();
+            let ((_, quant, bits), bytes) = (models::quant(name), files.iter().map(|f| f.bytes).sum::<u64>());
+            let (level, say) = fit(kind, bytes, 0, card, ram);
+            format!("{{\"key\":{},\"name\":{},\"quant\":{},\"bits\":{},\"bytes\":{bytes},\"fit\":\"{}\",\"say\":{}}}", q(&key), q(name), q(&quant), bits.map_or("null".into(), |b| b.to_string()), word(level), q(&say))
         }).collect();
         Ok(format!("{{\"project\":{},\"models\":[{}]}}", q(&repo), list.join(",")))
     }
@@ -361,6 +380,28 @@ impl Hub {
         Ok(r)
     }
 }
+/// Puts a project from an answer of the site into the list, unless it is there or has no model in it.
+fn add(list: &mut Vec<Project>, of: &str, m: &J, card: f64, ram: f64) {
+    let Some(id) = m.get("id").and_then(J::str).and_then(repo_name) else { return };
+    let Some(f) = FAMILIES.iter().find(|f| f.0 == of) else { return };
+    if list.iter().any(|p| p.id == id) { return; }
+    let (num, day) = (|k: &str| m.get(k).and_then(J::num).unwrap_or(0.0), |k: &str| m.get(k).and_then(J::str).unwrap_or("").chars().filter(|c| c.is_ascii_graphic()).take(24).collect::<String>());
+    let files: Option<Vec<Remote>> = m.get("siblings").map(|s| s.arr().iter().filter_map(|x| x.get("rfilename")?.str()).map(|p| Remote { path: p.into(), bytes: 0, sha: String::new() }).collect());
+    let inside = files.as_ref().map(|f| groups(f));
+    if inside.as_ref().is_some_and(|g| g.is_empty()) { return; }
+    let mut bits: Vec<u32> = inside.iter().flatten().filter_map(|g| models::quant(g.0.rsplit('/').next().unwrap()).2).collect();
+    bits.sort();
+    bits.dedup();
+    // the sizes are not in the answer. This is less than what the files have, so that only what is much too large counts as too large
+    let bits = bits.into_iter().map(|b| (b, fit(f.2, (f.3 * 1e9 * b as f64 / 8.0) as u64, 0, card, ram).0)).collect();
+    list.push(Project { id, of: f.0, downloads: num("downloads"), likes: num("likes"), changed: day("lastModified"), made: day("createdAt"), bits, models: inside.map_or(0, |g| g.len()) });
+}
+impl Project {
+    fn json(&self) -> String {
+        let bits: Vec<String> = self.bits.iter().map(|(b, l)| format!("[{b},\"{}\"]", word(*l))).collect();
+        format!("{{\"id\":{},\"family\":\"{}\",\"downloads\":{:.0},\"likes\":{:.0},\"changed\":{},\"made\":{},\"bits\":[{}],\"models\":{}}}", q(&self.id), self.of, self.downloads, self.likes, q(&self.changed), q(&self.made), bits.join(","), self.models)
+    }
+}
 pub fn word(l: Level) -> &'static str { match l { Level::Good => "good", Level::Slow => "slow", Level::No => "no", Level::Unknown => "" } }
 /// Whether a helper for the model in `dir` is on this PC already, where the loader finds it by itself: beside it or beside another model.
 fn here(dir: &Path, kind: Kind, role: Role) -> bool {
@@ -451,6 +492,16 @@ mod tests {
         assert_eq!(g.iter().map(|g| (g.0.as_str(), g.1.len())).collect::<Vec<_>>(), [("M-Q2_K", 1), ("d/M-Q4_K", 2)]);
         assert!(g[1].1[0].path.contains("00001"));
     }
+    #[test] fn projects_of_a_search() {
+        let j = J::parse(r#"[{"id":"a/M-GGUF","downloads":7,"likes":2,"lastModified":"2026-12-20T10:00:00.000Z","createdAt":"2026-12-01T10:00:00.000Z","siblings":[{"rfilename":"README.md"},{"rfilename":"M-Q4_K_M.gguf"},{"rfilename":"M-Q8_0.gguf"},{"rfilename":"M-Q4_0.gguf"},{"rfilename":"mmproj-M.gguf"}]},
+            {"id":"a/M-GGUF"},{"id":"../evil","siblings":[]},{"id":"b/only-eyes","siblings":[{"rfilename":"mmproj-M.gguf"}]},{"id":"c/unknown"}]"#).unwrap();
+        let mut l = vec![];
+        for m in j.arr() { add(&mut l, "muse", m, 16.0, 32.0); }
+        assert_eq!(l.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["a/M-GGUF", "c/unknown"]);
+        // 8 bits are too much for a card with 16 GB
+        assert_eq!((l[0].bits.as_slice(), l[0].models, l[0].downloads), (&[(4, Level::Good), (8, Level::No)][..], 3, 7.0));
+        assert!(l[1].bits.is_empty() && J::parse(&l[0].json()).is_ok());
+    }
     #[test] fn word_tables_are_no_models() {
         let l: Vec<Remote> = ["M-IQ3_S-00001-of-00002.gguf", "ngram/M-ngram-Q8_0.gguf", "engram/M-engram-IQ4_NL.gguf", "hotswap/M-ngram-Q8_0-00002-of-00002.gguf"].iter().map(|p| Remote { path: p.to_string(), bytes: 1, sha: String::new() }).collect();
         assert_eq!(groups(&l).iter().map(|g| g.0.as_str()).collect::<Vec<_>>(), ["M-IQ3_S"]);
@@ -477,6 +528,7 @@ mod tests {
         assert_eq!(fit(Kind::NemoChonk, g(49.7), g(3.3), 16.0, 16.0).0, Level::No);
         assert_eq!(fit(Kind::DeepSeek, g(232.0), g(7.9), 24.0, 64.0).0, Level::No);
         assert_eq!(fit(Kind::DeepSeek, g(232.0), g(7.9), 24.0, 94.0).0, Level::Good);
+        assert_eq!(fit(Kind::DeepSeek, g(311.8), g(7.9), 24.0, 94.0).0, Level::Slow);
         assert_eq!(fit(Kind::FlashNext, g(103.7), g(2.6), 24.0, 94.0).0, Level::Good);
         assert_eq!(fit(Kind::FlashNext, g(178.4), g(2.6), 24.0, 94.0).0, Level::Slow);
         assert_eq!(fit(Kind::Qwen4, g(33.7), 0, 0.0, 64.0).0, Level::Unknown);

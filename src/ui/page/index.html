@@ -35,7 +35,7 @@
     <p class="buttons"><button type="button" id="again" class="main" hidden></button><button type="button" id="stop" hidden>Stop</button><a class="button" id="choose" href="#models">Choose a model</a><button type="button" id="away" hidden>Put away</button></p>
   </div>
   <div class="two">
-    <div class="panel"><h2>Reading</h2><p class="big" id="read-big"></p><p id="read-text" class="dim"></p></div>
+    <div class="panel"><h2>Reading</h2><p class="big" id="read-big"></p><p id="read-text" class="dim"></p><p id="read-now" class="far" role="progressbar" aria-label="The prompt being read" aria-valuemin="0" aria-valuemax="100" hidden></p></div>
     <div class="panel"><h2>Writing</h2><p class="big" id="write-big"></p><p id="write-text" class="dim"></p></div>
   </div>
   <div class="panel" id="agents-panel" hidden><h2>Agents</h2><p id="queue" class="note"></p><div id="agents"></div></div>
@@ -54,16 +54,26 @@
 </section>
 
 <section id="chat" class="page" hidden>
-  <aside id="history"><button type="button" id="new">New chat</button><button type="button" id="earlier" aria-expanded="false" aria-controls="chats">Earlier chats</button><nav id="chats" aria-label="Earlier chats"></nav></aside>
+  <aside id="history">
+    <div id="tops"><button type="button" id="new" data-sign="plus">New chat</button><button type="button" id="earlier" aria-expanded="false" aria-controls="chats">Earlier chats</button></div>
+    <div id="past"><input id="seek" type="search" placeholder="Search" aria-label="Search the earlier chats" autocomplete="off" hidden><nav id="chats" aria-label="Earlier chats"></nav><p id="none-found" class="dim" hidden>No chat has these words in its title.</p></div>
+  </aside>
   <div id="room">
-  <div id="talk" aria-live="off"></div>
-  <form id="ask">
-    <p id="attach-note" class="dim" role="status" hidden></p>
-    <ul id="files" hidden></ul>
-    <textarea id="text" rows="3" placeholder="Write a message" aria-label="Message"></textarea>
-    <div class="row"><button type="submit" class="main" id="send">Send</button><button type="button" id="halt" hidden>Stop writing</button><button type="button" id="attach">Attach files</button><input type="file" id="pick" multiple hidden>
-      <label>Thinking <select id="effort"><option value="">automatic</option><option value="off">off</option><option value="low">little</option><option value="high">much</option><option value="max">most</option></select></label><span class="dim keys" id="keys"></span></div>
-  </form>
+    <div id="talk" aria-live="off" tabindex="-1"></div>
+    <form id="ask">
+      <button type="button" id="latest" data-sign="down" aria-label="Go to the end" title="Go to the end" hidden></button>
+      <p id="need" hidden></p>
+      <p id="attach-note" role="status" hidden></p>
+      <div id="box">
+        <p id="amending" hidden><span>You are changing an earlier message. What came after it will be replaced.</span><button type="button" id="leave" class="small">Leave it</button></p>
+        <ul id="files" hidden></ul>
+        <textarea id="text" rows="1" placeholder="Write a message" aria-label="Message"></textarea>
+        <div class="row"><button type="button" id="attach" class="bare" data-sign="clip" aria-label="Attach files" title="Attach pictures or text files"></button><input type="file" id="pick" multiple hidden>
+          <label>Thinking <select id="effort"><option value="">automatic</option><option value="off">off</option><option value="low">little</option><option value="high">much</option><option value="max">most</option></select></label>
+          <button type="button" id="web" class="pill" aria-pressed="false" data-sign="web" title="Lets the model search the internet and open pages. What it looks for goes to DuckDuckGo.">Web</button>
+          <span class="dim keys" id="keys"></span><button type="submit" class="main round" id="send" data-sign="send" aria-label="Send" title="Send"></button><button type="button" class="round" id="halt" data-sign="halt" aria-label="Stop writing" title="Stop writing" hidden></button></div>
+      </div>
+    </form>
   </div>
   <p id="drop" aria-hidden="true">Drop the files here</p>
 </section>
@@ -71,6 +81,7 @@
 <section id="models" class="page" hidden>
   <div class="panel" id="here-panel"><h2>On this PC</h2>
     <p class="row"><button type="button" id="rescan">Look again</button><a class="button" href="#get">Get models</a><span id="scan-text" class="dim" role="status"></span></p>
+    <p id="parted" role="status" hidden></p>
     <div id="list"></div>
   </div>
   <div class="panel"><h2>Folders</h2>
@@ -84,8 +95,9 @@
   <div class="panel"><h2>Find a model</h2>
     <p class="dim">The originals and their finetunes, from Hugging Face. Leave the words empty for the most downloaded ones. Whether a file runs here is checked before the download, and you see everything that belongs to it.</p>
     <p id="no-curl" class="off" hidden>Downloads need the program curl, which was not found on this PC.</p>
-    <form id="search" class="row"><label>Of <select id="family"><option value="qwen4">Qwen4 35B-A3B</option><option value="nemochonk">NemoChonk Nano 95B</option><option value="muse">Muse Glimmer 1.5 30B</option><option value="flash-next">Qwen3.8-Flash-Next</option><option value="deepseek">DeepSeek V4.1 Flash</option></select></label>
-      <label class="wide">Words in its name, or the address of a project <input id="words" type="text" autocomplete="off" spellcheck="false" placeholder="uncensored, coder, owner/name ..."></label><button type="submit">Search</button></form>
+    <form id="search" class="row"><label>Of <select id="family"><option value="">all families</option><option value="qwen4">Qwen4 35B-A3B</option><option value="nemochonk">NemoChonk Nano 95B</option><option value="muse">Muse Glimmer 1.5 30B</option><option value="flash-next">Qwen3.8-Flash-Next</option><option value="deepseek">DeepSeek V4.1 Flash</option></select></label>
+      <label class="wide">Words in its name, or the address of a project <input id="words" type="text" autocomplete="off" spellcheck="false" placeholder="uncensored, coder, owner/name ..."></label><label>Order <select id="order"><option value="downloads">most downloaded</option><option value="likes">most liked</option><option value="lastModified">last changed</option><option value="createdAt">newest</option></select></label><button type="submit" class="main">Search</button></form>
+    <div id="sieve" hidden><span class="dim">Show</span><div id="sieve-bits" role="group" aria-label="Bits for each number"></div><button type="button" id="sieve-fit" class="pill" aria-pressed="false">Fits this PC</button><button type="button" id="sieve-off" class="small" hidden>Show all</button><span id="sieve-text" class="dim" role="status"></span></div>
     <div id="found"></div>
   </div>
 </section>

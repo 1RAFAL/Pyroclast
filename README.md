@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.6.22-257de0" alt="Version 0.6.22"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.6.24-257de0" alt="Version 0.6.24"></a>
   <a href="docs/HARDWARE.md"><img src="https://img.shields.io/badge/GPU-RDNA%203%20%7C%20RDNA%202%20and%204%20(experimental)-ED1C24?logo=amd" alt="GPU: Radeon RDNA 3; RDNA 2 and 4 experimental"></a>
   <a href="docs/HARDWARE.md#ram-and-system"><img src="https://img.shields.io/badge/OS-Windows%2011%20%7C%20Linux-0078D4" alt="Windows 11 and Linux"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-noncommercial-lightgrey" alt="License: noncommercial"></a>
@@ -23,12 +23,14 @@
 
 Pyroclast runs large AI models on your own PC with one AMD Radeon card. It is written from scratch in Rust, with its own GPU code for every
 model it supports. You use it on a page in your browser: get a model there, start it, chat, and watch what it does. Chat apps and coding tools connect to it as they would to OpenAI,
-except that nothing leaves your computer.
+except that what you write stays on your computer.
 
 <p align="center">
   <a href="docs/USAGE.md#page-in-the-browser"><img src="docs/img/page-status.png" width="880" alt="The Status page of Pyroclast with 4-bit Qwen4 at work: reading 5,879 and writing 433 tokens per second in total, four agents with their speeds, graphs of the last minute, what limits the speed, the load of the PC and what fills the graphics memory"></a><br>
   <sub>Version 0.6.1 with 4-bit Qwen4 and four agents at once on an RX 7900 XTX. <a href="docs/USAGE.md#page-in-the-browser">More about the page</a></sub>
 </p>
+
+**New in 0.6.24:** [several agents at once](docs/USAGE.md#several-agents-at-once) with Muse Glimmer too. **In 0.6.23:** a new chat page that can [look things up on the internet](docs/USAGE.md#looking-things-up-on-the-internet) if you let it, a bar for long prompts, [deleting models](docs/USAGE.md#delete-a-model) and [filters for Get models](docs/USAGE.md#get-models). [Changelog](CHANGELOG.md#0623---2026-12-27)
 
 **New in 0.6.22:** [finetunes of Qwen3.8-Flash-Next](docs/MODELS.md#qwen38-flash-next-finetunes-and-other-files), and one search for all models. [Changelog](CHANGELOG.md#0622---2026-12-27)
 
@@ -126,7 +128,7 @@ $body = @{ messages = @(@{ role = "user"; content = "Hello! Who are you?" }) } |
 - **Speed never costs quality.** Pyroclast skips nothing, and with Qwen4 it stays closer to a full-precision calculation than Avalon and Strata:
   [the numbers](docs/QUALITY.md). It guesses ahead, but keeps only what the model would have written anyway.
 - **Long chats continue at once.** Only what is new gets read, and several chats stay ready in RAM.
-- **Private.** Only programs on your own PC can connect, unless you [open it to your network](docs/USAGE.md#start-options).
+- **Private.** What you write stays on your PC, unless you let the chat search the internet. Only programs on your own PC can connect, unless you [open it to your network](docs/USAGE.md#start-options).
 - **One model, one graphics card.** Answers come one after another, or [several at once](docs/USAGE.md#several-agents-at-once) with `--slots`.
 - **Not offered:** video, sound, embeddings, links to pictures, passwords.
 

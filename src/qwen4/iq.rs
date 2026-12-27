@@ -16,7 +16,7 @@ use super::experts::{glu, pair_row, H, M, PIECES};
 use super::grids::{self, M_AT, S_AT, X3_AT, XS_AT};
 use super::{avx2, avx512};
 use crate::cpu::wide;
-use crate::gguf::{f16_to_f32, IQ1_M, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS};
+use crate::gguf::{f16_to_f32, IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS};
 use std::sync::OnceLock;
 
 /// How the groups of a matrix are found: 8 weights per index; 4 with IQ3_S's codebook; 4 with IQ3_XXS's.
@@ -51,7 +51,7 @@ pub fn tables() -> &'static Grids {
 
 /// 256 weights as the file has them, sorted: of every 32 the indices, the signs and the two bytes with the scales; and the f32.
 pub struct Block { pub idx: [[u8; 8]; 8], pub sgn: [u32; 8], pub meta: [u16; 8], pub unit: f32 }
-pub fn bytes(ty: u32) -> usize { match ty { IQ1_M => 56, IQ2_XXS => 66, IQ2_XS => 74, IQ2_S => 82, IQ3_XXS => 98, IQ3_S => 110, _ => unreachable!() } }
+pub fn bytes(ty: u32) -> usize { match ty { IQ1_S => 50, IQ1_M => 56, IQ2_XXS => 66, IQ2_XS => 74, IQ2_S => 82, IQ3_XXS => 98, IQ3_S => 110, _ => unreachable!() } }
 /// Seven bits of signs and the eighth, which makes the number of negative weights even.
 fn signs(s: u32) -> u32 { let s = s & 127; s | (s.count_ones() & 1) << 7 }
 pub fn read(ty: u32, b: &[u8]) -> Block {
@@ -276,6 +276,7 @@ pub mod tests {
                     let e = b[2 + 8 * ib + 2 * l + j / 4] as usize | if j < 4 { qh << (8 - 2 * l) & 256 } else { qh << (7 - 2 * l) & 256 };
                     half(0) * (1 + 2 * (b[106 + ib / 2] >> (4 * (ib % 2)) & 15)) as f64 * (2 * (IQ3S[e] >> (3 * (j % 4)) & 7) + 1) as f64 * bit(b[74 + 4 * ib + l] as usize, j)
                 }
+                IQ1_S => { let h = two(34 + 2 * ib); half(0) * (2 * (h >> 12 & 7) + 1) as f64 * ((IQ1S[b[2 + 4 * ib + l] as usize | (h >> (3 * l) & 7) << 8] >> (2 * j) & 3) as f64 - 1.0 + if h >> 15 != 0 { -0.125 } else { 0.125 }) }
                 _ => {
                     let sc: Vec<usize> = (0..4).map(|k| two(48 + k * 2)).collect();
                     let d = f16_to_f32((sc[0] >> 12 | sc[1] >> 8 & 0xF0 | sc[2] >> 4 & 0xF00 | sc[3] & 0xF000) as u16) as f64;
