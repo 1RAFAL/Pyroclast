@@ -99,7 +99,7 @@ const SAMPLE_ROWS: usize = 8; // most rows the sampling kernels draw in one laun
 #[repr(C)] #[derive(Clone, Copy)] struct Experts2Args { w: [Ptr; KX], mid: Ptr, y: Ptr, kind: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PExperts1Args { w: Ptr, x: Ptr, mid: Ptr, kind: i32, n: i32, toks: [i32; VT] }
 #[repr(C)] #[derive(Clone, Copy)] struct PExperts2Args { w: Ptr, mid: Ptr, y: Ptr, kind: i32, n: i32, dst: [i32; VT] }
-#[repr(C)] #[derive(Clone, Copy)] struct MixExpertArgs { src: Ptr, wts: Ptr, y: Ptr }
+#[repr(C)] #[derive(Clone, Copy)] struct MixExpertArgs { gpu: Ptr, cpu: Ptr, wts: Ptr, y: Ptr, rows: i32, wt_stride: i32, masks: [u32; VT] }
 #[derive(Clone, Copy)] enum Ask<'a> { No, Host, Gpu(&'a Sampling, &'a [f32]) }
 
 macro_rules! kernels { ($($n:ident)*) => {
@@ -168,7 +168,7 @@ struct Scratch {
     pool_raw: Ptr, pool_norm: Ptr, pool_cells: Ptr, pool_mask: Ptr, pool_pos: Ptr,
     tail: Ptr, scores: Ptr, selected: Ptr, kv_chunk: Ptr, chunk_pos: Ptr, chunk_start: Ptr, pic_buf: Ptr, swa_work: Ptr,
     red: Ptr, cand: Ptr, tok: Ptr, hist: Ptr, meta: Ptr, cnt: Ptr,
-    expert_mid: Ptr, expert_out: Ptr,
+    expert_mid: Ptr, expert_out: Ptr, host_out: Ptr,
 }
 fn alloc(own: &mut usize, n: usize) -> Ptr { let n = n.max(256); *own += n; hip::malloc(n) }
 impl Scratch {
@@ -193,7 +193,7 @@ impl Scratch {
             chunk_start: alloc(&mut own, VT * 4), pic_buf: f(&mut own, H), swa_work: alloc(&mut own, HEADS_SWA * SWA_RING * 4),
             red: alloc(&mut own, VT * 512 * 4), cand: alloc(&mut own, VT * 2048 * 4), tok: alloc(&mut own, VT * 4),
             hist: alloc(&mut own, VT * 2048 * 4), meta: alloc(&mut own, VT * 16), cnt: alloc(&mut own, VT * 1024),
-            expert_mid: alloc(&mut own, VT * M * 4), expert_out: alloc(&mut own, VT * KX * LATENT * 4),
+            expert_mid: alloc(&mut own, VT * M * 4), expert_out: alloc(&mut own, VT * KX * LATENT * 4), host_out: alloc(&mut own, VT * KX * LATENT * 4),
         };
         (s, own)
     }
@@ -205,7 +205,7 @@ impl Drop for Scratch {
                   self.lat_in, self.lat_out, self.routed_full, self.shared_out, self.route_logits, self.route, self.cur_h, self.normed, self.logits,
                   self.eng_norm, self.eng_kv, self.valid, self.eng_rows, self.idx_ik_raw, self.idx_ik, self.idx_q, self.idx_w, self.pool_raw, self.pool_norm,
                   self.pool_cells, self.pool_mask, self.pool_pos, self.tail, self.scores, self.selected, self.kv_chunk, self.chunk_pos, self.chunk_start, self.pic_buf, self.swa_work,
-                  self.red, self.cand, self.tok, self.hist, self.meta, self.cnt, self.expert_mid, self.expert_out] { hip::free(p); }
+                  self.red, self.cand, self.tok, self.hist, self.meta, self.cnt, self.expert_mid, self.expert_out, self.host_out] { hip::free(p); }
     }
 }
 
@@ -242,12 +242,11 @@ pub struct Engine {
     last_n: usize,
     near_buf: usize,
     own_vram: usize,
-    lat_host: Vec<f32>,
+    lat_host: *mut f32,
     sample_out: *mut u8,
     draw_seq: std::cell::Cell<u32>,
-    outs: Vec<f32>,
-    moe_out: Vec<f32>,
-    chunk_routes: Vec<Route>,
+    outs: *mut f32,
+    route_host: *mut Route,
     chunk_groups: Vec<(usize, usize, usize)>,
     chunk_pairs: Vec<(usize, usize, usize)>,
     chunk_need: Vec<usize>,
@@ -370,9 +369,9 @@ impl Engine {
             m, k, kern, s, opt, pool, ctx, layout, swa, sparse, indexer, turns_sparse, turns_swa, sc,
             arena, arena_len, n_slots, vram_slot, slot_expert, heat: vec![0.0; all], copy: Stream::new(),
             nextn_h, draft_hidden, draft_kv, draft_idx, last_n: 0, near_buf, own_vram,
-            lat_host: vec![0f32; VT * LATENT], outs: vec![0f32; VT * KX * LATENT], moe_out: vec![0f32; VT * LATENT],
+            lat_host: hip::host_alloc(VT * LATENT * 4, true) as *mut f32, outs: hip::host_alloc(VT * KX * LATENT * 4, true) as *mut f32, route_host: hip::host_alloc(VT * 128, true) as *mut Route,
             sample_out: unsafe { let p = hip::host_alloc(VT * 64, true); std::ptr::write_bytes(p, 0, VT * 64); p }, draw_seq: std::cell::Cell::new(0),
-            chunk_routes: vec![Route::default(); VT], chunk_groups: vec![], chunk_pairs: vec![], chunk_need: vec![],
+            chunk_groups: vec![], chunk_pairs: vec![], chunk_need: vec![],
             tokens: vec![], marks: vec![], parked: vec![], splits: vec![], passing_n: 0,
             cancel: Arc::new(AtomicBool::new(false)), usual: 0..0, sources_text: vec![], stats: Stats::default(),
             times: [0.0; 6], pictures: vec![], eyes: None, mrope, tpos: vec![], next_pos: 0, clock: 0, profiling: false, block_secs: [0.0; BLOCKS], block_count: 0,
@@ -712,9 +711,9 @@ impl Engine {
         let p3 = posv[0];
         let (mrope, start) = (self.mrope as i32, self.swa_starts(&posv, pos)[0]);
         self.update_pool_pos(&posv, pos);
-        let mut lat_host = std::mem::take(&mut self.lat_host);
-        let mut outs = std::mem::take(&mut self.outs);
-        let mut moe_out = std::mem::take(&mut self.moe_out);
+        let lat_host = unsafe { std::slice::from_raw_parts_mut(self.lat_host, LATENT) };
+        let outs = unsafe { std::slice::from_raw_parts_mut(self.outs, KX * LATENT) };
+        let route_host = self.route_host;
         let model = &self.m;
         let sc = &self.sc;
         let nextn_h = self.nextn_h;
@@ -817,10 +816,10 @@ impl Engine {
                     s.launch(kern.d_route, (1, 1), 32, &RouteArgs { logits: sc.route_logits, bias: moe.bias, route: sc.route, t: 1 });
                     s.launch(kern.d_routed_down, ((LATENT / 8) as u32, 1), 256, &Q8VecArgs { w: moe.routed_down.w, s: moe.routed_down.s, x: sc.xn, y: sc.lat_in });
                     // The route and the latent input come to the processor; 16 experts run in parallel on the CPU.
-                    let mut route = Route::default();
-                    s.copy_d2h(&mut route as *mut Route as *mut u8, sc.route, 128);
+                    s.copy_d2h(route_host as *mut u8, sc.route, 128);
                     s.copy_d2h(lat_host.as_mut_ptr() as *mut u8, sc.lat_in, LATENT * 4);
                     s.sync();
+                    let route = unsafe { *route_host };
                     // The shared expert does not depend on the routed experts: run it on the GPU while the CPU works.
                     s.launch(kern.d_q8_glu, ((M / 8) as u32, 1), 256, &Q8GluArgs { gw: moe.shared_gate.w, gs: moe.shared_gate.s, uw: moe.shared_up.w, us: moe.shared_up.s, x: sc.xn, mid: sc.shared_mid, k: H as i32, rows: M as i32 });
                     s.launch(kern.d_q8, ((H / 8) as u32, 1), 256, &Q8Args { w: moe.shared_down.w, s: moe.shared_down.s, x: sc.shared_mid, y: sc.shared_out, k: M as i32, rows: H as i32, scale: 1.0, bias: 0 });
@@ -834,12 +833,14 @@ impl Engine {
                     let mut cpu_idx = [0usize; KX];
                     let mut ncpu = 0usize;
                     let mut gpu_any = false;
+                    let mut mask = 0u32;
                     for k in 0..KX {
                         let eid = layer_base + ids[k] as usize;
                         used.push(eid);
                         let slot = if eid < self.vram_slot.len() { self.vram_slot[eid] } else { -1 };
                         if slot >= 0 {
                             wp[k] = self.arena + self.m.store.sizes.at(slot as usize) as Ptr;
+                            mask |= 1 << k;
                             gpu_any = true;
                         } else {
                             cpu_idx[ncpu] = k;
@@ -869,20 +870,11 @@ impl Engine {
                             });
                         });
                     }
-                    if gpu_any {
-                        for k in 0..KX {
-                            if wp[k] != 0 { s.copy_d2h(outs[k * LATENT..].as_mut_ptr() as *mut u8, sc.expert_out + (k * LATENT * 4) as Ptr, LATENT * 4); }
-                        }
-                        s.sync();
-                    }
-                    moe_out[..LATENT].fill(0.0);
-                    for i in 0..KX {
-                        let w = route.wts[i];
-                        let src = &outs[i * LATENT..(i + 1) * LATENT];
-                        for (o, &v) in moe_out[..LATENT].iter_mut().zip(src) { *o += w * v; }
-                    }
+                    let mut masks = [0u32; VT];
+                    masks[0] = mask;
+                    s.copy_h2d(sc.host_out, outs.as_ptr() as *const u8, KX * LATENT * 4);
+                    s.launch(kern.d_mix, (LATENT.div_ceil(256) as u32, 1), 256, &MixExpertArgs { gpu: sc.expert_out, cpu: sc.host_out, wts: sc.route + 64, y: sc.lat_out, rows: 1, wt_stride: 0, masks });
                     cpu_us += tc.elapsed().as_micros() as u64;
-                    s.copy_h2d(sc.lat_out, moe_out.as_ptr() as _, LATENT * 4);
                     s.launch(kern.d_routed_up, ((H / 8) as u32, 1), 256, &Q8VecArgs { w: moe.routed_up.w, s: moe.routed_up.s, x: sc.lat_out, y: sc.routed_full });
                     s.launch(kern.d_add, (H.div_ceil(256) as u32, 1), 256, &AddArgs { a: sc.routed_full, b: sc.shared_out, n: H as i32 });
                     ffn_src = sc.routed_full;
@@ -925,9 +917,6 @@ impl Engine {
         } else {
             s.sync();
         }
-        self.lat_host = lat_host;
-        self.outs = outs;
-        self.moe_out = moe_out;
         self.tokens.push(tok);
         self.tpos.push(p3[0]);
         self.next_pos = new_pos;
@@ -956,10 +945,9 @@ impl Engine {
         assert!((2..=VT).contains(&t_len), "Hy4 prompt chunks hold 2 to {VT} tokens");
         let pos0 = self.tokens.len();
         if pos0 + t_len > self.ctx { panic!("Hy4 context is full: {} tokens, chunk at {pos0} of {t_len}", self.ctx); }
-        let mut lat_host = std::mem::take(&mut self.lat_host);
-        let mut outs = std::mem::take(&mut self.outs);
-        let mut moe_out = std::mem::take(&mut self.moe_out);
-        let mut routes = std::mem::take(&mut self.chunk_routes);
+        let lat_host = unsafe { std::slice::from_raw_parts_mut(self.lat_host, VT * LATENT) };
+        let outs = unsafe { std::slice::from_raw_parts_mut(self.outs, VT * KX * LATENT) };
+        let route_host = self.route_host;
         let mut groups = std::mem::take(&mut self.chunk_groups);
         let mut pairs = std::mem::take(&mut self.chunk_pairs);
         let mut need = std::mem::take(&mut self.chunk_need);
@@ -1089,9 +1077,10 @@ impl Engine {
                     s.launch(kern.p_f32_rows, ((EXPERTS / 8) as u32, 1), 256, &PF32Args { w: moe.router, x: sc.xn, y: sc.route_logits, k: H as i32, rows: EXPERTS as i32, t: t_len as i32 });
                     s.launch(kern.d_route, (t_len as u32, 1), 32, &RouteArgs { logits: sc.route_logits, bias: moe.bias, route: sc.route, t: t_len as i32 });
                     s.launch(kern.p_q8, ((LATENT / 8) as u32, 1), 256, &P8Args { w: moe.routed_down.w, s: moe.routed_down.s, x: sc.xn, y: sc.lat_in, bias: 0, k: H as i32, rows: LATENT as i32, t: t_len as i32, scale: 1.0 });
-                    s.copy_d2h(routes.as_mut_ptr() as *mut u8, sc.route, t_len * 128);
+                    s.copy_d2h(route_host as *mut u8, sc.route, t_len * 128);
                     s.copy_d2h(lat_host.as_mut_ptr() as *mut u8, sc.lat_in, t_len * LATENT * 4);
                     s.sync();
+                    let routes = unsafe { std::slice::from_raw_parts(route_host, t_len) };
                     s.launch(kern.p_q8_glu, ((M / 8) as u32, 1), 256, &P8GluArgs { gw: moe.shared_gate.w, gs: moe.shared_gate.s, uw: moe.shared_up.w, us: moe.shared_up.s, x: sc.xn, mid: sc.shared_mid, k: H as i32, rows: M as i32, t: t_len as i32 });
                     s.launch(kern.p_q8, ((H / 8) as u32, 1), 256, &P8Args { w: moe.shared_down.w, s: moe.shared_down.s, x: sc.shared_mid, y: sc.shared_out, bias: 0, k: M as i32, rows: H as i32, t: t_len as i32, scale: 1.0 });
                     let tc = Instant::now();
@@ -1116,7 +1105,6 @@ impl Engine {
                     for e in 0..EXPERTS { self.heat[layer_base + e] = self.heat[layer_base + e] * keep + (1.0 - keep) * (counts[e] as f32 / t_len as f32); }
                     let kind = model.kinds[b - 1] as i32;
                     let mut gpu_occ = 0usize;
-                    let mut gpu_dsts: Vec<usize> = Vec::new();
                     for &(eid, from, to) in &groups {
                         let slot = if eid < self.vram_slot.len() { self.vram_slot[eid] } else { -1 };
                         if slot < 0 { continue; }
@@ -1127,7 +1115,6 @@ impl Engine {
                             let (_, t, kk) = pairs[from + j];
                             toks[j] = t as i32;
                             dst[j] = (t * KX + kk) as i32;
-                            gpu_dsts.push(t * KX + kk);
                         }
                         let wp = self.arena + self.m.store.sizes.at(slot as usize) as Ptr;
                         s.launch(kern.p_experts1, ((M / 32) as u32, 1), 192, &PExperts1Args { w: wp, x: sc.lat_in, mid: sc.expert_mid, kind, n: n as i32, toks });
@@ -1158,23 +1145,18 @@ impl Engine {
                             EXP_TMP.with(|c| { let mut tmp = c.borrow_mut(); unsafe { super::maths::expert(e, &xs[..to - from], &ys[..to - from], &mut tmp); } });
                         });
                     }
-                    if gpu_occ > 0 {
-                        for &dst in &gpu_dsts {
-                            s.copy_d2h(outs[dst * LATENT..].as_mut_ptr() as *mut u8, sc.expert_out + (dst * LATENT * 4) as Ptr, LATENT * 4);
-                        }
-                        s.sync();
-                    }
-                    moe_out[..t_len * LATENT].fill(0.0);
+                    let mut masks = [0u32; VT];
                     for i in 0..t_len {
-                        let o0 = i * LATENT;
+                        let mut mask = 0u32;
                         for kk in 0..KX {
-                            let w = routes[i].wts[kk];
-                            let s0 = (i * KX + kk) * LATENT;
-                            for o in 0..LATENT { moe_out[o0 + o] += w * outs[s0 + o]; }
+                            let eid = layer_base + routes[i].ids[kk] as usize;
+                            if self.vram_slot.get(eid).copied().unwrap_or(-1) >= 0 { mask |= 1 << kk; }
                         }
+                        masks[i] = mask;
                     }
+                    s.copy_h2d(sc.host_out, outs.as_ptr() as *const u8, t_len * KX * LATENT * 4);
+                    s.launch(kern.d_mix, (LATENT.div_ceil(256) as u32, t_len as u32), 256, &MixExpertArgs { gpu: sc.expert_out, cpu: sc.host_out, wts: sc.route + 64, y: sc.lat_out, rows: t_len as i32, wt_stride: 32, masks });
                     cpu_us += tc.elapsed().as_micros() as u64;
-                    s.copy_h2d(sc.lat_out, moe_out.as_ptr() as _, t_len * LATENT * 4);
                     s.launch(kern.p_q8, ((H / 8) as u32, 1), 256, &P8Args { w: moe.routed_up.w, s: moe.routed_up.s, x: sc.lat_out, y: sc.routed_full, bias: 0, k: LATENT as i32, rows: H as i32, t: t_len as i32, scale: 1.0 });
                     let flat = H * t_len;
                     s.launch(kern.d_add, (flat.div_ceil(256) as u32, 1), 256, &AddArgs { a: sc.routed_full, b: sc.shared_out, n: flat as i32 });
@@ -1223,10 +1205,6 @@ impl Engine {
         } else {
             s.sync();
         }
-        self.lat_host = lat_host;
-        self.outs = outs;
-        self.moe_out = moe_out;
-        self.chunk_routes = routes;
         self.chunk_groups = groups;
         self.chunk_pairs = pairs;
         self.chunk_need = need;
@@ -1420,6 +1398,9 @@ impl Drop for Engine {
         if self.draft_kv != 0 { hip::free(self.draft_kv); hip::free(self.draft_idx); }
         hip::host_free(self.near_buf as *mut u8);
         hip::host_free(self.sample_out);
+        hip::host_free(self.lat_host as *mut u8);
+        hip::host_free(self.outs as *mut u8);
+        hip::host_free(self.route_host as *mut u8);
         if self.arena != 0 { hip::free(self.arena); }
     }
 }

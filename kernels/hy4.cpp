@@ -541,14 +541,21 @@ KERNEL WG(192) void p_experts2(PExperts2Args a) {
     }
 }
 
-struct MixExpertArgs { const f32* src; const f32* wts; f32* y; };
+struct MixExpertArgs { const f32* gpu; const f32* cpu; const f32* wts; f32* y; i32 rows, wt_stride; u32 masks[P_VT]; };
 KERNEL WG(256) void d_mix(MixExpertArgs a) {
-    const int i = gid() * 256 + tid();
-    if (i >= LAT) return;
+    const int i = gid() * 256 + tid(), t = gidy();
+    if (i >= LAT || t >= a.rows) return;
+    const f32* w = a.wts + (i64)t * a.wt_stride;
+    const u32 mask = a.masks[t];
+    const f32* gp = a.gpu + (i64)t * KX * LAT;
+    const f32* cp = a.cpu + (i64)t * KX * LAT;
     f32 acc = 0.0f;
 #pragma unroll
-    for (int k = 0; k < KX; ++k) acc += a.wts[k] * a.src[(i64)k * LAT + i];
-    a.y[i] = acc;
+    for (int k = 0; k < KX; ++k) {
+        const f32* src = (mask >> k & 1u) ? gp : cp;
+        acc += w[k] * src[(i64)k * LAT + i];
+    }
+    a.y[(i64)t * LAT + i] = acc;
 }
 
 // ================================================================ BF16 output head

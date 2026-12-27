@@ -72,7 +72,7 @@ fn wide(v: &[f32]) -> Vec<f64> { v.iter().map(|x| *x as f64).collect() }
 #[repr(C)] #[derive(Clone, Copy)] struct Experts2Args { w: [Ptr; KX], mid: Ptr, y: Ptr, kind: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PExperts1Args { w: Ptr, x: Ptr, mid: Ptr, kind: i32, n: i32, toks: [i32; VT] }
 #[repr(C)] #[derive(Clone, Copy)] struct PExperts2Args { w: Ptr, mid: Ptr, y: Ptr, kind: i32, n: i32, dst: [i32; VT] }
-#[repr(C)] #[derive(Clone, Copy)] struct DMixArgs { src: Ptr, wts: Ptr, y: Ptr }
+#[repr(C)] #[derive(Clone, Copy)] struct DMixArgs { gpu: Ptr, cpu: Ptr, wts: Ptr, y: Ptr, rows: i32, wt_stride: i32, masks: [u32; VT] }
 #[repr(C)] #[derive(Clone, Copy)] struct HeadArgs { w: Ptr, x: Ptr, y: Ptr, k: i32, rows: i32, scale: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct HvNormArgs { x: Ptr, w: Ptr, y: Ptr, n: i32, eps: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct HvSplitArgs { x: Ptr, q: Ptr, k: Ptr, v: Ptr, n: i32, np: i32 }
@@ -534,7 +534,7 @@ fn experts_batched(l: &mut Lab) {
     let weights: Vec<f32> = (0..KX).map(|_| l.num()).collect();
     let src: Vec<f32> = l.nums(KX * LAT, 1.0);
     let (ps, pwt, py) = (l.up(&src), l.up(&weights), l.room(LAT * 4));
-    l.run("d_mix", (LAT.div_ceil(256), 1), 256, &DMixArgs { src: ps, wts: pwt, y: py });
+    l.run("d_mix", (LAT.div_ceil(256), 1), 256, &DMixArgs { gpu: ps, cpu: ps, wts: pwt, y: py, rows: 1, wt_stride: 0, masks: [0; VT] });
     let got = l.get::<f32>(py, LAT);
     let want: Vec<f64> = (0..LAT).map(|i| (0..KX).map(|k| weights[k] as f64 * src[k * LAT + i] as f64).sum()).collect();
     l.near("d_mix: weighted sum in fixed order", &got, &want, 1e-5);
