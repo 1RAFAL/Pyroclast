@@ -47,7 +47,7 @@ Layout:
   `settings.rs` has the options. `page/` is built into the program; nothing is loaded from elsewhere. Without a card: set
   `PYROCLAST_UI_ENGINE` to another program that answers like the engine
 - `src/grammar.rs` answers that must be JSON (schema to byte rules); `src/picture.rs` pictures: opening, cutting up, the picture reader
-- `kernels/formats.h` the formats of files in which every matrix has another one, for `mix.h` (Muse) and `iqn.h` (NemoChonk with i-quants: `nemochonk.cpp` with `-DIQ`, `nemochonki`).
+- `kernels/formats.h` the formats of files in which every matrix has another one, for `mix.h` (Muse) and `iqn.h` (NemoChonk with i-quants: `nemochonk.cpp` with `-DIQ`, `nemochonki`; with `-DIQ -DMORE`, `nemochonkm`, for files that also have experts in K-formats, Q8_0, IQ4_XS or MXFP4).
   `iqn.h` has the same functions for these files as `anyn.h` and `anyx.h` for those with `-DANY`
 - `kernels/nemochonk.cpp`, `kernels/qwen4.cpp` (sharing `gemv.h`, `gemm.h`, `tiles.h`, `sample.h`; compiled five times: 8-bit files, `-DK4`
   4-bit files, `-DK4 -DK3` 3-bit files, `-DK4 -DKM` files with mixed experts (Qwen4 Unbound), `-DNV4` NVFP4 files, `-DIQ` files with i-quants, `-DK4 -DANY -DMORE` finetunes and other files in any common formats, see `kernels/any.h`; with `-DNEXT` Qwen3.8-Flash-Next: `-DK4` for UD-Q4_K_XL, `-DK4 -DANY -DMORE` for all others), `kernels/probe.cpp` HIP kernels, compiled by `build.rs` with the ROCm 10.2 in `..\rocm-10.2`
