@@ -52,11 +52,12 @@ pub const fn tight(ty: u32, n: usize) -> usize { tight_at(ty, n) + upper(ty, n) 
 
 /// The kinds of experts: gate and up, down. The first four are those of UD-Q4_K_XL: gate and up 4 bits or (kind & 1) 5, down 5 bits or
 /// (kind & 2) 6. The next three are those of UD-Q3_K_XL, then come those of files with mixed experts, and the last four are those of Flash-Next. Down comes first in a slot.
-pub const KINDS: [(u32, u32); 17] = [(Q4_K, Q5_K), (Q5_K, Q5_K), (Q4_K, Q6_K), (Q5_K, Q6_K), (IQ3_S, Q4_K), (IQ4_XS, Q4_K), (Q4_K, Q4_K),
+pub const KINDS: [(u32, u32); 19] = [(Q4_K, Q5_K), (Q5_K, Q5_K), (Q4_K, Q6_K), (Q5_K, Q6_K), (IQ3_S, Q4_K), (IQ4_XS, Q4_K), (Q4_K, Q4_K),
     (Q4_K, Q4_K), (Q4_K, Q6_K), (Q6_K, Q4_K), (Q6_K, Q6_K), (Q8_0, Q8_0), (Q4_0, Q4_0),
-    (Q4_K, Q5_1), (Q5_K, Q5_1), (Q4_K, Q8_0), (Q5_K, Q8_0)];
+    (Q4_K, Q5_1), (Q5_K, Q5_1), (Q4_K, Q8_0), (Q5_K, Q8_0), (IQ4_XS, IQ4_XS), (IQ4_XS, Q5_K)];
 const MIXED: usize = 7; // the first of them
 pub const NEXT: usize = 13; // the first of Flash-Next's
+pub const NEXT_END: usize = 17; // the first of Hy4's own kinds
 const fn mixed(kind: usize) -> bool { kind >= MIXED && kind < NEXT }
 /// The sorts of files, each with kernels of its own: 4 bits, 3 bits, mixed experts (the upper bits lie apart), Flash-Next, or anything
 /// else in the common formats: see any.rs.
@@ -66,8 +67,8 @@ impl Sort {
     /// All but `Any`, whose experts are in any.rs.
     pub const ALL: &'static [Sort] = if super::sizes::NEXT { &[Sort::Next] } else { &[Sort::Four, Sort::Three, Sort::Mixed] };
     /// The kinds of experts such a file can have.
-    pub const fn kinds(self) -> std::ops::Range<usize> { match self { Sort::Four => 0..4, Sort::Three => 4..MIXED, Sort::Mixed => MIXED..NEXT, Sort::Next => NEXT..KINDS.len(), Sort::Any => 0..0 } }
-    pub const fn slot(self) -> usize { match self { Sort::Four => SLOT, Sort::Three => SLOT3, Sort::Mixed => used(MIXED), Sort::Next => used(KINDS.len() - 1), Sort::Any => 0 } }
+    pub const fn kinds(self) -> std::ops::Range<usize> { match self { Sort::Four => 0..4, Sort::Three => 4..MIXED, Sort::Mixed => MIXED..NEXT, Sort::Next => NEXT..NEXT_END, Sort::Any => 0..0 } }
+    pub const fn slot(self) -> usize { match self { Sort::Four => SLOT, Sort::Three => SLOT3, Sort::Mixed => used(MIXED), Sort::Next => used(NEXT_END - 1), Sort::Any => 0 } }
     pub fn code(self) -> &'static [u8] { let g = crate::hip::gpu(); match self { Sort::Four => g.qwen4k(), Sort::Three => g.qwen4k3(), Sort::Mixed => g.qwen4km(), Sort::Next => g.qwen4f(), Sort::Any => if super::sizes::NEXT { g.qwen4g() } else { g.qwen4a() } } }
     pub fn find(self, up: u32, down: u32) -> Option<usize> { self.kinds().find(|&k| KINDS[k] == (up, down)) }
     /// What the kernels call a kind.
@@ -80,7 +81,7 @@ pub const TIMED: (f64, f64) = super::sizes::KQ_TIMED;
 pub const N1: usize = 2 * M * H;
 pub const N2: usize = H * M;
 /// Where gate and up begin.
-pub const fn up_at(kind: usize) -> usize { if kind >= NEXT { tight(KINDS[kind].1, N2) } else if mixed(kind) { ext_at(N2) } else { size(KINDS[kind].1, N2) } }
+pub const fn up_at(kind: usize) -> usize { if kind >= NEXT && kind < NEXT_END { tight(KINDS[kind].1, N2) } else if mixed(kind) { ext_at(N2) } else { size(KINDS[kind].1, N2) } }
 /// Bytes of an expert; a slot has room for the largest kind in its file.
 pub const fn used(kind: usize) -> usize { up_at(kind) + if mixed(kind) { ext_at(N1) } else { size(KINDS[kind].0, N1) } }
 /// Bytes of an expert that lie apart: gate and up's upper bits, then down's.
@@ -348,7 +349,7 @@ pub fn parts_of(e: *mut u8, more: *mut u8, kind: usize, down: bool) -> [*mut u8;
     let (m, n) = if down { (e, N2) } else { (unsafe { e.add(up_at(kind)) }, N1) };
     let mut to = parts(m, n);
     if mixed(kind) { to[3] = more.wrapping_add(if down { upper(KINDS[kind].0, N1) } else { 0 }); }
-    if kind >= NEXT && down { to[3] = unsafe { m.add(tight_at(KINDS[kind].1, n)) }; if KINDS[kind].1 == Q8_0 { to[2] = std::ptr::null_mut(); } }
+    if kind >= NEXT && kind < NEXT_END && down { to[3] = unsafe { m.add(tight_at(KINDS[kind].1, n)) }; if KINDS[kind].1 == Q8_0 { to[2] = std::ptr::null_mut(); } }
     to
 }
 /// Where the 32 weights from weight `i` of an expert's matrix on go: which = 0 gate, 1 up, 2 down.
@@ -478,7 +479,7 @@ pub unsafe fn gemm<const TY: u32, const KB: usize>(m: Matrix<TY>, x: &[*const f3
 pub unsafe fn sums<const N: usize>(x: *const f32) -> [f32; N] { let mut s = [0.0; N]; if wide() { avx512::sums(x, &mut s) } else { avx2::sums(x, &mut s) }; s }
 /// `more`: what lies apart, if anything does.
 unsafe fn up<const TY: u32>(e: *const u8, more: *const u8, kind: usize) -> Matrix<TY> { let m = e.add(up_at(kind)); Matrix { m, n: N1, ext: if mixed(kind) { more } else { m.add(ext_at(N1)) } as _ } }
-unsafe fn down<const TY: u32>(e: *const u8, more: *const u8, kind: usize) -> Matrix<TY> { Matrix { m: e, n: N2, ext: if mixed(kind) { more.wrapping_add(upper(KINDS[kind].0, N1)) } else if kind >= NEXT { e.add(tight_at(TY, N2)) } else { e.add(ext_at(N2)) } as _ } }
+unsafe fn down<const TY: u32>(e: *const u8, more: *const u8, kind: usize) -> Matrix<TY> { Matrix { m: e, n: N2, ext: if mixed(kind) { more.wrapping_add(upper(KINDS[kind].0, N1)) } else if kind >= NEXT && kind < NEXT_END { e.add(tight_at(TY, N2)) } else { e.add(ext_at(N2)) } as _ } }
 /// `$f` with a matrix of the first kind of `kind` (gate and up), or of the second (down).
 macro_rules! first { ($f:ident, $e:expr, $m:expr, $kind:expr, $($a:expr),*) => { match KINDS[$kind].0 {
     Q4_K => $f::<Q4_K, { H / 32 }>(up($e, $m, $kind), $($a),*), Q5_K => $f::<Q5_K, { H / 32 }>(up($e, $m, $kind), $($a),*), IQ3_S => $f::<IQ3_S, { H / 32 }>(up($e, $m, $kind), $($a),*), IQ4_XS => $f::<IQ4_XS, { H / 32 }>(up($e, $m, $kind), $($a),*),
@@ -486,7 +487,7 @@ macro_rules! first { ($f:ident, $e:expr, $m:expr, $kind:expr, $($a:expr),*) => {
 } } }
 macro_rules! second { ($f:ident, $e:expr, $m:expr, $kind:expr, $($a:expr),*) => { match KINDS[$kind].1 {
     Q4_K => $f::<Q4_K, { M / 32 }>(down($e, $m, $kind), $($a),*), Q5_K => $f::<Q5_K, { M / 32 }>(down($e, $m, $kind), $($a),*), Q6_K => $f::<Q6_K, { M / 32 }>(down($e, $m, $kind), $($a),*),
-    Q5_1 => $f::<Q5_1, { M / 32 }>(down($e, $m, $kind), $($a),*), Q8_0 => $f::<Q8_0, { M / 32 }>(down($e, $m, $kind), $($a),*), _ => $f::<Q4_0, { M / 32 }>(down($e, $m, $kind), $($a),*),
+    IQ4_XS => $f::<IQ4_XS, { M / 32 }>(down($e, $m, $kind), $($a),*), Q5_1 => $f::<Q5_1, { M / 32 }>(down($e, $m, $kind), $($a),*), Q8_0 => $f::<Q8_0, { M / 32 }>(down($e, $m, $kind), $($a),*), _ => $f::<Q4_0, { M / 32 }>(down($e, $m, $kind), $($a),*),
 } } }
 
 /// `more`: the bits of the expert that lie apart (`apart(kind)` bytes), if there are any.

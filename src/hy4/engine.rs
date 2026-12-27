@@ -56,7 +56,7 @@ const SAMPLE_ROWS: usize = 8; // most rows the sampling kernels draw in one laun
 #[repr(C)] #[derive(Clone, Copy)] struct IhcPreArgs { h: Ptr, f: Ptr, scale: Ptr, base: Ptr, cur: Ptr, mix: Ptr, n: i32, t: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct IhcPostArgs { st: Ptr, cur: Ptr, post: Ptr, n: i32, t: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct IhcHeadArgs { h: Ptr, f: Ptr, scale: Ptr, base: Ptr, y: Ptr, n: i32, t: i32 }
-#[repr(C)] #[derive(Clone, Copy)] struct EngramNormArgs { rows: Ptr, norm: Ptr, valid: Ptr, y: Ptr, t: i32, row_stride: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct EngramNormArgs { rows: Ptr, norm: Ptr, valid: Ptr, y: Ptr, t: i32, row_stride: i32, row_bytes: i32, kind: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct EngramKvArgs { w: Ptr, s: Ptr, r: Ptr, bias: Ptr, kv: Ptr }
 #[repr(C)] #[derive(Clone, Copy)] struct EngramDeltaArgs { st: Ptr, kv: Ptr, gate: Ptr, pre_gamma: Ptr, hc_scale: Ptr, valid: Ptr, t: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct RouteArgs { logits: Ptr, bias: Ptr, route: Ptr, t: i32 }
@@ -69,7 +69,7 @@ const SAMPLE_ROWS: usize = 8; // most rows the sampling kernels draw in one laun
 #[repr(C)] #[derive(Clone, Copy)] struct GateArgs { a: Ptr, g: Ptr, n: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct AttnSwaArgs { q: Ptr, ring: Ptr, sinks: Ptr, vw: Ptr, vs: Ptr, out: Ptr, work: Ptr, pos: i32, start: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct AttnSparseArgs { q: Ptr, cache: Ptr, cells: Ptr, sinks: Ptr, vw: Ptr, vs: Ptr, out: Ptr, n_cells: i32 }
-#[repr(C)] #[derive(Clone, Copy)] struct IdxStoreArgs { ik: Ptr, vw: Ptr, vs: Ptr, gw: Ptr, gs: Ptr, out: Ptr }
+#[repr(C)] #[derive(Clone, Copy)] struct IdxStoreArgs { ik: Ptr, vw: Ptr, vs: Ptr, gw: Ptr, gs: Ptr, vf: Ptr, gf: Ptr, out: Ptr }
 #[repr(C)] #[derive(Clone, Copy)] struct IdxPoolArgs { cache: Ptr, cells: Ptr, ape: Ptr, out: Ptr, n: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PoolNormArgs { x: Ptr, w: Ptr, y: Ptr, n: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct IdxWArgs { w: Ptr, x: Ptr, out: Ptr, scale: f32 }
@@ -88,7 +88,7 @@ const SAMPLE_ROWS: usize = 8; // most rows the sampling kernels draw in one laun
 #[repr(C)] #[derive(Clone, Copy)] struct PKvStoreArgs { src: Ptr, dst: Ptr, pos0: i32, n: i32, slots: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PAttnSwaArgs { q: Ptr, ring: Ptr, fresh: Ptr, sinks: Ptr, vw: Ptr, vs: Ptr, out: Ptr, work: Ptr, starts: Ptr, pos0: i32, t: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PAttnSparseArgs { q: Ptr, cache: Ptr, cells: Ptr, sinks: Ptr, vw: Ptr, vs: Ptr, out: Ptr, n_cells: i32, t: i32 }
-#[repr(C)] #[derive(Clone, Copy)] struct PIdxStoreArgs { ik: Ptr, vw: Ptr, vs: Ptr, gw: Ptr, gs: Ptr, out: Ptr, t: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct PIdxStoreArgs { ik: Ptr, vw: Ptr, vs: Ptr, gw: Ptr, gs: Ptr, vf: Ptr, gf: Ptr, out: Ptr, t: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PIdxWArgs { w: Ptr, x: Ptr, out: Ptr, scale: f32, t: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PHeadArgs { w: Ptr, x: Ptr, y: Ptr, k: i32, rows: i32, t: i32, scale: f32, stride: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Put4Args { x: Ptr, st: Ptr, t: i32 }
@@ -178,7 +178,7 @@ struct Scratch {
 }
 fn alloc(own: &mut usize, n: usize) -> Ptr { let n = n.max(256); *own += n; hip::malloc(n) }
 impl Scratch {
-    fn new(max_pool: usize) -> (Scratch, usize) {
+    fn new(max_pool: usize, near_bytes: usize) -> (Scratch, usize) {
         let mut own = 0usize;
         let tokens = PVT;
         let f = |own: &mut usize, n: usize| alloc(own, n * tokens * 4);
@@ -191,7 +191,7 @@ impl Scratch {
             ffn_mid: f(&mut own, DENSE_FFN), ffn_out: f(&mut own, H), ffn_post: f(&mut own, H), shared_mid: f(&mut own, M),
             lat_in: f(&mut own, M), lat_out: f(&mut own, M), routed_full: f(&mut own, H), shared_out: f(&mut own, H),
             route_logits: f(&mut own, EXPERTS), route: alloc(&mut own, 128 * tokens), cur_h: f(&mut own, H), normed: f(&mut own, H), logits: alloc(&mut own, LOGITS * VT * 4),
-            eng_norm: f(&mut own, 16 * ENGRAM_ROW), eng_kv: f(&mut own, 5 * H), valid: f(&mut own, 16), eng_rows: alloc(&mut own, graph::NEAR_BYTES * tokens),
+            eng_norm: f(&mut own, 16 * ENGRAM_ROW), eng_kv: f(&mut own, 5 * H), valid: f(&mut own, 16), eng_rows: alloc(&mut own, near_bytes * tokens),
             idx_ik_raw: f(&mut own, INDEXER_KEY), idx_ik: f(&mut own, INDEXER_KEY), idx_q: f(&mut own, INDEXER_HEADS * INDEXER_KEY), idx_w: f(&mut own, INDEXER_HEADS),
             pool_raw: g(&mut own, max_pool * INDEXER_KEY), pool_norm: g(&mut own, max_pool * INDEXER_KEY),
             pool_cells: alloc(&mut own, max_pool * 4 * 4), pool_mask: g(&mut own, max_pool), pool_pos: alloc(&mut own, max_pool * 3 * 4),
@@ -263,6 +263,7 @@ pub struct Engine {
     draft_idx: Ptr,
     last_n: usize,
     near_buf: usize,
+    row_bytes: usize,
     own_vram: usize,
     lat_host: *mut f32,
     sample_out: *mut u8,
@@ -324,12 +325,14 @@ impl Engine {
         let free = hip::mem_info().0;
         let reserve = (opt.reserve.max(0.0) * GIB as f64) as usize;
         let ctx = opt.ctx.min(graph::context_limit(free, reserve, m.ctx)).max(1);
+        let row_bytes = m.rows.row();
+        let near_bytes = row_bytes * graph::ROWS_PER_TOKEN;
         let max_pool = ctx.div_ceil(KPOOL).max(1) + 1;
         let swa = hip::malloc(graph::SWA_BYTES);
         let sparse = hip::malloc(graph::sparse_bytes(ctx));
         let indexer = hip::malloc(graph::indexer_bytes(ctx));
         let layout = CacheLayout::new(swa, sparse, indexer, ctx);
-        let (sc, sc_own) = Scratch::new(max_pool);
+        let (sc, sc_own) = Scratch::new(max_pool, near_bytes);
         s.zero(sc.hist, VT * 2048 * 4);
         let vac = vec![f32::NEG_INFINITY; LOGITS - VOCAB];
         for t in 0..VT { s.copy_h2d(sc.logits + ((t * LOGITS + VOCAB) * 4) as Ptr, vac.as_ptr() as _, vac.len() * 4); }
@@ -345,7 +348,7 @@ impl Engine {
         s.copy_h2d(sc.pool_cells, cells.as_ptr() as _, cells.len() * 4);
         s.copy_h2d(sc.pool_pos, pos3.as_ptr() as _, pos3.len() * 4);
         s.zero(sc.pool_mask, max_pool * 4);
-        let near_buf = hip::host_alloc(graph::NEAR_BYTES * PVT, true) as usize;
+        let near_buf = hip::host_alloc(near_bytes * PVT, true) as usize;
         let nextn_h = hip::malloc(H * PVT * 4);
         let draft_hidden = hip::malloc(H * 4);
         let (draft_kv, draft_idx) = if m.nextn.is_some() {
@@ -372,7 +375,7 @@ impl Engine {
         let trunk_all = (model::MOE_COUNT * EXPERTS).min(all);
         let mut by_class: Vec<Vec<usize>> = vec![Vec::new(); sizes.classes()];
         for e in 0..trunk_all {
-            if !skip[e] && matches!(m.kinds[e / EXPERTS], 2 | 6) { by_class[m.class(e) as usize].push(e); }
+            if !skip[e] && model::Model::gpu_kind(m.kinds[e / EXPERTS]) { by_class[m.class(e) as usize].push(e); }
         }
         for v in &mut by_class { v.sort_by(|&a, &b| model::prior(b).total_cmp(&model::prior(a)).then((a % EXPERTS).cmp(&(b % EXPERTS)).then(a.cmp(&b)))); }
         let mut next = vec![0usize; sizes.classes()];
@@ -420,15 +423,15 @@ impl Engine {
             let mut sets: Vec<[usize; KX]> = Vec::new();
             let mut kind = 0i32;
             for b in 0..model::MOE_COUNT {
-                let k = m.kinds[b] as i32;
-                if !matches!(k, 2 | 6) { continue; }
+                let k = m.kinds[b];
+                if !model::Model::gpu_kind(k) { continue; }
                 let mut ids = Vec::with_capacity(KX * 4);
                 for e in b * EXPERTS..((b + 1) * EXPERTS).min(trunk_all) {
                     if m.store.has(e) && vram_slot[e] < 0 { ids.push(e); if ids.len() == KX * 4 { break; } }
                 }
                 if ids.len() == KX * 4 {
                     for c in ids.chunks_exact(KX) { let mut w = [0usize; KX]; w.copy_from_slice(c); sets.push(w); }
-                    kind = k;
+                    kind = model::Model::kernel_kind(k);
                     break;
                 }
             }
@@ -468,7 +471,7 @@ impl Engine {
         Ok(Engine {
             m, k, kern, s, opt, pool, ctx, layout, swa, sparse, indexer, turns_sparse, turns_swa, sc,
             arena, arena_len, stage, stage_size, stage_ev, swap_ev, swap_pending: false, ferry, n_slots, vram_slot, slot_expert, heat: vec![0.0; all], copy, keep_ram, gpu_us, share,
-            nextn_h, nextn_pos: 0, draft_hidden, draft_kv, draft_idx, last_n: 0, near_buf, own_vram,
+            nextn_h, nextn_pos: 0, draft_hidden, draft_kv, draft_idx, last_n: 0, near_buf, row_bytes, own_vram,
             lat_host: hip::host_alloc(PVT * LATENT * 4, true) as *mut f32, outs: hip::host_alloc(PVT * KX * LATENT * 4, true) as *mut f32, route_host: hip::host_alloc(PVT * 128, true) as *mut Route,
             cpu_mid: vec![0.0; PVT * KX * M],
             sample_out: unsafe { let p = hip::host_alloc(VT * 64, true); std::ptr::write_bytes(p, 0, VT * 64); p }, draw_seq: std::cell::Cell::new(0),
@@ -656,7 +659,7 @@ impl Engine {
         let trunk_all = (model::MOE_COUNT * EXPERTS).min(self.m.all());
         let mut hot: Vec<Vec<(f32, usize)>> = vec![Vec::new(); classes];
         for e in 0..trunk_all {
-            if self.vram_slot[e] < 0 && matches!(self.m.kinds[e / EXPERTS], 2 | 6) && self.m.store.has(e) {
+            if self.vram_slot[e] < 0 && model::Model::gpu_kind(self.m.kinds[e / EXPERTS]) && self.m.store.has(e) {
                 hot[self.m.class(e) as usize].push((self.score(e), e));
             }
         }
@@ -905,6 +908,9 @@ impl Engine {
         // Engram rows for this token: current and two previous history tokens.
         let near = [Some(tok), pos.checked_sub(1).map(|p| self.tokens[p]), pos.checked_sub(2).map(|p| self.tokens[p])];
         let (rows, valid) = graph::row_ids(&model.table, near);
+        let row_bytes = self.row_bytes;
+        let near_bytes = row_bytes * graph::ROWS_PER_TOKEN;
+        let engram_kind = if model.table_ty == crate::gguf::IQ4_NL { 1 } else { 0 };
         let batch = model.rows.fetch(&rows, Some(self.near_buf as *mut u8));
         if tok >> 31 == 0 {
             s.launch(kern.d_embed, (1, 1), 128, &EmbedArgs { table: model.embed_dev, y: sc.st, row: tok });
@@ -922,7 +928,7 @@ impl Engine {
         let tail: [u32; 4] = [b0, (b0 + 1).min(pos as u32), (b0 + 2).min(pos as u32), (b0 + 3).min(pos as u32)];
         s.copy_h2d(sc.tail, tail.as_ptr() as _, 16);
         batch.wait();
-        s.copy_h2d(sc.eng_rows, self.near_buf as *const u8, graph::NEAR_BYTES);
+        s.copy_h2d(sc.eng_rows, self.near_buf as *const u8, near_bytes);
         let mut cpu_us = 0u64;
         let mut used: Vec<usize> = Vec::with_capacity((BLOCKS - 1) * KX);
         let mut cold_total = 0u64;
@@ -934,8 +940,8 @@ impl Engine {
             let turns = if sparse { self.turns_sparse } else { self.turns_swa };
             if let Some(eng) = &blk.engram {
                 let mi = model::engram_index(b).unwrap();
-                let rows_ptr = sc.eng_rows + (mi * ENGRAM_COLS * ENGRAM_ROW) as Ptr;
-                s.launch(kern.d_engram_norm, (1, 1), 256, &EngramNormArgs { rows: rows_ptr, norm: eng.lookup_norm, valid: sc.valid, y: sc.eng_norm, t: 1, row_stride: 0 });
+                let rows_ptr = sc.eng_rows + (mi * ENGRAM_COLS * row_bytes) as Ptr;
+                s.launch(kern.d_engram_norm, (1, 1), 256, &EngramNormArgs { rows: rows_ptr, norm: eng.lookup_norm, valid: sc.valid, y: sc.eng_norm, t: 1, row_stride: near_bytes as i32, row_bytes: row_bytes as i32, kind: engram_kind });
                 s.launch(kern.d_engram_kv, ((5 * H / 8) as u32, 1), 256, &EngramKvArgs { w: eng.kv.w, s: eng.kv.s, r: sc.eng_norm, bias: eng.kv_b, kv: sc.eng_kv });
                 s.launch(kern.d_engram_delta, (1, 1), 256, &EngramDeltaArgs { st: sc.st, kv: sc.eng_kv, gate: eng.gate, pre_gamma: eng.pre_gamma, hc_scale: eng.hc_scale, valid: sc.valid, t: 1 });
             }
@@ -962,7 +968,7 @@ impl Engine {
                 s.launch(kern.d_rope, (INDEXER_HEADS as u32, 1), 32, &RopeArgs { x: sc.idx_q, turns, pos: 0, p0: p3[0], p1: p3[1], p2: p3[2], n: INDEXER_HEADS as i32, stride: INDEXER_KEY as i32, off: (INDEXER_KEY - ROT) as i32, mrope });
                 s.launch(kern.d_q8, ((INDEXER_KEY / 8) as u32, 1), 256, &Q8Args { w: ix.attn_k.w, s: ix.attn_k.s, x: sc.xn, y: sc.idx_ik_raw, k: H as i32, rows: INDEXER_KEY as i32, scale: 1.0, bias: 0 });
                 s.launch(kern.d_rms_norm, (1, 1), 256, &RmsArgs { x: sc.idx_ik_raw, w: ix.k_norm, y: sc.idx_ik, n: INDEXER_KEY as i32, rows: 1, eps: NORM_EPS });
-                s.launch(kern.d_indexer_store, ((2 * INDEXER_KEY / 8) as u32, 1), 256, &IdxStoreArgs { ik: sc.idx_ik, vw: ix.comp_value.w, vs: ix.comp_value.s, gw: ix.comp_gate.w, gs: ix.comp_gate.s, out: layout.indexer_slot(b, pos).unwrap() });
+                s.launch(kern.d_indexer_store, ((2 * INDEXER_KEY / 8) as u32, 1), 256, &IdxStoreArgs { ik: sc.idx_ik, vw: ix.comp_value.w, vs: ix.comp_value.s, gw: ix.comp_gate.w, gs: ix.comp_gate.s, vf: ix.comp_value_f32, gf: ix.comp_gate_f32, out: layout.indexer_slot(b, pos).unwrap() });
                 let iw_scale = 1.0f32 / ((INDEXER_KEY * INDEXER_HEADS) as f32).sqrt();
                 s.launch(kern.d_indexer_weights, (1, 1), 256, &IdxWArgs { w: ix.proj, x: sc.xn, out: sc.idx_w, scale: iw_scale });
                 if sel > 0 {
@@ -1006,7 +1012,7 @@ impl Engine {
                     let xptr = lat_host.as_ptr() as usize;
                     let ids = route.ids;
                     let layer_base = (b - 1) * EXPERTS;
-                    let kind = model.kinds[b - 1] as i32;
+                    let kind = model::Model::kernel_kind(model.kinds[b - 1]);
                     let (mask, cold_cpu) = self.route_mask(layer_base, &ids);
                     cold_total += cold_cpu;
                     let mut wp = [0 as Ptr; KX];
@@ -1171,6 +1177,9 @@ impl Engine {
         }
         let (row_ids, valids) = graph::many_ids(&model.table, &nears);
         let flat_valid: Vec<f32> = valids.iter().flat_map(|v| v.iter().copied()).collect();
+        let row_bytes = self.row_bytes;
+        let near_bytes = row_bytes * graph::ROWS_PER_TOKEN;
+        let engram_kind = if model.table_ty == crate::gguf::IQ4_NL { 1 } else { 0 };
         let batch = model.rows.fetch(&row_ids, Some(self.near_buf as *mut u8));
         for i in 0..t_len {
             if toks[i] >> 31 == 0 {
@@ -1190,7 +1199,7 @@ impl Engine {
         s.copy_h2d(sc.chunk_pos, pos_host.as_ptr() as _, t_len * 3 * 4);
         s.copy_h2d(sc.chunk_start, start_host.as_ptr() as _, t_len * 4);
         batch.wait();
-        s.copy_h2d(sc.eng_rows, self.near_buf as *const u8, t_len * graph::NEAR_BYTES);
+        s.copy_h2d(sc.eng_rows, self.near_buf as *const u8, t_len * near_bytes);
         let mut cpu_us = 0u64;
         let mut cold_total = 0u64;
         let mut cpu_tasks: Vec<(usize, usize, usize)> = Vec::with_capacity(PVT * KX);
@@ -1206,8 +1215,8 @@ impl Engine {
             let turns = if sparse { self.turns_sparse } else { self.turns_swa };
             if let Some(eng) = &blk.engram {
                 let mi = model::engram_index(b).unwrap();
-                let rows_ptr = sc.eng_rows + (mi * ENGRAM_COLS * ENGRAM_ROW) as Ptr;
-                s.launch(kern.d_engram_norm, (t_len as u32, 1), 256, &EngramNormArgs { rows: rows_ptr, norm: eng.lookup_norm, valid: sc.valid, y: sc.eng_norm, t: t_len as i32, row_stride: graph::NEAR_BYTES as i32 });
+                let rows_ptr = sc.eng_rows + (mi * ENGRAM_COLS * row_bytes) as Ptr;
+                s.launch(kern.d_engram_norm, (t_len as u32, 1), 256, &EngramNormArgs { rows: rows_ptr, norm: eng.lookup_norm, valid: sc.valid, y: sc.eng_norm, t: t_len as i32, row_stride: near_bytes as i32, row_bytes: row_bytes as i32, kind: engram_kind });
                 s.launch(kern.p_q8, ((5 * H / 8) as u32, 1), 256, &P8Args { w: eng.kv.w, s: eng.kv.s, x: sc.eng_norm, y: sc.eng_kv, bias: eng.kv_b, k: eng.kv.k as i32, rows: eng.kv.n as i32, t: t_len as i32, scale: 1.0 });
                 s.launch(kern.d_engram_delta, (t_len as u32, 1), 256, &EngramDeltaArgs { st: sc.st, kv: sc.eng_kv, gate: eng.gate, pre_gamma: eng.pre_gamma, hc_scale: eng.hc_scale, valid: sc.valid, t: t_len as i32 });
             }
@@ -1233,7 +1242,7 @@ impl Engine {
                 s.launch(kern.p_rope, (INDEXER_HEADS as u32, t_len as u32), 32, &PRopeArgs { x: sc.idx_q, turns, pos: sc.chunk_pos, p0: 0, p1: 0, p2: 0, n: INDEXER_HEADS as i32, stride: INDEXER_KEY as i32, off: (INDEXER_KEY - ROT) as i32, mrope, t: t_len as i32 });
                 s.launch(kern.p_q8, ((INDEXER_KEY / 8) as u32, 1), 256, &P8Args { w: ix.attn_k.w, s: ix.attn_k.s, x: sc.xn, y: sc.idx_ik_raw, bias: 0, k: H as i32, rows: INDEXER_KEY as i32, t: t_len as i32, scale: 1.0 });
                 s.launch(kern.d_rms_norm, (t_len as u32, 1), 256, &RmsArgs { x: sc.idx_ik_raw, w: ix.k_norm, y: sc.idx_ik, n: INDEXER_KEY as i32, rows: t_len as i32, eps: NORM_EPS });
-                s.launch(kern.p_indexer_store, ((2 * INDEXER_KEY / 8) as u32, t_len as u32), 256, &PIdxStoreArgs { ik: sc.idx_ik, vw: ix.comp_value.w, vs: ix.comp_value.s, gw: ix.comp_gate.w, gs: ix.comp_gate.s, out: layout.indexer_slot(b, pos0).unwrap(), t: t_len as i32 });
+                s.launch(kern.p_indexer_store, ((2 * INDEXER_KEY / 8) as u32, t_len as u32), 256, &PIdxStoreArgs { ik: sc.idx_ik, vw: ix.comp_value.w, vs: ix.comp_value.s, gw: ix.comp_gate.w, gs: ix.comp_gate.s, vf: ix.comp_value_f32, gf: ix.comp_gate_f32, out: layout.indexer_slot(b, pos0).unwrap(), t: t_len as i32 });
                 let iw_scale = 1.0f32 / ((INDEXER_KEY * INDEXER_HEADS) as f32).sqrt();
                 s.launch(kern.p_indexer_weights, (1, t_len as u32), 256, &PIdxWArgs { w: ix.proj, x: sc.xn, out: sc.idx_w, scale: iw_scale, t: t_len as i32 });
                 let max_sel = (pos0 + t_len - 1) / KPOOL;
@@ -1319,7 +1328,7 @@ impl Engine {
                     for e in 0..EXPERTS {
                         self.heat[layer_base + e] = self.heat[layer_base + e] * keep + (1.0 - keep) * (counts[e] as f32 / t_len as f32);
                     }
-                    let kind = model.kinds[b - 1] as i32;
+                    let kind = model::Model::kernel_kind(model.kinds[b - 1]);
                     gpu_groups.clear();
                     gpu_toks.clear();
                     gpu_dsts.clear();

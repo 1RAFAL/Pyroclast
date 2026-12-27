@@ -1,6 +1,8 @@
 // The sizes of Qwen4 35B-A3B. Qwen3.8-Flash-Next is built the same way, only wider: src/flash/mod.rs compiles the files of this
 // folder once more with its own sizes. kernels/qwen4.cpp knows all of these numbers too.
 pub const NEXT: bool = false; // Flash-Next
+/// Hy4's extra routed-expert kinds beyond the Qwen4 table.
+pub const HY4: bool = false;
 /// Routed experts clamp gate at 10 and up to [-10, 10] (Hy4 only).
 pub const CLAMP: bool = false;
 pub const NAME: &str = "Qwen4 35B-A3B";

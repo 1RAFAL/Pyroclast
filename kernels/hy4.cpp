@@ -399,12 +399,14 @@ KERNEL WG(256) void d_engram_kv(EngramKvArgs a) {
     if (lane == 0) a.kv[row] = v + a.bias[row];
 }
 
-// ================================================================ routed K-quant experts (Q4_K gate/up, Q4_K or Q6_K down)
+// ================================================================ routed K-quant experts (Q4_K/Q5_K/IQ4_XS gate/up, Q4_K/Q5_K/Q6_K/IQ4_XS down)
 static constexpr i64 X1 = 2 * (i64)XM * LAT;
 static constexpr i64 X2 = (i64)LAT * XM;
 DEV constexpr u32 kq_size(u32 bits, u32 n) { return n / 2 + n / 16 + n / 64 + n / 8 * (bits - 4); }
+DEV constexpr u32 kq_bytes(u32 bits, u32 n) { return kq_size(bits == 14 ? 4 : bits, n); }
+DEV constexpr i64 up_offset(int kind) { return (i64)kq_bytes((u32)(kind & 255), (u32)X2); }
 
-// A matrix of N weights in a K format, tiled as src/qwen4/model.rs lays experts out. `ext` is unused (no mixed formats here).
+// A matrix of N weights in a K format or IQ4_XS, tiled as src/qwen4/model.rs lays experts out. `ext` is unused (no mixed formats here).
 template <int BITS, int K, int NW, i64 N, class Fin> DEV void tilek(const u8* w, const f32* x, int r0, Fin fin) {
     constexpr int STEPS = K / 64 / NW;
     static_assert(STEPS * 64 <= 256);
@@ -428,6 +430,7 @@ template <int BITS, int K, int NW, i64 N, class Fin> DEV void tilek(const u8* w,
 #pragma unroll
         for (int r = 0; r < 4; ++r) {
             sc[r] = p.sc[b + r * 32];
+            if constexpr (BITS == 5) e0[r] = p.ext[b + r * 32];
             if constexpr (BITS == 6) { const u32x2 e = ((const u32x2*)p.ext)[b + r * 32]; e0[r] = e.x; e1[r] = e.y; }
         }
 #pragma unroll
@@ -462,11 +465,17 @@ template <int BITS, int K, int NW, i64 N, class Fin> DEV void tilek(const u8* w,
     });
 }
 
+template <int K, i64 N, class Fin> DEV void tile_any(const u8* w, const f32* x, int r0, int bits, Fin fin) {
+    if (bits == 4) tilek<4, K, K / 256, N>(w, x, r0, fin);
+    else if (bits == 5) tilek<5, K, K / 256, N>(w, x, r0, fin);
+    else if (bits == 6) tilek<6, K, K / 256, N>(w, x, r0, fin);
+    else tilek<14, K, K / 256, N>(w, x, r0, fin);
+}
+
 struct Expert1Args { const u8* w; const f32* x; f32* mid; i32 kind; };
 KERNEL WG(192) void d_expert1(Expert1Args a) {
     const int grp = gid(), l = tid();
-    const i64 up_at = a.kind == 2 ? kq_size(6, X2) : kq_size(4, X2);
-    const u8* w = a.w + up_at;
+    const u8* w = a.w + up_offset(a.kind);
     const auto out = [&](auto sum) {
         if (l < 32) {
             f32 g = sum(l);
@@ -476,15 +485,14 @@ KERNEL WG(192) void d_expert1(Expert1Args a) {
             a.mid[grp * 32 + l] = silu(g) * u;
         }
     };
-    tilek<4, LAT, LAT / 256, X1>(w, a.x, grp * 64, out);
+    tile_any<LAT, X1>(w, a.x, grp * 64, a.kind >> 8, out);
 }
 
 struct Expert2Args { const u8* w; const f32* mid; f32* y; i32 kind; };
 KERNEL WG(192) void d_expert2(Expert2Args a) {
     const int grp = gid(), l = tid();
     const auto out = [&](auto sum) { if (l < 64) a.y[grp * 64 + l] = sum(l); };
-    if (a.kind == 2) tilek<6, XM, XM / 256, X2>(a.w, a.mid, grp * 64, out);
-    else tilek<4, XM, XM / 256, X2>(a.w, a.mid, grp * 64, out);
+    tile_any<XM, X2>(a.w, a.mid, grp * 64, a.kind & 255, out);
 }
 
 // KX routed experts in one launch: w[k] is the slot address of expert k, 0 skips it.
@@ -493,8 +501,7 @@ KERNEL WG(192) void d_experts1(Experts1Args a) {
     const int k = gidy(), grp = gid(), l = tid();
     const u8* w0 = a.w[k];
     if (!w0) return;
-    const i64 up_at = a.kind == 2 ? kq_size(6, X2) : kq_size(4, X2);
-    const u8* w = w0 + up_at;
+    const u8* w = w0 + up_offset(a.kind);
     f32* mid = a.mid + k * XM;
     const auto out = [&](auto sum) {
         if (l < 32) {
@@ -504,7 +511,7 @@ KERNEL WG(192) void d_experts1(Experts1Args a) {
             mid[grp * 32 + l] = silu(g) * u;
         }
     };
-    tilek<4, LAT, LAT / 256, X1>(w, a.x, grp * 64, out);
+    tile_any<LAT, X1>(w, a.x, grp * 64, a.kind >> 8, out);
 }
 struct Experts2Args { const u8* w[KX]; const f32* mid; f32* y; i32 kind; };
 KERNEL WG(192) void d_experts2(Experts2Args a) {
@@ -514,8 +521,7 @@ KERNEL WG(192) void d_experts2(Experts2Args a) {
     const f32* mid = a.mid + k * XM;
     f32* y = a.y + k * LAT;
     const auto out = [&](auto sum) { if (l < 64) y[grp * 64 + l] = sum(l); };
-    if (a.kind == 2) tilek<6, XM, XM / 256, X2>(w, mid, grp * 64, out);
-    else tilek<4, XM, XM / 256, X2>(w, mid, grp * 64, out);
+    tile_any<XM, X2>(w, mid, grp * 64, a.kind & 255, out);
 }
 
 // Prompt chunks: one expert over its tokens of the chunk, up to VT of them.
@@ -523,8 +529,7 @@ static constexpr int P_VT = 16;
 struct PExperts1Args { const u8* w; const f32* x; f32* mid; i32 kind, n; i32 toks[P_VT]; };
 KERNEL WG(192) void p_experts1(PExperts1Args a) {
     const int grp = gid(), l = tid();
-    const i64 up_at = a.kind == 2 ? kq_size(6, X2) : kq_size(4, X2);
-    const u8* w = a.w + up_at;
+    const u8* w = a.w + up_offset(a.kind);
     for (int j = 0; j < a.n; ++j) {
         const f32* x = a.x + (i64)a.toks[j] * LAT;
         f32* mid = a.mid + (i64)j * XM;
@@ -536,7 +541,7 @@ KERNEL WG(192) void p_experts1(PExperts1Args a) {
                 mid[grp * 32 + l] = silu(g) * u;
             }
         };
-        tilek<4, LAT, LAT / 256, X1>(w, x, grp * 64, out);
+        tile_any<LAT, X1>(w, x, grp * 64, a.kind >> 8, out);
     }
 }
 struct PExperts2Args { const u8* w; const f32* mid; f32* y; i32 kind, n; i32 dst[P_VT]; };
@@ -546,8 +551,7 @@ KERNEL WG(192) void p_experts2(PExperts2Args a) {
         const f32* mid = a.mid + (i64)j * XM;
         f32* y = a.y + (i64)a.dst[j] * LAT;
         const auto out = [&](auto sum) { if (l < 64) y[grp * 64 + l] = sum(l); };
-        if (a.kind == 2) tilek<6, XM, XM / 256, X2>(a.w, mid, grp * 64, out);
-        else tilek<4, XM, XM / 256, X2>(a.w, mid, grp * 64, out);
+        tile_any<XM, X2>(a.w, mid, grp * 64, a.kind & 255, out);
     }
 }
 
@@ -557,8 +561,7 @@ struct PGroups1Args { const PGroupDesc* groups; const i32* toks; const f32* x; f
 KERNEL WG(192) void p_groups1(PGroups1Args a) {
     const PGroupDesc g = a.groups[gidy()];
     const int grp = gid(), l = tid();
-    const i64 up_at = a.kind == 2 ? kq_size(6, X2) : kq_size(4, X2);
-    const u8* w = g.w + up_at;
+    const u8* w = g.w + up_offset(a.kind);
     for (u32 j = 0; j < g.cnt; ++j) {
         const u32 p = g.off + j;
         const f32* x = a.x + (i64)a.toks[p] * LAT;
@@ -571,7 +574,7 @@ KERNEL WG(192) void p_groups1(PGroups1Args a) {
                 mid[grp * 32 + l] = silu(gv) * uv;
             }
         };
-        tilek<4, LAT, LAT / 256, X1>(w, x, grp * 64, out);
+        tile_any<LAT, X1>(w, x, grp * 64, a.kind >> 8, out);
     }
 }
 struct PGroups2Args { const PGroupDesc* groups; const i32* dsts; const f32* mid; f32* y; i32 kind; };
@@ -583,8 +586,7 @@ KERNEL WG(192) void p_groups2(PGroups2Args a) {
         const f32* mid = a.mid + (i64)p * XM;
         f32* y = a.y + (i64)a.dsts[p] * LAT;
         const auto out = [&](auto sum) { if (l < 64) y[grp * 64 + l] = sum(l); };
-        if (a.kind == 2) tilek<6, XM, XM / 256, X2>(g.w, mid, grp * 64, out);
-        else tilek<4, XM, XM / 256, X2>(g.w, mid, grp * 64, out);
+        tile_any<XM, X2>(g.w, mid, grp * 64, a.kind & 255, out);
     }
 }
 

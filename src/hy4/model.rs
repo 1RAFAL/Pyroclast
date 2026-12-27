@@ -102,7 +102,7 @@ pub struct HeadMix { pub func: Ptr, pub base: Ptr, pub scale: Ptr }
 
 pub struct Indexer {
     pub attn_k: Mat, pub attn_q_b: Mat, pub k_norm: Ptr, pub proj: Ptr,
-    pub comp_ape: Ptr, pub comp_gate: Mat, pub comp_norm: Ptr, pub comp_value: Mat,
+    pub comp_ape: Ptr, pub comp_gate: Mat, pub comp_gate_f32: Ptr, pub comp_norm: Ptr, pub comp_value: Mat, pub comp_value_f32: Ptr,
 }
 pub struct Engram {
     pub gate: Ptr, pub hc_scale: Ptr, pub kv: Mat, pub kv_b: Ptr, pub lookup_norm: Ptr, pub pre_gamma: Ptr,
@@ -162,6 +162,8 @@ pub struct Model {
     pub vram: usize,
     /// The file carries hy_v4_flash.rope.dimension_sections; otherwise pictures use the fixed Hy4.1 sections [12, 10, 10, 0].
     pub rope_sections: bool,
+    /// Format of the Engram table in the second shard: F8 or IQ4_NL.
+    pub table_ty: u32,
 }
 unsafe impl Send for Model {}
 unsafe impl Sync for Model {}
@@ -195,6 +197,15 @@ fn want(g: &Gguf, name: &str, ty: u32, dims: &[usize], file: usize) -> Result<()
     Ok(())
 }
 
+fn want_any(g: &Gguf, name: &str, types: &[u32], dims: &[usize], file: usize) -> Result<(), String> {
+    let t = g.tensor(name)?;
+    if !types.contains(&t.ty) || t.dims.as_slice() != dims {
+        return Err(format!("{name}: expected one of types {types:?} {dims:?}, found type {} {:?}", t.ty, t.dims));
+    }
+    if t.file != file { return Err(format!("{name}: expected in shard {}, found file {}", file + 1, t.file + 1)); }
+    Ok(())
+}
+
 fn check_indexer(g: &Gguf, b: usize) -> Result<(), String> {
     let n = |s: &str| format!("blk.{b}.{s}");
     want(g, &n("indexer.attn_k.weight"), gguf::Q8_0, &[H, INDEXER_KEY], 0)?;
@@ -202,9 +213,9 @@ fn check_indexer(g: &Gguf, b: usize) -> Result<(), String> {
     want(g, &n("indexer.k_norm.weight"), gguf::F32, &[INDEXER_KEY], 0)?;
     want(g, &n("indexer.proj.weight"), gguf::F32, &[H, INDEXER_HEADS], 0)?;
     want(g, &n("indexer_compressor_ape.weight"), gguf::F32, &[INDEXER_KEY, KPOOL], 0)?;
-    want(g, &n("indexer_compressor_gate.weight"), gguf::Q8_0, &[INDEXER_KEY, INDEXER_KEY], 0)?;
+    want_any(g, &n("indexer_compressor_gate.weight"), &[gguf::Q8_0, gguf::F32], &[INDEXER_KEY, INDEXER_KEY], 0)?;
     want(g, &n("indexer_compressor_norm.weight"), gguf::F32, &[INDEXER_KEY], 0)?;
-    want(g, &n("indexer_compressor_value.weight"), gguf::Q8_0, &[INDEXER_KEY, INDEXER_KEY], 0)?;
+    want_any(g, &n("indexer_compressor_value.weight"), &[gguf::Q8_0, gguf::F32], &[INDEXER_KEY, INDEXER_KEY], 0)?;
     Ok(())
 }
 
@@ -257,13 +268,19 @@ fn check_block(g: &Gguf, b: usize) -> Result<(), String> {
         want(g, &n("ffn_gate_shexp.weight"), gguf::Q8_0, &[H, M], 0)?;
         want(g, &n("ffn_up_shexp.weight"), gguf::Q8_0, &[H, M], 0)?;
         want(g, &n("ffn_down_shexp.weight"), gguf::Q8_0, &[M, H], 0)?;
-        want(g, &n("ffn_gate_exps.weight"), gguf::Q4_K, &[LATENT, M, EXPERTS], 0)?;
-        want(g, &n("ffn_up_exps.weight"), gguf::Q4_K, &[LATENT, M, EXPERTS], 0)?;
-        let d = g.tensor(&n("ffn_down_exps.weight"))?;
-        if d.dims.as_slice() != [M, LATENT, EXPERTS] || !matches!(d.ty, gguf::Q4_K | gguf::Q6_K) {
-            return Err(format!("{}: expected Q4_K or Q6_K {EXPERTS}-expert down matrix, found type {} {:?}", d.name, d.ty, d.dims));
+        let gate = g.tensor(&n("ffn_gate_exps.weight"))?;
+        let up = g.tensor(&n("ffn_up_exps.weight"))?;
+        let down = g.tensor(&n("ffn_down_exps.weight"))?;
+        for (t, dims) in [(gate, [LATENT, M, EXPERTS]), (up, [LATENT, M, EXPERTS]), (down, [M, LATENT, EXPERTS])] {
+            if t.dims.as_slice() != dims { return Err(format!("{}: expected dims {dims:?}, found {:?}", t.name, t.dims)); }
+            if t.file != 0 { return Err(format!("{}: expected in shard 1, found file {}", t.name, t.file + 1)); }
         }
-        if d.file != 0 { return Err(format!("{}: expected in shard 1, found file {}", d.name, d.file + 1)); }
+        if gate.ty != up.ty || !matches!(gate.ty, gguf::Q4_K | gguf::Q5_K | gguf::IQ4_XS) {
+            return Err(format!("blk.{b}.ffn_gate/up_exps: expected the same gate/up type among Q4_K, Q5_K or IQ4_XS, found {} and {}", gate.ty, up.ty));
+        }
+        if !matches!(down.ty, gguf::Q4_K | gguf::Q5_K | gguf::Q6_K | gguf::IQ4_XS) || !kq::KINDS.iter().any(|&(u, d)| u == gate.ty && d == down.ty) {
+            return Err(format!("{}: routed expert kind {} / {} / {} is not supported", down.name, gate.ty, up.ty, down.ty));
+        }
     }
     Ok(())
 }
@@ -339,12 +356,24 @@ impl Model {
     pub fn check(g: &Gguf) -> Result<(), String> {
         match g.meta.get("general.architecture") { Some(gguf::Value::Str(s)) if s == b"hy_v4_flash" => {} a => return Err(format!("this file is not a Hy4.1 flash model but {a:?}")) }
         if g.paths.len() != 2 { return Err(format!("Hy4.1 flash needs its two shards (model and Engram table), found {} files", g.paths.len())); }
+        let total = match int(g, "block_count") {
+            Some(n) if n == BLOCKS as i64 => BLOCKS,
+            Some(n) if n == ALL_BLOCKS as i64 => ALL_BLOCKS,
+            other => return Err(format!("hy_v4_flash.block_count is {other:?}: expected {BLOCKS} or {ALL_BLOCKS}")),
+        };
+        let has_nextn = total == ALL_BLOCKS;
+        if let Some(n) = int(g, "nextn_predict_layers") {
+            if n != has_nextn as i64 { return Err(format!("hy_v4_flash.nextn_predict_layers is {n}, inconsistent with block_count {total}")); }
+        }
+        if !has_nextn && g.tensors.keys().any(|k| k.starts_with("blk.42.")) {
+            return Err("the file has block 42 tensors but no nextn block".into());
+        }
         let want_int = |k: &str, want: i64| -> Result<(), String> {
             if int(g, k) != Some(want) { Err(format!("hy_v4_flash.{k} is not {want}: only Hy4.1 flash is supported")) } else { Ok(()) }
         };
         for (k, want) in [
-            ("block_count", ALL_BLOCKS as i64), ("embedding_length", H as i64), ("vocab_size", VOCAB as i64),
-            ("context_length", 1_048_576), ("leading_dense_block_count", 1), ("nextn_predict_layers", 1),
+            ("embedding_length", H as i64), ("vocab_size", VOCAB as i64),
+            ("context_length", 1_048_576), ("leading_dense_block_count", 1),
             ("feed_forward_length", DENSE_FFN as i64), ("expert_count", EXPERTS as i64), ("expert_used_count", KX as i64),
             ("expert_feed_forward_length", M as i64), ("expert_latent_length", LATENT as i64), ("expert_shared_count", SHARED as i64),
             ("expert_gating_func", 2), ("attention.head_count_kv", 1), ("attention.key_length", KEY_LEN as i64),
@@ -380,16 +409,16 @@ impl Model {
         want_flag("attention.indexer.kpool_select_tail", true)?;
 
         let heads = ints(g, "attention.head_count").ok_or("hy_v4_flash.attention.head_count is missing")?;
-        let want_heads: Vec<i64> = (0..ALL_BLOCKS).map(|il| head_count(il) as i64).collect();
+        let want_heads: Vec<i64> = (0..total).map(|il| head_count(il) as i64).collect();
         if heads != want_heads.as_slice() { return Err(format!("hy_v4_flash.attention.head_count is not {want_heads:?}: only Hy4.1 flash is supported")); }
         let swa = bools(g, "attention.sliding_window_pattern").ok_or("hy_v4_flash.attention.sliding_window_pattern is missing")?;
-        let want_swa: Vec<bool> = (0..ALL_BLOCKS).map(is_swa).collect();
+        let want_swa: Vec<bool> = (0..total).map(is_swa).collect();
         if swa != want_swa { return Err("hy_v4_flash.attention.sliding_window_pattern is not the Hy4.1 flash pattern".into()); }
         let idx = bools(g, "attention.indexer.types").ok_or("hy_v4_flash.attention.indexer.types is missing")?;
         let want_idx: Vec<bool> = (0..BLOCKS).map(has_indexer).collect();
         if idx != want_idx { return Err("hy_v4_flash.attention.indexer.types is not the Hy4.1 flash pattern".into()); }
         let clamp = floats(g, "swiglu_clamp_exp").ok_or("hy_v4_flash.swiglu_clamp_exp is missing")?;
-        if clamp.len() != ALL_BLOCKS || clamp.iter().any(|&x| (x - CLAMP).abs() > 1e-6) { return Err("hy_v4_flash.swiglu_clamp_exp is not 10.0 for every block".into()); }
+        if clamp.len() != total || clamp.iter().any(|&x| (x - CLAMP).abs() > 1e-6) { return Err("hy_v4_flash.swiglu_clamp_exp is not 10.0 for every block".into()); }
 
         let layers = ints(g, "ple.layers").ok_or("hy_v4_flash.ple.layers is missing")?;
         let want_layers: Vec<i64> = ENGRAM_LAYERS.iter().map(|&x| x as i64).collect();
@@ -421,9 +450,9 @@ impl Model {
         want(g, "output_hc_scale.weight", gguf::F32, &[1], 0)?;
         want(g, "output_norm.weight", gguf::F32, &[H], 0)?;
         want(g, "token_embd.weight", gguf::Q8_0, &[H, VOCAB], 0)?;
-        want(g, "per_layer_token_embd.weight", gguf::F8, &[ENGRAM_ROW, ENGRAM_ROWS], 1)?;
+        want_any(g, "per_layer_token_embd.weight", &[gguf::F8, gguf::IQ4_NL], &[ENGRAM_ROW, ENGRAM_ROWS], 1)?;
         for b in 0..BLOCKS { check_block(g, b)?; }
-        check_nextn(g)?;
+        if has_nextn { check_nextn(g)?; }
         check_offsets(g)?;
         Ok(())
     }
@@ -431,7 +460,9 @@ impl Model {
     /// The Engram table in its own shard, opened as rows on the drive.
     pub fn table(g: &Gguf) -> Result<Rows, String> {
         let x = g.tensor("per_layer_token_embd.weight")?;
-        if x.ty != gguf::F8 || x.dims.as_slice() != [ENGRAM_ROW, ENGRAM_ROWS] { return Err(format!("{}: expected F8 [{ENGRAM_ROW}, {ENGRAM_ROWS}], found type {} {:?}", x.name, x.ty, x.dims)); }
+        if !matches!(x.ty, gguf::F8 | gguf::IQ4_NL) || x.dims.as_slice() != [ENGRAM_ROW, ENGRAM_ROWS] {
+            return Err(format!("{}: expected F8 or IQ4_NL [{ENGRAM_ROW}, {ENGRAM_ROWS}], found type {} {:?}", x.name, x.ty, x.dims));
+        }
         if x.file == 0 || x.file >= g.paths.len() { return Err("the Engram table is not in the second shard".into()); }
         let len = std::fs::metadata(&g.paths[x.file]).map_err(|e| format!("{}: {e}", g.paths[x.file].display()))?.len();
         let end = x.off.checked_add(x.bytes_of(x.count()) as u64).ok_or("the Engram table's end overflows")?;
@@ -444,8 +475,12 @@ impl Model {
 
     pub fn load_draft(g: &Gguf, threads: usize, with_nextn: bool) -> Result<Model, String> {
         Model::check(g)?;
+        if with_nextn && !g.tensors.contains_key("blk.42.nextn.eh_proj.weight") {
+            return Err("this Hy4 file has no nextn block: --draft on is not available".into());
+        }
         let table = Table::load(g)?;
         let rows = Model::table(g)?;
+        let table_ty = g.tensor("per_layer_token_embd.weight")?.ty;
         let mut l = Loader::new(g, false);
         let Plan { blocks, head, output_norm, head_hc, kinds, nextn } = plan(&mut l, with_nextn)?;
         let embed_bytes = VOCAB * H / 32 * 34;
@@ -462,7 +497,7 @@ impl Model {
         let classes = Sizes::of(&layer_sizes);
         let vram = l.v.total;
         let rope_sections = g.meta.contains_key(&key("rope.dimension_sections"));
-        Ok(Model { blocks, head, output_norm, head_hc, nextn, table, rows, store: Store::none(), classes, kinds, names: vec![], source: None, later, host: embed_bytes + crate::rows::CACHE, embed_dev, ctx, vram, rope_sections })
+        Ok(Model { blocks, head, output_norm, head_hc, nextn, table, rows, store: Store::none(), classes, kinds, names: vec![], source: None, later, host: embed_bytes + crate::rows::CACHE, embed_dev, ctx, vram, rope_sections, table_ty })
     }
 
     pub fn all(&self) -> usize { self.kinds.len() * EXPERTS }
@@ -477,6 +512,17 @@ impl Model {
     pub fn cost(&self) -> (f64, f64) { kq::COST }
     pub fn timed(&self) -> Option<(f64, f64)> { Some(kq::TIMED) }
     pub fn usual() -> Option<Vec<f32>> { None }
+    /// Whether the routed-expert kernels can compute this kind (all trunk kinds; block 42 uses the BF16-to-Q8 path).
+    pub fn gpu_kind(kind: u16) -> bool { kind != NEXTN_KIND }
+    /// Encoded gate/up and down format bits for the Hy4 expert kernels.
+    pub fn kernel_kind(kind: u16) -> i32 {
+        let bits = |ty: u32| match ty {
+            gguf::Q4_K => 4, gguf::Q5_K => 5, gguf::Q6_K => 6, gguf::IQ4_XS => 14,
+            _ => panic!("Hy4 routed expert type {ty} has no kernel"),
+        };
+        let (up, down) = kq::KINDS[kind as usize];
+        (bits(up) << 8) | bits(down)
+    }
     pub fn weights(&self, id: usize) -> maths::E {
         match self.kinds[id / EXPERTS] {
             NEXTN_KIND => maths::E { p: self.expert(id), kind: 0, more: std::ptr::null() },
@@ -598,6 +644,15 @@ impl Loader<'_> {
         let v = self.g.floats(name)?;
         Ok(self.dev(&v))
     }
+    fn q8_or_f32(&mut self, name: &str, k: usize, n: usize) -> Result<(Mat, Ptr), String> {
+        let t = self.g.tensor(name)?;
+        if t.dims.as_slice() != [k, n] { return Err(format!("{name}: expected [{k}, {n}], found {:?}", t.dims)); }
+        match t.ty {
+            gguf::Q8_0 => Ok((self.q8(name, k, n)?, 0)),
+            gguf::F32 => Ok((Mat::default(), self.floats(name, k * n)?)),
+            _ => Err(format!("{name}: expected Q8_0 or F32, found type {}", t.ty)),
+        }
+    }
     fn q8(&mut self, name: &str, k: usize, n: usize) -> Result<Mat, String> {
         let t = self.g.tensor(name)?;
         if t.ty != gguf::Q8_0 || t.dims.as_slice() != [k, n] { return Err(format!("{name}: expected Q8_0 [{k}, {n}], found type {} {:?}", t.ty, t.dims)); }
@@ -662,15 +717,17 @@ fn plan(l: &mut Loader, with_nextn: bool) -> Result<Plan, String> {
         let hc_attn = Half { func: l.floats(&n("hc_attn_fn.weight"), 4 * H * HC_MIX)?, base: l.floats(&n("hc_attn_base.weight"), HC_MIX)?, scale: l.floats(&n("hc_attn_scale.weight"), 2)? };
         let hc_ffn = Half { func: l.floats(&n("hc_ffn_fn.weight"), 4 * H * HC_MIX)?, base: l.floats(&n("hc_ffn_base.weight"), HC_MIX)?, scale: l.floats(&n("hc_ffn_scale.weight"), 2)? };
         let indexer = if has_indexer(b) {
+            let (comp_gate, comp_gate_f32) = l.q8_or_f32(&n("indexer_compressor_gate.weight"), INDEXER_KEY, INDEXER_KEY)?;
+            let (comp_value, comp_value_f32) = l.q8_or_f32(&n("indexer_compressor_value.weight"), INDEXER_KEY, INDEXER_KEY)?;
             Some(Indexer {
                 attn_k: l.q8(&n("indexer.attn_k.weight"), H, INDEXER_KEY)?,
                 attn_q_b: l.q8(&n("indexer.attn_q_b.weight"), QR, INDEXER_HEADS * INDEXER_KEY)?,
                 k_norm: l.floats(&n("indexer.k_norm.weight"), INDEXER_KEY)?,
                 proj: l.floats(&n("indexer.proj.weight"), H * INDEXER_HEADS)?,
                 comp_ape: l.floats(&n("indexer_compressor_ape.weight"), INDEXER_KEY * KPOOL)?,
-                comp_gate: l.q8(&n("indexer_compressor_gate.weight"), INDEXER_KEY, INDEXER_KEY)?,
+                comp_gate, comp_gate_f32,
                 comp_norm: l.floats(&n("indexer_compressor_norm.weight"), INDEXER_KEY)?,
-                comp_value: l.q8(&n("indexer_compressor_value.weight"), INDEXER_KEY, INDEXER_KEY)?,
+                comp_value, comp_value_f32,
             })
         } else { None };
         let attn = Attn {
@@ -698,9 +755,12 @@ fn plan(l: &mut Loader, with_nextn: bool) -> Result<Plan, String> {
             }
         } else {
             let down_name = n("ffn_down_exps.weight");
+            let gate_ty = l.g.tensor(&n("ffn_gate_exps.weight"))?.ty;
+            let up_ty = l.g.tensor(&n("ffn_up_exps.weight"))?.ty;
             let down_ty = l.g.tensor(&down_name)?.ty;
-            let kind = kq::KINDS.iter().position(|&(up, down)| up == gguf::Q4_K && down == down_ty)
-                .ok_or_else(|| format!("{down_name}: type {down_ty} is not one of the Hy4 routed expert kinds"))?;
+            if gate_ty != up_ty { return Err(format!("blk.{b}: gate and up expert types differ ({gate_ty} and {up_ty})")); }
+            let kind = kq::KINDS.iter().position(|&(up, down)| up == gate_ty && down == down_ty)
+                .ok_or_else(|| format!("{down_name}: routed expert types {gate_ty}/{up_ty}/{down_ty} are not a supported Hy4 kind"))?;
             kinds.push(kind as u16);
             for (which, suffix) in EXPS.iter().enumerate() {
                 let name = n(&format!("ffn_{suffix}_exps.weight"));
@@ -744,8 +804,10 @@ fn plan(l: &mut Loader, with_nextn: bool) -> Result<Plan, String> {
             proj: l.floats_any(&n("indexer.proj.weight"), H * INDEXER_HEADS)?,
             comp_ape: l.floats(&n("indexer_compressor_ape.weight"), INDEXER_KEY * KPOOL)?,
             comp_gate: l.q8_bf16(&n("indexer_compressor_gate.weight"), INDEXER_KEY, INDEXER_KEY, INDEXER_KEY, 0)?,
+            comp_gate_f32: 0,
             comp_norm: l.floats(&n("indexer_compressor_norm.weight"), INDEXER_KEY)?,
             comp_value: l.q8_bf16(&n("indexer_compressor_value.weight"), INDEXER_KEY, INDEXER_KEY, INDEXER_KEY, 0)?,
+            comp_value_f32: 0,
         };
         let attn = Attn {
             norm: l.floats(&n("attn_norm.weight"), H)?,
