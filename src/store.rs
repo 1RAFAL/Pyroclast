@@ -108,6 +108,7 @@ impl Store {
         Store::sized_with(sizes, class, places, group, parts, direct, on_ssd, true, true)
     }
     /// The same in ordinary RAM, with no page-locked places: for experts only the processor reads.
+    #[cfg(test)]
     pub fn sized_unlocked(sizes: Sizes, class: Vec<u8>, places: usize, parts: u8, direct: Vec<Ptr>, on_ssd: bool) -> Result<Store, String> {
         Store::sized_with(sizes, class, places, 1, parts, direct, on_ssd, false, false)
     }

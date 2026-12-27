@@ -1,7 +1,5 @@
 // The sizes Hy4.1 flash's routed-expert math uses: the Qwen4 expert files are compiled once more with these numbers.
 pub const NEXT: bool = false;
-/// Hy4 has two extra routed-expert kinds: IQ4_XS gate/up with IQ4_XS or Q5_K down.
-pub const HY4: bool = true;
 pub const NAME: &str = "Hy4.1 flash";
 /// Routed experts run in the 1536-wide latent space.
 pub const H: usize = 1536;
