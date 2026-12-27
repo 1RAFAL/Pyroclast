@@ -48,8 +48,8 @@ New warm read (4,157–4,347 tok/s) is above BetterBench 2K (4,094) and the pre-
 
 ## Fresh checks on upstream 0.6.24 (2026-12-27)
 
-- Clean upstream v0.6.24 (`9b79d5a`), fresh checkout and target directory, binary sha256 `71cc831303b59e18d34695efa35a89a3dee4fe8b8a3c35d3e2b186cb690ca46e`: full NemoChonk `check --ctx 16384 --reserve 3 --at 1,60,1500,2040,2200,3000,5000 --n 12` exit 0; all seven positions pass and the drawing checks match (`upstream-0624-check.txt`).
-- This branch (`836ccb7` plus these docs), fresh checkout and target directory, binary sha256 `4a070137ceaba522e74251f2ec20fedc5bba15d5e108ec640e66cc8109d043ea`: the same full check exit 0; all seven positions pass and the drawing checks match (`branch-0624-check.txt`). The short `--at 1 --n 1` check also exited 0.
+- Clean upstream v0.6.24 (`9b79d5a`), fresh checkout and target directory, binary sha256 `71cc831303b59e18d34695efa35a89a3dee4fe8b8a3c35d3e2b186cb690ca46e`: full NemoChonk `check --ctx 16384 --reserve 3 --at 1,60,1500,2040,2200,3000,5000 --n 12` exit 0; all seven positions pass and the drawing checks match (`upstream-0624-check.txt`). The short `--at 1 --n 1` check also exited 0 (`upstream-0624-small-check.txt`).
+- This branch (source commit `836ccb7`, fresh checkout and target directory, binary sha256 `4a070137ceaba522e74251f2ec20fedc5bba15d5e108ec640e66cc8109d043ea`): the same full check exit 0; all seven positions pass and the drawing checks match (`branch-0624-check.txt`). The short `--at 1 --n 1` check also exited 0 (`branch-0624-small-check.txt`).
 - An earlier run crashed in `verify_sampler` drawing with HIP illegal memory access (exit 134). That binary was built while two checkouts shared one Cargo target directory. Fresh builds of upstream v0.6.24 and of this branch do not crash, so the abort was not pre-existing and not caused by the prefill split.
 
 ## Result
