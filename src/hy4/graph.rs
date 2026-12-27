@@ -74,6 +74,9 @@ kernels! {
     d_put4 d_embed d_engram_norm d_engram_kv d_engram_delta d_head_bf16 p_head_bf16 p_kv_store
     d_route_shared d_route_share d_experts_shared1 d_experts_shared2 d_merge_shared
     p_route_shared p_groups_s1 p_groups_s2 p_merge_shared
+    d_embed_any p_any p_any_glu d_head_any p_head_any
+    p_absorb_q_any p_attn_swa_any p_attn_swa_long_any p_attn_sparse_any
+    d_experts_shared1_any d_experts_shared2_any p_groups_s1_any p_groups_s2_any
 }
 
 struct Batched;
@@ -234,6 +237,14 @@ impl Engine {
 #[repr(C)] #[derive(Clone, Copy)] struct AddArgs { a: Ptr, b: Ptr, n: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct P8Args { w: Ptr, s: Ptr, x: Ptr, y: Ptr, bias: Ptr, k: i32, rows: i32, t: i32, scale: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct P8GluArgs { gw: Ptr, gs: Ptr, uw: Ptr, us: Ptr, x: Ptr, mid: Ptr, k: i32, rows: i32, t: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct PAnyArgs { w: Ptr, x: Ptr, y: Ptr, bias: Ptr, fmt: u32, k: i32, rows: i32, t: i32, stride: i32, scale: f32 }
+#[repr(C)] #[derive(Clone, Copy)] struct PAnyGluArgs { gw: Ptr, uw: Ptr, x: Ptr, mid: Ptr, gfmt: u32, ufmt: u32, k: i32, rows: i32, t: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct HeadAnyArgs { w: Ptr, x: Ptr, y: Ptr, fmt: u32, k: i32, rows: i32, scale: f32 }
+#[repr(C)] #[derive(Clone, Copy)] struct PHeadAnyArgs { w: Ptr, x: Ptr, y: Ptr, fmt: u32, k: i32, rows: i32, t: i32, scale: f32, stride: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct EmbedAnyArgs { table: Ptr, y: Ptr, row: u32, fmt: u32 }
+#[repr(C)] #[derive(Clone, Copy)] struct PAbsorbAnyArgs { qraw: Ptr, qcur: Ptr, kw: Ptr, ks: Ptr, heads: i32, t: i32, kfmt: u32 }
+#[repr(C)] #[derive(Clone, Copy)] struct PAttnSwaAnyArgs { q: Ptr, ring: Ptr, fresh: Ptr, sinks: Ptr, vw: Ptr, vs: Ptr, out: Ptr, work: Ptr, starts: Ptr, pos0: i32, t: i32, vfmt: u32 }
+#[repr(C)] #[derive(Clone, Copy)] struct PAttnSparseAnyArgs { q: Ptr, cache: Ptr, cells: Ptr, sinks: Ptr, vw: Ptr, vs: Ptr, out: Ptr, n_cells: i32, t: i32, vfmt: u32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PF32Args { w: Ptr, x: Ptr, y: Ptr, k: i32, rows: i32, t: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PSandwichArgs { x: Ptr, w: Ptr, st: Ptr, mix: Ptr, n: i32, t: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PRopeArgs { x: Ptr, turns: Ptr, pos: Ptr, p0: i32, p1: i32, p2: i32, n: i32, stride: i32, off: i32, mrope: i32, t: i32 }
@@ -406,10 +417,16 @@ impl Engine {
     }
 
     fn gemv(&self, m: &Head, x: Ptr, y: Ptr, t: usize) {
-        if t == 1 {
-            self.main.launch(self.k.d_head_bf16, (m.n.div_ceil(8) as u32, 1), 256, &HeadArgs { w: m.w, x, y, k: m.k as i32, rows: m.n as i32, scale: 1.0 });
+        if m.fmt == 0 {
+            if t == 1 {
+                self.main.launch(self.k.d_head_bf16, (m.n.div_ceil(8) as u32, 1), 256, &HeadArgs { w: m.w, x, y, k: m.k as i32, rows: m.n as i32, scale: 1.0 });
+            } else {
+                self.main.launch(self.k.p_head_bf16, (m.n.div_ceil(8) as u32, 1), 256, &PHeadArgs { w: m.w, x, y, k: m.k as i32, rows: m.n as i32, t: t as i32, scale: 1.0, stride: LOGITS as i32 });
+            }
+        } else if t == 1 {
+            self.main.launch(self.k.d_head_any, (m.n.div_ceil(8) as u32, 1), 256, &HeadAnyArgs { w: m.w, x, y, fmt: m.fmt, k: m.k as i32, rows: m.n as i32, scale: 1.0 });
         } else {
-            self.main.launch(self.k.p_head_bf16, (m.n.div_ceil(8) as u32, 1), 256, &PHeadArgs { w: m.w, x, y, k: m.k as i32, rows: m.n as i32, t: t as i32, scale: 1.0, stride: LOGITS as i32 });
+            self.main.launch(self.k.p_head_any, (m.n.div_ceil(8) as u32, 1), 256, &PHeadAnyArgs { w: m.w, x, y, fmt: m.fmt, k: m.k as i32, rows: m.n as i32, t: t as i32, scale: 1.0, stride: LOGITS as i32 });
         }
     }
     fn top(&self, v: Ptr, out: Ptr, stride: usize, n0: usize, inc: usize, t: usize) {
@@ -438,8 +455,13 @@ impl Engine {
         let groups = sc.groups + (b.g0 * 16) as Ptr;
         let tasks = sc.tasks + (b.t0 * 4) as Ptr;
         let kind = model::Model::kernel_kind(m.kinds[layer]);
-        self.main.launch(self.k.p_groups_s1, (XM.div_ceil(32) as u32, n), 192, &PGroupsS1Args { groups, tasks, x: sc.latf, mid: sc.expert_mid, kind });
-        self.main.launch(self.k.p_groups_s2, (LATENT.div_ceil(64) as u32, n), 192, &PGroupsS2Args { groups, tasks, mid: sc.expert_mid, part: sc.part, kind });
+        if model::Model::is_any_kind(m.kinds[layer]) {
+            self.main.launch(self.k.p_groups_s1_any, (XM.div_ceil(32) as u32, n), 192, &PGroupsS1Args { groups, tasks, x: sc.latf, mid: sc.expert_mid, kind });
+            self.main.launch(self.k.p_groups_s2_any, (LATENT.div_ceil(64) as u32, n), 192, &PGroupsS2Args { groups, tasks, mid: sc.expert_mid, part: sc.part, kind });
+        } else {
+            self.main.launch(self.k.p_groups_s1, (XM.div_ceil(32) as u32, n), 192, &PGroupsS1Args { groups, tasks, x: sc.latf, mid: sc.expert_mid, kind });
+            self.main.launch(self.k.p_groups_s2, (LATENT.div_ceil(64) as u32, n), 192, &PGroupsS2Args { groups, tasks, mid: sc.expert_mid, part: sc.part, kind });
+        }
     }
 
     /// Runs all 42 blocks for `toks` starting at token position `pos0`.
@@ -456,6 +478,20 @@ impl Engine {
         let model = self.m.clone();
         let sc = self.sc;
         let (s, k) = (self.main, self.k);
+        let proj = |m: &model::Mat, x: Ptr, y: Ptr, bias: Ptr, width: usize, rows: usize, t: usize| {
+            if m.fmt == 0 {
+                s.launch(k.p_q8, (rows.div_ceil(16) as u32, 1), 256, &P8Args { w: m.w, s: m.s, x, y, bias, k: width as i32, rows: rows as i32, t: t as i32, scale: 1.0 });
+            } else {
+                s.launch(k.p_any, (rows.div_ceil(8) as u32, 1), 256, &PAnyArgs { w: m.w, x, y, bias, fmt: m.fmt, k: width as i32, rows: rows as i32, t: t as i32, stride: rows as i32, scale: 1.0 });
+            }
+        };
+        let glu = |g: &model::Mat, u: &model::Mat, x: Ptr, mid: Ptr, width: usize, rows: usize, t: usize| {
+            if g.fmt == 0 && u.fmt == 0 {
+                s.launch(k.p_q8_glu, (rows.div_ceil(8) as u32, 1), 256, &P8GluArgs { gw: g.w, gs: g.s, uw: u.w, us: u.s, x, mid, k: width as i32, rows: rows as i32, t: t as i32 });
+            } else {
+                s.launch(k.p_any_glu, (rows.div_ceil(8) as u32, 1), 256, &PAnyGluArgs { gw: g.w, uw: u.w, x, mid, gfmt: g.fmt, ufmt: u.fmt, k: width as i32, rows: rows as i32, t: t as i32 });
+            }
+        };
         let mrope = (model.rope_sections || !self.pictures.is_empty()) as i32;
         let pos_host: Vec<i32> = posv.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
         let start_host: Vec<i32> = starts.clone();
@@ -476,7 +512,12 @@ impl Engine {
         for i in 0..n {
             let tok = toks[i];
             if tok >> 31 == 0 {
-                s.launch(k.d_embed, (1, 1), 128, &EmbedArgs { table: model.embed_dev, y: sc.st + (i * 4 * H * 4) as Ptr, row: tok });
+                let y = sc.st + (i * 4 * H * 4) as Ptr;
+                if model.embed_fmt == 0 {
+                    s.launch(k.d_embed, (1, 1), 128, &EmbedArgs { table: model.embed_dev, y, row: tok });
+                } else {
+                    s.launch(k.d_embed_any, (1, 1), 128, &EmbedAnyArgs { table: model.embed_dev, y, row: tok, fmt: model.embed_fmt });
+                }
             }
         }
         for (at, pic) in &self.pictures {
@@ -503,28 +544,36 @@ impl Engine {
                 let mi = model::engram_index(b).unwrap();
                 let rows_ptr = sc.eng_rows + (mi * ENGRAM_COLS * row_bytes) as Ptr;
                 s.launch(k.d_engram_norm, (n as u32, 1), 256, &EngramNormArgs { rows: rows_ptr, norm: eng.lookup_norm, valid: sc.valid, y: sc.eng_norm, t: n as i32, row_stride: near_bytes as i32, row_bytes: row_bytes as i32, kind: engram_kind });
-                s.launch(k.p_q8, ((5 * H / 16) as u32, 1), 256, &P8Args { w: eng.kv.w, s: eng.kv.s, x: sc.eng_norm, y: sc.eng_kv, bias: eng.kv_b, k: eng.kv.k as i32, rows: eng.kv.n as i32, t: n as i32, scale: 1.0 });
+                proj(&eng.kv, sc.eng_norm, sc.eng_kv, eng.kv_b, eng.kv.k, eng.kv.n, n);
                 s.launch(k.d_engram_delta, (n as u32, 1), 256, &EngramDeltaArgs { st: sc.st, kv: sc.eng_kv, gate: eng.gate, pre_gamma: eng.pre_gamma, hc_scale: eng.hc_scale, valid: sc.valid, t: n as i32 });
             }
             let hc = &blk.hc_attn;
             s.launch(k.d_ihc_pre, (n as u32, 1), 256, &IhcPreArgs { h: sc.st, f: hc.func, scale: hc.scale, base: hc.base, cur: sc.cur, mix: sc.mix1, n: H as i32, t: n as i32 });
             s.launch(k.d_rms_norm, (n as u32, 1), 256, &RmsArgs { x: sc.cur, w: blk.attn.norm, y: sc.xn, n: H as i32, rows: n as i32, eps: NORM_EPS as f32 });
             let att = &blk.attn;
-            s.launch(k.p_q8, ((QR / 16) as u32, 1), 256, &P8Args { w: att.q_a.w, s: att.q_a.s, x: sc.xn, y: sc.qr_raw, bias: 0, k: H as i32, rows: QR as i32, t: n as i32, scale: 1.0 });
+            proj(&att.q_a, sc.xn, sc.qr_raw, 0, H, QR, n);
             s.launch(k.d_rms_norm, (n as u32, 1), 256, &RmsArgs { x: sc.qr_raw, w: att.q_a_norm, y: sc.qr, n: QR as i32, rows: n as i32, eps: NORM_EPS as f32 });
             let qrows = heads * KEY_MLA;
-            s.launch(k.p_q8, ((qrows / 16) as u32, 1), 256, &P8Args { w: att.q_b.w, s: att.q_b.s, x: sc.qr, y: sc.qraw, bias: 0, k: QR as i32, rows: qrows as i32, t: n as i32, scale: 1.0 });
+            proj(&att.q_b, sc.qr, sc.qraw, 0, QR, qrows, n);
             s.launch(k.p_rope, (heads as u32, n as u32), 32, &PRopeArgs { x: sc.qraw, turns, pos: sc.chunk_pos, p0: 0, p1: 0, p2: 0, n: heads as i32, stride: KEY_MLA as i32, off: NOPE as i32, mrope, t: n as i32 });
-            s.launch(k.p_absorb_q, ((heads * (KVR / 8)) as u32, n as u32), 256, &PAbsorbArgs { qraw: sc.qraw, qcur: sc.qcur, kw: att.k_b.w, ks: att.k_b.s, heads: heads as i32, t: n as i32 });
-            s.launch(k.p_q8, ((KEY_LEN / 16) as u32, 1), 256, &P8Args { w: att.kv_a_mqa.w, s: att.kv_a_mqa.s, x: sc.xn, y: sc.kvraw, bias: 0, k: H as i32, rows: KEY_LEN as i32, t: n as i32, scale: 1.0 });
+            if att.k_b.fmt == 0 {
+                s.launch(k.p_absorb_q, ((heads * (KVR / 8)) as u32, n as u32), 256, &PAbsorbArgs { qraw: sc.qraw, qcur: sc.qcur, kw: att.k_b.w, ks: att.k_b.s, heads: heads as i32, t: n as i32 });
+            } else {
+                s.launch(k.p_absorb_q_any, ((heads * (KVR / 8)) as u32, n as u32), 256, &PAbsorbAnyArgs { qraw: sc.qraw, qcur: sc.qcur, kw: att.k_b.w, ks: att.k_b.s, heads: heads as i32, t: n as i32, kfmt: att.k_b.fmt });
+            }
+            proj(&att.kv_a_mqa, sc.xn, sc.kvraw, 0, H, KEY_LEN, n);
             s.launch(k.d_mla_kv, (n as u32, 1), 256, &MlaKvArgs { raw: sc.kvraw, norm: att.kv_a_norm, out: sc.kv_chunk, turns, pos: sc.chunk_pos, p0: 0, p1: 0, p2: 0, n: n as i32, mrope });
             if !sparse {
                 let base = self.swa_base(b);
-                let args = PAttnSwaArgs { q: sc.qcur, ring: base, fresh: sc.kv_chunk, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, work: sc.swa_work, starts: sc.chunk_start, pos0: pos0 as i32, t: n as i32 };
-                if starts.iter().enumerate().any(|(i, &s)| pos0 + i + 1 - s as usize > model::SWA) {
-                    s.launch(k.p_attn_swa_long, (HEADS_SWA as u32, 1), 256, &args);
+                let long = starts.iter().enumerate().any(|(i, &s)| pos0 + i + 1 - s as usize > model::SWA);
+                if att.v_b.fmt == 0 {
+                    let args = PAttnSwaArgs { q: sc.qcur, ring: base, fresh: sc.kv_chunk, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, work: sc.swa_work, starts: sc.chunk_start, pos0: pos0 as i32, t: n as i32 };
+                    if long { s.launch(k.p_attn_swa_long, (HEADS_SWA as u32, 1), 256, &args); }
+                    else { s.launch(k.p_attn_swa, ((HEADS_SWA / 2) as u32, n as u32), 256, &args); }
                 } else {
-                    s.launch(k.p_attn_swa, ((HEADS_SWA / 2) as u32, n as u32), 256, &args);
+                    let args = PAttnSwaAnyArgs { q: sc.qcur, ring: base, fresh: sc.kv_chunk, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, work: sc.swa_work, starts: sc.chunk_start, pos0: pos0 as i32, t: n as i32, vfmt: att.v_b.fmt };
+                    if long { s.launch(k.p_attn_swa_long_any, (HEADS_SWA as u32, 1), 256, &args); }
+                    else { s.launch(k.p_attn_swa_any, ((HEADS_SWA / 2) as u32, n as u32), 256, &args); }
                 }
                 let total = (n * KEY_LEN) as u32;
                 s.launch(k.p_kv_store, (total.div_ceil(256), 1), 256, &PKvStoreArgs { src: sc.kv_chunk, dst: base, pos0: pos0 as i32, n: n as i32, slots: 0 });
@@ -532,9 +581,9 @@ impl Engine {
                 let ix = att.indexer.as_ref().expect("sparse block has an indexer");
                 let ibase = self.indexer_base(b);
                 let sbase = self.sparse_base(b);
-                s.launch(k.p_q8, ((INDEXER_HEADS * INDEXER_KEY / 16) as u32, 1), 256, &P8Args { w: ix.attn_q_b.w, s: ix.attn_q_b.s, x: sc.qr, y: sc.idx_q, bias: 0, k: QR as i32, rows: (INDEXER_HEADS * INDEXER_KEY) as i32, t: n as i32, scale: 1.0 });
+                proj(&ix.attn_q_b, sc.qr, sc.idx_q, 0, QR, INDEXER_HEADS * INDEXER_KEY, n);
                 s.launch(k.p_rope, (INDEXER_HEADS as u32, n as u32), 32, &PRopeArgs { x: sc.idx_q, turns, pos: sc.chunk_pos, p0: 0, p1: 0, p2: 0, n: INDEXER_HEADS as i32, stride: INDEXER_KEY as i32, off: (INDEXER_KEY - ROT) as i32, mrope, t: n as i32 });
-                s.launch(k.p_q8, ((INDEXER_KEY / 16) as u32, 1), 256, &P8Args { w: ix.attn_k.w, s: ix.attn_k.s, x: sc.xn, y: sc.idx_ik_raw, bias: 0, k: H as i32, rows: INDEXER_KEY as i32, t: n as i32, scale: 1.0 });
+                proj(&ix.attn_k, sc.xn, sc.idx_ik_raw, 0, H, INDEXER_KEY, n);
                 s.launch(k.d_rms_norm, (n as u32, 1), 256, &RmsArgs { x: sc.idx_ik_raw, w: ix.k_norm, y: sc.idx_ik, n: INDEXER_KEY as i32, rows: n as i32, eps: NORM_EPS as f32 });
                 s.launch(k.p_indexer_store, ((2 * INDEXER_KEY / 8) as u32, n as u32), 256, &PIdxStoreArgs { ik: sc.idx_ik, vw: ix.comp_value.w, vs: ix.comp_value.s, gw: ix.comp_gate.w, gs: ix.comp_gate.s, vf: ix.comp_value_f32, gf: ix.comp_gate_f32, out: ibase + (pos0 * IDX_BYTES) as Ptr, t: n as i32 });
                 let iw_scale = 1.0f32 / ((INDEXER_KEY * INDEXER_HEADS) as f32).sqrt();
@@ -553,13 +602,17 @@ impl Engine {
                 s.launch(k.d_indexer_topk, (1, n as u32), 256, &TopkArgs { scores: sc.scores, pools: sc.pool_cells, tail: sc.tail, out: sc.selected, n: max_sel as i32, pos0: pos0 as i32, t: n as i32, stride: max_pool as i32 });
                 let total = (n * KEY_LEN) as u32;
                 s.launch(k.p_kv_store, (total.div_ceil(256), 1), 256, &PKvStoreArgs { src: sc.kv_chunk, dst: sbase, pos0: pos0 as i32, n: n as i32, slots: 0 });
-                s.launch(k.p_attn_sparse, (HEADS_SPARSE as u32, n as u32), 256, &PAttnSparseArgs { q: sc.qcur, cache: sbase, cells: sc.selected, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, n_cells: TOP_K as i32, t: n as i32 });
+                if att.v_b.fmt == 0 {
+                    s.launch(k.p_attn_sparse, (HEADS_SPARSE as u32, n as u32), 256, &PAttnSparseArgs { q: sc.qcur, cache: sbase, cells: sc.selected, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, n_cells: TOP_K as i32, t: n as i32 });
+                } else {
+                    s.launch(k.p_attn_sparse_any, (HEADS_SPARSE as u32, n as u32), 256, &PAttnSparseAnyArgs { q: sc.qcur, cache: sbase, cells: sc.selected, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, n_cells: TOP_K as i32, t: n as i32, vfmt: att.v_b.fmt });
+                }
             }
             let vdim = heads * VAL_MLA;
-            s.launch(k.p_q8, ((vdim / 16) as u32, 1), 256, &P8Args { w: att.gate.w, s: att.gate.s, x: sc.xn, y: sc.gate_logits, bias: 0, k: H as i32, rows: vdim as i32, t: n as i32, scale: 1.0 });
+            proj(&att.gate, sc.xn, sc.gate_logits, 0, H, vdim, n);
             let flat = vdim * n;
             s.launch(k.d_gate_mul, (flat.div_ceil(256) as u32, 1), 256, &GateArgs { a: sc.attn_lat, g: sc.gate_logits, n: flat as i32 });
-            s.launch(k.p_q8, ((H / 16) as u32, 1), 256, &P8Args { w: att.output.w, s: att.output.s, x: sc.attn_lat, y: sc.attn_out, bias: 0, k: vdim as i32, rows: H as i32, t: n as i32, scale: 1.0 });
+            proj(&att.output, sc.attn_lat, sc.attn_out, 0, vdim, H, n);
             s.launch(k.p_sandwich, (n as u32, 1), 256, &PSandwichArgs { x: sc.attn_out, w: blk.attn.post_norm, st: sc.st, mix: sc.mix1, n: H as i32, t: n as i32 });
             let hf = &blk.hc_ffn;
             s.launch(k.d_ihc_pre, (n as u32, 1), 256, &IhcPreArgs { h: sc.st, f: hf.func, scale: hf.scale, base: hf.base, cur: sc.cur2, mix: sc.mix2, n: H as i32, t: n as i32 });
@@ -567,15 +620,16 @@ impl Engine {
             let ffn_src;
             match &blk.ffn {
                 Ffn::Dense { gate, up, down } => {
-                    s.launch(k.p_q8_glu, ((DENSE_FFN / 8) as u32, 1), 256, &P8GluArgs { gw: gate.w, gs: gate.s, uw: up.w, us: up.s, x: sc.xn, mid: sc.ffn_mid, k: H as i32, rows: DENSE_FFN as i32, t: n as i32 });
-                    s.launch(k.p_q8, ((H / 16) as u32, 1), 256, &P8Args { w: down.w, s: down.s, x: sc.ffn_mid, y: sc.ffn_out, bias: 0, k: DENSE_FFN as i32, rows: H as i32, t: n as i32, scale: 1.0 });
+                    glu(gate, up, sc.xn, sc.ffn_mid, H, DENSE_FFN, n);
+                    proj(down, sc.ffn_mid, sc.ffn_out, 0, DENSE_FFN, H, n);
                     ffn_src = sc.ffn_out;
                 }
                 Ffn::Moe(moe) => {
                     s.launch(k.p_f32_rows, ((EXPERTS / 8) as u32, 1), 256, &PF32Args { w: moe.router, x: sc.xn, y: sc.route_logits, k: H as i32, rows: EXPERTS as i32, t: n as i32 });
-                    s.launch(k.p_q8, ((LATENT / 16) as u32, 1), 256, &P8Args { w: moe.routed_down.w, s: moe.routed_down.s, x: sc.xn, y: sc.latf, bias: 0, k: H as i32, rows: LATENT as i32, t: n as i32, scale: 1.0 });
+                    proj(&moe.routed_down, sc.xn, sc.latf, 0, H, LATENT, n);
                     let mi = b - 1;
                     let kind = model::Model::kernel_kind(model.kinds[mi]);
+                    let any = model::Model::is_any_kind(model.kinds[mi]);
                     if decode {
                         let seq = seq_of(self.step, mi);
                         let mail = self.mails as Ptr + (mi * VT * MAIL) as Ptr;
@@ -585,10 +639,15 @@ impl Engine {
                             s.launch(k.d_route_shared, (n as u32, 1), 32, &RouteSharedArgs { logits: sc.route_logits, bias: moe.bias, x: sc.latf, table: self.table + (mi * EXPERTS * 4) as Ptr, route: sc.route, mail, seq, batch: n as u32 });
                         }
                         let ram = self.share.map_or(0, |h| h.ram);
-                        s.launch(k.p_q8_glu, ((M / 8) as u32, 1), 256, &P8GluArgs { gw: moe.shared_gate.w, gs: moe.shared_gate.s, uw: moe.shared_up.w, us: moe.shared_up.s, x: sc.xn, mid: sc.shared_mid, k: H as i32, rows: M as i32, t: n as i32 });
-                        s.launch(k.p_q8, ((H / 16) as u32, 1), 256, &P8Args { w: moe.shared_down.w, s: moe.shared_down.s, x: sc.shared_mid, y: sc.shared_out, bias: 0, k: M as i32, rows: H as i32, t: n as i32, scale: 1.0 });
-                        s.launch(k.d_experts_shared1, ((M / 32) as u32, (n * KX) as u32), 192, &ExpertsShared1Args { arena: self.arena, ram, route: sc.route, x: sc.latf, mid: sc.expert_mid, kind });
-                        s.launch(k.d_experts_shared2, ((LATENT / 64) as u32, (n * KX) as u32), 192, &ExpertsShared2Args { arena: self.arena, ram, route: sc.route, mid: sc.expert_mid, y: sc.expert_out, kind });
+                        glu(&moe.shared_gate, &moe.shared_up, sc.xn, sc.shared_mid, H, M, n);
+                        proj(&moe.shared_down, sc.shared_mid, sc.shared_out, 0, M, H, n);
+                        if any {
+                            s.launch(k.d_experts_shared1_any, ((M / 32) as u32, (n * KX) as u32), 192, &ExpertsShared1Args { arena: self.arena, ram, route: sc.route, x: sc.latf, mid: sc.expert_mid, kind });
+                            s.launch(k.d_experts_shared2_any, ((LATENT / 64) as u32, (n * KX) as u32), 192, &ExpertsShared2Args { arena: self.arena, ram, route: sc.route, mid: sc.expert_mid, y: sc.expert_out, kind });
+                        } else {
+                            s.launch(k.d_experts_shared1, ((M / 32) as u32, (n * KX) as u32), 192, &ExpertsShared1Args { arena: self.arena, ram, route: sc.route, x: sc.latf, mid: sc.expert_mid, kind });
+                            s.launch(k.d_experts_shared2, ((LATENT / 64) as u32, (n * KX) as u32), 192, &ExpertsShared2Args { arena: self.arena, ram, route: sc.route, mid: sc.expert_mid, y: sc.expert_out, kind });
+                        }
                         let cpu = self.replies as Ptr + (mi * VT * XO * 4) as Ptr;
                         let flag = self.reply_flags as Ptr + (mi * 64) as Ptr;
                         s.launch(k.d_merge_shared, (LATENT.div_ceil(256) as u32, n as u32), 256, &MergeSharedArgs { route: sc.route, gpu: sc.expert_out, cpu, flag, y: sc.lat_out, seq, batch: n as u32 });
@@ -597,12 +656,12 @@ impl Engine {
                         self.lat_to_ram(n);
                         let seq = self.signal();
                         self.flush();
-                        s.launch(k.p_q8_glu, ((M / 8) as u32, 1), 256, &P8GluArgs { gw: moe.shared_gate.w, gs: moe.shared_gate.s, uw: moe.shared_up.w, us: moe.shared_up.s, x: sc.xn, mid: sc.shared_mid, k: H as i32, rows: M as i32, t: n as i32 });
-                        s.launch(k.p_q8, ((H / 16) as u32, 1), 256, &P8Args { w: moe.shared_down.w, s: moe.shared_down.s, x: sc.shared_mid, y: sc.shared_out, bias: 0, k: M as i32, rows: H as i32, t: n as i32, scale: 1.0 });
+                        glu(&moe.shared_gate, &moe.shared_up, sc.xn, sc.shared_mid, H, M, n);
+                        proj(&moe.shared_down, sc.shared_mid, sc.shared_out, 0, M, H, n);
                         let cpu = self.experts(mi, n, seq);
                         s.launch(k.p_merge_shared, (LATENT.div_ceil(256) as u32, n as u32), 256, &PMergeSArgs { wts: self.h_wts as Ptr, on: self.h_on as Ptr, part: sc.part, cpu: if cpu { self.h_cpu as Ptr } else { 0 }, y: sc.lat_out });
                     }
-                    s.launch(k.p_q8, ((H / 16) as u32, 1), 256, &P8Args { w: moe.routed_up.w, s: moe.routed_up.s, x: sc.lat_out, y: sc.routed_full, bias: 0, k: LATENT as i32, rows: H as i32, t: n as i32, scale: 1.0 });
+                    proj(&moe.routed_up, sc.lat_out, sc.routed_full, 0, LATENT, H, n);
                     let flat = H * n;
                     s.launch(k.d_add, (flat.div_ceil(256) as u32, 1), 256, &AddArgs { a: sc.routed_full, b: sc.shared_out, n: flat as i32 });
                     ffn_src = sc.routed_full;

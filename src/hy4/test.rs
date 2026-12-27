@@ -1573,6 +1573,110 @@ fn prompt_parity(l: &mut Lab) {
     for p in [pw1, pw2, px, pd, pp, gd, gp, pfw, fd, fp, phw, hd, hp, pst0, pcur0, pmix0, st_d, st_p, turns, ppos, rd, rp, psrc, pdst] { hip::free(p); }
 }
 
+fn any_experts(l: &mut Lab) {
+    println!("Format-agnostic experts");
+    use super::{any, maths};
+    use crate::gguf::{IQ4_XS, Q2_K, Q3_K, Q4_K};
+    for types in [[Q2_K, Q2_K, Q2_K], [Q2_K, Q2_K, Q3_K], [Q3_K, Q3_K, Q3_K], [Q3_K, Q3_K, IQ4_XS], [Q3_K, Q3_K, Q4_K], [Q3_K, Q3_K, Q2_K], [IQ4_XS, IQ4_XS, Q3_K], [IQ4_XS, IQ4_XS, IQ4_XS]] {
+        let kind = any::kind(types).unwrap();
+        let mut slot = vec![0u8; any::used(kind)];
+        for which in 0..3 {
+            let ty = types[which];
+            let nb = (LAT * XM) / 256;
+            for i in 0..nb {
+                let mut raw: Vec<u8> = (0..kq::bytes(ty)).map(|_| l.next() as u8).collect();
+                for at in kq::halves_at(ty) {
+                    let h = f32_to_f16(0.0005 + (l.next() % 100) as f32 * 0.00002);
+                    raw[at..at + 2].copy_from_slice(&h.to_le_bytes());
+                }
+                let pos = i * 256;
+                let to = any::parts_of(slot.as_mut_ptr(), kind, which);
+                unsafe { kq::store(ty, &kq::read(ty, &raw), to, pos / 256, |j| any::seat(which, pos + j * 32)) };
+            }
+        }
+        let x = l.nums(LAT, 4.0);
+        let (pw, px, pmid, py) = (l.up(&slot), l.up(&x), l.room(XM * 4), l.room(LAT * 4));
+        let groups = l.up(&[PGroupDesc { w: pw, off: 0, cnt: 1 }]);
+        let toks = l.up(&[0i32]);
+        let dsts = l.up(&[0i32]);
+        l.run("p_groups_s1_any", (XM / 32, 1), 192, &PGroups1Args { groups, toks, x: px, mid: pmid, kind: kind as i32 });
+        l.run("p_groups_s2_any", (LAT / 64, 1), 192, &PGroups2Args { groups, dsts, mid: pmid, y: py, kind: kind as i32 });
+        let got = l.get::<f32>(py, LAT);
+        let mut want = vec![0f32; LAT];
+        let mut tmp = Vec::new();
+        unsafe { maths::expert(maths::E { p: slot.as_ptr(), kind: maths::ANY + kind, more: std::ptr::null() }, &[x.as_ptr()], &[want.as_mut_ptr()], &mut tmp) };
+        l.near(&format!("p_groups any kind {types:?} against CPU maths::expert"), &got, &wide(&want), 5e-5);
+        let off = 4 + KX * 4 + KX * 4;
+        let mut route = vec![0u8; 4 + KX * 12];
+        for k in 0..KX { route[off + k * 4..off + k * 4 + 4].copy_from_slice(&(-1i32).to_le_bytes()); }
+        route[off..off + 4].copy_from_slice(&0i32.to_le_bytes());
+        let proute = l.up(&route);
+        let (pm2, po2) = (l.room(KX * XM * 4), l.room(KX * LAT * 4));
+        l.run("d_experts_shared1_any", (XM / 32, KX), 192, &ExpertsShared1Args { arena: pw, ram: 0, route: proute, x: px, mid: pm2, kind: kind as i32 });
+        l.run("d_experts_shared2_any", (LAT / 64, KX), 192, &ExpertsShared2Args { arena: pw, ram: 0, route: proute, mid: pm2, y: po2, kind: kind as i32 });
+        let got2 = l.get::<f32>(po2, LAT);
+        l.near(&format!("d_experts_shared any kind {types:?} against CPU maths::expert"), &got2, &wide(&want), 5e-5);
+        for p in [pw, px, pmid, py, groups, toks, dsts, proute, pm2, po2] { hip::free(p); }
+    }
+}
+
+fn any_dense(l: &mut Lab) {
+    println!("Format-agnostic dense projections");
+    #[repr(C)] #[derive(Clone, Copy)] struct PAnyArgs { w: Ptr, x: Ptr, y: Ptr, bias: Ptr, fmt: u32, k: i32, rows: i32, t: i32, stride: i32, scale: f32 }
+    #[repr(C)] #[derive(Clone, Copy)] struct PAnyGluArgs { gw: Ptr, uw: Ptr, x: Ptr, mid: Ptr, gfmt: u32, ufmt: u32, k: i32, rows: i32, t: i32 }
+    const K: usize = 256;
+    const R: usize = 4;
+    const T: usize = 3;
+    let x = l.nums(T * K, 1.0);
+    let px = l.up(&x);
+    let bias = l.nums(R, 0.2);
+    let pb = l.up(&bias);
+    for ty in [crate::gguf::BF16, crate::gguf::Q2_K, crate::gguf::Q3_K, crate::gguf::Q4_K, crate::gguf::IQ4_XS] {
+        let (w, vals): (Vec<u8>, Vec<f64>) = if ty == crate::gguf::BF16 {
+            let mut raw = vec![0u16; R * K];
+            for i in 0..R * K { raw[i] = ((l.num() * 0.01).to_bits() >> 16) as u16; }
+            (raw.iter().flat_map(|v| v.to_le_bytes()).collect(), raw.iter().map(|&v| bf16_to_f32(v) as f64).collect())
+        } else {
+            let mut w = vec![0u8; kq::size(ty, R * K)];
+            let part = kq::parts_in(ty, w.as_mut_ptr(), R * K);
+            let mut vals = Vec::with_capacity(R * K);
+            for i in 0..(R * K / 256) {
+                let mut raw: Vec<u8> = (0..kq::bytes(ty)).map(|_| l.next() as u8).collect();
+                for at in kq::halves_at(ty) { let h = f32_to_f16(0.0005 + (l.next() % 100) as f32 * 0.00002); raw[at..at + 2].copy_from_slice(&h.to_le_bytes()); }
+                vals.extend(kq::values(ty, &raw).into_iter().map(|v| v as f64));
+                unsafe { kq::store(ty, &kq::read(ty, &raw), part, i, |c| i * 8 + c) };
+            }
+            (w, vals)
+        };
+        let pw = l.up(&w);
+        let py = l.room(T * R * 4);
+        l.run("p_any", (R.div_ceil(8), 1), 256, &PAnyArgs { w: pw, x: px, y: py, bias: pb, fmt: ty, k: K as i32, rows: R as i32, t: T as i32, stride: R as i32, scale: 1.0 });
+        let got = l.get::<f32>(py, T * R);
+        let mut want = vec![0f64; T * R];
+        for t in 0..T { for r in 0..R {
+            let mut acc = 0f64;
+            for i in 0..K { acc += vals[r * K + i] * x[t * K + i] as f64; }
+            want[t * R + r] = acc + bias[r] as f64;
+        } }
+        l.near(&format!("p_any fmt {ty} against row values"), &got, &want, 2e-4);
+        let (g, u) = (&w[..], &w[..]);
+        let pg = l.up(g);
+        let pu = l.up(u);
+        let pmid = l.room(T * R * 4);
+        l.run("p_any_glu", (R.div_ceil(8), 1), 256, &PAnyGluArgs { gw: pg, uw: pu, x: px, mid: pmid, gfmt: ty, ufmt: ty, k: K as i32, rows: R as i32, t: T as i32 });
+        let gotm = l.get::<f32>(pmid, T * R);
+        let mut wantm = vec![0f64; T * R];
+        for t in 0..T { for r in 0..R {
+            let mut acc = 0f64;
+            for i in 0..K { acc += vals[r * K + i] * x[t * K + i] as f64; }
+            wantm[t * R + r] = plain::silu(acc) * acc;
+        } }
+        l.near(&format!("p_any_glu fmt {ty} against row values"), &gotm, &wantm, 3e-4);
+        for p in [pw, pg, pu, py, pmid] { hip::free(p); }
+    }
+    hip::free(px); hip::free(pb);
+}
+
 pub fn run() -> Result<(), String> {
     let t0 = Instant::now();
     let mut l = Lab::new()?;
@@ -1581,6 +1685,8 @@ pub fn run() -> Result<(), String> {
     routing(&mut l);
     q8_kernels(&mut l);
     experts(&mut l);
+    any_experts(&mut l);
+    any_dense(&mut l);
     head(&mut l);
     rope(&mut l);
     mla_prep(&mut l);

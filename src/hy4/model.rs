@@ -1,6 +1,6 @@
 // Hy4.1 flash (hy_v4_flash): geometry, the loader of its trunk weights, its Engram table and its routed experts.
 #![allow(dead_code)]
-use super::{experts, kq, maths};
+use super::{any, experts, kq, maths};
 use super::table::Table;
 use crate::gguf::{self, Aligned, Gguf, Tensor};
 use crate::hip::{Ptr, Stream};
@@ -80,19 +80,30 @@ pub fn head_count(il: usize) -> usize { if is_sparse(il) { HEADS_SPARSE } else {
 pub fn has_indexer(il: usize) -> bool { INDEXER_LAYERS.contains(&il) }
 pub fn engram_index(il: usize) -> Option<usize> { ENGRAM_LAYERS.iter().position(|&x| x == il) }
 
-/// A Q8_0 matrix in VRAM: int8 [n][k], then one f16 scale per 32 columns.
+/// A matrix in VRAM. `fmt` 0 is the fast Q8_0 layout: int8 [n][k], then one f16 scale per 32 columns. Any other `fmt` is a GGUF
+/// type in the shared `any.rs` row-major layout (or raw BF16/F16 values).
 #[derive(Clone, Copy, Default)]
-pub struct Mat { pub w: Ptr, pub s: Ptr, pub k: usize, pub n: usize }
-impl Mat { pub fn bytes(&self) -> usize { self.n * self.k + self.n * self.k / 16 } }
+pub struct Mat { pub w: Ptr, pub s: Ptr, pub k: usize, pub n: usize, pub fmt: u32 }
+impl Mat {
+    pub fn bytes(&self) -> usize {
+        if self.fmt == 0 { self.n * self.k + self.n * self.k / 16 }
+        else if matches!(self.fmt, gguf::BF16 | gguf::F16) { self.n * self.k * 2 }
+        else { any::size(self.fmt, self.n * self.k) }
+    }
+}
 
-/// A Q8_0 matrix with per-head tiled blocks (256 rows x 64 columns, as kernels/qwen4.cpp reads them).
+/// A matrix with per-head tiled blocks. `fmt` 0 is Q8_0 as kernels/qwen4.cpp reads it; BF16/F16 is raw row-major per head.
 #[derive(Clone, Copy, Default)]
-pub struct TiledQ8 { pub w: Ptr, pub s: Ptr, pub k: usize, pub n: usize, pub heads: usize }
-impl TiledQ8 { pub fn bytes(&self) -> usize { self.heads * self.n * self.k + self.heads * self.n * self.k / 16 } }
+pub struct TiledQ8 { pub w: Ptr, pub s: Ptr, pub k: usize, pub n: usize, pub heads: usize, pub fmt: u32 }
+impl TiledQ8 {
+    pub fn bytes(&self) -> usize {
+        if self.fmt == 0 { self.heads * self.n * self.k + self.heads * self.n * self.k / 16 } else { self.heads * self.n * self.k * 2 }
+    }
+}
 
-/// The BF16 output head as it lies in the file.
+/// The output head: `fmt` 0 is BF16 as it lies in the file; otherwise the exchange format of `Mat`.
 #[derive(Clone, Copy, Default)]
-pub struct Head { pub w: Ptr, pub k: usize, pub n: usize }
+pub struct Head { pub w: Ptr, pub k: usize, pub n: usize, pub fmt: u32 }
 /// Hyper-connection mixers for one half layer: fn [4H][8], base [8], scale [2].
 #[derive(Clone, Copy, Default)]
 pub struct Half { pub func: Ptr, pub base: Ptr, pub scale: Ptr }
@@ -151,8 +162,12 @@ pub struct Model {
     pub store: Store,
     /// classes of the routed experts, by MoE layer (compact: layer 0 is block 1)
     classes: (Vec<u8>, Sizes),
-    /// kq::KINDS index for each MoE layer; `NEXTN_KIND` for block 42 when it is loaded
+    /// Expert format per MoE layer: a kq::KINDS index for legacy files, an any::kind for files of arbitrary formats, or `NEXTN_KIND`.
     pub kinds: Vec<u16>,
+    /// Whether routed experts use the shared `any.rs` layout and kernels instead of the legacy kq layout.
+    pub expert_any: bool,
+    /// Format of the token embedding table: 0 for the fast Q8_0 layout, else a GGUF type.
+    pub embed_fmt: u32,
     names: Vec<String>,
     pub source: Option<Gguf>,
     later: Vec<Job>,
@@ -206,16 +221,42 @@ fn want_any(g: &Gguf, name: &str, types: &[u32], dims: &[usize], file: usize) ->
     Ok(())
 }
 
+/// A dense matrix format the generic decode path accepts.
+fn mat_ok(ty: u32) -> bool { matches!(ty, gguf::BF16 | gguf::F16) || any::LIST.contains(&ty) }
+/// A dense matrix format that can be stored in the shared `any.rs` layout (the fast Q8_0 layout is handled separately).
+fn any_mat_ok(ty: u32) -> bool { any::LIST.contains(&ty) }
+/// A routed-expert format the generic expert kernels accept.
+fn expert_ok(ty: u32) -> bool { any::LIST.contains(&ty) }
+/// The old fixed Hy4 expert table only knows Q4_K, Q5_K, Q6_K and IQ4_XS.
+fn legacy_kind(g: &Gguf, b: usize) -> Option<usize> {
+    let n = |s: &str| format!("blk.{b}.{s}");
+    let (gate, up, down) = (g.tensor(&n("ffn_gate_exps.weight")).ok()?.ty, g.tensor(&n("ffn_up_exps.weight")).ok()?.ty, g.tensor(&n("ffn_down_exps.weight")).ok()?.ty);
+    if gate != up || !matches!(gate, gguf::Q4_K | gguf::Q5_K | gguf::IQ4_XS) || !matches!(down, gguf::Q4_K | gguf::Q5_K | gguf::Q6_K | gguf::IQ4_XS) { return None; }
+    kq::KINDS.iter().position(|&(u, d)| u == gate && d == down)
+}
+fn want_mat(g: &Gguf, name: &str, dims: &[usize], file: usize) -> Result<(), String> {
+    let t = g.tensor(name)?;
+    if !mat_ok(t.ty) || t.dims.as_slice() != dims { return Err(format!("{name}: expected a supported matrix {dims:?}, found type {} {:?}", t.ty, t.dims)); }
+    if t.file != file { return Err(format!("{name}: expected in shard {}, found file {}", file + 1, t.file + 1)); }
+    Ok(())
+}
+fn want_tiled(g: &Gguf, name: &str, dims: &[usize], file: usize) -> Result<(), String> {
+    let t = g.tensor(name)?;
+    if !matches!(t.ty, gguf::Q8_0 | gguf::BF16 | gguf::F16) || t.dims.as_slice() != dims { return Err(format!("{name}: expected Q8_0/BF16/F16 {dims:?}, found type {} {:?}", t.ty, t.dims)); }
+    if t.file != file { return Err(format!("{name}: expected in shard {}, found file {}", file + 1, t.file + 1)); }
+    Ok(())
+}
+
 fn check_indexer(g: &Gguf, b: usize) -> Result<(), String> {
     let n = |s: &str| format!("blk.{b}.{s}");
-    want(g, &n("indexer.attn_k.weight"), gguf::Q8_0, &[H, INDEXER_KEY], 0)?;
-    want(g, &n("indexer.attn_q_b.weight"), gguf::Q8_0, &[QR, INDEXER_HEADS * INDEXER_KEY], 0)?;
+    want_mat(g, &n("indexer.attn_k.weight"), &[H, INDEXER_KEY], 0)?;
+    want_mat(g, &n("indexer.attn_q_b.weight"), &[QR, INDEXER_HEADS * INDEXER_KEY], 0)?;
     want(g, &n("indexer.k_norm.weight"), gguf::F32, &[INDEXER_KEY], 0)?;
     want(g, &n("indexer.proj.weight"), gguf::F32, &[H, INDEXER_HEADS], 0)?;
     want(g, &n("indexer_compressor_ape.weight"), gguf::F32, &[INDEXER_KEY, KPOOL], 0)?;
-    want_any(g, &n("indexer_compressor_gate.weight"), &[gguf::Q8_0, gguf::F32], &[INDEXER_KEY, INDEXER_KEY], 0)?;
+    want_any(g, &n("indexer_compressor_gate.weight"), &[gguf::Q8_0, gguf::F32, gguf::BF16, gguf::F16], &[INDEXER_KEY, INDEXER_KEY], 0)?;
     want(g, &n("indexer_compressor_norm.weight"), gguf::F32, &[INDEXER_KEY], 0)?;
-    want_any(g, &n("indexer_compressor_value.weight"), &[gguf::Q8_0, gguf::F32], &[INDEXER_KEY, INDEXER_KEY], 0)?;
+    want_any(g, &n("indexer_compressor_value.weight"), &[gguf::Q8_0, gguf::F32, gguf::BF16, gguf::F16], &[INDEXER_KEY, INDEXER_KEY], 0)?;
     Ok(())
 }
 
@@ -223,7 +264,7 @@ fn check_engram(g: &Gguf, b: usize) -> Result<(), String> {
     let n = |s: &str| format!("blk.{b}.{s}");
     want(g, &n("engram_gate.weight"), gguf::F32, &[H, HC], 0)?;
     want(g, &n("engram_hc_scale.weight"), gguf::F32, &[H, HC], 0)?;
-    want(g, &n("engram_kv.weight"), gguf::Q8_0, &[LATENT, 5 * H], 0)?;
+    want_mat(g, &n("engram_kv.weight"), &[LATENT, 5 * H], 0)?;
     want(g, &n("engram_kv_b.weight"), gguf::F32, &[H, 5], 0)?;
     want(g, &n("engram_lookup_norm.weight"), gguf::F32, &[ENGRAM_ROW, ENGRAM_COLS], 0)?;
     want(g, &n("engram_pre_gamma.weight"), gguf::F32, &[H], 0)?;
@@ -244,42 +285,37 @@ fn check_block(g: &Gguf, b: usize) -> Result<(), String> {
         want(g, &n(&format!("hc_{what}_base.weight")), gguf::F32, &[HC_MIX], 0)?;
         want(g, &n(&format!("hc_{what}_scale.weight")), gguf::F32, &[2], 0)?;
     }
-    want(g, &n("attn_q_a.weight"), gguf::Q8_0, &[H, QR], 0)?;
+    want_mat(g, &n("attn_q_a.weight"), &[H, QR], 0)?;
     want(g, &n("attn_q_a_norm.weight"), gguf::F32, &[QR], 0)?;
-    want(g, &n("attn_q_b.weight"), gguf::Q8_0, &[QR, qdim], 0)?;
-    want(g, &n("attn_kv_a_mqa.weight"), gguf::Q8_0, &[H, KEY_LEN], 0)?;
+    want_mat(g, &n("attn_q_b.weight"), &[QR, qdim], 0)?;
+    want_mat(g, &n("attn_kv_a_mqa.weight"), &[H, KEY_LEN], 0)?;
     want(g, &n("attn_kv_a_norm.weight"), gguf::F32, &[KVR], 0)?;
-    want(g, &n("attn_k_b.weight"), gguf::Q8_0, &[NOPE, KVR, heads], 0)?;
-    want(g, &n("attn_v_b.weight"), gguf::Q8_0, &[KVR, VAL_MLA, heads], 0)?;
-    want(g, &n("attn_gate.weight"), gguf::Q8_0, &[H, vdim], 0)?;
-    want(g, &n("attn_output.weight"), gguf::Q8_0, &[vdim, H], 0)?;
+    want_tiled(g, &n("attn_k_b.weight"), &[NOPE, KVR, heads], 0)?;
+    want_tiled(g, &n("attn_v_b.weight"), &[KVR, VAL_MLA, heads], 0)?;
+    want_mat(g, &n("attn_gate.weight"), &[H, vdim], 0)?;
+    want_mat(g, &n("attn_output.weight"), &[vdim, H], 0)?;
     want(g, &n("attn_sinks.weight"), gguf::F32, &[heads], 0)?;
     if has_indexer(b) { check_indexer(g, b)?; }
     if engram_index(b).is_some() { check_engram(g, b)?; }
     if b == 0 {
-        want(g, &n("ffn_gate.weight"), gguf::Q8_0, &[H, DENSE_FFN], 0)?;
-        want(g, &n("ffn_up.weight"), gguf::Q8_0, &[H, DENSE_FFN], 0)?;
-        want(g, &n("ffn_down.weight"), gguf::Q8_0, &[DENSE_FFN, H], 0)?;
+        want_mat(g, &n("ffn_gate.weight"), &[H, DENSE_FFN], 0)?;
+        want_mat(g, &n("ffn_up.weight"), &[H, DENSE_FFN], 0)?;
+        want_mat(g, &n("ffn_down.weight"), &[DENSE_FFN, H], 0)?;
     } else {
         want(g, &n("ffn_gate_inp.weight"), gguf::F32, &[H, EXPERTS], 0)?;
         want(g, &format!("blk.{b}.exp_probs_b.bias"), gguf::F32, &[EXPERTS], 0)?;
-        want(g, &n("ffn_routed_down.weight"), gguf::Q8_0, &[H, LATENT], 0)?;
-        want(g, &n("ffn_routed_up.weight"), gguf::Q8_0, &[LATENT, H], 0)?;
-        want(g, &n("ffn_gate_shexp.weight"), gguf::Q8_0, &[H, M], 0)?;
-        want(g, &n("ffn_up_shexp.weight"), gguf::Q8_0, &[H, M], 0)?;
-        want(g, &n("ffn_down_shexp.weight"), gguf::Q8_0, &[M, H], 0)?;
+        want_mat(g, &n("ffn_routed_down.weight"), &[H, LATENT], 0)?;
+        want_mat(g, &n("ffn_routed_up.weight"), &[LATENT, H], 0)?;
+        want_mat(g, &n("ffn_gate_shexp.weight"), &[H, M], 0)?;
+        want_mat(g, &n("ffn_up_shexp.weight"), &[H, M], 0)?;
+        want_mat(g, &n("ffn_down_shexp.weight"), &[M, H], 0)?;
         let gate = g.tensor(&n("ffn_gate_exps.weight"))?;
         let up = g.tensor(&n("ffn_up_exps.weight"))?;
         let down = g.tensor(&n("ffn_down_exps.weight"))?;
         for (t, dims) in [(gate, [LATENT, M, EXPERTS]), (up, [LATENT, M, EXPERTS]), (down, [M, LATENT, EXPERTS])] {
             if t.dims.as_slice() != dims { return Err(format!("{}: expected dims {dims:?}, found {:?}", t.name, t.dims)); }
             if t.file != 0 { return Err(format!("{}: expected in shard 1, found file {}", t.name, t.file + 1)); }
-        }
-        if gate.ty != up.ty || !matches!(gate.ty, gguf::Q4_K | gguf::Q5_K | gguf::IQ4_XS) {
-            return Err(format!("blk.{b}.ffn_gate/up_exps: expected the same gate/up type among Q4_K, Q5_K or IQ4_XS, found {} and {}", gate.ty, up.ty));
-        }
-        if !matches!(down.ty, gguf::Q4_K | gguf::Q5_K | gguf::Q6_K | gguf::IQ4_XS) || !kq::KINDS.iter().any(|&(u, d)| u == gate.ty && d == down.ty) {
-            return Err(format!("{}: routed expert kind {} / {} / {} is not supported", down.name, gate.ty, up.ty, down.ty));
+            if !expert_ok(t.ty) { return Err(format!("{}: expert type {} is not supported", t.name, t.ty)); }
         }
     }
     Ok(())
@@ -444,12 +480,12 @@ impl Model {
         for name in ["output.weight", "output_hc_base.weight", "output_hc_fn.weight", "output_hc_scale.weight", "output_norm.weight", "token_embd.weight"] {
             g.tensor(name)?;
         }
-        want(g, "output.weight", gguf::BF16, &[H, VOCAB], 0)?;
+        want_mat(g, "output.weight", &[H, VOCAB], 0)?;
         want(g, "output_hc_base.weight", gguf::F32, &[HC], 0)?;
         want(g, "output_hc_fn.weight", gguf::F32, &[4 * H, HC], 0)?;
         want(g, "output_hc_scale.weight", gguf::F32, &[1], 0)?;
         want(g, "output_norm.weight", gguf::F32, &[H], 0)?;
-        want(g, "token_embd.weight", gguf::Q8_0, &[H, VOCAB], 0)?;
+        want_mat(g, "token_embd.weight", &[H, VOCAB], 0)?;
         want_any(g, "per_layer_token_embd.weight", &[gguf::F8, gguf::IQ4_NL], &[ENGRAM_ROW, ENGRAM_ROWS], 1)?;
         for b in 0..BLOCKS { check_block(g, b)?; }
         if has_nextn { check_nextn(g)?; }
@@ -481,9 +517,11 @@ impl Model {
         let table = Table::load(g)?;
         let rows = Model::table(g)?;
         let table_ty = g.tensor("per_layer_token_embd.weight")?.ty;
+        let emb_ty = g.tensor("token_embd.weight")?.ty;
+        let embed_fmt = if emb_ty == gguf::Q8_0 { 0 } else if matches!(emb_ty, gguf::BF16 | gguf::F16) { emb_ty } else { any::own(emb_ty) };
+        let embed_bytes = if embed_fmt == 0 { VOCAB * H / 32 * 34 } else if matches!(embed_fmt, gguf::BF16 | gguf::F16) { VOCAB * H * 2 } else { any::size(embed_fmt, VOCAB * H) };
         let mut l = Loader::new(g, false);
-        let Plan { blocks, head, output_norm, head_hc, kinds, nextn } = plan(&mut l, with_nextn)?;
-        let embed_bytes = VOCAB * H / 32 * 34;
+        let Plan { blocks, head, output_norm, head_hc, kinds, nextn, expert_any } = plan(&mut l, with_nextn)?;
         for from in (0..VOCAB).step_by(4096) {
             l.jobs.push(Job::Embed { from, rows: 4096.min(VOCAB - from) });
         }
@@ -493,11 +531,11 @@ impl Model {
         let (later, now) = std::mem::take(&mut l.jobs).into_iter().partition(|j| matches!(j, Job::Experts { .. }));
         run_all(g, now, threads.max(1), &Store::none(), &kinds, embed, false)?;
         let ctx = g.int("hy_v4_flash.context_length").unwrap_or(1 << 20) as usize;
-        let layer_sizes: Vec<usize> = kinds.iter().map(|&k| if k == NEXTN_KIND { experts::SLOT } else { kq::used(k as usize) }).collect();
+        let layer_sizes: Vec<usize> = kinds.iter().map(|&k| if k == NEXTN_KIND { experts::SLOT } else if expert_any { any::used(k as usize) } else { kq::used(k as usize) }).collect();
         let classes = Sizes::of(&layer_sizes);
         let vram = l.v.total;
         let rope_sections = g.meta.contains_key(&key("rope.dimension_sections"));
-        Ok(Model { blocks, head, output_norm, head_hc, draft: nextn, table, rows, store: Store::none(), classes, kinds, names: vec![], source: None, later, host: embed_bytes + crate::rows::CACHE, embed_dev, ctx, vram, rope_sections, table_ty })
+        Ok(Model { blocks, head, output_norm, head_hc, draft: nextn, table, rows, store: Store::none(), classes, kinds, expert_any, embed_fmt, names: vec![], source: None, later, host: embed_bytes + crate::rows::CACHE, embed_dev, ctx, vram, rope_sections, table_ty })
     }
 
     pub fn all(&self) -> usize { self.kinds.len() * EXPERTS }
@@ -506,7 +544,7 @@ impl Model {
     pub fn places(&self) -> Sizes { self.classes.1.clone() }
     pub fn class(&self, id: usize) -> u8 { self.classes.0[id / EXPERTS] }
     pub fn size(&self, id: usize) -> usize {
-        match self.kinds[id / EXPERTS] { NEXTN_KIND => experts::SLOT, k => kq::used(k as usize) }
+        match self.kinds[id / EXPERTS] { NEXTN_KIND => experts::SLOT, k if self.expert_any => any::used(k as usize), k => kq::used(k as usize) }
     }
     pub fn slot(&self) -> usize { self.classes.1.large() }
     pub fn mark(&self) -> u32 { 0 }
@@ -515,8 +553,11 @@ impl Model {
     pub fn usual() -> Option<Vec<f32>> { Some(USAGE.iter().map(|&x| (x as f32 / 255.0).powi(2)).collect()) }
     /// Whether the routed-expert kernels can compute this kind (all trunk kinds; block 42 uses the BF16-to-Q8 path).
     pub fn gpu_kind(kind: u16) -> bool { kind != NEXTN_KIND }
-    /// Encoded gate/up and down format bits for the Hy4 expert kernels.
+    /// Whether `kind` is an `any::kind` rather than an index into the legacy `kq::KINDS` table.
+    pub fn is_any_kind(kind: u16) -> bool { kind != NEXTN_KIND && kind as usize >= kq::KINDS.len() }
+    /// Encoded gate/up and down format bits for the legacy Hy4 expert kernels, or the packed `any::kind`.
     pub fn kernel_kind(kind: u16) -> i32 {
+        if Self::is_any_kind(kind) { return kind as i32; }
         let bits = |ty: u32| match ty {
             gguf::Q4_K => 4, gguf::Q5_K => 5, gguf::Q6_K => 6, gguf::IQ4_XS => 14,
             _ => panic!("Hy4 routed expert type {ty} has no kernel"),
@@ -527,6 +568,7 @@ impl Model {
     pub fn weights(&self, id: usize) -> maths::E {
         match self.kinds[id / EXPERTS] {
             NEXTN_KIND => maths::E { p: self.expert(id), kind: 0, more: std::ptr::null() },
+            k if self.expert_any => maths::E { p: self.expert(id), kind: maths::ANY + k as usize, more: std::ptr::null() },
             k => maths::E { p: self.expert(id), kind: k as usize + 1, more: std::ptr::null() },
         }
     }
@@ -602,8 +644,12 @@ impl Model {
 enum Job {
     /// rows of a Q8_0 tensor -> rows of a Q8_0 device matrix
     Q8 { name: String, from: usize, rows: usize, to: Mat },
+    /// rows of a tensor into a generic row-major matrix (any.rs layout, or raw BF16/F16)
+    Rows { name: String, from: usize, rows: usize, to: Ptr, n: usize, ty: u32 },
     /// one head of a TiledQ8 tensor
     Tiled { name: String, head: usize, to: TiledQ8 },
+    /// one head of a raw BF16/F16 tiled tensor
+    TiledRaw { name: String, head: usize, to: TiledQ8 },
     /// rows of the BF16 output head
     Head { name: &'static str, from: usize, rows: usize, to: Ptr, k: usize },
     /// rows of a BF16 tensor converted to a Q8_0 device matrix; `src_k` columns per row, from `col` on, `to.k` of them
@@ -616,7 +662,7 @@ enum Job {
     Experts { name: String, b: usize, which: usize, e0: usize, e1: usize },
 }
 fn job_name(j: &Job) -> &str {
-    match j { Job::Q8 { name, .. } | Job::Tiled { name, .. } | Job::Bf16 { name, .. } | Job::TiledBf16 { name, .. } | Job::Experts { name, .. } => name, Job::Head { name, .. } => name, Job::Embed { .. } => "token_embd.weight" }
+    match j { Job::Q8 { name, .. } | Job::Rows { name, .. } | Job::Tiled { name, .. } | Job::TiledRaw { name, .. } | Job::Bf16 { name, .. } | Job::TiledBf16 { name, .. } | Job::Experts { name, .. } => name, Job::Head { name, .. } => name, Job::Embed { .. } => "token_embd.weight" }
 }
 
 struct Loader<'a> { g: &'a Gguf, jobs: Vec<Job>, v: crate::mem::Vram, s: Stream, dry: bool }
@@ -651,35 +697,66 @@ impl Loader<'_> {
         match t.ty {
             gguf::Q8_0 => Ok((self.q8(name, k, n)?, 0)),
             gguf::F32 => Ok((Mat::default(), self.floats(name, k * n)?)),
-            _ => Err(format!("{name}: expected Q8_0 or F32, found type {}", t.ty)),
+            gguf::BF16 | gguf::F16 => Ok((Mat::default(), self.floats_any(name, k * n)?)),
+            _ => Err(format!("{name}: expected Q8_0, F32, BF16 or F16, found type {}", t.ty)),
         }
     }
     fn q8(&mut self, name: &str, k: usize, n: usize) -> Result<Mat, String> {
         let t = self.g.tensor(name)?;
         if t.ty != gguf::Q8_0 || t.dims.as_slice() != [k, n] { return Err(format!("{name}: expected Q8_0 [{k}, {n}], found type {} {:?}", t.ty, t.dims)); }
         let w = self.v.get(n * k + n * k / 16);
-        let m = Mat { w, s: w + (n * k) as Ptr, k, n };
+        let m = Mat { w, s: w + (n * k) as Ptr, k, n, fmt: 0 };
         let step = ((8 << 20) / k.max(1)).max(1);
         for from in (0..n).step_by(step) {
             self.jobs.push(Job::Q8 { name: name.into(), from, rows: step.min(n - from), to: m });
         }
         Ok(m)
     }
+    /// A dense matrix in whatever format the file has; Q8_0 keeps the fast layout and all other formats use the shared `any` layout.
+    fn mat(&mut self, name: &str, k: usize, n: usize) -> Result<Mat, String> {
+        let t = self.g.tensor(name)?;
+        if t.dims.as_slice() != [k, n] { return Err(format!("{name}: expected [{k}, {n}], found {:?}", t.dims)); }
+        if t.ty == gguf::Q8_0 { return self.q8(name, k, n); }
+        if !mat_ok(t.ty) { return Err(format!("{name}: matrix type {} is not supported", t.ty)); }
+        if matches!(t.ty, gguf::BF16 | gguf::F16) {
+            let w = self.v.get(n * k * 2);
+            let m = Mat { w, s: 0, k, n, fmt: t.ty };
+            let step = ((STAGE / (2 * k).max(1)).max(1)).min(n);
+            for from in (0..n).step_by(step) { self.jobs.push(Job::Rows { name: name.into(), from, rows: step.min(n - from), to: w, n, ty: t.ty }); }
+            return Ok(m);
+        }
+        let ty = any::own(t.ty);
+        if k % 256 != 0 || n * k % 256 != 0 { return Err(format!("{name}: type {ty} needs dimensions that are multiples of 256 (found {k} x {n})")); }
+        let w = self.v.get(any::size(ty, n * k));
+        let m = Mat { w, s: 0, k, n, fmt: ty };
+        let step = ((STAGE / (2 * k + k / 8 + 64).max(1)).max(1)).min(n);
+        for from in (0..n).step_by(step) { self.jobs.push(Job::Rows { name: name.into(), from, rows: step.min(n - from), to: w, n, ty }); }
+        Ok(m)
+    }
     fn tiled(&mut self, name: &str, k: usize, n: usize, heads: usize) -> Result<TiledQ8, String> {
         let t = self.g.tensor(name)?;
-        if t.ty != gguf::Q8_0 || t.dims.as_slice() != [k, n, heads] { return Err(format!("{name}: expected Q8_0 [{k}, {n}, {heads}], found type {} {:?}", t.ty, t.dims)); }
+        if t.dims.as_slice() != [k, n, heads] { return Err(format!("{name}: expected [{k}, {n}, {heads}], found {:?}", t.dims)); }
         let each = heads * n * k;
-        let w = self.v.get(each + each / 16);
-        let m = TiledQ8 { w, s: w + each as Ptr, k, n, heads };
-        for head in 0..heads { self.jobs.push(Job::Tiled { name: name.into(), head, to: m }); }
-        Ok(m)
+        if t.ty == gguf::Q8_0 {
+            let w = self.v.get(each + each / 16);
+            let m = TiledQ8 { w, s: w + each as Ptr, k, n, heads, fmt: 0 };
+            for head in 0..heads { self.jobs.push(Job::Tiled { name: name.into(), head, to: m }); }
+            return Ok(m);
+        }
+        if matches!(t.ty, gguf::BF16 | gguf::F16) {
+            let w = self.v.get(each * 2);
+            let m = TiledQ8 { w, s: 0, k, n, heads, fmt: t.ty };
+            for head in 0..heads { self.jobs.push(Job::TiledRaw { name: name.into(), head, to: m }); }
+            return Ok(m);
+        }
+        Err(format!("{name}: tiled matrix type {} is not supported", t.ty))
     }
     /// A BF16 matrix [src_k, n] converted to a Q8_0 device matrix [k, n] from columns `col` on.
     fn q8_bf16(&mut self, name: &str, k: usize, n: usize, src_k: usize, col: usize) -> Result<Mat, String> {
         let t = self.g.tensor(name)?;
         if t.ty != gguf::BF16 || t.dims.as_slice() != [src_k, n] || col + k > src_k { return Err(format!("{name}: expected BF16 [{src_k}, {n}], found type {} {:?}", t.ty, t.dims)); }
         let w = self.v.get(n * k + n * k / 16);
-        let m = Mat { w, s: w + (n * k) as Ptr, k, n };
+        let m = Mat { w, s: w + (n * k) as Ptr, k, n, fmt: 0 };
         let step = (((STAGE - STAGE / 16) / (k + k / 16)).max(1)).min(n);
         for from in (0..n).step_by(step) {
             self.jobs.push(Job::Bf16 { name: name.into(), from, rows: step.min(n - from), to: m, src_k, col });
@@ -691,27 +768,51 @@ impl Loader<'_> {
         if t.ty != gguf::BF16 || t.dims.as_slice() != [k, n, heads] { return Err(format!("{name}: expected BF16 [{k}, {n}, {heads}], found type {} {:?}", t.ty, t.dims)); }
         let each = heads * n * k;
         let w = self.v.get(each + each / 16);
-        let m = TiledQ8 { w, s: w + each as Ptr, k, n, heads };
+        let m = TiledQ8 { w, s: w + each as Ptr, k, n, heads, fmt: 0 };
         for head in 0..heads { self.jobs.push(Job::TiledBf16 { name: name.into(), head, to: m }); }
         Ok(m)
     }
     fn bf16(&mut self, name: &'static str, k: usize, n: usize) -> Result<Head, String> {
         let t = self.g.tensor(name)?;
-        if t.ty != gguf::BF16 || t.dims.as_slice() != [k, n] { return Err(format!("{name}: expected BF16 [{k}, {n}], found type {} {:?}", t.ty, t.dims)); }
-        let w = self.v.get(n * k * 2);
-        let step = (STAGE / (2 * k)).max(1);
-        for from in (0..n).step_by(step) {
-            self.jobs.push(Job::Head { name, from, rows: step.min(n - from), to: w, k });
+        if t.dims.as_slice() != [k, n] { return Err(format!("{name}: expected [{k}, {n}], found {:?}", t.dims)); }
+        if t.ty == gguf::BF16 {
+            let w = self.v.get(n * k * 2);
+            let step = (STAGE / (2 * k)).max(1);
+            for from in (0..n).step_by(step) { self.jobs.push(Job::Head { name, from, rows: step.min(n - from), to: w, k }); }
+            return Ok(Head { w, k, n, fmt: 0 });
         }
-        Ok(Head { w, k, n })
+        if !mat_ok(t.ty) { return Err(format!("{name}: output head type {} is not supported", t.ty)); }
+        if matches!(t.ty, gguf::F16) {
+            let w = self.v.get(n * k * 2);
+            let step = (STAGE / (2 * k)).max(1);
+            for from in (0..n).step_by(step) { self.jobs.push(Job::Rows { name: name.into(), from, rows: step.min(n - from), to: w, n, ty: gguf::F16 }); }
+            return Ok(Head { w, k, n, fmt: gguf::F16 });
+        }
+        let ty = any::own(t.ty);
+        if k % 256 != 0 || n * k % 256 != 0 { return Err(format!("{name}: type {ty} needs dimensions that are multiples of 256 (found {k} x {n})")); }
+        let w = self.v.get(any::size(ty, n * k));
+        let step = ((STAGE / (2 * k + k / 8 + 64).max(1)).max(1)).min(n);
+        for from in (0..n).step_by(step) { self.jobs.push(Job::Rows { name: name.into(), from, rows: step.min(n - from), to: w, n, ty }); }
+        Ok(Head { w, k, n, fmt: ty })
     }
 }
 
-struct Plan { blocks: Vec<Block>, head: Head, output_norm: Ptr, head_hc: HeadMix, kinds: Vec<u16>, nextn: Option<Nextn> }
+struct Plan { blocks: Vec<Block>, head: Head, output_norm: Ptr, head_hc: HeadMix, kinds: Vec<u16>, nextn: Option<Nextn>, expert_any: bool }
 
 fn plan(l: &mut Loader, with_nextn: bool) -> Result<Plan, String> {
     let mut blocks = Vec::with_capacity(BLOCKS);
     let mut kinds = Vec::with_capacity(MOE_COUNT + with_nextn as usize);
+    // Keep the old fixed expert layout when every layer fits it; otherwise use the shared format-agnostic layout for all experts.
+    let expert_any = (MOE_START..BLOCKS).any(|b| legacy_kind(l.g, b).is_none());
+    if expert_any {
+        for b in MOE_START..BLOCKS {
+            for s in EXPS {
+                let name = format!("blk.{b}.ffn_{s}_exps.weight");
+                let ty = l.g.tensor(&name)?.ty;
+                if !expert_ok(ty) { return Err(format!("{name}: routed expert type {ty} is not supported")); }
+            }
+        }
+    }
     for b in 0..BLOCKS {
         let n = |s: &str| format!("blk.{b}.{s}");
         let heads = head_count(b);
@@ -721,8 +822,8 @@ fn plan(l: &mut Loader, with_nextn: bool) -> Result<Plan, String> {
             let (comp_gate, comp_gate_f32) = l.q8_or_f32(&n("indexer_compressor_gate.weight"), INDEXER_KEY, INDEXER_KEY)?;
             let (comp_value, comp_value_f32) = l.q8_or_f32(&n("indexer_compressor_value.weight"), INDEXER_KEY, INDEXER_KEY)?;
             Some(Indexer {
-                attn_k: l.q8(&n("indexer.attn_k.weight"), H, INDEXER_KEY)?,
-                attn_q_b: l.q8(&n("indexer.attn_q_b.weight"), QR, INDEXER_HEADS * INDEXER_KEY)?,
+                attn_k: l.mat(&n("indexer.attn_k.weight"), H, INDEXER_KEY)?,
+                attn_q_b: l.mat(&n("indexer.attn_q_b.weight"), QR, INDEXER_HEADS * INDEXER_KEY)?,
                 k_norm: l.floats(&n("indexer.k_norm.weight"), INDEXER_KEY)?,
                 proj: l.floats(&n("indexer.proj.weight"), H * INDEXER_HEADS)?,
                 comp_ape: l.floats(&n("indexer_compressor_ape.weight"), INDEXER_KEY * KPOOL)?,
@@ -733,15 +834,15 @@ fn plan(l: &mut Loader, with_nextn: bool) -> Result<Plan, String> {
         } else { None };
         let attn = Attn {
             norm: l.floats(&n("attn_norm.weight"), H)?,
-            q_a: l.q8(&n("attn_q_a.weight"), H, QR)?,
+            q_a: l.mat(&n("attn_q_a.weight"), H, QR)?,
             q_a_norm: l.floats(&n("attn_q_a_norm.weight"), QR)?,
-            q_b: l.q8(&n("attn_q_b.weight"), QR, heads * KEY_MLA)?,
-            kv_a_mqa: l.q8(&n("attn_kv_a_mqa.weight"), H, KEY_LEN)?,
+            q_b: l.mat(&n("attn_q_b.weight"), QR, heads * KEY_MLA)?,
+            kv_a_mqa: l.mat(&n("attn_kv_a_mqa.weight"), H, KEY_LEN)?,
             kv_a_norm: l.floats(&n("attn_kv_a_norm.weight"), KVR)?,
             k_b: l.tiled(&n("attn_k_b.weight"), NOPE, KVR, heads)?,
             v_b: l.tiled(&n("attn_v_b.weight"), KVR, VAL_MLA, heads)?,
-            gate: l.q8(&n("attn_gate.weight"), H, heads * VAL_MLA)?,
-            output: l.q8(&n("attn_output.weight"), heads * VAL_MLA, H)?,
+            gate: l.mat(&n("attn_gate.weight"), H, heads * VAL_MLA)?,
+            output: l.mat(&n("attn_output.weight"), heads * VAL_MLA, H)?,
             sinks: l.floats(&n("attn_sinks.weight"), heads)?,
             post_norm: l.floats(&n("post_attention_norm.weight"), H)?,
             indexer,
@@ -750,19 +851,24 @@ fn plan(l: &mut Loader, with_nextn: bool) -> Result<Plan, String> {
         let post_ffw_norm = l.floats(&n("post_ffw_norm.weight"), H)?;
         let ffn = if b == 0 {
             Ffn::Dense {
-                gate: l.q8(&n("ffn_gate.weight"), H, DENSE_FFN)?,
-                up: l.q8(&n("ffn_up.weight"), H, DENSE_FFN)?,
-                down: l.q8(&n("ffn_down.weight"), DENSE_FFN, H)?,
+                gate: l.mat(&n("ffn_gate.weight"), H, DENSE_FFN)?,
+                up: l.mat(&n("ffn_up.weight"), H, DENSE_FFN)?,
+                down: l.mat(&n("ffn_down.weight"), DENSE_FFN, H)?,
             }
         } else {
             let down_name = n("ffn_down_exps.weight");
             let gate_ty = l.g.tensor(&n("ffn_gate_exps.weight"))?.ty;
             let up_ty = l.g.tensor(&n("ffn_up_exps.weight"))?.ty;
             let down_ty = l.g.tensor(&down_name)?.ty;
-            if gate_ty != up_ty { return Err(format!("blk.{b}: gate and up expert types differ ({gate_ty} and {up_ty})")); }
-            let kind = kq::KINDS.iter().position(|&(up, down)| up == gate_ty && down == down_ty)
-                .ok_or_else(|| format!("{down_name}: routed expert types {gate_ty}/{up_ty}/{down_ty} are not a supported Hy4 kind"))?;
-            kinds.push(kind as u16);
+            let kind: u16 = if expert_any {
+                let k = any::kind([gate_ty, up_ty, down_ty])
+                    .ok_or_else(|| format!("{down_name}: routed expert types {gate_ty}/{up_ty}/{down_ty} are not supported"))?;
+                if !expert_ok(gate_ty) || !expert_ok(up_ty) || !expert_ok(down_ty) { return Err(format!("{down_name}: routed expert type is not supported")); }
+                k as u16
+            } else {
+                legacy_kind(l.g, b).ok_or_else(|| format!("{down_name}: routed expert types {gate_ty}/{up_ty}/{down_ty} are not supported"))? as u16
+            };
+            kinds.push(kind);
             for (which, suffix) in EXPS.iter().enumerate() {
                 let name = n(&format!("ffn_{suffix}_exps.weight"));
                 for e0 in (0..EXPERTS).step_by(8) {
@@ -772,19 +878,19 @@ fn plan(l: &mut Loader, with_nextn: bool) -> Result<Plan, String> {
             Ffn::Moe(Box::new(Moe {
                 router: l.floats(&n("ffn_gate_inp.weight"), H * EXPERTS)?,
                 bias: l.floats(&n("exp_probs_b.bias"), EXPERTS)?,
-                routed_down: l.q8(&n("ffn_routed_down.weight"), H, LATENT)?,
-                routed_up: l.q8(&n("ffn_routed_up.weight"), LATENT, H)?,
-                shared_gate: l.q8(&n("ffn_gate_shexp.weight"), H, M)?,
-                shared_up: l.q8(&n("ffn_up_shexp.weight"), H, M)?,
-                shared_down: l.q8(&n("ffn_down_shexp.weight"), M, H)?,
-                kind: kind as u16,
+                routed_down: l.mat(&n("ffn_routed_down.weight"), H, LATENT)?,
+                routed_up: l.mat(&n("ffn_routed_up.weight"), LATENT, H)?,
+                shared_gate: l.mat(&n("ffn_gate_shexp.weight"), H, M)?,
+                shared_up: l.mat(&n("ffn_up_shexp.weight"), H, M)?,
+                shared_down: l.mat(&n("ffn_down_shexp.weight"), M, H)?,
+                kind,
             }))
         };
         let engram = if engram_index(b).is_some() {
             Some(Engram {
                 gate: l.floats(&n("engram_gate.weight"), H * HC)?,
                 hc_scale: l.floats(&n("engram_hc_scale.weight"), H * HC)?,
-                kv: l.q8(&n("engram_kv.weight"), LATENT, 5 * H)?,
+                kv: l.mat(&n("engram_kv.weight"), LATENT, 5 * H)?,
                 kv_b: l.floats(&n("engram_kv_b.weight"), H * 5)?,
                 lookup_norm: l.floats(&n("engram_lookup_norm.weight"), ENGRAM_ROW * ENGRAM_COLS)?,
                 pre_gamma: l.floats(&n("engram_pre_gamma.weight"), H)?,
@@ -854,7 +960,7 @@ fn plan(l: &mut Loader, with_nextn: bool) -> Result<Plan, String> {
     let output_norm = l.floats("output_norm.weight", H)?;
     let head_hc = HeadMix { func: l.floats("output_hc_fn.weight", 4 * H * HC)?, base: l.floats("output_hc_base.weight", HC)?, scale: l.floats("output_hc_scale.weight", 1)? };
     let head = l.bf16("output.weight", H, VOCAB)?;
-    Ok(Plan { blocks, head, output_norm, head_hc, kinds, nextn })
+    Ok(Plan { blocks, head, output_norm, head_hc, kinds, nextn, expert_any })
 }
 
 /// One 32-wide BF16 block as Q8_0: an f16 scale and 32 signed bytes.
@@ -909,8 +1015,8 @@ fn run_all(g: &Gguf, mut jobs: Vec<Job>, threads: usize, store: &Store, kinds: &
         jobs.sort_by_cached_key(|j| {
             let t = g.tensor(job_name(j)).unwrap();
             let from = match j {
-                Job::Q8 { from, .. } | Job::Bf16 { from, .. } | Job::Embed { from, .. } => *from,
-                Job::Tiled { head, to, .. } | Job::TiledBf16 { head, to, .. } => *head * to.n * to.k,
+                Job::Q8 { from, .. } | Job::Rows { from, .. } | Job::Bf16 { from, .. } | Job::Embed { from, .. } => *from,
+                Job::Tiled { head, to, .. } | Job::TiledRaw { head, to, .. } | Job::TiledBf16 { head, to, .. } => *head * to.n * to.k,
                 Job::Head { from, k, .. } => *from * *k,
                 Job::Experts { b, which, e0, .. } => {
                     let _ = (b, which);
@@ -959,6 +1065,27 @@ fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, store: 
             s.copy_h2d(to.s + ((*from) * k / 16) as Ptr, sc, rows * k / 16);
             s.sync();
         }
+        Job::Rows { name, from, rows, to, n, ty } => {
+            let t = g.tensor(name)?;
+            let k = t.dims[0];
+            let d = g.read(t, from * k, rows * k, buf)?;
+            if matches!(*ty, gguf::BF16 | gguf::F16) {
+                unsafe { std::ptr::copy_nonoverlapping(d.as_ptr(), stage, d.len()) };
+                s.copy_h2d(*to + ((*from) * k * 2) as Ptr, stage, d.len());
+                s.sync();
+            } else {
+                let part = kq::parts_in(*ty, stage, rows * k);
+                for (i, b) in d.chunks_exact(kq::bytes(*ty)).enumerate() {
+                    unsafe { kq::store(*ty, &kq::read(*ty, b), part, i, |c| i * 8 + c) };
+                }
+                let (all, first) = (n * k, from * k);
+                let upper = match kq::upper(*ty, 32) { 0 => 0, u => 32 / u };
+                for (i, (at, per)) in [(0usize, 2usize), (kq::sc_at(all), 16), (kq::sup_at(all), 64), (kq::ext_of(*ty, all), upper)].into_iter().enumerate() {
+                    if per != 0 { s.copy_h2d(*to + (at + first / per) as Ptr, part[i], rows * k / per); }
+                }
+                s.sync();
+            }
+        }
         Job::Tiled { name, head, to } => {
             let t = g.tensor(name)?;
             let (k, n, kb) = (to.k, to.n, to.k / 32);
@@ -977,6 +1104,16 @@ fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, store: 
             s.copy_h2d(to.w + (head * n * k) as Ptr, stage, n * k);
             s.copy_h2d(to.s + (head * n * k / 16) as Ptr, sc, n * k / 16);
             s.sync();
+        }
+        Job::TiledRaw { name, head, to } => {
+            let t = g.tensor(name)?;
+            let (k, n) = (to.k, to.n);
+            let d = g.read(t, head * n * k, n * k, buf)?;
+            for (i, c) in d.chunks(STAGE).enumerate() {
+                unsafe { std::ptr::copy_nonoverlapping(c.as_ptr(), stage, c.len()) };
+                s.copy_h2d(to.w + ((*head) * n * k * 2 + i * STAGE) as Ptr, stage, c.len());
+                s.sync();
+            }
         }
         Job::Bf16 { name, from, rows, to, src_k, col } => {
             let t = g.tensor(name)?;
@@ -1024,7 +1161,18 @@ fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, store: 
         Job::Embed { from, rows } => {
             let t = g.tensor("token_embd.weight")?;
             let d = g.read(t, from * H, rows * H, buf)?;
-            unsafe { std::ptr::copy_nonoverlapping(d.as_ptr(), embed.add(from * H / 32 * 34), d.len()) };
+            if t.ty == gguf::Q8_0 {
+                unsafe { std::ptr::copy_nonoverlapping(d.as_ptr(), embed.add(from * H / 32 * 34), d.len()) };
+            } else if matches!(t.ty, gguf::BF16 | gguf::F16) {
+                unsafe { std::ptr::copy_nonoverlapping(d.as_ptr(), embed.add(from * H * 2), d.len()) };
+            } else {
+                let ty = any::own(t.ty);
+                let part = kq::parts_in(ty, embed, VOCAB * H);
+                for (i, b) in d.chunks_exact(kq::bytes(ty)).enumerate() {
+                    let i = from * H / 256 + i;
+                    unsafe { kq::store(ty, &kq::read(ty, b), part, i, |c| i * 8 + c) };
+                }
+            }
         }
         Job::Experts { name, b, which, e0, e1 } => {
             let n = super::sizes::H * super::sizes::M;
@@ -1036,6 +1184,16 @@ fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, store: 
                     let id = (b - MOE_START) * EXPERTS + e0 + i;
                     store_bf16_expert(x, store.load_to(id), *which);
                 }
+            } else if Model::is_any_kind(kind) {
+                let k = kind as usize;
+                let ty = any::types(k)[*which];
+                for (i, x) in d.chunks_exact(t.bytes_of(256)).enumerate() {
+                    let (e, pos) = (e0 + i * 256 / n, i * 256 % n);
+                    let id = (b - MOE_START) * EXPERTS + e;
+                    let block = kq::read(ty, x);
+                    let to = any::parts_of(store.load_to(id), k, *which);
+                    unsafe { kq::store(ty, &block, to, pos / 256, |j| any::seat(*which, pos + j * 32)) };
+                }
             } else {
                 for (i, x) in d.chunks_exact(t.bytes_of(256)).enumerate() {
                     let (e, pos) = (e0 + i * 256 / n, i * 256 % n);
@@ -1045,7 +1203,10 @@ fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, store: 
                     unsafe { kq::store(t.ty, &block, to, kq::pair(*which, pos), |j| kq::seat(*which, pos + j * 32)) };
                 }
             }
-            for e in *e0..*e1 { store.loaded((b - MOE_START) * EXPERTS + e, if kind == NEXTN_KIND { experts::SLOT } else { kq::used(kind as usize) }, stage, s); }
+            for e in *e0..*e1 {
+                let size = if kind == NEXTN_KIND { experts::SLOT } else if Model::is_any_kind(kind) { any::used(kind as usize) } else { kq::used(kind as usize) };
+                store.loaded((b - MOE_START) * EXPERTS + e, size, stage, s);
+            }
         }
     }
     Ok(())
@@ -1308,7 +1469,7 @@ mod tests {
         assert!(Model::check(&g).is_err());
         // wrong type of a dense matrix
         let mut g = valid();
-        g.tensors.get_mut("blk.0.attn_q_a.weight").unwrap().ty = gguf::BF16;
+        g.tensors.get_mut("blk.0.attn_q_a.weight").unwrap().ty = gguf::F32;
         assert!(Model::check(&g).is_err());
         // wrong dims of a routed expert
         let mut g = valid();
@@ -1316,7 +1477,7 @@ mod tests {
         assert!(Model::check(&g).is_err());
         // unsupported down type
         let mut g = valid();
-        g.tensors.get_mut("blk.1.ffn_down_exps.weight").unwrap().ty = gguf::Q3_K;
+        g.tensors.get_mut("blk.1.ffn_down_exps.weight").unwrap().ty = gguf::IQ2_XXS;
         assert!(Model::check(&g).is_err());
         // missing nextn tensor
         let mut g = valid();

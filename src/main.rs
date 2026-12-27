@@ -55,7 +55,7 @@ const USAGE: &str = "Pyroclast - NemoChonk Nano 95B, Qwen4 35B-A3B or Muse Glimm
   pyroclast probe                                                    hardware checks, no model needed
   pyroclast --version                                                which version this is
 
-Common: --model nemochonk|qwen4|muse|DIR  --ple FILE (Qwen4: n-gram table from a separate GGUF)  --ctx N (longest chat in tokens; without it what the model was made for, if it fits)  --chunk 16384  --reserve GIB (VRAM left for others)  --swaps 16 (8-bit Qwen4: 32, Hy4: 1024)  --guess 3 (tokens guessed per pass, 0 = off)  --draft DIR|on|off (draft head or draft model; Hy4: on loads its nextn block)
+Common: --model nemochonk|qwen4|muse|DIR  --ple FILE (Qwen4, DeepSeek, Hy4: n-gram table from a separate GGUF)  --ctx N (longest chat in tokens; without it what the model was made for, if it fits)  --chunk 16384  --reserve GIB (VRAM left for others)  --swaps 16 (8-bit Qwen4: 32, Hy4: 1024)  --guess 3 (tokens guessed per pass, 0 = off)  --draft DIR|on|off (draft head or draft model; Hy4: on loads its nextn block)
         --gpu N (which graphics card, if there are several)  --card GIB (use no more VRAM than a card of this size has)  --ram GIB (use no more RAM than this)
         --ssd auto|on|off (whether the rarest experts may stay on the SSD: if they fit nowhere else, for a longer context too, or never)
         --table auto|ram|disk (Qwen4: whether its word table for the layers lies in RAM or stays on the SSD)
@@ -224,7 +224,6 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     let hy4_draft = if tk.family == tok::Family::Hy4 {
         let kv = a.str("kv").map_or(Ok(run::Kv::F16), run::Kv::parse)?;
         if kv != run::Kv::F16 { return Err(format!("--kv {}: Hy4 keeps its latent KV and indexer caches in f16 only", kv.name())); }
-        if a.str("ple").is_some() { return Err("--ple is only for Qwen4 and DeepSeek models".into()); }
         if a.num("kv-spill", 0.0f64)? != 0.0 { return Err("--kv-spill is not supported for Hy4 models".into()); }
         if a.num("slots", 1usize)? > 1 { return Err("--slots more than 1 is not supported for Hy4 models yet".into()); }
         match a.str("draft") {
@@ -233,11 +232,11 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
             Some(x) => return Err(format!("--draft {x}: Hy4 uses on or off; its nextn block is inside the model file")),
         }
     } else { false };
-    let (qwen, deepseek) = (tk.family == tok::Family::Qwen, tk.family == tok::Family::DeepSeek);
+    let (qwen, deepseek, hy4) = (tk.family == tok::Family::Qwen, tk.family == tok::Family::DeepSeek, tk.family == tok::Family::Hy4);
     if let Some(file) = a.str("ple") {
-        if !qwen && !deepseek { return Err("--ple is only for Qwen4 and DeepSeek models".into()); }
+        if !qwen && !deepseek && !hy4 { return Err("--ple is only for Qwen4, DeepSeek and Hy4 models".into()); }
         other_table(&mut g, file)?;
-    } else if (qwen || deepseek) && !table_fits(&g) {
+    } else if (qwen || deepseek || hy4) && !table_fits(&g) {
         if let Some(p) = gguf::table_near(&g.dir) { eprintln!("  the word table for the layers comes from {}", p.display()); other_table(&mut g, &p.to_string_lossy())?; }
     }
     // Windows moves VRAM to system RAM when programs together ask for too much, and everything crawls from then on.

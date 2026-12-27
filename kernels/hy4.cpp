@@ -4,9 +4,10 @@
 // Norms, hyper-connections, Engram, routing, Q8 projections, Q4_K/Q6_K routed experts and the BF16 head are here.
 // Attention and the pooled indexer follow in the same file.
 #include "gemv.h"
+#include "any.h"
 #include "sample.h"
 
-static constexpr int H = 3072, STREAMS = 4, WIDE = STREAMS * H;
+static constexpr int H = 3072, STREAMS = 4, WIDE = STREAMS * H, VOCAB = 120832;
 static constexpr int LAT = 1536, XM = 1536;              // routed expert input/output latent and middle width
 static constexpr int EXPERTS = 512, KX = 16;
 static constexpr int E_HEADS = 16, E_ROW = 96, E_DIM = E_HEADS * E_ROW;
@@ -419,6 +420,10 @@ KERNEL WG(256) void d_engram_kv(EngramKvArgs a) {
 // ================================================================ routed K-quant experts (Q4_K/Q5_K/IQ4_XS gate/up, Q4_K/Q5_K/Q6_K/IQ4_XS down)
 static constexpr i64 X1 = 2 * (i64)XM * LAT;
 static constexpr i64 X2 = (i64)LAT * XM;
+static constexpr i64 XN = (i64)XM * LAT; // one matrix of a routed expert in the generic any.rs layout
+DEV AnyM any_gate_m(const u8* p, int kind) { return {p + any_size(kind >> 10, XN), kind & 31}; }
+DEV AnyM any_up_m(const u8* p, int kind) { return {p + any_size(kind >> 10, XN) + any_size(kind & 31, XN), (kind >> 5) & 31}; }
+DEV AnyM any_down_m(const u8* p, int kind) { return {p, kind >> 10}; }
 DEV constexpr u32 kq_size(u32 bits, u32 n) { return n / 2 + n / 16 + n / 64 + n / 8 * (bits - 4); }
 DEV constexpr u32 kq_bytes(u32 bits, u32 n) { return kq_size(bits == 14 ? 4 : bits, n); }
 DEV constexpr i64 up_offset(int kind) { return (i64)kq_bytes((u32)(kind & 255), (u32)X2); }
@@ -807,6 +812,38 @@ KERNEL WG(192) void d_experts_shared2(ExpertsShared2Args a) {
     const auto fin = [&](auto sum) { if (l < 64) out[grp * 64 + l] = sum(l); };
     tile_any<XM, X2>(w, mid, grp * 64, a.kind & 255, fin);
 }
+
+// Format-agnostic expert kernels: the same arguments as the legacy ones, with `kind` an any::kind pack of gate/up/down formats.
+KERNEL WG(192) void d_experts_shared1_any(ExpertsShared1Args a) {
+    const int y = gidy(), k = y % KX, t = y / KX, grp = gid(), l = tid();
+    const RouteS* route = (const RouteS*)(a.route + (i64)t * ROUTE);
+    const i32 slot = route->slots[k];
+    if (slot < 0) return;
+    const u8* w = (slot & FROM_RAM ? a.ram : a.arena) + (i64)(slot & ~FROM_RAM) * 4096;
+    const f32* x = a.x + (i64)t * LAT;
+    f32* mid = a.mid + (i64)(t * KX + k) * XM;
+    const auto out = [&](auto sum) {
+        if (l < 32) {
+            f32 g = sum(l), u = sum(32 + l);
+            g = g < CLAMP ? g : CLAMP;
+            u = u < -CLAMP ? -CLAMP : (u > CLAMP ? CLAMP : u);
+            mid[grp * 32 + l] = silu(g) * u;
+        }
+    };
+    tile_any<LAT, LAT / 256, XN, true>(any_gate_m(w, a.kind), any_up_m(w, a.kind), x, grp * 32, out);
+}
+KERNEL WG(192) void d_experts_shared2_any(ExpertsShared2Args a) {
+    const int y = gidy(), k = y % KX, t = y / KX, grp = gid(), l = tid();
+    const RouteS* route = (const RouteS*)(a.route + (i64)t * ROUTE);
+    const i32 slot = route->slots[k];
+    if (slot < 0) return;
+    const u8* w = (slot & FROM_RAM ? a.ram : a.arena) + (i64)(slot & ~FROM_RAM) * 4096;
+    const f32* mid = a.mid + (i64)(t * KX + k) * XM;
+    f32* out = a.y + (i64)(t * KX + k) * LAT;
+    const auto fin = [&](auto sum) { if (l < 64) out[grp * 64 + l] = sum(l); };
+    const AnyM down = any_down_m(w, a.kind);
+    tile_any<XM, XM / 256, XN, false>(down, down, mid, grp * 64, fin);
+}
 struct MergeSharedArgs { const u8* route; const f32* gpu; const f32* cpu; const volatile u32* flag; f32* y; u32 seq, batch; };
 KERNEL WG(256) void d_merge_shared(MergeSharedArgs a) {
     const int i = gid() * 256 + tid(), t = gidy();
@@ -1001,6 +1038,37 @@ KERNEL WG(192) void p_groups_s2(PGroupsS2Args a) {
         tile_any<XM, X2>(g.expert, mid, grp * 64, a.kind & 255, out);
     }
 }
+KERNEL WG(192) void p_groups_s1_any(PGroupsS1Args a) {
+    const SGroup g = a.groups[gidy()];
+    const int grp = gid(), l = tid();
+    const AnyM gate = any_gate_m(g.expert, a.kind), up = any_up_m(g.expert, a.kind);
+    for (u32 j = 0; j < g.cnt; ++j) {
+        const u32 p = g.off + j;
+        const f32* x = a.x + (i64)(a.tasks[p] / KX) * LAT;
+        f32* mid = a.mid + (i64)p * XM;
+        const auto out = [&](auto sum) {
+            if (l < 32) {
+                f32 gv = sum(l), uv = sum(32 + l);
+                gv = gv < CLAMP ? gv : CLAMP;
+                uv = uv < -CLAMP ? -CLAMP : (uv > CLAMP ? CLAMP : uv);
+                mid[grp * 32 + l] = silu(gv) * uv;
+            }
+        };
+        tile_any<LAT, LAT / 256, XN, true>(gate, up, x, grp * 32, out);
+    }
+}
+KERNEL WG(192) void p_groups_s2_any(PGroupsS2Args a) {
+    const SGroup g = a.groups[gidy()];
+    const int grp = gid(), l = tid();
+    const AnyM down = any_down_m(g.expert, a.kind);
+    for (u32 j = 0; j < g.cnt; ++j) {
+        const u32 p = g.off + j;
+        const f32* mid = a.mid + (i64)p * XM;
+        f32* y = a.part + (i64)a.tasks[p] * LAT;
+        const auto out = [&](auto sum) { if (l < 64) y[grp * 64 + l] = sum(l); };
+        tile_any<XM, XM / 256, XN, false>(down, down, mid, grp * 64, out);
+    }
+}
 struct PMergeSArgs { const f32* wts; const u8* on; const f32* part; const f32* cpu; f32* y; };
 KERNEL WG(256) void p_merge_shared(PMergeSArgs a) {
     const int i = gid() * 256 + tid(), t = gidy();
@@ -1129,6 +1197,15 @@ DEV f32 tiled_q8_row(const u8* w, const u8* s, int row, int k, const f32* x, int
         const int q = (row / 256) * 256 * kb + (c / 2) * 512 + (row % 256) * 2 + (c % 2);
         acc += (f32)(i32)(i8)w[q * 32 + lane] * x[c * 32 + lane] * (f32)sc[q];
     }
+    return lane_sum<32>(acc);
+}
+// The same order for tiled matrices held as raw BF16/F16 values per head.
+DEV f32 tiled_row_fmt(const u8* w, const u8* s, int row, int k, const f32* x, int lane, int fmt) {
+    if (!fmt) return tiled_q8_row(w, s, row, k, x, lane);
+    const u8* rp = w + (i64)row * k * 2;
+    f32 acc = 0;
+    if (fmt == A_F16) { const f16* p = (const f16*)rp; for (int i = lane; i < k; i += 32) acc += (f32)p[i] * x[i]; }
+    else { const u16* p = (const u16*)rp; for (int i = lane; i < k; i += 32) acc += as_f32((u32)p[i] << 16) * x[i]; }
     return lane_sum<32>(acc);
 }
 struct AbsorbArgs { const f32* qraw; f32* qcur; const u8* kw; const u8* ks; i32 heads; };
@@ -1679,6 +1756,159 @@ KERNEL WG(256) void p_q8_glu(P8GluArgs a) {
     }
 }
 
+// ================================================================ format-agnostic dense projections
+// One output row per warp; a token chunk of up to 16 shares each weight block, and each token keeps the same block order for every
+// chunk size, so decode and prompt logits stay bit-identical. Matrix formats are the shared any.h/any.rs formats plus BF16/F16.
+struct PAnyArgs { const u8* w; const f32* x; f32* y; const f32* bias; u32 fmt; i32 k, rows, T, stride; f32 scale; };
+template <int F>
+DEV void any_row_acc(const u8* w, int rows, int k, int row, const f32* x, int t0, int cnt, f32 (&acc)[16], int lane) {
+    constexpr bool wide = F == A_F16 || F == A_BF16;
+    const int sub = lane & 7, first = lane >> 3, nb = k / 32;
+    const i64 n = (i64)rows * k;
+    const u8* sc = w + n / 2;
+    const u8* sup = sc + n / 16;
+    const u8* ext = sup + any_third(F, n);
+    const int extra = any_extra(F);
+    for (int b = first; b < nb; b += 4) {
+        const int col = b * 32 + sub * 4;
+        f32 q0, q1, q2, q3, al = 1.0f, be = 0.0f;
+        if constexpr (wide) {
+            const u8* rp = w + ((i64)row * k + col) * 2;
+            if constexpr (F == A_F16) {
+                const f16* p = (const f16*)rp;
+                q0 = (f32)p[0]; q1 = (f32)p[1]; q2 = (f32)p[2]; q3 = (f32)p[3];
+            } else {
+                const u16* p = (const u16*)rp;
+                q0 = as_f32((u32)p[0] << 16); q1 = as_f32((u32)p[1] << 16);
+                q2 = as_f32((u32)p[2] << 16); q3 = as_f32((u32)p[3] << 16);
+            }
+        } else {
+            const i64 at = (i64)row * (k / 32) + b;
+            const u32x4 v = ((const u32x4*)w)[at];
+            const u32x4 up = any_ext<F>(ext + at * extra);
+            const u32 q = any_q<F>(v, up, sub);
+            q0 = any_num<F>(q, 0); q1 = any_num<F>(q, 1); q2 = any_num<F>(q, 2); q3 = any_num<F>(q, 3);
+            f16x2 d = {0, 0};
+            if constexpr (!(F == A_Q80 || F == A_Q40 || F == A_Q50)) {
+                const int kb8 = k / 256;
+                if (kb8 > 0) d = ((const f16x2*)sup)[(i64)row * kb8 + (b >> 3)];
+            }
+            const KScale ks = any_ks<F>(any_sc<F>(sc, sup, at), d);
+            al = sub < 4 ? ks.a0 : ks.a1;
+            be = F == A_Q80 ? 0.0f : (sub < 4 ? ks.c0 : ks.c1);
+        }
+#pragma unroll
+        for (int r = 0; r < 16; ++r) if (r < cnt) {
+            const f32x4 xv = *(const f32x4*)(x + (i64)(t0 + r) * k + col);
+            const f32 dot = q0 * xv.x + q1 * xv.y + q2 * xv.z + q3 * xv.w;
+            if constexpr (wide) acc[r] += dot;
+            else acc[r] += dot * al - ((xv.x + xv.y) + (xv.z + xv.w)) * be;
+        }
+    }
+}
+KERNEL WG(256) void p_any(PAnyArgs a) {
+    const int l = tid(), wave = l >> 5, lane = l & 31, row = gid() * 8 + wave;
+    if (row >= a.rows) return;
+    const int full = a.T / 16;
+    for (int ch = 0; ch <= full; ++ch) {
+        const int t0 = ch * 16, cnt = ch < full ? 16 : a.T - t0;
+        if (cnt <= 0) break;
+        f32 acc[16] = {};
+        any_pick<true>(a.fmt, [&](auto F_) { any_row_acc<decltype(F_)::f>(a.w, a.rows, a.k, row, a.x, t0, cnt, acc, lane); });
+#pragma unroll
+        for (int r = 0; r < 16; ++r) if (r < cnt) {
+            const f32 v = lane_sum<32>(acc[r]);
+            if (lane == 0) {
+                f32 y = v * a.scale;
+                if (a.bias) y += a.bias[row];
+                a.y[(i64)(t0 + r) * a.stride + row] = y;
+            }
+        }
+    }
+}
+struct PAnyGluArgs { const u8* gw; const u8* uw; const f32* x; f32* mid; u32 gfmt, ufmt; i32 k, rows, T; };
+KERNEL WG(256) void p_any_glu(PAnyGluArgs a) {
+    const int l = tid(), wave = l >> 5, lane = l & 31, row = gid() * 8 + wave;
+    if (row >= a.rows) return;
+    const int full = a.T / 16;
+    for (int ch = 0; ch <= full; ++ch) {
+        const int t0 = ch * 16, cnt = ch < full ? 16 : a.T - t0;
+        if (cnt <= 0) break;
+        f32 g[16] = {}, u[16] = {};
+        any_pick<true>(a.gfmt, [&](auto F_) { any_row_acc<decltype(F_)::f>(a.gw, a.rows, a.k, row, a.x, t0, cnt, g, lane); });
+        any_pick<true>(a.ufmt, [&](auto F_) { any_row_acc<decltype(F_)::f>(a.uw, a.rows, a.k, row, a.x, t0, cnt, u, lane); });
+#pragma unroll
+        for (int r = 0; r < 16; ++r) if (r < cnt) {
+            const f32 gg = lane_sum<32>(g[r]), uu = lane_sum<32>(u[r]);
+            if (lane == 0) a.mid[(i64)(t0 + r) * a.rows + row] = silu(gg) * uu;
+        }
+    }
+}
+struct HeadAnyArgs { const u8* w; const f32* x; f32* y; u32 fmt; i32 k, rows; f32 scale; };
+KERNEL WG(256) void d_head_any(HeadAnyArgs a) {
+    const int l = tid(), wave = l >> 5, lane = l & 31, row = gid() * 8 + wave;
+    if (row >= a.rows) return;
+    f32 acc[16] = {};
+    any_pick<true>(a.fmt, [&](auto F_) { any_row_acc<decltype(F_)::f>(a.w, a.rows, a.k, row, a.x, 0, 1, acc, lane); });
+    const f32 v = lane_sum<32>(acc[0]);
+    if (lane == 0) a.y[row] = v * a.scale;
+}
+struct PHeadAnyArgs { const u8* w; const f32* x; f32* y; u32 fmt; i32 k, rows, T; f32 scale; i32 stride; };
+KERNEL WG(256) void p_head_any(PHeadAnyArgs a) {
+    const int l = tid(), wave = l >> 5, lane = l & 31, row = gid() * 8 + wave;
+    if (row >= a.rows) return;
+    const int full = a.T / 16;
+    for (int ch = 0; ch <= full; ++ch) {
+        const int t0 = ch * 16, cnt = ch < full ? 16 : a.T - t0;
+        if (cnt <= 0) break;
+        f32 acc[16] = {};
+        any_pick<true>(a.fmt, [&](auto F_) { any_row_acc<decltype(F_)::f>(a.w, a.rows, a.k, row, a.x, t0, cnt, acc, lane); });
+#pragma unroll
+        for (int r = 0; r < 16; ++r) if (r < cnt) {
+            const f32 v = lane_sum<32>(acc[r]);
+            if (lane == 0) a.y[(i64)(t0 + r) * a.stride + row] = v * a.scale;
+        }
+    }
+}
+struct EmbedAnyArgs { const u8* table; f32* y; u32 row, fmt; };
+KERNEL WG(128) void d_embed_any(EmbedAnyArgs a) {
+    const int b = tid();
+    if (b >= H / 32) return;
+    const int col = b * 32;
+    f32 vals[32];
+    any_pick<true>(a.fmt, [&](auto F_) {
+        constexpr int F = decltype(F_)::f;
+        constexpr bool wide = F == A_F16 || F == A_BF16;
+        if constexpr (wide) {
+            const u8* rp = a.table + ((i64)a.row * H + col) * 2;
+            if constexpr (F == A_F16) { const f16* p = (const f16*)rp; for (int i = 0; i < 32; ++i) vals[i] = (f32)p[i]; }
+            else { const u16* p = (const u16*)rp; for (int i = 0; i < 32; ++i) vals[i] = as_f32((u32)p[i] << 16); }
+        } else {
+            const i64 n = (i64)VOCAB * H;
+            const u8* sc = a.table + n / 2;
+            const u8* sup = sc + n / 16;
+            const u8* ext = sup + any_third(F, n);
+            const i64 at = (i64)a.row * (H / 32) + b;
+            const u32x4 v = ((const u32x4*)a.table)[at];
+            const u32x4 up = any_ext<F>(ext + at * any_extra(F));
+            f16x2 d = {0, 0};
+            if constexpr (!(F == A_Q80 || F == A_Q40 || F == A_Q50)) d = ((const f16x2*)sup)[(i64)a.row * (H / 256) + (b >> 3)];
+            const KScale ks = any_ks<F>(any_sc<F>(sc, sup, at), d);
+            for (int i = 0; i < 8; ++i) {
+                const u32 q = any_q<F>(v, up, i);
+                const f32 al = i < 4 ? ks.a0 : ks.a1;
+                const f32 be = F == A_Q80 ? 0.0f : (i < 4 ? ks.c0 : ks.c1);
+                for (int j = 0; j < 4; ++j) vals[i * 4 + j] = any_num<F>(q, j) * al - be;
+            }
+        }
+    });
+    for (int i = 0; i < 32; ++i) {
+        const f32 v = vals[i];
+        const int j = col + i;
+        a.y[j] = v; a.y[H + j] = v; a.y[2 * H + j] = v; a.y[3 * H + j] = v;
+    }
+}
+
 struct PF32Args { const f32* w; const f32* x; f32* y; i32 k, rows, T; };
 KERNEL WG(256) void p_f32_rows(PF32Args a) {
     const int l = tid(), wave = l >> 5, lane = l & 31, row = gid() * 8 + wave;
@@ -1980,6 +2210,189 @@ KERNEL WG(256) void p_attn_sparse(PAttnSparseArgs a) {
     }
 }
 
+// Format-agnostic attention kernels: used only when the tiled k_b/v_b is raw BF16/F16 instead of the Q8_0 layout.
+struct PAbsorbAnyArgs { const f32* qraw; f32* qcur; const u8* kw; const u8* ks; i32 heads, T; u32 kfmt; };
+KERNEL WG(256) void p_absorb_q_any(PAbsorbAnyArgs a) {
+    const int l = tid(), wave = l >> 5, lane = l & 31, grp = gid(), t = gidy();
+    const int per = KVR / 8, head = grp / per, rg = grp % per;
+    if (head >= a.heads || t >= a.T) return;
+    const int row = rg * 8 + wave;
+    const f32* qr = a.qraw + ((i64)t * a.heads + head) * KEY_MLA;
+    const u8* kw = a.kw + (i64)head * KVR * NOPE * 2;
+    const f32 v = tiled_row_fmt(kw, 0, row, NOPE, qr, lane, a.kfmt);
+    if (lane == 0) a.qcur[((i64)t * a.heads + head) * KEY_LEN + row] = v;
+    if (rg == 0 && l < ROT) a.qcur[((i64)t * a.heads + head) * KEY_LEN + KVR + l] = qr[NOPE + l];
+}
+struct PAttnSwaAnyArgs { const f32* q; const u8* ring; const u8* fresh; const f32* sinks; const u8* vw; const u8* vs; f32* out; f32* work; const i32* starts; i32 pos0, T; u32 vfmt; };
+KERNEL WG(256) void p_attn_swa_any(PAttnSwaAnyArgs a) {
+    LDS f32 ql0[KEY_LEN], ql1[KEY_LEN];
+    LDS f32 lat[KVR];
+    LDS f32 logits0[SWA_WINDOW], logits1[SWA_WINDOW];
+    LDS f32 red[8];
+    const int l = tid(), lane = l & 31, wave = l >> 5, head = gid() * 2, t = gidy();
+    if (head + 1 >= HEADS_SWA || t >= a.T) return;
+    const i32 pos = a.pos0 + t;
+    const i32 start = a.starts[t];
+    const int n = pos - start + 1;
+    if (n > SWA_WINDOW) return;
+    const f32* q0 = a.q + ((i64)t * HEADS_SWA + head) * KEY_LEN;
+    const f32* q1 = q0 + KEY_LEN;
+    for (int i = l; i < KEY_LEN; i += 256) { ql0[i] = q0[i]; ql1[i] = q1[i]; }
+    barrier();
+    for (int i = wave; i < n; i += 8) {
+        const int qp = start + i;
+        const f16* key = qp >= a.pos0 ? (const f16*)(a.fresh + (i64)(qp - a.pos0) * KEY_LEN * 2)
+                                      : (const f16*)(a.ring + (i64)qp * KEY_LEN * 2);
+        f32 acc0 = 0, acc1 = 0;
+        for (int k = lane; k < KEY_LEN; k += 32) {
+            const f32 kv = (f32)key[k];
+            acc0 += ql0[k] * kv;
+            acc1 += ql1[k] * kv;
+        }
+        acc0 = lane_sum<32>(acc0) * KQ_SCALE;
+        acc1 = lane_sum<32>(acc1) * KQ_SCALE;
+        if (lane == 0) { logits0[i] = acc0; logits1[i] = acc1; }
+    }
+    barrier();
+    auto softmax = [&](f32* logits, int h) {
+        f32 mx = -__builtin_inff();
+        for (int i = l; i < n; i += 256) { const f32 v = logits[i]; if (v > mx) mx = v; }
+        mx = block_max(mx, red, lane, wave);
+        const f32 sk = a.sinks[h];
+        if (sk > mx) mx = sk;
+        f32 ss = 0;
+        for (int i = l; i < n; i += 256) { const f32 w = __ocml_exp_f32(logits[i] - mx); logits[i] = w; ss += w; }
+        ss = block_sum(ss, red, lane, wave) + __ocml_exp_f32(sk - mx);
+        barrier();
+        const f32 invz = 1.0f / ss;
+        for (int half = 0; half < 2; ++half) {
+            const int d = l + half * 256;
+            f32 acc = 0;
+            for (int i = 0; i < n; ++i) {
+                const int qp = start + i;
+                const f16* row = qp >= a.pos0 ? (const f16*)(a.fresh + (i64)(qp - a.pos0) * KEY_LEN * 2)
+                                              : (const f16*)(a.ring + (i64)qp * KEY_LEN * 2);
+                acc += logits[i] * invz * (f32)row[d];
+            }
+            lat[d] = acc;
+        }
+        barrier();
+        const u8* vw = a.vw + (i64)h * VAL_MLA * KVR * 2;
+        for (int row = wave; row < VAL_MLA; row += 8) {
+            const f32 v = tiled_row_fmt(vw, 0, row, KVR, lat, lane, a.vfmt);
+            if (lane == 0) a.out[((i64)t * HEADS_SWA + h) * VAL_MLA + row] = v;
+        }
+        barrier();
+    };
+    softmax(logits0, head);
+    softmax(logits1, head + 1);
+}
+KERNEL WG(256) void p_attn_swa_long_any(PAttnSwaAnyArgs a) {
+    LDS f32 ql[KEY_LEN];
+    LDS f32 lat[KVR];
+    LDS f32 red[8];
+    const int l = tid(), lane = l & 31, wave = l >> 5, head = gid();
+    if (head >= HEADS_SWA) return;
+    f32* logits = a.work + (i64)head * SWA_RING;
+    for (int t = 0; t < a.T; ++t) {
+        const i32 pos = a.pos0 + t;
+        const i32 start = a.starts[t];
+        const int n = pos - start + 1;
+        const f32* qh = a.q + ((i64)t * HEADS_SWA + head) * KEY_LEN;
+        for (int i = l; i < KEY_LEN; i += 256) ql[i] = qh[i];
+        barrier();
+        for (int i = wave; i < n; i += 8) {
+            const int qp = start + i;
+            const f16* key = qp >= a.pos0 ? (const f16*)(a.fresh + (i64)(qp - a.pos0) * KEY_LEN * 2)
+                                          : (const f16*)(a.ring + (i64)qp * KEY_LEN * 2);
+            f32 acc = 0;
+            for (int k = lane; k < KEY_LEN; k += 32) acc += ql[k] * (f32)key[k];
+            acc = lane_sum<32>(acc) * KQ_SCALE;
+            if (lane == 0) logits[i] = acc;
+        }
+        barrier_global();
+        f32 mx = -__builtin_inff();
+        for (int i = l; i < n; i += 256) { const f32 v = logits[i]; if (v > mx) mx = v; }
+        mx = block_max(mx, red, lane, wave);
+        const f32 sk = a.sinks[head];
+        if (sk > mx) mx = sk;
+        f32 ss = 0;
+        for (int i = l; i < n; i += 256) { const f32 w = __ocml_exp_f32(logits[i] - mx); logits[i] = w; ss += w; }
+        barrier_global();
+        ss = block_sum(ss, red, lane, wave) + __ocml_exp_f32(sk - mx);
+        barrier();
+        const f32 invz = 1.0f / ss;
+        for (int half = 0; half < 2; ++half) {
+            const int d = l + half * 256;
+            f32 acc = 0;
+            for (int i = 0; i < n; ++i) {
+                const int qp = start + i;
+                const f16* row = qp >= a.pos0 ? (const f16*)(a.fresh + (i64)(qp - a.pos0) * KEY_LEN * 2)
+                                              : (const f16*)(a.ring + (i64)qp * KEY_LEN * 2);
+                acc += logits[i] * invz * (f32)row[d];
+            }
+            lat[d] = acc;
+        }
+        barrier();
+        const u8* vw = a.vw + (i64)head * VAL_MLA * KVR * 2;
+        for (int row = wave; row < VAL_MLA; row += 8) {
+            const f32 v = tiled_row_fmt(vw, 0, row, KVR, lat, lane, a.vfmt);
+            if (lane == 0) a.out[((i64)t * HEADS_SWA + head) * VAL_MLA + row] = v;
+        }
+        barrier();
+    }
+}
+struct PAttnSparseAnyArgs { const f32* q; const u8* cache; const u32* cells; const f32* sinks; const u8* vw; const u8* vs; f32* out; i32 n_cells, T; u32 vfmt; };
+KERNEL WG(256) void p_attn_sparse_any(PAttnSparseAnyArgs a) {
+    LDS f32 ql[KEY_LEN];
+    LDS f32 logits[TOP_K_CELLS];
+    LDS f32 lat[KVR];
+    LDS f32 red[8];
+    const int l = tid(), lane = l & 31, wave = l >> 5, head = gid(), t = gidy();
+    if (head >= HEADS_SPARSE || t >= a.T) return;
+    const int nc = a.n_cells;
+    const f32* qh = a.q + ((i64)t * HEADS_SPARSE + head) * KEY_LEN;
+    for (int i = l; i < KEY_LEN; i += 256) ql[i] = qh[i];
+    barrier();
+    const u32* cells = a.cells + (i64)t * nc;
+    for (int c = wave; c < nc; c += 8) {
+        const u32 cell = cells[c];
+        if (cell == 0xFFFFFFFFu) { if (lane == 0) logits[c] = -__builtin_inff(); continue; }
+        const f16* key = (const f16*)(a.cache + (i64)cell * KEY_LEN * 2);
+        f32 acc = 0;
+        for (int k = lane; k < KEY_LEN; k += 32) acc += ql[k] * (f32)key[k];
+        acc = lane_sum<32>(acc) * KQ_SCALE;
+        if (lane == 0) logits[c] = acc;
+    }
+    barrier();
+    f32 mx = -__builtin_inff();
+    for (int c = l; c < nc; c += 256) { const f32 v = logits[c]; if (v > mx) mx = v; }
+    mx = block_max(mx, red, lane, wave);
+    const f32 sk = a.sinks[head];
+    if (sk > mx) mx = sk;
+    f32 ss = 0;
+    for (int c = l; c < nc; c += 256) { const f32 w = __ocml_exp_f32(logits[c] - mx); logits[c] = w; ss += w; }
+    ss = block_sum(ss, red, lane, wave) + __ocml_exp_f32(sk - mx);
+    barrier();
+    const f32 invz = ss > 0.0f ? 1.0f / ss : 0.0f;
+    for (int half = 0; half < 2; ++half) {
+        const int d = l + half * 256;
+        f32 acc = 0;
+        for (int c = 0; c < nc; ++c) {
+            const u32 cell = cells[c];
+            if (cell == 0xFFFFFFFFu) continue;
+            const f16* row = (const f16*)(a.cache + (i64)cell * KEY_LEN * 2);
+            acc += logits[c] * invz * (f32)row[d];
+        }
+        lat[d] = acc;
+    }
+    barrier();
+    const u8* vw = a.vw + (i64)head * VAL_MLA * KVR * 2;
+    for (int row = wave; row < VAL_MLA; row += 8) {
+        const f32 v = tiled_row_fmt(vw, 0, row, KVR, lat, lane, a.vfmt);
+        if (lane == 0) a.out[((i64)t * HEADS_SPARSE + head) * VAL_MLA + row] = v;
+    }
+}
 struct PIdxStoreArgs { const f32* ik; const u8* vw; const u8* vs; const u8* gw; const u8* gs; const f32* vf; const f32* gf; u8* out; i32 T; };
 KERNEL WG(256) void p_indexer_store(PIdxStoreArgs a) {
     const int l = tid(), wave = l >> 5, lane = l & 31, row = gid() * 8 + wave, t = gidy();
