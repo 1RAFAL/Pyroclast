@@ -1,7 +1,7 @@
 # Plan: Hy4.1 flash (hy_v4_flash) text backbone
 
-Status: In progress (Phases 1-9 done; Phase 10 next)
-Scope: new `src/hy4/` module and `kernels/hy4.cpp`; wiring in `build.rs`, `src/hip.rs`, `src/main.rs`, `src/server.rs`, `src/tok.rs`, `src/prompt.rs`, `src/picture.rs`, `src/qwen4/kq.rs`, `src/qwen4/maths.rs`, `src/qwen4/experts.rs`, `src/qwen4/avx2.rs`, `src/qwen4/avx512.rs`, `tools/start.py`, `tools/monitor.py`, `tools/server_test.py`, `pyroclast.ps1` and docs; user-visible: `--model hy4` runs Hy4.1 flash Q4_K_M text chat, pictures after Phase 8; no behavior change to NemoChonk, Qwen4, Qwen3.8-Flash-Next, Muse Glimmer or DeepSeek.
+Status: In progress (Phases 1-9 done; Phase 10 partially done; speed optimization in progress before continuing Phase 10)
+Scope: new `src/hy4/` module and `kernels/hy4.cpp`; wiring in `build.rs`, `src/hip.rs`, `src/main.rs`, `src/server.rs`, `src/tok.rs`, `src/prompt.rs`, `src/picture.rs`, `src/qwen4/kq.rs`, `src/qwen4/maths.rs`, `src/qwen4/experts.rs`, `src/qwen4/avx2.rs`, `src/qwen4/avx512.rs`, `tools/start.py`, `tools/server_test.py`, `pyroclast.ps1` and docs; user-visible: `--model hy4` runs Hy4.1 flash Q4_K_M text chat, pictures after Phase 8; no behavior change to NemoChonk, Qwen4, Qwen3.8-Flash-Next, Muse Glimmer or DeepSeek. Note: `tools/monitor.py` was removed from the repository by the browser-page replacement commit e68dd17, so there is no monitor.py file to update.
 
 Legend: `[ ]` = not started, `[~]` = in progress, `[x]` = done. A row is `[x]` only after its tests pass and the phase gate is green.
 
@@ -149,6 +149,16 @@ Already present and reused before adding anything:
 
 **Tests** `nextn_loads_only_when_asked_and_costs_memory`, `nextn_bf16_experts_use_the_q8_layout`; short and long `same --draft on`; `hy4-test` unchanged because no kernels changed; default-off loader assertions and opt-out tests.
 
+### F13 Speed: current bottleneck and optimization direction
+
+**Problem** On the actual workspace PC the Hy4 engine writes at about 5.2 to 5.5 tok/s, which is unacceptable. The workspace PC is an AMD Ryzen 7 5800X3D (8 cores, 16 logical processors, AVX2 only, no AVX-512) with an RX 7900 XTX and 96 GiB of RAM; the Ryzen 9 9950X3D numbers in `AGENTS.md` and the stored `KQ_COST`/`KQ_TIMED` constants belong to the repository owner's PC. The engine currently serializes GPU and CPU per MoE layer: GPU attention and route/down projection, one stream sync, CPU routed experts on the 8-core pool, then GPU routed-up/shared/FFN. Every token performs 41 MoE layers with 16 routed experts each (656 experts), 41 stream syncs (after removing the redundant first sync), and roughly 1,100 kernel launches across 41 blocks. `profile` at position 3 (where attention work is tiny) measures 182.3 ms per token: 111.1 ms in CPU routed experts and 71.1 ms in GPU/kernel-launch/sync/other work. CPU expert work alone covers about 2.8 GiB of active Q4_K/Q6_K weights per token (about 25 GB/s effective), so CPU-only optimization can at best reach roughly 10 to 12 tok/s unless expert compute moves to the GPU or speculative batching amortizes weight reads. Other engines in `src/engine.rs` keep `pool.hot(true)` during service, use an asynchronous CPU expert service thread, and keep expert slots in VRAM with GPU expert kernels; Hy4 keeps all experts in unlocked RAM (`vram_experts: 0`), does not use its existing tested `d_expert1`/`d_expert2` GPU kernels, and does not overlap CPU experts with useful GPU work beyond the shared expert.
+
+**Fix direction** Optimize before finishing docs and benchmark. First profile and reduce per-layer launch/sync overhead by fusing adjacent small kernels (projections from the same normalized input, norm plus hyper-connection steps, gate-multiply plus output projection, FFN norm/add steps) and removing avoidable host allocations and copies. Second evaluate a VRAM expert cache for Hy4 using the existing `Store`/direct-VRAM placement and the existing `d_expert1`/`d_expert2` kernels, with hot-expert selection and CPU fallback for the rest; a smaller static or dynamic VRAM cache must preserve exact outputs. Third tighten the single-token CPU expert path and thread pinning; `maths::expert_one` using `layer1`/`layer2` rows32 was added but measured no improvement (CPU stayed at 111.1 ms), so verify exact prompt/decode parity and revert it unless a better kernel replaces it. Fourth revisit speculative decoding only after the trunk is fast, since current short runs are slower with `--draft on`. Do not resume the full server test until the engine is fast enough to finish in a reasonable time.
+
+**Current measurements** Baseline `profile` before optimization: 193.0 ms per token (about 5.2 tok/s). After adding the hot-pool guard, removing the redundant pre-copy sync, overlapping shared expert GPU kernels with CPU experts, and trying `expert_one`: 187.0 ms (CPU 111.60 ms, other 75.37 ms), then 182.3 ms (CPU 111.11 ms, other 71.14 ms). `PYROCLAST_PACE=1` reports 122.94 us per expert with one token and 808.74 us with 32 tokens on this 5800X3D; stored `KQ_TIMED` is (128.21, 916.66), so the current pace tolerance treats it as 1.0. Logs: `R:/Temp/hy4-profile1.log`, `R:/Temp/hy4-profile-opt1.log`, `R:/Temp/hy4-profile-opt2.log`, `R:/Temp/hy4-profile-pace.log`.
+
+**Tests** Profile before and after each optimization; keep `hy4-test` kernel checks passing; run short `check` after CPU math changes to verify prompt/decode bit parity; use `same` when changing decode math or speculative behavior; verify gfx1100 disassembly and `.vgpr_spill_count: 0` after any kernel change.
+
 ## Tasks
 
 Legend: `[ ]` = not started, `[~]` = in progress, `[x]` = done. A row is `[x]` only after its tests pass and the phase gate is green.
@@ -273,10 +283,10 @@ Legend: `[ ]` = not started, `[~]` = in progress, `[x]` = done. A row is `[x]` o
 | 116 | [x]  | 9     | Add guess validation with `same` and record the reference limitation                   | `src/hy4/engine.rs`, `docs/plans/hy4-flash.md`                         | Low      |
 | 117 | [x]  | 9     | Add nextn memory cost and opt-out tests                                                | `src/hy4/model.rs`                                                     | Low      |
 | 118 | [x]  | 9     | Compare draft topology with AngelSpec/SGLang/vLLM and mark numeric output unverified  | `src/hy4/model.rs`, `src/hy4/engine.rs`, `docs/plans/hy4-flash.md`     | Low      |
-| 119 | [ ]  | 10    | Add hy4 to `start.py` MODELS and `monitor.py` NAMES and OPTIONS                        | `tools/start.py`, `tools/monitor.py`                                   | Medium   |
-| 120 | [ ]  | 10    | Add hy4 to `pyroclast.ps1` ValidateSet, LABEL and FILE maps                            | `pyroclast.ps1`                                                        | Medium   |
-| 121 | [ ]  | 10    | Add hy4 arch and model-name branches to `server_test.py`                               | `tools/server_test.py`                                                 | Medium   |
-| 122 | [ ]  | 10    | Add Hy4 prompt, tool and reasoning-effort expectations to `server_test.py`             | `tools/server_test.py`                                                 | Medium   |
+| 119 | [x]  | 10    | Add hy4 to `start.py` MODELS (`monitor.py` is gone with the page component)            | `tools/start.py`                                                       | Medium   |
+| 120 | [x]  | 10    | Add hy4 to `pyroclast.ps1` ValidateSet, LABEL and FILE maps                            | `pyroclast.ps1`                                                        | Medium   |
+| 121 | [~]  | 10    | Add hy4 arch and model-name branches to `server_test.py`                               | `tools/server_test.py`                                                 | Medium   |
+| 122 | [~]  | 10    | Add Hy4 prompt, tool and reasoning-effort expectations to `server_test.py`             | `tools/server_test.py`                                                 | Medium   |
 | 123 | [ ]  | 10    | Add Hy4 sections and rows to MODELS, USAGE, HOW-IT-WORKS and README                    | `docs/MODELS.md`, `docs/USAGE.md`, `docs/HOW-IT-WORKS.md`, `README.md` | Medium   |
 | 124 | [ ]  | 10    | Update AGENTS.md layout, command list and Hy4 facts                                    | `AGENTS.md`                                                            | Low      |
 | 125 | [ ]  | 10    | Run `tools/bench.py` and add a Hy4 bench-results page                                  | `docs/bench-results/`                                                  | Low      |
@@ -299,6 +309,14 @@ Legend: `[ ]` = not started, `[~]` = in progress, `[x]` = done. A row is `[x]` o
 - Guess validation: `same --draft on --at 60 --n 8 --ctx 1024` gives control 8/8 and guessed 8/8 identical at temperatures 0, 0.7 and 1 (3 of 8 guesses right per temperature in that prompt). `same --draft on --at 5000 --n 20 --ctx 16384` gives control 20/20 and guessed 20/20 identical at temperatures 0, 0.7 and 1 (12, 13 and 10 passes; 8, 7 and 10 guesses right; 3 to 4 tok/s against 5 tok/s control).
 - Limitation: numeric draft logits/outputs are not compared bit-for-bit with an independent end-to-end reference because llama.cpp has no MTP graph; topology follows AngelSpec/vLLM/SGLang, `same` verifies every accepted guess with the trunk, and the draft path is slower than no guesses on these short tests. Block 42 is converted from BF16 to Q8_0 for the existing kernel layouts; this affects only guesses, which are verified. The full `--at 5000` run used `--n 20`; the server test waits for Phase 10 to add Hy4 branches to `tools/server_test.py`.
 
+## Phase 10 progress and speed notes (uncommitted work in the tree)
+
+- Completed tool wiring: `tools/start.py` now has the Hy4 model entry; `pyroclast.ps1` now has Hy4 in ValidateSet, LABEL and FILE maps. `tools/monitor.py` no longer exists in the repository, so that part of task 119 was satisfied by the start script only.
+- Partial server test wiring: `tools/server_test.py` has Hy4 in the health arch list, model-name check, drafted-token exception (Hy4 has no guesses by default, so 0 of 0 is allowed), and a Hy4 line count for the context-growth test. A full run against a Hy4 server reached 9 passing checks, then failed `a new chat does not read the same instructions again` with `read 2731, then 2729 tokens`. The run was canceled by the user because the slow model made the suite take about half an hour; the server was stopped. The failure needs investigation (likely Hy4 prompt/memory/cache behavior or a template expectation) but the full suite should not be rerun until performance is fixed.
+- No Phase 10 docs, benchmark page, or benchmark run has been completed yet. No commit has been made for the Phase 10 or speed work; modified files are `tools/start.py`, `pyroclast.ps1`, `tools/server_test.py`, `src/hy4/engine.rs`, `src/qwen4/maths.rs` and this plan.
+- Speed work already applied in `src/hy4/engine.rs`: added a `Hot` guard that sets `pool.hot(true)` during `process`, `process_chunk`, `prime_draft` and `draft_guesses` (previously workers slept between every layer); removed the first redundant `s.sync()` before the route/latent `copy_d2h` in both decode and prompt chunk paths; moved shared-expert GPU kernels before the CPU routed-expert loop so the GPU computes the shared expert while the CPU runs; reset `profile` stats after the warm-up prepare so `profile` reports per-token CPU and other time. In `src/qwen4/maths.rs` added `expert_one` and called it for single-token decode/nextn experts; it showed no speed gain yet and must be checked against prompt/decode bit parity or reverted.
+- Speed findings and next steps are recorded in F13. The immediate next actions are to instrument and cut per-layer GPU/launch/sync overhead, add a VRAM expert cache path using the existing `d_expert1`/`d_expert2` kernels and `Store`/direct-VRAM placement, and optimize single-token CPU expert math; only then finish Phase 10 docs, server test and benchmark. Logs for the optimization runs are `R:/Temp/hy4-profile1.log`, `R:/Temp/hy4-profile-opt1.log`, `R:/Temp/hy4-profile-opt2.log`, `R:/Temp/hy4-opt-build1.log`, `R:/Temp/hy4-opt-build2.log`.
+
 ## Phase roll-up
 
 | Phase | Done | Scope                                                  | Rows    |
@@ -312,11 +330,11 @@ Legend: `[ ]` = not started, `[~]` = in progress, `[x]` = done. A row is `[x]` o
 | 7     | [x]  | Prompt kernels, long checks, memory and pace           | 89-97   |
 | 8     | [x]  | Vision reader, M-RoPE and pictures                     | 98-113  |
 | 9     | [x]  | Draft nextn head and limitation handling               | 114-118 |
-| 10    | [ ]  | Tools, docs, server tests and benchmark                | 119-126 |
+| 10    | [~]  | Tools, docs, server tests and benchmark                | 119-126 |
 
 ## Verification gate
 
-A phase is green only when all of these pass for the touched files, on this PC (Windows 11, RX 7900 XTX, Ryzen 9 9950X3D, ROCm SDK at `E:\.venv-rocm10\Lib\site-packages\_rocm_sdk_devel`). Run each long command once, with its log kept, never filtered in the same invocation.
+A phase is green only when all of these pass for the touched files, on this PC (Windows 11, RX 7900 XTX, AMD Ryzen 7 5800X3D in this workspace, 96 GB RAM, ROCm SDK at `E:\.venv-rocm10\Lib\site-packages\_rocm_sdk_devel`). The repository owner's Ryzen 9 9950X3D numbers and stored KQ pace constants are from another PC; do not use them to predict this machine's speed. Run each long command once, with its log kept, never filtered in the same invocation.
 
 Build and tests:
 

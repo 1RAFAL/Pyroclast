@@ -14,6 +14,11 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::Instant;
 
+/// Keeps the processor pool spinning while a pass runs, as the shared engine does.
+struct Hot<'a>(&'a Pool);
+impl<'a> Hot<'a> { fn new(pool: &'a Pool) -> Hot<'a> { pool.hot(true); Hot(pool) } }
+impl Drop for Hot<'_> { fn drop(&mut self) { self.0.hot(false); } }
+
 const H: usize = model::H;
 const WIDE: usize = 4 * H;
 const QR: usize = model::QR;
@@ -408,7 +413,7 @@ impl Engine {
             let e = model.weights(eid);
             EXP_TMP.with(|c| {
                 let mut tmp = c.borrow_mut();
-                unsafe { super::maths::expert(e, &[xptr as *const f32], &[out_ptr], &mut tmp); }
+                unsafe { super::maths::expert_one(e, xptr as *const f32, out_ptr, &mut tmp); }
             });
         });
         let mut moe_out = vec![0f32; LATENT];
@@ -438,6 +443,7 @@ impl Engine {
     /// Runs the nextn block over the `c` just-processed tokens' hidden states (in `nextn_h`) and their following tokens.
     fn prime_draft(&self, pos0: usize, c: usize, next_tok: u32) {
         if self.m.nextn.is_none() || c == 0 { return; }
+        let _hot = Hot::new(&self.pool);
         for j in 0..c {
             let p = pos0 + j;
             let tok = if p + 1 < self.tokens.len() { self.tokens[p + 1] } else { next_tok };
@@ -451,6 +457,7 @@ impl Engine {
     fn draft_guesses(&self, input: u32, most: usize) -> Vec<u32> {
         let mut out = Vec::with_capacity(most);
         if most == 0 || self.last_n == 0 || self.m.nextn.is_none() { return out; }
+        let _hot = Hot::new(&self.pool);
         let l = self.tokens.len();
         let c = self.last_n.min(l).min(VT);
         if c == 0 { return out; }
@@ -478,6 +485,7 @@ impl Engine {
     }
 
     fn process(&mut self, tok: u32, want_logits: bool) -> Option<Vec<f32>> {
+        let _hot = Hot::new(&self.pool);
         let pos = self.tokens.len();
         if pos >= self.ctx { panic!("Hy4 context is full: {} tokens", self.ctx); }
         let (posv, new_pos) = self.positions_for(&[tok], pos);
@@ -585,12 +593,14 @@ impl Engine {
                     s.launch(k.get("d_route"), (1, 1), 32, &RouteArgs { logits: sc.route_logits, bias: moe.bias, route: sc.route, t: 1 });
                     s.launch(k.get("d_routed_down"), ((LATENT / 8) as u32, 1), 256, &Q8VecArgs { w: moe.routed_down.w, s: moe.routed_down.s, x: sc.xn, y: sc.lat_in });
                     // The route and the latent input come to the processor; 16 experts run in parallel on the CPU.
-                    s.sync();
                     let mut rbytes = vec![0u8; 128];
                     let mut lat_bytes = vec![0u8; LATENT * 4];
                     s.copy_d2h(rbytes.as_mut_ptr(), sc.route, 128);
                     s.copy_d2h(lat_bytes.as_mut_ptr(), sc.lat_in, LATENT * 4);
                     s.sync();
+                    // The shared expert does not depend on the routed experts: run it on the GPU while the CPU works.
+                    s.launch(k.get("d_q8_glu"), ((M / 8) as u32, 1), 256, &Q8GluArgs { gw: moe.shared_gate.w, gs: moe.shared_gate.s, uw: moe.shared_up.w, us: moe.shared_up.s, x: sc.xn, mid: sc.shared_mid, k: H as i32, rows: M as i32 });
+                    s.launch(k.get("d_q8"), ((H / 8) as u32, 1), 256, &Q8Args { w: moe.shared_down.w, s: moe.shared_down.s, x: sc.shared_mid, y: sc.shared_out, k: M as i32, rows: H as i32, scale: 1.0, bias: 0 });
                     let mut route = Route::default();
                     unsafe { std::ptr::copy_nonoverlapping(rbytes.as_ptr(), &mut route as *mut Route as *mut u8, 128); }
                     let mut lat_host = vec![0f32; LATENT];
@@ -613,7 +623,7 @@ impl Engine {
                         let e = model_ref.weights(eid);
                         EXP_TMP.with(|c| {
                             let mut tmp = c.borrow_mut();
-                            unsafe { super::maths::expert(e, &[xptr as *const f32], &[out_ptr], &mut tmp); }
+                            unsafe { super::maths::expert_one(e, xptr as *const f32, out_ptr, &mut tmp); }
                         });
                     });
                     let mut moe_out = vec![0f32; LATENT];
@@ -625,8 +635,6 @@ impl Engine {
                     cpu_us += tc.elapsed().as_micros() as u64;
                     s.copy_h2d(sc.lat_out, moe_out.as_ptr() as _, LATENT * 4);
                     s.launch(k.get("d_routed_up"), ((H / 8) as u32, 1), 256, &Q8VecArgs { w: moe.routed_up.w, s: moe.routed_up.s, x: sc.lat_out, y: sc.routed_full });
-                    s.launch(k.get("d_q8_glu"), ((M / 8) as u32, 1), 256, &Q8GluArgs { gw: moe.shared_gate.w, gs: moe.shared_gate.s, uw: moe.shared_up.w, us: moe.shared_up.s, x: sc.xn, mid: sc.shared_mid, k: H as i32, rows: M as i32 });
-                    s.launch(k.get("d_q8"), ((H / 8) as u32, 1), 256, &Q8Args { w: moe.shared_down.w, s: moe.shared_down.s, x: sc.shared_mid, y: sc.shared_out, k: M as i32, rows: H as i32, scale: 1.0, bias: 0 });
                     s.launch(k.get("d_add"), (H.div_ceil(256) as u32, 1), 256, &AddArgs { a: sc.routed_full, b: sc.shared_out, n: H as i32 });
                     ffn_src = sc.routed_full;
                 }
@@ -673,6 +681,7 @@ impl Engine {
     }
 
     fn process_chunk(&mut self, toks: &[u32], want_logits: bool) -> Vec<Vec<f32>> {
+        let _hot = Hot::new(&self.pool);
         let t_len = toks.len();
         assert!((2..=VT).contains(&t_len), "Hy4 prompt chunks hold 2 to {VT} tokens");
         let pos0 = self.tokens.len();
@@ -803,12 +812,13 @@ impl Engine {
                     s.launch(k.get("p_f32_rows"), ((EXPERTS / 8) as u32, 1), 256, &PF32Args { w: moe.router, x: sc.xn, y: sc.route_logits, k: H as i32, rows: EXPERTS as i32, t: t_len as i32 });
                     s.launch(k.get("d_route"), (t_len as u32, 1), 32, &RouteArgs { logits: sc.route_logits, bias: moe.bias, route: sc.route, t: t_len as i32 });
                     s.launch(k.get("p_q8"), ((LATENT / 8) as u32, 1), 256, &P8Args { w: moe.routed_down.w, s: moe.routed_down.s, x: sc.xn, y: sc.lat_in, bias: 0, k: H as i32, rows: LATENT as i32, t: t_len as i32, scale: 1.0 });
-                    s.sync();
                     let mut rbytes = vec![0u8; t_len * 128];
                     let mut lb = vec![0u8; t_len * LATENT * 4];
                     s.copy_d2h(rbytes.as_mut_ptr(), sc.route, rbytes.len());
                     s.copy_d2h(lb.as_mut_ptr(), sc.lat_in, lb.len());
                     s.sync();
+                    s.launch(k.get("p_q8_glu"), ((M / 8) as u32, 1), 256, &P8GluArgs { gw: moe.shared_gate.w, gs: moe.shared_gate.s, uw: moe.shared_up.w, us: moe.shared_up.s, x: sc.xn, mid: sc.shared_mid, k: H as i32, rows: M as i32, t: t_len as i32 });
+                    s.launch(k.get("p_q8"), ((H / 8) as u32, 1), 256, &P8Args { w: moe.shared_down.w, s: moe.shared_down.s, x: sc.shared_mid, y: sc.shared_out, bias: 0, k: M as i32, rows: H as i32, t: t_len as i32, scale: 1.0 });
                     let mut routes = vec![Route::default(); t_len];
                     for i in 0..t_len { unsafe { std::ptr::copy_nonoverlapping(rbytes.as_ptr().add(i * 128), &mut routes[i] as *mut Route as *mut u8, 128); } }
                     let mut lat_host = vec![0f32; t_len * LATENT];
@@ -846,8 +856,6 @@ impl Engine {
                     cpu_us += tc.elapsed().as_micros() as u64;
                     s.copy_h2d(sc.lat_out, moe_out.as_ptr() as _, t_len * LATENT * 4);
                     s.launch(k.get("p_q8"), ((H / 8) as u32, 1), 256, &P8Args { w: moe.routed_up.w, s: moe.routed_up.s, x: sc.lat_out, y: sc.routed_full, bias: 0, k: LATENT as i32, rows: H as i32, t: t_len as i32, scale: 1.0 });
-                    s.launch(k.get("p_q8_glu"), ((M / 8) as u32, 1), 256, &P8GluArgs { gw: moe.shared_gate.w, gs: moe.shared_gate.s, uw: moe.shared_up.w, us: moe.shared_up.s, x: sc.xn, mid: sc.shared_mid, k: H as i32, rows: M as i32, t: t_len as i32 });
-                    s.launch(k.get("p_q8"), ((H / 8) as u32, 1), 256, &P8Args { w: moe.shared_down.w, s: moe.shared_down.s, x: sc.shared_mid, y: sc.shared_out, bias: 0, k: M as i32, rows: H as i32, t: t_len as i32, scale: 1.0 });
                     let flat = H * t_len;
                     s.launch(k.get("d_add"), (flat.div_ceil(256) as u32, 1), 256, &AddArgs { a: sc.routed_full, b: sc.shared_out, n: flat as i32 });
                     ffn_src = sc.routed_full;
@@ -1359,11 +1367,15 @@ impl crate::run::Engine for Engine {
         self.prepare(&ids[..3]);
         self.block_secs = [0.0; BLOCKS];
         self.block_count = 0;
+        self.stats.cpu_us = 0;
+        self.times = [0.0; 6];
         self.profiling = true;
         let t = Instant::now();
         if let Some(l) = self.process(ids[3], true) { let _ = l.len(); }
         self.profiling = false;
-        println!("profile: one Hy4 token in {:.1} ms, CPU experts {:.2} ms, {} block passes", t.elapsed().as_secs_f64() * 1e3, self.stats.cpu_us as f64 / 1e3, self.block_count);
+        let total = t.elapsed().as_secs_f64() * 1e3;
+        let cpu = self.stats.cpu_us as f64 / 1e3;
+        println!("profile: one Hy4 token in {:.1} ms, CPU experts {:.2} ms, other {:.2} ms, {} block passes", total, cpu, total - cpu, self.block_count);
         println!("  times: wait {:.2}, plan {:.2}, cpu {:.2}, end {:.2}, all {:.2}", self.times[0], self.times[1], self.times[2], self.times[4], self.times[5]);
         let mut top: Vec<(usize, f64)> = self.block_secs.iter().enumerate().map(|(i, &v)| (i, v * 1e3)).collect();
         top.sort_by(|a, b| b.1.total_cmp(&a.1));
