@@ -62,7 +62,7 @@ const TO: &str = r#"Use the appropriate recipient for each message:
 fn lines(s: &str) -> String { s.replace("\r\n", "\n") }
 fn line(s: &str) -> String { s.replace(['\r', '\n'], " ") }
 fn attr(s: &str) -> String { line(s).replace('&', "&amp;").replace('"', "&quot;").replace('\'', "&#39;").replace('<', "&lt;").replace('>', "&gt;") }
-fn plain(s: &str) -> String { s.replace("&gt;", ">").replace("&lt;", "<").replace("&#39;", "'").replace("&quot;", "\"").replace("&amp;", "&") }
+pub(crate) fn plain(s: &str) -> String { s.replace("&gt;", ">").replace("&lt;", "<").replace("&#39;", "'").replace("&quot;", "\"").replace("&amp;", "&") }
 
 fn part(p: &J) -> Result<&str, String> {
     match p.get("type").and_then(|t| t.str()).unwrap_or("text") {

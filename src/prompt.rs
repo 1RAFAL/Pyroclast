@@ -266,7 +266,33 @@ pub fn qwen_chat(tk: &Tokenizer, system: Option<&str>, effort: &str, text: &str,
 
 // ---------------------------------------------------------------- answers
 #[derive(Debug, PartialEq, Clone)]
-pub enum Piece { Think(String), Text(String), Call { name: String, args: String } }
+pub enum Piece { Think(String), Text(String), Call { name: String, args: String }, /// A tool call being written, in JSON fragments: the first carries the name and
+    /// opens the arguments, the last has `end` and closes them; joined, the
+    /// fragments are exactly the `args` of the `Call` they replace.
+    CallDelta { name: Option<String>, args: String, end: bool } }
+
+#[derive(Clone, Copy, PartialEq)]
+enum MuseStage { BeforeInvoke, InvokeName, AfterInvoke, ParamName, Value, AfterParam }
+
+/// The Muse call being written, as JSON fragments. The whole call stays in
+/// `Answer::args` too, but only for the record; what goes out is made here.
+struct MuseCall {
+    to: String, // recipient, for an invoke without a name
+    stage: MuseStage,
+    buf: String, // raw text not yet decided
+    value: String, // value text not yet handed out
+    name: Option<String>, // the invoke being written
+    need_open: Option<String>, // a name whose "{" fragment waits for the next feed
+    started: bool, // "{" handed out for this call
+    first_param: bool,
+    kinds: Vec<&'static str>, // the kinds of the parameter being written
+    streaming: bool, // its value is always a string, so it can go out as it comes
+}
+
+impl MuseCall {
+    fn new(to: String) -> MuseCall { MuseCall { to, stage: MuseStage::BeforeInvoke, buf: String::new(), value: String::new(), name: None, need_open: None, started: false, first_param: true, kinds: vec![], streaming: false } }
+    fn reset(&mut self) { *self = MuseCall::new(std::mem::take(&mut self.to)); }
+}
 
 #[derive(PartialEq, Clone, Copy, Debug)]
 enum Mode { Text, Think, Name, Id, Args, /// a tool call of Qwen4, from tag to tag
@@ -275,7 +301,8 @@ enum Mode { Text, Think, Name, Id, Args, /// a tool call of Qwen4, from tag to t
 /// Takes the model's tokens one by one and cuts them into pieces.
 pub struct Answer { mode: Mode, bytes: Vec<u8>, held: String, name: String, args: String, stops: Vec<String>, one_call: bool, tools: Vec<String>, pub calls: usize, /// for Qwen4's and Muse's answers: what the tools take
     qwen: Option<Vec<(String, J)>>, /// Muse: whether thoughts and text have been handed out
-    muse: Option<(bool, bool)>, /// an answer of DeepSeek
+    muse: Option<(bool, bool)>, /// the Muse call being written, if any
+    muse_call: Option<MuseCall>, /// an answer of DeepSeek
     deep: bool, /// nothing but white space since the thoughts or the last call
     fresh: bool, /// the model ended the answer itself
     pub ended: bool }
@@ -283,7 +310,7 @@ pub struct Answer { mode: Mode, bytes: Vec<u8>, held: String, name: String, args
 impl Answer {
     pub fn new(start: &Start, stops: Vec<String>, one_call: bool, tools: Vec<String>) -> Answer {
         let (mode, name) = match start { Start::Text => (Mode::Text, String::new()), Start::ToolName => (Mode::Name, String::new()), Start::ToolArgs(n) => (Mode::Args, n.clone()) };
-        Answer { mode, bytes: vec![], held: String::new(), name, args: String::new(), stops, one_call, tools, calls: 0, qwen: None, muse: None, deep: false, fresh: false, ended: false }
+        Answer { mode, bytes: vec![], held: String::new(), name, args: String::new(), stops, one_call, tools, calls: 0, qwen: None, muse: None, muse_call: None, deep: false, fresh: false, ended: false }
     }
     /// An answer of Qwen4. `think`: it begins in the middle of a thought.
     pub fn qwen(start: &Start, stops: Vec<String>, one_call: bool, tools: Vec<String>, schemas: Vec<(String, J)>, think: bool) -> Answer {
@@ -293,7 +320,10 @@ impl Answer {
     /// An answer of Muse Glimmer. `within`: it begins within a message, not with who it is for.
     pub fn muse(start: &Start, stops: Vec<String>, one_call: bool, tools: Vec<String>, schemas: Vec<(String, J)>, within: bool) -> Answer {
         let (mode, name, args) = match start { Start::ToolArgs(n) => (Mode::Tags, n.clone(), crate::muse::chat::begin(n)), _ if within => (Mode::Text, String::new(), String::new()), _ => (Mode::Name, "assistant".into(), String::new()) };
-        Answer { mode, name, args, qwen: Some(schemas), muse: Some((false, false)), ..Answer::new(&Start::Text, stops, one_call, tools) }
+        let mut a = Answer { mode, name: name.clone(), args, qwen: Some(schemas), muse: Some((false, false)), muse_call: Some(MuseCall::new(name)), ..Answer::new(&Start::Text, stops, one_call, tools) };
+        // a forced call has begun in `args` already: the invoke is open
+        if let Start::ToolArgs(n) = start { if let Some(c) = &mut a.muse_call { c.stage = MuseStage::AfterInvoke; c.name = Some(n.clone()); c.need_open = Some(n.clone()); } }
+        a
     }
     /// An answer of DeepSeek. `think`: it begins in the middle of a thought.
     pub fn deepseek(start: &Start, stops: Vec<String>, one_call: bool, tools: Vec<String>, schemas: Vec<(String, J)>, think: bool) -> Answer {
@@ -396,7 +426,8 @@ impl Answer {
             Mode::Name => self.name.push_str(s),
             Mode::Args | Mode::Tags => {
                 self.args.push_str(s);
-                if self.deep && s.contains('>') && crate::deepseek::chat::over(&self.args, self.one_call) { self.end_call(out, true); self.fresh = true; return !self.one_call; }
+                if self.muse.is_some() && self.mode == Mode::Tags { self.muse_feed(s, out); }
+                else if self.deep && s.contains('>') && crate::deepseek::chat::over(&self.args, self.one_call) { self.end_call(out, true); self.fresh = true; return !self.one_call; }
             }
             Mode::Id => {}
             Mode::Text => {
@@ -418,6 +449,153 @@ impl Answer {
         }
         true
     }
+    /// What `json::quote` puts between the quotes.
+    fn escaped(s: &str) -> String {
+        let mut o = String::with_capacity(s.len());
+        for c in s.chars() {
+            match c {
+                '"' => o.push_str("\\\""),
+                '\\' => o.push_str("\\\\"),
+                '\n' => o.push_str("\\n"),
+                '\r' => o.push_str("\\r"),
+                '\t' => o.push_str("\\t"),
+                '\u{8}' => o.push_str("\\b"),
+                '\u{c}' => o.push_str("\\f"),
+                c if (c as u32) < 32 => o.push_str(&format!("\\u{:04x}", c as u32)),
+                c => o.push(c),
+            }
+        }
+        o
+    }
+    /// The longest suffix of `s` that is a prefix of `pat`, held for the next feed.
+    fn held_prefix(s: &str, pat: &str) -> usize {
+        (0..=s.len().min(pat.len())).rev().find(|&k| k < pat.len() && s.is_char_boundary(s.len() - k) && s[s.len() - k..] == pat[..k]).unwrap_or(0)
+    }
+    fn muse_open(&mut self, out: &mut Vec<Piece>) {
+        if let Some(name) = self.muse_call.as_mut().and_then(|c| c.need_open.take()) {
+            if let Some(c) = &mut self.muse_call { c.started = true; }
+            out.push(Piece::CallDelta { name: Some(name), args: "{".into(), end: false });
+        }
+    }
+    fn muse_close(&mut self, out: &mut Vec<Piece>) {
+        if let Some(c) = &mut self.muse_call { c.started = false; }
+        self.calls += 1;
+        out.push(Piece::CallDelta { name: None, args: "}".into(), end: true });
+    }
+    /// One more piece of the call being written, as fragments.
+    fn muse_feed(&mut self, s: &str, out: &mut Vec<Piece>) {
+        const OPEN: &str = "<atem:invoke name=\"";
+        const PARAMETER: &str = "<atem:parameter name=\"";
+        const CLOSE: &str = "</atem:parameter>";
+        const END: &str = "</atem:invoke>";
+        if let Some(c) = &mut self.muse_call { c.buf.push_str(s); }
+        loop {
+            self.muse_open(out);
+            let mut close_it = false;
+            let Some(c) = &mut self.muse_call else { return };
+            match c.stage {
+                MuseStage::BeforeInvoke => {
+                    match c.buf.find(OPEN) {
+                        Some(at) => { c.buf.drain(..at + OPEN.len()); c.stage = MuseStage::InvokeName; }
+                        None => { let drop = c.buf.len() - Self::held_prefix(&c.buf, OPEN); c.buf.drain(..drop); return; }
+                    }
+                }
+                MuseStage::InvokeName => {
+                    let Some(at) = c.buf.find("\">") else { return };
+                    let raw = c.buf[..at].to_string();
+                    let name = if raw.is_empty() { c.to.clone() } else { crate::muse::chat::plain(&raw) };
+                    c.buf.drain(..at + 2);
+                    c.name = Some(name.clone());
+                    c.need_open = Some(name);
+                    c.first_param = true;
+                    c.stage = MuseStage::AfterInvoke;
+                }
+                MuseStage::AfterInvoke | MuseStage::AfterParam => {
+                    let ws = c.buf.len() - c.buf.trim_start().len();
+                    if ws > 0 { c.buf.drain(..ws); continue; }
+                    if c.buf.starts_with(PARAMETER) { c.buf.drain(..PARAMETER.len()); c.stage = MuseStage::ParamName; }
+                    else if c.buf.starts_with(END) { c.buf.drain(..END.len()); c.stage = MuseStage::BeforeInvoke; c.name = None; c.value.clear(); close_it = true; }
+                    else if c.buf.len() < PARAMETER.len() && PARAMETER.starts_with(&c.buf) || c.buf.len() < END.len() && END.starts_with(&c.buf) { return; }
+                    else { c.stage = MuseStage::BeforeInvoke; } // junk between calls: look for the next invoke
+                }
+                MuseStage::ParamName => {
+                    let Some(at) = c.buf.find("\">") else { return };
+                    let key = crate::muse::chat::plain(&c.buf[..at]);
+                    c.buf.drain(..at + 2);
+                    let schema = c.name.as_deref().and_then(|n| self.qwen.as_deref().and_then(|q| q.iter().find(|t| t.0 == n).map(|t| &t.1)));
+                    c.kinds = schema.map_or(vec![], |s| s.get("properties").and_then(|p| p.get(&key)).map_or(vec![], |p| crate::qwen4::chat::kinds(p, s, 0)));
+                    let head = format!("{}{}: ", if c.first_param { "" } else { ", " }, crate::json::q(&key));
+                    c.first_param = false;
+                    c.streaming = c.kinds.len() == 1 && c.kinds[0] == "string";
+                    c.value.clear();
+                    out.push(Piece::CallDelta { name: None, args: if c.streaming { head + "\"" } else { head }, end: false });
+                    c.stage = MuseStage::Value;
+                }
+                MuseStage::Value => {
+                    let (streaming, kinds) = (c.streaming, c.kinds.clone());
+                    let mut work = std::mem::take(&mut c.value);
+                    work.push_str(&std::mem::take(&mut c.buf));
+                    let done = loop {
+                        let Some(at) = work.find(CLOSE) else {
+                            if streaming {
+                                let keep = Self::held_prefix(&work, CLOSE);
+                                if keep < work.len() { out.push(Piece::CallDelta { name: None, args: Self::escaped(&work[..work.len() - keep]), end: false }); }
+                                work = work[work.len() - keep..].into();
+                            }
+                            break None;
+                        };
+                        let after = work[at + CLOSE.len()..].to_string();
+                        let Some(first) = after.find(|ch: char| !ch.is_whitespace()) else { break None };
+                        // only whitespace or a part of the next tag so far: not decided yet
+                        if (after[first..].len() < PARAMETER.len() && PARAMETER.starts_with(&after[first..])) || (after[first..].len() < END.len() && END.starts_with(&after[first..])) { break None; }
+                        if after[first..].starts_with(PARAMETER) || after[first..].starts_with(END) {
+                            // the real closing tag
+                            if streaming {
+                                if at > 0 { out.push(Piece::CallDelta { name: None, args: Self::escaped(&work[..at]), end: false }); }
+                                out.push(Piece::CallDelta { name: None, args: "\"".into(), end: false });
+                            } else {
+                                out.push(Piece::CallDelta { name: None, args: crate::qwen4::chat::value(&work[..at], &kinds).python(), end: false });
+                            }
+                            break Some(after);
+                        }
+                        // a closing tag inside the value: it goes out as text
+                        if streaming { out.push(Piece::CallDelta { name: None, args: Self::escaped(&work[..at + CLOSE.len()]), end: false }); }
+                        work = after;
+                    };
+                    match done {
+                        Some(rest) => { c.buf = rest; c.value.clear(); c.stage = MuseStage::AfterParam; }
+                        None => { c.value = work; return; }
+                    }
+                }
+            }
+            if close_it { self.muse_close(out); }
+        }
+    }
+    /// What is held back when the call is over, handed out as the last fragments.
+    fn muse_flush(&mut self, out: &mut Vec<Piece>) {
+        let Some(c) = &mut self.muse_call else { return };
+        let (stage, started, streaming, pending) = (c.stage, c.started, c.streaming, c.need_open.is_some());
+        let (buf, value, kinds) = (std::mem::take(&mut c.buf), std::mem::take(&mut c.value), c.kinds.clone());
+        if !started && !pending && stage != MuseStage::Value { c.reset(); return; }
+        self.muse_open(out);
+        match stage {
+            MuseStage::InvokeName => {} // no name yet: no call
+            MuseStage::Value => {
+                let mut work = value + &buf;
+                // as in `calls` with `whole`: the value ends at the last `</atem:invoke>`
+                if let Some(at) = work.rfind("</atem:invoke>") { work.truncate(at); }
+                if streaming {
+                    if !work.is_empty() { out.push(Piece::CallDelta { name: None, args: Self::escaped(&work), end: false }); }
+                    out.push(Piece::CallDelta { name: None, args: "\"".into(), end: false });
+                } else {
+                    out.push(Piece::CallDelta { name: None, args: crate::qwen4::chat::value(&work, &kinds).python(), end: false });
+                }
+                self.muse_close(out);
+            }
+            _ => self.muse_close(out),
+        }
+        if let Some(c) = &mut self.muse_call { c.reset(); }
+    }
     fn let_go(&mut self, out: &mut Vec<Piece>) { if !self.held.is_empty() { out.push(Piece::Text(std::mem::take(&mut self.held))); } }
     /// Ends a run of ordinary text before a control token.
     fn rest(&mut self, out: &mut Vec<Piece>) -> bool {
@@ -431,8 +609,11 @@ impl Answer {
             self.mode = Mode::Text;
             let raw = std::mem::take(&mut self.args);
             if self.muse.is_some() {
-                let to = std::mem::take(&mut self.name);
-                for (name, args) in crate::muse::chat::calls(&raw, &to, self.qwen.as_deref().unwrap_or(&[]), whole) { self.calls += 1; out.push(Piece::Call { name, args }); }
+                // the call went out as fragments while it was written; only
+                // what was held back is left. A call cut short completes
+                // from what there is, rather than being dropped.
+                self.muse_flush(out);
+                let _ = raw;
                 return;
             }
             if self.deep {
@@ -548,13 +729,47 @@ mod tests {
         let (p, go) = say(&mut a, &[(T, b" to"), (T, b"=self"), (MESSAGE, b""), (T, b"hm"), (END_OF_MESSAGE, b""), (START, b""), (T, b"assistant to=commentary"), (MESSAGE, b""), (T, b"Ok."), (END_OF_MESSAGE, b""), (START, b""), (T, b"assistant to=ls"), (MESSAGE, b""), (T, call),
             (END_OF_MESSAGE, b""), (START, b""), (T, b"assistant to=user"), (MESSAGE, b""), (T, b"Done"), (END_OF_TURN, b"")]);
         assert!(!go && a.ended);
-        assert_eq!(p, vec![Piece::Think("hm".into()), Piece::Text("Ok.".into()), Piece::Call { name: "ls".into(), args: "{\"n\": 3}".into() }, Piece::Text("\n\n".into()), Piece::Text("Done".into())]);
+        // the call went out as fragments while it was written
+        let deltas: Vec<&Piece> = p.iter().filter(|x| matches!(x, Piece::CallDelta { .. })).collect();
+        let (mut name, mut args) = (String::new(), String::new());
+        for d in &deltas { if let Piece::CallDelta { name: n, args: a, .. } = d { if let Some(n) = n { name = n.clone(); } args += a; } }
+        assert_eq!((name, args), ("ls".into(), "{\"n\": 3}".into()));
+        assert_eq!(p.iter().filter(|x| !matches!(x, Piece::CallDelta { .. })).collect::<Vec<_>>(), vec![&Piece::Think("hm".into()), &Piece::Text("Ok.".into()), &Piece::Text("\n\n".into()), &Piece::Text("Done".into())]);
         let mut a = Answer::muse(&Start::ToolArgs("ls".into()), vec![], true, vec!["ls".into()], schemas.clone(), true);
         let (p, go) = say(&mut a, &[(T, b"</atem:invoke>\n</atem:function_calls>"), (END_OF_MESSAGE, b""), (START, b""), (T, b"assistant to=ls"), (MESSAGE, b""), (T, call)]);
         assert!(!go);
-        assert_eq!(p, vec![Piece::Call { name: "ls".into(), args: "{}".into() }]);
+        let deltas: Vec<&Piece> = p.iter().filter(|x| matches!(x, Piece::CallDelta { .. })).collect();
+        let (mut name, mut args) = (String::new(), String::new());
+        for d in &deltas { if let Piece::CallDelta { name: n, args: a, .. } = d { if let Some(n) = n { name = n.clone(); } args += a; } }
+        assert_eq!((name, args), ("ls".into(), "{}".into()));
         let mut a = Answer::muse(&Start::Text, vec![], false, vec![], vec![], true);
         assert_eq!(say(&mut a, &[(T, b"Hi"), (END_OF_MESSAGE, b""), (START, b""), (T, b"user"), (MESSAGE, b"")]), (vec![Piece::Text("Hi".into())], false));
+    }
+    #[test] fn muse_streaming_write() {
+        use tok::muse::*;
+        let schemas = vec![("write".to_string(), J::parse(r#"{"properties": {"path": {"type": "string"}, "content": {"type": "string"}, "n": {"type": "integer"}}}"#).unwrap())];
+        let mut a = Answer::muse(&Start::Text, vec![], false, vec!["write".into()], schemas.clone(), false);
+        let mut p = vec![];
+        assert!(a.token(T, b" to=write", false, &mut p));
+        assert!(a.token(MESSAGE, b"", true, &mut p));
+        let raw = "<atem:function_calls>\n<atem:invoke name=\"write\">\n<atem:parameter name=\"path\">a·b.rs</atem:parameter>\n<atem:parameter name=\"content\">fn x() {\n    // </atem:parameter> inside\n    let s = \"q\\\\\";\n}</atem:parameter>\n<atem:parameter name=\"n\">42</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+        // feed a few bytes at a time, as tokens arrive
+        for chunk in raw.as_bytes().chunks(7) { assert!(a.token(T, chunk, false, &mut p), "chunk {chunk:?}"); }
+        // fragments went out while the call was still being written
+        assert!(p.iter().any(|x| matches!(x, Piece::CallDelta { .. })));
+        assert!(a.token(END_OF_MESSAGE, b"", true, &mut p));
+        let (mut name, mut args) = (String::new(), String::new());
+        for d in &p { if let Piece::CallDelta { name: n, args: a, end } = d { if let Some(n) = n { name = n.clone(); } args += a; assert_eq!(*end, a.as_str() == "}"); } }
+        assert_eq!((&name, &args), (&"write".to_string(), &crate::muse::chat::calls(raw, "write", &schemas, true)[0].1));
+        assert_eq!(a.calls, 1);
+        // split in the middle of a tag, and an integer value
+        let mut a = Answer::muse(&Start::ToolArgs("write".into()), vec![], false, vec!["write".into()], schemas, true);
+        let mut p = vec![];
+        for chunk in b"<atem:parameter name=\"n\">7</atem:parameter>\n</atem:invoke>"[..].chunks(3) { assert!(a.token(T, chunk, false, &mut p)); }
+        assert!(a.token(END_OF_MESSAGE, b"", true, &mut p));
+        let (mut name, mut args) = (String::new(), String::new());
+        for d in &p { if let Piece::CallDelta { name: n, args: a, .. } = d { if let Some(n) = n { name = n.clone(); } args += a; } }
+        assert_eq!((name, args), ("write".into(), "{\"n\": 7}".into()));
     }
     #[test] fn split_characters() {
         let mut a = Answer::new(&Start::Text, vec![], false, vec![]);

@@ -437,7 +437,7 @@ impl Talk {
         if id != tk.c.eos { self.wrote.push(id); }
         if self.muse { match self.out.last() { Some(Piece::Think(_)) => self.thinking = true, Some(_) => self.thinking = false, None => {} } if self.thinking { self.thought += 1; } } // it has no marks around its thoughts
         if self.pace.every.is_some() { if let Some(line) = self.pace.tick(Instant::now(), self.n, self.thinking) { println!("{}   {}{line}", clock(), self.slot.map_or(String::new(), |s| format!("[{s}] "))); } }
-        for p in &self.out { match p { Piece::Think(t) => self.said.0 += t, Piece::Text(t) => self.said.1 += t, Piece::Call { name, args } => self.said.2.push((name.clone(), args.clone())) } }
+        for p in &self.out { match p { Piece::Think(t) => self.said.0 += t, Piece::Text(t) => self.said.1 += t, Piece::Call { name, args } => self.said.2.push((name.clone(), args.clone())), Piece::CallDelta { name, args, .. } => match name { Some(n) => self.said.2.push((n.clone(), args.clone())), None => if let Some(last) = self.said.2.last_mut() { last.1 += args; } } } }
         for p in self.out.drain(..) { if self.job.to.send(Event::Piece(p)).is_err() { self.job.cancel.store(true, SeqCst); } }
         !self.over && !self.job.cancel.load(Relaxed)
     }
@@ -869,6 +869,7 @@ fn streamed(s: &mut TcpStream, rq: &Request, b: &J, ev: &Receiver<Event>, id: &s
     s.write_all(chunk("{\"role\":\"assistant\",\"content\":\"\"}", "null", "").as_bytes())?;
     let mut sent = Some(Instant::now());
     let (mut seen, mut n) = (Instant::now(), 0);
+    let mut open: Option<usize> = None; // the tool call being written, if any
     let mut last_processed = None;
     loop {
         let Some(mut e) = next(s, ev, &mut seen, &mut sent)? else { return Ok(None) };
@@ -878,7 +879,11 @@ fn streamed(s: &mut TcpStream, rq: &Request, b: &J, ev: &Receiver<Event>, id: &s
             match e {
                 Event::Piece(Piece::Think(t)) => o += &chunk(&format!("{{\"reasoning_content\":{}}}", q(&t)), "null", ""),
                 Event::Piece(Piece::Text(t)) => o += &chunk(&format!("{{\"content\":{}}}", q(&t)), "null", ""),
-                Event::Piece(Piece::Call { name, args }) => { o += &chunk(&format!("{{\"tool_calls\":[{}]}}", call_json(Some(n), id, n, &name, &args)), "null", ""); n += 1; }
+                Event::Piece(Piece::Call { name, args }) => { if let Some(open) = open.take() { n = open + 1; } o += &chunk(&format!("{{\"tool_calls\":[{}]}}", call_json(Some(n), id, n, &name, &args)), "null", ""); n += 1; }
+                Event::Piece(Piece::CallDelta { name, args, end }) => match name {
+                    Some(name) => { let i = n; open = Some(i); o += &chunk(&format!("{{\"tool_calls\":[{}]}}", call_json(Some(i), id, i, &name, &args)), "null", ""); }
+                    None => { let i = open.unwrap_or(n); o += &chunk(&format!("{{\"tool_calls\":[{{\"index\":{},\"function\":{{\"arguments\":{}}}}}]}}", i, q(&args)), "null", ""); if end { n = i + 1; open = None; } }
+                }
                 Event::Progress(p) => {
                     // A new portion can repeat the last position; keep the stream monotonic.
                     if progress_advances(last_processed, p.processed) {
@@ -930,16 +935,21 @@ fn answer(s: &mut TcpStream, rq: &Request, ev: &Receiver<Event>, w: &mut crate::
 
 fn whole(s: &mut TcpStream, rq: &Request, ev: &Receiver<Event>, id: &str, made: u64, model: &str) -> std::io::Result<Option<bool>> {
     let (mut think, mut text, mut calls) = (String::new(), String::new(), vec![]);
+    let mut pending: Option<(String, String)> = None; // a call being written, as fragments
     let mut seen = Instant::now();
     loop {
         match next(s, ev, &mut seen, &mut None)? {
             None => return Ok(None),
             Some(Event::Piece(Piece::Think(t))) => think += &t,
             Some(Event::Piece(Piece::Text(t))) => text += &t,
-            Some(Event::Piece(Piece::Call { name, args })) => calls.push(call_json(None, id, calls.len(), &name, &args)),
+            Some(Event::Piece(Piece::Call { name, args })) => { if let Some((n, a)) = pending.take() { calls.push(call_json(None, id, calls.len(), &n, &a)); } calls.push(call_json(None, id, calls.len(), &name, &args)); }
+            Some(Event::Piece(Piece::CallDelta { name, args, end })) => match name {
+                Some(name) => { if let Some((n, a)) = pending.take() { calls.push(call_json(None, id, calls.len(), &n, &a)); } pending = Some((name, args)); }
+                None => if let Some((_, a)) = &mut pending { *a += &args; if end { let (n, a) = pending.take().unwrap(); calls.push(call_json(None, id, calls.len(), &n, &a)); } }
+            },
             Some(Event::Progress(_)) => {},
             Some(Event::Failed(x)) => { reply(s, Some(rq), 500, &fail("engine_error", &x))?; return Ok(Some(rq.keep)); }
-            Some(Event::Done(r)) => {
+            Some(Event::Done(r)) => { if let Some((n, a)) = pending.take() { calls.push(call_json(None, id, calls.len(), &n, &a)); }
                 let mut m = format!("{{\"role\":\"assistant\",\"content\":{}", if text.is_empty() && !calls.is_empty() { "null".into() } else { q(&text) });
                 if !think.is_empty() { m += &format!(",\"reasoning_content\":{}", q(&think)); }
                 if !calls.is_empty() { m += &format!(",\"tool_calls\":[{}]", calls.join(",")); }
