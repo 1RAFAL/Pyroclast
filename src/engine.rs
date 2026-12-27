@@ -640,9 +640,11 @@ impl Engine {
         e.pcie = e.time_pcie();
         if e.opt.cpu_pace.is_none() {
             if let (Some((one, many)), Some(usual)) = (e.time_cpu(), e.m.timed()) {
-                e.opt.cpu_times = Some((one, many));
                 let pace = |us: f64, usual: f64| if (usual * 0.7..usual * 1.4).contains(&us) { 1.0 } else { us / usual };
-                e.opt.cpu_pace = Some((pace(one, usual.0), pace(many, usual.1)));
+                let pace = (pace(one, usual.0), pace(many, usual.1));
+                // a processor like the one `COST` was found on keeps `COST`, which comes from real prompts: 1% faster there
+                if pace != (1.0, 1.0) { e.opt.cpu_times = Some((one, many)); }
+                e.opt.cpu_pace = Some(pace);
             }
         }
         e.share = if e.opt.belt != Some(1) && !e.m.store.on_ssd { e.sharing() } else { None };
@@ -692,8 +694,8 @@ impl Engine {
         if (usual * 0.7..usual * 1.4).contains(&us) { usual } else { us * 1.1 }
     }
     /// Times the processor: microseconds per expert with 1 token (mostly reading it from RAM) and with 32 tokens (mostly
-    /// calculating). None if the model has no reference times or too few experts in RAM. Matches made-up inputs, because real
-    /// tokens leave more to calculate.
+    /// calculating). None if the model has no reference times or too few experts in RAM. The inputs are made up and leave more
+    /// to calculate than real ones.
     fn time_cpu(&self) -> Option<(f64, f64)> {
         const N: usize = 96; // experts per run
         let any: Vec<usize> = (0..MOE * EXPERTS).filter(|&e| self.m.store.has(e)).collect();
