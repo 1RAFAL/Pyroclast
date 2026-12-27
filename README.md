@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.6.22-257de0" alt="Version 0.6.22"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.6.23-257de0" alt="Version 0.6.23"></a>
   <a href="docs/HARDWARE.md"><img src="https://img.shields.io/badge/GPU-RDNA%203%20%7C%20RDNA%202%20and%204%20(experimental)-ED1C24?logo=amd" alt="GPU: Radeon RDNA 3; RDNA 2 and 4 experimental"></a>
   <a href="docs/HARDWARE.md#ram-and-system"><img src="https://img.shields.io/badge/OS-Windows%2011%20%7C%20Linux-0078D4" alt="Windows 11 and Linux"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-noncommercial-lightgrey" alt="License: noncommercial"></a>
@@ -29,6 +29,8 @@ except that nothing leaves your computer.
   <a href="docs/USAGE.md#page-in-the-browser"><img src="docs/img/page-status.png" width="880" alt="The Status page of Pyroclast with 4-bit Qwen4 at work: reading 5,879 and writing 433 tokens per second in total, four agents with their speeds, graphs of the last minute, what limits the speed, the load of the PC and what fills the graphics memory"></a><br>
   <sub>Version 0.6.1 with 4-bit Qwen4 and four agents at once on an RX 7900 XTX. <a href="docs/USAGE.md#page-in-the-browser">More about the page</a></sub>
 </p>
+
+**New in 0.6.23:** a new chat page, [deleting models](docs/USAGE.md#delete-a-model) and [filters for Get models](docs/USAGE.md#get-models). [Changelog](CHANGELOG.md#0623---2026-12-27)
 
 **New in 0.6.22:** [finetunes of Qwen3.8-Flash-Next](docs/MODELS.md#qwen38-flash-next-finetunes-and-other-files), and one search for all models. [Changelog](CHANGELOG.md#0622---2026-12-27)
 

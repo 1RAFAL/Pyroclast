@@ -2,11 +2,12 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
-## 0.6.23 - not published yet
+## 0.6.23 - 2026-12-27
 
 **New**
 - **Models can be deleted** on the Models page. It first shows which files that means and how much room they take.
 - **Filters** on Get models: bits per number, whether it fits your PC, all families at once, and the order (downloads, likes, last change, newest).
+- **DeepSeek V4.1 Flash** files may also have experts in [IQ1_S, IQ2_S and IQ3_XXS](docs/MODELS.md#deepseek-finetunes-and-other-files). Checked with made-up weights only: no such file was run yet.
 - **Chat:** copy an answer or its code, have the last answer written again, change an earlier message, search earlier chats, and start a model right there.
 
 **Better**
