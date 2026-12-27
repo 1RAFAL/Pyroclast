@@ -82,6 +82,7 @@ fn mark(k: &mut Marks, now: f64, tokens: f64) { if k.back().is_some_and(|b| b.1 
 pub struct Seen {
     pub up: bool, pub ready: bool, pub name: String, version: String, sees: bool, ctx: usize, fit: usize, experts: usize,
     doing: &'static str, began: Option<Instant>, first: f64, total: f64, active: usize, queued: usize, slots: usize, agents: Vec<Agent>,
+    prompt: Option<[f64; 4]>, // of the one being read: tokens known, all, known from before, milliseconds so far
     marks: Marks, paces: HashMap<usize, Marks>, raw: Option<J>, last: Speeds, chat: usize,
     pc: Pc,
     /// which process `log` and `from` are about; `mine`: it has given our logs folder its lines
@@ -121,6 +122,7 @@ impl Seen {
             self.marks.clear();
         }
         self.total = total;
+        self.prompt = s.get("prompt").and_then(|p| <[f64; 4]>::try_from(p.arr().iter().filter_map(J::num).collect::<Vec<_>>()).ok());
         // reading is counted after every portion of a prompt, with one chat that is the whole prompt
         if let Some([tokens, ms]) = s.get("read").map(|r| r.arr().iter().filter_map(J::num).collect::<Vec<_>>()).as_deref() {
             let (new, took) = self.count.replace((*tokens, *ms)).map_or((0.0, 0.0), |c| (tokens - c.0, ms - c.1));
@@ -245,7 +247,7 @@ pub fn run(ui: &Ui) {
         std::thread::sleep(Duration::from_millis(if watched { 350 } else { 2000 }));
     }
 }
-pub fn gone(s: &mut Seen) { (s.up, s.ready, s.doing, s.active, s.queued, s.raw, s.chat) = (false, false, "idle", 0, 0, None, 0); s.agents.clear(); s.marks.clear(); (s.pid, s.same, s.from, s.prompts) = (None, false, None, (0.0, 0.0)); }
+pub fn gone(s: &mut Seen) { (s.up, s.ready, s.doing, s.active, s.queued, s.raw, s.chat) = (false, false, "idle", 0, 0, None, 0); s.agents.clear(); s.marks.clear(); s.prompt = None; (s.pid, s.same, s.from, s.prompts) = (None, false, None, (0.0, 0.0)); }
 
 /// GiB of graphics memory in use and in all.
 fn vram(ui: &Ui) -> Option<(f64, f64)> {
@@ -279,7 +281,7 @@ pub fn state(ui: &Ui) -> String {
     o += &format!("\"since\":{},\"stage\":{},\"why\":{},\"note\":{},\"log\":[{}],", if ours { secs(Some(own.since)) } else { "null".into() }, if engine == "loading" { q(stage) } else { "null".into() },
         q(if crashed { &own.why } else { "" }), q(if ours || crashed { &own.note } else { "" }), if crashed { lines(keeper::last_words(&ui.root)) } else { String::new() });
     o += &format!("\"engine_version\":{},\"pictures\":{},\"ctx\":{},\"fit\":{},\"experts\":{},", q(if live { &s.version } else { "" }), live && s.sees, if live { some(s.ctx) } else { "null".into() }, s.fit, s.experts);
-    o += &format!("\"doing\":\"{doing}\",\"busy\":{},\"speed\":{:.1},\"tokens\":{},\"active\":{},\"queued\":{},\"slots\":{},\"agents\":[{}],\"chat\":{},", if doing == "idle" { "null".into() } else { secs(s.began) }, if doing == "writing" { steady(&s.marks).unwrap_or(0.0) } else { 0.0 }, (s.total - s.first).max(0.0), s.active, s.queued, s.slots.max(1), if live { agents.join(",") } else { String::new() }, if live { some(s.chat) } else { "null".into() });
+    o += &format!("\"doing\":\"{doing}\",\"busy\":{},\"speed\":{:.1},\"tokens\":{},\"active\":{},\"queued\":{},\"slots\":{},\"agents\":[{}],\"prompt\":{},\"chat\":{},", if doing == "idle" { "null".into() } else { secs(s.began) }, if doing == "writing" { steady(&s.marks).unwrap_or(0.0) } else { 0.0 }, (s.total - s.first).max(0.0), s.active, s.queued, s.slots.max(1), if live { agents.join(",") } else { String::new() }, s.prompt.filter(|_| live).map_or("null".into(), |p| format!("[{},{},{},{:.2}]", p[0], p[1], p[2], p[3] / 1000.0)), if live { some(s.chat) } else { "null".into() });
     o += &format!("\"last\":{},\"ram\":{},", s.last.json(), s.pc.ram.map_or("null".into(), |r| format!("[{},{}]", r.1.saturating_sub(r.0), r.1)));
     // ---- the card, the processor, what the model does with them
     let n = &s.pc.now;
@@ -333,6 +335,10 @@ mod tests {
         assert!(s.past[5].read == Some(3000.0) && s.past[6].read == Some(0.0));
         let last = r#"{"cache_n":100,"prompt_n":2000,"prompt_ms":500.0,"predicted_n":300,"predicted_per_second":150.5}"#;
         assert!(s.stats(&at(110.0, 400, 0, last)) && !s.stats(&at(110.4, 400, 0, last)));
+        // how far it is, from engines that say it
+        assert!(s.prompt.is_none());
+        s.stats(&J::parse(r#"{"active":1,"decoding":0,"slots":1,"agents":[],"prompt":[72500,74000,2000,35000],"tokens_total":360,"read":[2000,500],"last":null,"now":110.4}"#).unwrap());
+        assert_eq!(s.prompt, Some([72500.0, 74000.0, 2000.0, 35000.0]));
         // two agents: between the portions of that prompt the other one wrote, so its time says nothing about the speed; one agent: it does
         assert_eq!(s.last, Speeds { read: Some((2000.0, 2100.0, 0.5)), write: Some((300.0, 150.5)), long: 0.0 });
         let two = |tokens: u32, ms: u32| J::parse(&format!(r#"{{"active":1,"decoding":1,"slots":2,"queued":0,"agents":[],"tokens_total":400,"read":[{tokens},{ms}],"last":null,"now":110.6}}"#)).unwrap();

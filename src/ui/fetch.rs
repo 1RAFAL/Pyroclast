@@ -25,14 +25,18 @@ pub struct Item { pub url: String, pub to: PathBuf, pub bytes: u64, pub sha: Str
 pub enum End { Stopped, Failed(String) }
 
 /// Windows' own curl and no other one that happens to be in the PATH.
-fn curl() -> Command {
+fn bare() -> Command {
     let own = std::env::var_os("SystemRoot").map(|r| Path::new(&r).join("System32").join("curl.exe")).filter(|p| cfg!(windows) && p.is_file());
     let mut c = Command::new(own.unwrap_or_else(|| "curl".into()));
     pc::prepare(&mut c);
+    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    c
+}
+fn curl() -> Command {
+    let mut c = bare();
     // no settings of the user's own (-q has to be first), nothing but HTTPS, also after being sent on to another address
     let kinds = if super::hub::site().starts_with("http://127.0.0.1:") { "=http" } else { "=https" };
     c.args(["-q", "-sS", "-L", "--fail", "--proto", kinds, "--proto-redir", kinds, "--max-redirs", "6", "--connect-timeout", "20", "--speed-limit", "1000", "--speed-time", "30", "-A", &format!("pyroclast/{}", crate::VERSION)]);
-    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     c
 }
 pub fn there() -> bool { curl().arg("--version").output().is_ok_and(|o| o.status.success()) }
@@ -62,6 +66,18 @@ pub fn text(url: &str) -> Result<String, String> {
     let b = run(c, MOST)?;
     if b.len() as u64 >= MOST { return Err("The answer is too long.".into()); }
     String::from_utf8(b).map_err(|_| "The answer is not a text.".into())
+}
+/// A web page as it comes, with its head and without going where it sends us: web.rs looks at every address first. `args`: which machine it is.
+pub fn page(url: &str, args: &[String], most: u64) -> Result<Vec<u8>, String> {
+    let mut c = bare();
+    c.args(["-q", "-sS", "-i", "-g", "--proto", "=http,https", "--connect-timeout", "8", "--max-time", "20", "-H", "Accept: text/html,text/plain,application/json;q=0.9,*/*;q=0.5", "-H", "Accept-Language: en,*;q=0.5",
+        "-A", &format!("Mozilla/5.0 (compatible; Pyroclast/{})", crate::VERSION)]).args(args).args(["--", url]);
+    match run(c, most) {
+        // its reasons speak of downloads from Hugging Face
+        Err(e) if e.contains("huggingface.co") => Err("There is no connection to this site.".into()),
+        Err(e) => Err(e.replace("The download failed", "The page could not be loaded")),
+        Ok(b) => Ok(b),
+    }
 }
 /// The first `n` bytes of a file, or all if it is shorter.
 pub fn beginning(url: &str, n: u64) -> Result<Vec<u8>, String> {

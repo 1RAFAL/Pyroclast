@@ -16,6 +16,7 @@ mod remove;
 mod sensors;
 mod settings;
 mod watch;
+mod web;
 
 use crate::json::{q, J};
 use crate::server::{gone, read_request, reason, Request};
@@ -296,6 +297,8 @@ fn answer(ui: &Arc<Ui>, method: &str, path: &str, body: &[u8]) -> Option<Result<
         ("GET", "/api/opencode") => Ok(connect::state(ui)),
         ("POST", "/api/opencode") => done(sent().and_then(|b| connect::switch(ui, b.get("on").is_some_and(J::is_true)))),
         ("GET", "/api/log") => { let l = |n: &str| keeper::tail(&ui.root, n, 200).iter().map(|x| q(x)).collect::<Vec<_>>().join(","); Ok(format!("{{\"engine\":[{}],\"server\":[{}]}}", l("engine.log"), l("server.log"))) }
+        ("POST", "/api/web/search") => sent().and_then(|b| web::search(&b)),
+        ("POST", "/api/web/open") => sent().and_then(|b| web::open(&b)),
         ("GET", "/api/chats") => Ok(chats::list(&ui.root)),
         ("POST", "/api/chats/open") => sent().and_then(|b| chats::open(&ui.root, &b)),
         ("POST", "/api/chats/save") => done(sent().and_then(|b| chats::save(&ui.root, &b))),

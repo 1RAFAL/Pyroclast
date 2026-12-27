@@ -15,8 +15,8 @@ On this page you get models, start and stop them, change their settings, chat, a
 
 | | |
 | --- | --- |
-| **Status** | reading and writing speed, graphs of the last minute, every agent, what limits the speed right now, how busy the PC is and what fills the graphics memory. If a model does not start, it says why |
-| **Chat** | a chat with the running model |
+| **Status** | reading and writing speed, how far a long prompt is, graphs of the last minute, every agent, what limits the speed right now, how busy the PC is and what fills the graphics memory. If a model does not start, it says why |
+| **Chat** | a chat with the running model, which can [look things up on the internet](#looking-things-up-on-the-internet) if you let it |
 | **Models** | the GGUF files in the folder `models` and in one more that you can name. Each says whether Pyroclast can run it, and if not, why. They can be [deleted](#delete-a-model) here too |
 | **Get models** | a search on Hugging Face for the five models and their finetunes. It says whether a file can run and fits your PC, and can be filtered by that and by bits |
 | **Settings** | how a model starts: longest chat, graphics memory left for other programs, agents at once and 16 more (fewer for Muse Glimmer), each one explained. [More](#settings) |
@@ -24,7 +24,7 @@ On this page you get models, start and stop them, change their settings, chat, a
 
 ### Chat
 
-<img src="img/page-chat.png" width="820" alt="The Chat page: earlier chats at the side, an answer with Python code, and its speed below">
+<img src="img/page-chat.png" width="820" alt="The Chat page: earlier chats at the side, what the model looked up on the internet, its answer with the sources, and its speed below">
 
 Earlier chats are at the side. They are kept in the folder `chats` beside `pyroclast.ps1`, on this PC only, until you delete them. You can attach text files (code, notes, CSV, up to 4 MiB)
 and, if the model can see them, pictures. Word, Excel and PDF files cannot be read.
@@ -33,6 +33,21 @@ and, if the model can see them, pictures. Word, Excel and PDF files cannot be re
 - **Code** has a button to copy it.
 - **Without a model** the page offers to start one.
 
+#### Looking things up on the internet
+
+The switch **Web** below the message lets the model open web pages, follow their links and search while it answers. It is off until you switch it on, and works with every model.
+Above the answer you see each search and each page, with links to what was found. Long pages are read in parts, and one answer can look up ten things at most.
+
+- **No account and no key:** Pyroclast opens the pages itself. If the model knows a site that has the answer, it goes straight there. Only a search needs somebody's index of the web, and that is
+  DuckDuckGo's. It sometimes refuses programs. Pyroclast then leaves it alone for 15 minutes and searches only Wikipedia; naming the site in your question helps.
+- **What leaves your PC:** the words of a search go to [DuckDuckGo](https://duckduckgo.com) (to Wikipedia if DuckDuckGo does not answer), and the sites that are opened see your internet address, as they would in a browser. The model picks
+  the words of a search, and they can come from your chat or your files. With Web off, the chat asks nothing on the internet.
+- **It may open any public site,** but nothing on your PC or in your own network.
+- **Be careful with secrets.** A web page can try to talk a model into things, for example into opening an address that has something from your chat in it. The model is told not to, but that is no guarantee.
+  You see each address it opens. For chats with passwords or private files, leave Web off.
+- **Limits:** pages that show their text only with scripts, that want a login, or that keep programs out cannot be read, and neither can PDF files. Pages can be wrong, and so can the model about them.
+- **Other programs** that use Pyroclast's API do not get this: they bring tools of their own.
+
 ### Delete a model
 
 **Delete** on the Models page first shows the files that belong to the model, with their sizes, and deletes them only after you confirm. A draft model, picture reader or word table beside it goes too, unless another
@@ -40,7 +55,7 @@ model of the same family is on the PC: that one may use it. A running model is s
 
 ### Get models
 
-<img src="img/page-get.png" width="820" alt="The page Get models: a search for finetunes of Qwen3.8-Flash-Next, with the files of one project">
+<img src="img/page-get.png" width="820" alt="The page Get models: projects with 4-bit files that fit this PC, and the files of one of them">
 
 - **Filters:** by family, words in the name, bits per number, and whether a file fits your PC. The list can be ordered by downloads, likes, last change or age. Nothing is asked on the internet before your first search.
 - **"Fits this PC"** goes by the sizes that were tested. In the list of projects it is an estimate from the bits in the file names; the check before a download is exact.
@@ -262,15 +277,8 @@ Muse Glimmer also takes `medium` and `xhigh` as `reasoning_effort`; without it, 
 
 Answers carry OpenAI's `usage` and llama.cpp's `timings`.
 
-**Prompt progress.** A streamed `POST /v1/chat/completions` request with
-`"return_progress": true` can carry top-level `prompt_progress` objects in its SSE chunks. Following
-[llama.cpp's prompt-progress interface](https://github.com/ggml-org/llama.cpp/commit/d7302849d26676f2a9f4b8f70c2e7e70c1b5da69),
-`total` is the full prompt length, `cache` is the reused prefix, `processed` includes that prefix and the
-newly processed tokens, and `time_ms` is the elapsed request time. Overall progress is `processed/total`;
-timed progress is `(processed-cache)/(total-cache)`. The final event has `processed == total`. Non-streaming
-requests and the Responses API do not emit these events.
-
-Multi-slot requests read a prompt in portions, and a portion boundary can otherwise repeat the last
-`processed` value. Pyroclast omits repeated or backwards progress chunks to keep the sequence strictly
-increasing, as in llama.cpp's progress test. This only removes duplicate SSE notifications; it does not change
-the tokens read or the answer.
+**Prompt progress.** With `"stream": true` and `"return_progress": true`, `/v1/chat/completions` says how far the prompt is, the way
+[llama.cpp does](https://github.com/ggml-org/llama.cpp/commit/d7302849d26676f2a9f4b8f70c2e7e70c1b5da69): chunks with a `prompt_progress` of `total` (tokens
+of the prompt), `cache` (known from before), `processed` (known by now, `cache` included) and `time_ms` (since the request came). `processed` only
+rises, at most ten times a second, and ends at `total`. `/stats` has the same for the prompt that is being read: `"prompt": [known, all, known from
+before, milliseconds of reading]`, or `null`.

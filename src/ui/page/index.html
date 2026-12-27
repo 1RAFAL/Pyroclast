@@ -35,7 +35,7 @@
     <p class="buttons"><button type="button" id="again" class="main" hidden></button><button type="button" id="stop" hidden>Stop</button><a class="button" id="choose" href="#models">Choose a model</a><button type="button" id="away" hidden>Put away</button></p>
   </div>
   <div class="two">
-    <div class="panel"><h2>Reading</h2><p class="big" id="read-big"></p><p id="read-text" class="dim"></p></div>
+    <div class="panel"><h2>Reading</h2><p class="big" id="read-big"></p><p id="read-text" class="dim"></p><p id="read-now" class="far" role="progressbar" aria-label="The prompt being read" aria-valuemin="0" aria-valuemax="100" hidden></p></div>
     <div class="panel"><h2>Writing</h2><p class="big" id="write-big"></p><p id="write-text" class="dim"></p></div>
   </div>
   <div class="panel" id="agents-panel" hidden><h2>Agents</h2><p id="queue" class="note"></p><div id="agents"></div></div>
@@ -70,6 +70,7 @@
         <textarea id="text" rows="1" placeholder="Write a message" aria-label="Message"></textarea>
         <div class="row"><button type="button" id="attach" class="bare" data-sign="clip" aria-label="Attach files" title="Attach pictures or text files"></button><input type="file" id="pick" multiple hidden>
           <label>Thinking <select id="effort"><option value="">automatic</option><option value="off">off</option><option value="low">little</option><option value="high">much</option><option value="max">most</option></select></label>
+          <button type="button" id="web" class="pill" aria-pressed="false" data-sign="web" title="Lets the model search the internet and open pages. What it looks for goes to DuckDuckGo.">Web</button>
           <span class="dim keys" id="keys"></span><button type="submit" class="main round" id="send" data-sign="send" aria-label="Send" title="Send"></button><button type="button" class="round" id="halt" data-sign="halt" aria-label="Stop writing" title="Stop writing" hidden></button></div>
       </div>
     </form>

@@ -5,6 +5,10 @@ Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from versio
 ## 0.6.23 - 2026-12-27
 
 **New**
+- **The chat can use the internet,** if you switch on **Web** below the message: the model opens pages, follows links and searches by itself, without an account or a key, and you see each step. Off at first. [More](docs/USAGE.md#looking-things-up-on-the-internet).
+- **How far a long prompt is:** the Status page and the chat show a bar with the share that is read, the tokens and the time left.
+- **Prompt progress for other programs:** streamed chat requests with `"return_progress": true` hear how far their prompt is, the way llama.cpp does it, for
+  example for the bar of [pi-prefill](https://github.com/eliaskg/pi-prefill). [More](docs/USAGE.md#api). By [kraptor](https://github.com/kraptor) (#91).
 - **Models can be deleted** on the Models page. It first shows which files that means and how much room they take.
 - **Filters** on Get models: bits per number, whether it fits your PC, all families at once, and the order (downloads, likes, last change, newest).
 - **DeepSeek V4.1 Flash** files may also have experts in [IQ1_S, IQ2_S and IQ3_XXS](docs/MODELS.md#deepseek-finetunes-and-other-files). Checked with made-up weights only: no such file was run yet.

@@ -1084,8 +1084,9 @@ impl Engine {
     }
 
     // ------------------------------------------------------------ reading
-    fn report_progress(&mut self) {
-        if let Some(f) = self.progress.as_mut() { f(self.progress_cache, self.tokens.len()); }
+    /// `under_way`: tokens at the end that the GPU has yet to finish.
+    fn report_progress(&mut self, under_way: usize) {
+        if let Some(f) = self.progress.as_mut() { f(self.progress_cache, self.tokens.len() - under_way); }
     }
     fn prepare(&mut self, ids: &[u32]) -> (usize, usize) {
         let want = (ids.len() - 1).min(self.ctx - WIDEST);
@@ -1093,7 +1094,7 @@ impl Engine {
         if self.tokens.len() > same { self.back_to(same); }
         let reused = self.tokens.len();
         self.progress_cache = reused;
-        self.report_progress();
+        self.report_progress(0);
         for (at, p) in self.pictures.clone() { if at < want && at + p.tokens() > reused && p.seen().is_none() && !self.cancel.load(Relaxed) { self.read_picture(&p); } }
         self.prefill(&ids[reused..want], None);
         self.splits.clear();
@@ -1279,13 +1280,14 @@ impl Engine {
     /// Reads tokens in chunks; `logits` also gets the logits of every position from the given one on (for checks; slow).
     fn prefill(&mut self, ids: &[u32], mut logits: Option<(usize, &mut dyn FnMut(&[f32]))>) {
         let t0 = Instant::now();
-        let (mut at, mut sent) = (0, 0usize);
+        let (mut at, mut sent, mut last) = (0, 0usize, 0);
         while at < ids.len() && !self.cancel.load(Relaxed) {
             let (now, end) = (self.tokens.len(), self.tokens.len() + ids.len() - at);
             // a chunk also ends where a checkpoint is wanted
             let split = self.splits.iter().copied().filter(|&s| s >= now + 256 && s < end).min().map(|s| s - now);
             let t = (ids.len() - at).min(self.opt.chunk).min(split.unwrap_or(usize::MAX));
-            if sent >= 2 { self.ev[sent % 2].wait(); } // at most two chunks ahead of the GPU, so that a cancelled prompt ends soon
+            // what is reported is what the GPU is done with: all but the last chunk
+            if sent >= 2 { self.ev[sent % 2].wait(); self.report_progress(last); } // at most two chunks ahead of the GPU, so that a cancelled prompt ends soon
             if self.win > 0 { self.advance_kv(now + t); }
             let place = unsafe { self.h_ids.add(now) };
             for (i, &id) in ids[at..at + t].iter().enumerate() { unsafe { *place.add(i) = word(id) }; }
@@ -1305,7 +1307,7 @@ impl Engine {
             }
             self.tokens.extend_from_slice(&ids[at..at + t]);
             at += t;
-            self.report_progress();
+            last = t;
             // One more shortly before the end, for another question about the same text, and one now and then in long prompts.
             let rest = ids.len() - at;
             if split == Some(t) { self.mark(true); }

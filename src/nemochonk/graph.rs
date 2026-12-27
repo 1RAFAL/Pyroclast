@@ -1978,6 +1978,7 @@ impl Engine {
         if let Some(&(_, l0)) = attn_layers.first() { self.prefetch_layer(l0, 0); }
         let mut attn_at = 0usize;
         for (b, blk) in m.blocks.iter().enumerate() {
+            self.report_layer(b, m.blocks.len(), t);
             let mut seq = 0;
             if let Ffn::Moe(q) = &blk.ffn {
                 let sc = &self.sc;
