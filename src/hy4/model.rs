@@ -69,6 +69,11 @@ pub const NEXTN_KIND: u16 = u16::MAX;
 const EXPS: [&str; 3] = ["gate", "up", "down"];
 const STAGE: usize = 24 << 20;
 
+/// How often each trunk expert is used, as 255 times the root of its share of all routed selections.
+static USAGE: &[u8; MOE_COUNT * EXPERTS] = include_bytes!("usage.bin");
+/// The usual routing share of a trunk expert, 0 for block 42's experts.
+pub fn prior(e: usize) -> f32 { USAGE.get(e).map_or(0.0, |&x| (x as f32 / 255.0).powi(2)) }
+
 pub fn is_sparse(il: usize) -> bool { SPARSE_LAYERS.contains(&il) }
 pub fn is_swa(il: usize) -> bool { il < ALL_BLOCKS && !is_sparse(il) }
 pub fn head_count(il: usize) -> usize { if is_sparse(il) { HEADS_SPARSE } else { HEADS_SWA } }

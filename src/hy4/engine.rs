@@ -6,7 +6,7 @@ use super::model::{self, Ffn, Model};
 use crate::cpu::Pool;
 use crate::gguf::Gguf;
 use crate::grammar::Rules;
-use crate::hip::{self, Ferry, Module, Ptr, Stream};
+use crate::hip::{self, Event, Ferry, Module, Ptr, Stream};
 use crate::picture::{Picture, Reader};
 use crate::run::{Engine as _, Options, Sampling, Stats};
 use std::ops::Range;
@@ -46,6 +46,7 @@ const ENGRAM_ROW: usize = model::ENGRAM_ROW;
 const NORM_EPS: f32 = 1e-5;
 const GIB: usize = 1 << 30;
 const VT: usize = graph::VT;
+const STAGE_SLOTS: usize = 32;
 const LOGITS: usize = 262144; // floats per logits row, as qwen4/graph.rs and kernels/sample.h
 const SAMPLE_ROWS: usize = 8; // most rows the sampling kernels draw in one launch
 
@@ -99,8 +100,10 @@ const SAMPLE_ROWS: usize = 8; // most rows the sampling kernels draw in one laun
 #[repr(C)] #[derive(Clone, Copy)] struct Experts2Args { w: [Ptr; KX], mid: Ptr, y: Ptr, kind: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PExperts1Args { w: Ptr, x: Ptr, mid: Ptr, kind: i32, n: i32, toks: [i32; VT] }
 #[repr(C)] #[derive(Clone, Copy)] struct PExperts2Args { w: Ptr, mid: Ptr, y: Ptr, kind: i32, n: i32, dst: [i32; VT] }
+#[repr(C)] #[derive(Clone, Copy)] struct PGroup { w: Ptr, off: u32, cnt: u32 }
+#[repr(C)] #[derive(Clone, Copy)] struct PGroups1Args { groups: Ptr, toks: Ptr, x: Ptr, mid: Ptr, kind: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct PGroups2Args { groups: Ptr, dsts: Ptr, mid: Ptr, y: Ptr, kind: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct MixExpertArgs { gpu: Ptr, cpu: Ptr, wts: Ptr, y: Ptr, rows: i32, wt_stride: i32, masks: [u32; VT] }
-#[repr(C)] #[derive(Clone, Copy)] struct CopyArgs { dst: Ptr, src: Ptr }
 #[derive(Clone, Copy)] enum Ask<'a> { No, Host, Gpu(&'a Sampling, &'a [f32]) }
 
 macro_rules! kernels { ($($n:ident)*) => {
@@ -112,8 +115,8 @@ kernels! {
     d_q8_glu p_q8_glu d_routed_up d_routed_down d_f32_rows p_f32_rows d_route d_gate_mul d_absorb_q p_absorb_q
     d_mla_kv d_attn_swa p_attn_swa d_attn_sparse p_attn_sparse d_indexer_store p_indexer_store d_indexer_pool
     d_pool_norm d_indexer_weights p_indexer_weights d_indexer_score d_indexer_topk d_put4 d_embed d_engram_norm d_engram_kv
-    d_engram_delta d_head_bf16 p_head_bf16 p_kv_store d_copy
-    s_max s_sum s_gum s_pick t_hist t_pick t_count t_emit d_experts1 d_experts2 p_experts1 p_experts2 d_mix
+    d_engram_delta d_head_bf16 p_head_bf16 p_kv_store
+    s_max s_sum s_gum s_pick t_hist t_pick t_count t_emit d_experts1 d_experts2 p_experts1 p_experts2 p_groups1 p_groups2 d_mix
 }
 
 /// Profiling counters of the host side of a pass, filled only while `profile` runs.
@@ -170,12 +173,13 @@ struct Scratch {
     tail: Ptr, scores: Ptr, selected: Ptr, kv_chunk: Ptr, chunk_pos: Ptr, chunk_start: Ptr, pic_buf: Ptr, swa_work: Ptr,
     red: Ptr, cand: Ptr, tok: Ptr, hist: Ptr, meta: Ptr, cnt: Ptr,
     expert_mid: Ptr, expert_out: Ptr, host_out: Ptr,
+    p_groups: Ptr, p_tok: Ptr, p_dst: Ptr, p_mid: Ptr,
 }
 fn alloc(own: &mut usize, n: usize) -> Ptr { let n = n.max(256); *own += n; hip::malloc(n) }
 impl Scratch {
-    fn new(max_pool: usize) -> (Scratch, usize) {
+    fn new(max_pool: usize, tokens: usize) -> (Scratch, usize) {
         let mut own = 0usize;
-        let f = |own: &mut usize, n: usize| alloc(own, n * VT * 4);
+        let f = |own: &mut usize, n: usize| alloc(own, n * tokens * 4);
         let g = |own: &mut usize, n: usize| alloc(own, n * 4);
         let s = Scratch {
             st: f(&mut own, 4 * H), cur: f(&mut own, H), cur2: f(&mut own, H), xn: f(&mut own, H),
@@ -184,17 +188,19 @@ impl Scratch {
             attn_lat: f(&mut own, HEADS_SWA * VAL_MLA), gate_logits: f(&mut own, HEADS_SWA * VAL_MLA), attn_out: f(&mut own, H), attn_post: f(&mut own, H),
             ffn_mid: f(&mut own, DENSE_FFN), ffn_out: f(&mut own, H), ffn_post: f(&mut own, H), shared_mid: f(&mut own, M),
             lat_in: f(&mut own, M), lat_out: f(&mut own, M), routed_full: f(&mut own, H), shared_out: f(&mut own, H),
-            route_logits: f(&mut own, EXPERTS), route: alloc(&mut own, 128 * VT), cur_h: f(&mut own, H), normed: f(&mut own, H), logits: alloc(&mut own, LOGITS * VT * 4),
-            eng_norm: f(&mut own, 16 * ENGRAM_ROW), eng_kv: f(&mut own, 5 * H), valid: f(&mut own, 16), eng_rows: alloc(&mut own, graph::NEAR_BYTES * VT),
+            route_logits: f(&mut own, EXPERTS), route: alloc(&mut own, 128 * tokens), cur_h: f(&mut own, H), normed: f(&mut own, H), logits: alloc(&mut own, LOGITS * VT * 4),
+            eng_norm: f(&mut own, 16 * ENGRAM_ROW), eng_kv: f(&mut own, 5 * H), valid: f(&mut own, 16), eng_rows: alloc(&mut own, graph::NEAR_BYTES * tokens),
             idx_ik_raw: f(&mut own, INDEXER_KEY), idx_ik: f(&mut own, INDEXER_KEY), idx_q: f(&mut own, INDEXER_HEADS * INDEXER_KEY), idx_w: f(&mut own, INDEXER_HEADS),
             pool_raw: g(&mut own, max_pool * INDEXER_KEY), pool_norm: g(&mut own, max_pool * INDEXER_KEY),
             pool_cells: alloc(&mut own, max_pool * 4 * 4), pool_mask: g(&mut own, max_pool), pool_pos: alloc(&mut own, max_pool * 3 * 4),
-            tail: alloc(&mut own, 16 * VT), scores: g(&mut own, max_pool), selected: alloc(&mut own, TOP_K * 4 * VT),
-            kv_chunk: alloc(&mut own, KEY_LEN * 2 * VT), chunk_pos: alloc(&mut own, VT * 3 * 4),
-            chunk_start: alloc(&mut own, VT * 4), pic_buf: f(&mut own, H), swa_work: alloc(&mut own, HEADS_SWA * SWA_RING * 4),
+            tail: alloc(&mut own, 16 * tokens), scores: g(&mut own, max_pool), selected: alloc(&mut own, TOP_K * 4 * tokens),
+            kv_chunk: alloc(&mut own, KEY_LEN * 2 * tokens), chunk_pos: alloc(&mut own, tokens * 3 * 4),
+            chunk_start: alloc(&mut own, tokens * 4), pic_buf: f(&mut own, H), swa_work: alloc(&mut own, HEADS_SWA * SWA_RING * 4),
             red: alloc(&mut own, VT * 512 * 4), cand: alloc(&mut own, VT * 2048 * 4), tok: alloc(&mut own, VT * 4),
             hist: alloc(&mut own, VT * 2048 * 4), meta: alloc(&mut own, VT * 16), cnt: alloc(&mut own, VT * 1024),
-            expert_mid: alloc(&mut own, VT * M * 4), expert_out: alloc(&mut own, VT * KX * LATENT * 4), host_out: alloc(&mut own, VT * KX * LATENT * 4),
+            expert_mid: alloc(&mut own, VT * M * 4), expert_out: alloc(&mut own, tokens * KX * LATENT * 4), host_out: alloc(&mut own, tokens * KX * LATENT * 4),
+            p_groups: alloc(&mut own, EXPERTS * std::mem::size_of::<PGroup>()), p_tok: alloc(&mut own, tokens * KX * 4), p_dst: alloc(&mut own, tokens * KX * 4),
+            p_mid: alloc(&mut own, tokens * KX * M * 4),
         };
         (s, own)
     }
@@ -206,7 +212,8 @@ impl Drop for Scratch {
                   self.lat_in, self.lat_out, self.routed_full, self.shared_out, self.route_logits, self.route, self.cur_h, self.normed, self.logits,
                   self.eng_norm, self.eng_kv, self.valid, self.eng_rows, self.idx_ik_raw, self.idx_ik, self.idx_q, self.idx_w, self.pool_raw, self.pool_norm,
                   self.pool_cells, self.pool_mask, self.pool_pos, self.tail, self.scores, self.selected, self.kv_chunk, self.chunk_pos, self.chunk_start, self.pic_buf, self.swa_work,
-                  self.red, self.cand, self.tok, self.hist, self.meta, self.cnt, self.expert_mid, self.expert_out, self.host_out] { hip::free(p); }
+                  self.red, self.cand, self.tok, self.hist, self.meta, self.cnt, self.expert_mid, self.expert_out, self.host_out,
+                  self.p_groups, self.p_tok, self.p_dst, self.p_mid] { hip::free(p); }
     }
 }
 
@@ -230,12 +237,16 @@ pub struct Engine {
     sc: Scratch,
     arena: Ptr,
     arena_len: usize,
+    /// Fixed VRAM slots for experts copied from RAM before their kernels run.
+    stage: Ptr,
+    stage_size: usize,
+    stage_ev: Event,
+    ferry: Ferry,
     n_slots: usize,
     vram_slot: Vec<i32>,
     slot_expert: Vec<i32>,
     heat: Vec<f32>,
     copy: Stream,
-    ram_ptr: Vec<Ptr>,
     /// Every expert also keeps its RAM copy, so promoting one to VRAM needs no copy back.
     keep_ram: bool,
     gpu_us: f64,
@@ -288,6 +299,9 @@ impl Engine {
         let k = Module::load(hip::gpu().hy4())?;
         let kern = Kernels::new(&k);
         let s = Stream::new();
+        let copy = Stream::new();
+        let stage_ev = Event::new();
+        let ferry = Ferry::new();
         let mrope = m.rope_sections;
         let all = m.all();
         let sizes = m.places();
@@ -309,7 +323,7 @@ impl Engine {
         let sparse = hip::malloc(graph::sparse_bytes(ctx));
         let indexer = hip::malloc(graph::indexer_bytes(ctx));
         let layout = CacheLayout::new(swa, sparse, indexer, ctx);
-        let (sc, sc_own) = Scratch::new(max_pool);
+        let (sc, sc_own) = Scratch::new(max_pool, VT);
         s.zero(sc.hist, VT * 2048 * 4);
         let vac = vec![f32::NEG_INFINITY; LOGITS - VOCAB];
         for t in 0..VT { s.copy_h2d(sc.logits + ((t * LOGITS + VOCAB) * 4) as Ptr, vac.as_ptr() as _, vac.len() * 4); }
@@ -337,7 +351,9 @@ impl Engine {
         } else { (0, 0) };
         s.sync();
         let draft_vram = H * VT * 4 + H * 4 + if m.nextn.is_some() { ctx * (KV_BYTES + IDX_BYTES) } else { 0 };
-        let own_vram = graph::SWA_BYTES + graph::sparse_bytes(ctx) + graph::indexer_bytes(ctx) + sc_own + graph::ROPE_TURNS * 16 + draft_vram;
+        let stage_size = sizes.large();
+        let stage_bytes = STAGE_SLOTS * stage_size;
+        let own_vram = graph::SWA_BYTES + graph::sparse_bytes(ctx) + graph::indexer_bytes(ctx) + sc_own + graph::ROPE_TURNS * 16 + draft_vram + stage_bytes;
         if own_vram > free.saturating_sub(reserve) {
             return Err(format!("Hy4 needs {:.2} GiB of VRAM for a {ctx}-token context beside the weights and {:.2} GiB reserve, but only {:.2} GiB is free", own_vram as f64 / GIB as f64, reserve as f64 / GIB as f64, free as f64 / GIB as f64));
         }
@@ -346,12 +362,13 @@ impl Engine {
         let n_slots = sizes.fit(arena_budget);
         let arena_len = sizes.at(n_slots);
         let arena = if arena_len > 0 { hip::try_malloc(arena_len).map_err(|e| format!("{e}: Hy4 expert arena of {:.1} GiB", arena_len as f64 / GIB as f64))? } else { 0 };
+        let stage = hip::try_malloc(stage_bytes).map_err(|e| format!("{e}: Hy4 staging buffer of {:.1} MiB", stage_bytes as f64 / 1048576.0))?;
         let trunk_all = (model::MOE_COUNT * EXPERTS).min(all);
         let mut by_class: Vec<Vec<usize>> = vec![Vec::new(); sizes.classes()];
         for e in 0..trunk_all {
             if !skip[e] && matches!(m.kinds[e / EXPERTS], 2 | 6) { by_class[m.class(e) as usize].push(e); }
         }
-        for v in &mut by_class { v.sort_by_key(|&e| (e % EXPERTS, e)); }
+        for v in &mut by_class { v.sort_by(|&a, &b| model::prior(b).total_cmp(&model::prior(a)).then((a % EXPERTS).cmp(&(b % EXPERTS)).then(a.cmp(&b)))); }
         let mut next = vec![0usize; sizes.classes()];
         let mut slot_expert = vec![-1i32; n_slots];
         let mut vram_slot = vec![-1i32; all];
@@ -374,35 +391,25 @@ impl Engine {
             d
         };
         m.load_experts(g, opt.threads.max(1), places, direct, &skip)?;
-        let mut ram_ptr = vec![0 as Ptr; all];
-        for e in 0..trunk_all {
-            if m.store.has(e) && m.store.is_locked(e) {
-                if let Ok(dp) = hip::device_ptr(m.store.at(e) as *const u8) { ram_ptr[e] = dp; }
-            }
-        }
         if keep_ram && arena_len > 0 {
             for slot in 0..n_slots {
                 let e = slot_expert[slot];
                 if e >= 0 {
                     let e = e as usize;
                     let dst = arena + sizes.at(slot) as Ptr;
-                    if ram_ptr[e] != 0 {
-                        let n = m.size(e).div_ceil(4096) as u32;
-                        s.launch(kern.d_copy, (n, 1), 256, &CopyArgs { dst, src: ram_ptr[e] });
-                    } else {
-                        s.copy_h2d(dst, m.store.at(e), m.size(e));
-                    }
+                    if m.store.is_locked(e) { copy.copy_h2d(dst, m.store.at(e), m.size(e)); }
+                    else { ferry.copy_h2d(&copy, dst, m.store.at(e), m.size(e)); }
                 }
             }
-            s.sync();
+            copy.sync();
         }
-        let any_ram = ram_ptr.iter().any(|&p| p != 0);
-        eprintln!("  Hy4 expert arena: {:.2} GiB, {n_slots} slots, {placed} experts in VRAM, {} in locked RAM for the GPU{}", arena_len as f64 / GIB as f64, ram_ptr.iter().filter(|&&p| p != 0).count(), if keep_ram { " (all kept in RAM)" } else { "" });
+        let any_ram = !m.store.on_ssd && (0..trunk_all).any(|e| m.store.has(e));
+        let in_ram = (0..trunk_all).filter(|&e| m.store.has(e)).count();
+        eprintln!("  Hy4 expert arena: {:.2} GiB, {n_slots} slots, {placed} experts in VRAM, {in_ram} in RAM{}", arena_len as f64 / GIB as f64, if keep_ram { " (all kept in RAM)" } else { "" });
         let own_vram = own_vram + arena_len;
         let pool = Pool::new(opt.threads.clamp(1, 16));
         if opt.cpu_pace.is_none() { opt.cpu_pace = Some(pace_cpu(&m, &pool)); }
-        // Time the routed-expert kernels themselves on locked RAM: a plain copy does not see what the kernels pay for
-        // reading the blocks through PCIe. Several sets of experts keep the L2 cache from hiding the transfer.
+        // Time the staged path itself: copy from RAM to VRAM, then the routed-expert kernels in VRAM.
         let gpu_us = if any_ram {
             let mut sets: Vec<[usize; KX]> = Vec::new();
             let mut kind = 0i32;
@@ -411,7 +418,7 @@ impl Engine {
                 if !matches!(k, 2 | 6) { continue; }
                 let mut ids = Vec::with_capacity(KX * 4);
                 for e in b * EXPERTS..((b + 1) * EXPERTS).min(trunk_all) {
-                    if ram_ptr[e] != 0 && vram_slot[e] < 0 { ids.push(e); if ids.len() == KX * 4 { break; } }
+                    if m.store.has(e) && vram_slot[e] < 0 { ids.push(e); if ids.len() == KX * 4 { break; } }
                 }
                 if ids.len() == KX * 4 {
                     for c in ids.chunks_exact(KX) { let mut w = [0usize; KX]; w.copy_from_slice(c); sets.push(w); }
@@ -422,17 +429,23 @@ impl Engine {
             if sets.len() >= 2 {
                 s.zero(sc.lat_in, LATENT * 4);
                 s.sync();
+                let mut w = [0 as Ptr; KX];
+                for i in 0..KX { w[i] = stage + (i * stage_size) as Ptr; }
                 let go = |set: &[usize; KX]| {
-                    let mut w = [0 as Ptr; KX];
-                    for i in 0..KX { w[i] = ram_ptr[set[i]]; }
+                    for i in 0..KX {
+                        let e = set[i];
+                        let dst = stage + (i * stage_size) as Ptr;
+                        if m.store.is_locked(e) { copy.copy_h2d(dst, m.store.at(e), m.size(e)); }
+                        else { ferry.copy_h2d(&copy, dst, m.store.at(e), m.size(e)); }
+                    }
+                    copy.sync();
                     s.launch(kern.d_experts1, ((M / 32) as u32, KX as u32), 192, &Experts1Args { w, x: sc.lat_in, mid: sc.expert_mid, kind });
                     s.launch(kern.d_experts2, ((LATENT / 64) as u32, KX as u32), 192, &Experts2Args { w, mid: sc.expert_mid, y: sc.expert_out, kind });
+                    s.sync();
                 };
                 go(&sets[0]);
-                s.sync();
                 let t = Instant::now();
                 for set in &sets[1..] { go(set); }
-                s.sync();
                 t.elapsed().as_secs_f64() * 1e6 / ((sets.len() - 1) * KX) as f64
             } else { 0.0 }
         } else { 0.0 };
@@ -448,7 +461,7 @@ impl Engine {
         } else { None };
         Ok(Engine {
             m, k, kern, s, opt, pool, ctx, layout, swa, sparse, indexer, turns_sparse, turns_swa, sc,
-            arena, arena_len, n_slots, vram_slot, slot_expert, heat: vec![0.0; all], copy: Stream::new(), ram_ptr, keep_ram, gpu_us, share,
+            arena, arena_len, stage, stage_size, stage_ev, ferry, n_slots, vram_slot, slot_expert, heat: vec![0.0; all], copy, keep_ram, gpu_us, share,
             nextn_h, draft_hidden, draft_kv, draft_idx, last_n: 0, near_buf, own_vram,
             lat_host: hip::host_alloc(VT * LATENT * 4, true) as *mut f32, outs: hip::host_alloc(VT * KX * LATENT * 4, true) as *mut f32, route_host: hip::host_alloc(VT * 128, true) as *mut Route,
             cpu_mid: vec![0.0; VT * KX * M],
@@ -568,14 +581,19 @@ impl Engine {
         let o = unsafe { &*(self.sample_out.add(row * 64) as *const SampleOut) };
         if unsafe { std::ptr::read_volatile(&o.overflow) } != 0 { None } else { Some(unsafe { std::ptr::read_volatile(&o.token) }) }
     }
-    /// Device address of an expert's VRAM slot or page-locked RAM place, or 0 when the CPU has it alone.
+    /// Device address of an expert's resident VRAM slot, or 0 when it must be staged or the CPU has it alone.
     fn expert_ptr(&self, eid: usize) -> Ptr {
         if eid < self.vram_slot.len() {
             let s = self.vram_slot[eid];
             if s >= 0 { return self.arena + self.m.store.sizes.at(s as usize) as Ptr; }
         }
-        if eid < self.ram_ptr.len() { return self.ram_ptr[eid]; }
         0
+    }
+    /// Copies one expert's bytes into VRAM through the copy engine, never by a compute kernel reading host memory.
+    fn copy_expert(&self, stream: &Stream, dst: Ptr, eid: usize) {
+        let (src, n) = (self.m.store.at(eid), self.m.size(eid));
+        if self.m.store.is_locked(eid) { stream.copy_h2d(dst, src, n); }
+        else { self.ferry.copy_h2d(stream, dst, src, n); }
     }
     /// Computes the CPU's routed experts in parts, so every thread helps with each expert instead of waiting for one.
     fn cpu_experts(&self, tasks: &[(usize, usize, usize)], mid: *mut f32) {
@@ -599,6 +617,7 @@ impl Engine {
         });
     }
     /// Which ranks of a token's route the GPU computes (VRAM slots and, when the split pays, page-locked RAM place); also how many go to the CPU.
+    fn score(&self, e: usize) -> f32 { self.heat[e] + 0.04 * model::prior(e) }
     fn route_mask(&self, layer_base: usize, ids: &[u32; KX]) -> (u32, u64) {
         let (mut mask, mut cold, mut can) = (0u32, 0usize, 0usize);
         let mut cand = [0usize; KX];
@@ -606,11 +625,11 @@ impl Engine {
             let eid = layer_base + ids[k] as usize;
             if eid < self.vram_slot.len() && self.vram_slot[eid] >= 0 { mask |= 1 << k; continue; }
             cold += 1;
-            if self.share.is_some() && eid < self.ram_ptr.len() && self.ram_ptr[eid] != 0 { cand[can] = k; can += 1; }
+            if self.share.is_some() && self.m.store.has(eid) { cand[can] = k; can += 1; }
         }
         let mut take = 0usize;
         if let Some((cpu, gpu, _)) = self.share {
-            // The CPU only takes experts when one of its experts is cheaper than one the GPU reads itself;
+            // The CPU only takes experts when one of its experts is cheaper than one staged for the GPU;
             // otherwise both would fight over the same memory bandwidth and the GPU alone is faster.
             if cpu < gpu {
                 while take < can && gpu * (take + 1) as f32 <= cpu * (cold - take) as f32 { take += 1; }
@@ -631,20 +650,19 @@ impl Engine {
         let mut hot: Vec<Vec<(f32, usize)>> = vec![Vec::new(); classes];
         for e in 0..trunk_all {
             if self.vram_slot[e] < 0 && matches!(self.m.kinds[e / EXPERTS], 2 | 6) && self.m.store.has(e) {
-                hot[self.m.class(e) as usize].push((self.heat[e], e));
+                hot[self.m.class(e) as usize].push((self.score(e), e));
             }
         }
         let mut cold: Vec<Vec<(f32, usize)>> = vec![Vec::new(); classes];
         for s in 0..self.n_slots {
             let e = self.slot_expert[s];
-            if e >= 0 { cold[self.m.store.sizes.class(s) as usize].push((self.heat[e as usize], s)); }
+            if e >= 0 { cold[self.m.store.sizes.class(s) as usize].push((self.score(e as usize), s)); }
         }
         for (h, c) in hot.iter_mut().zip(cold.iter_mut()) {
             h.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
             c.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         }
         let mut done = 0usize;
-        let mut pending = 0usize;
         for class in 0..classes {
             let mut hi = 0usize;
             let mut ci = 0usize;
@@ -658,14 +676,8 @@ impl Engine {
                 let hot_size = self.m.size(hot_e);
                 let slot_ptr = self.arena + self.m.store.sizes.at(s) as Ptr;
                 if self.keep_ram {
-                    // The old expert keeps its RAM copy; copy only the newcomer over the VRAM slot, in the main stream.
-                    if self.ram_ptr[hot_e] != 0 {
-                        self.s.launch(self.kern.d_copy, ((hot_size.div_ceil(4096)) as u32, 1), 256, &CopyArgs { dst: slot_ptr, src: self.ram_ptr[hot_e] });
-                    } else {
-                        self.copy.copy_h2d(slot_ptr, self.m.store.at(hot_e), hot_size);
-                        pending += 1;
-                        if pending >= 32 { self.copy.sync(); pending = 0; }
-                    }
+                    // The old expert keeps its RAM copy; copy only the newcomer over the VRAM slot on the main stream.
+                    self.copy_expert(&self.s, slot_ptr, hot_e);
                 } else {
                     let old_size = self.m.size(old);
                     let Some((p_old, dst_old, _)) = self.m.store.take(class as u8) else { break; };
@@ -674,9 +686,7 @@ impl Engine {
                     self.copy.copy_h2d(slot_ptr, src, hot_size);
                     self.copy.sync();
                     self.m.store.put(old, p_old);
-                    self.ram_ptr[old] = if self.m.store.is_locked(old) { hip::device_ptr(self.m.store.at(old) as *const u8).unwrap_or(0) } else { 0 };
                     self.m.store.release(hot_e);
-                    self.ram_ptr[hot_e] = 0;
                 }
                 self.slot_expert[s] = hot_e as i32;
                 self.vram_slot[old] = -1;
@@ -687,7 +697,6 @@ impl Engine {
                 ci += 1;
             }
         }
-        if pending > 0 { self.copy.sync(); }
     }
 
     /// One token through block 42 (nextn/MTP): takes the trunk hidden state of the previous token and the next token,
@@ -970,9 +979,6 @@ impl Engine {
                     s.copy_d2h(lat_host.as_mut_ptr() as *mut u8, sc.lat_in, LATENT * 4);
                     s.sync();
                     let route = unsafe { *route_host };
-                    // The shared expert does not depend on the routed experts: run it on the GPU while the CPU works.
-                    s.launch(kern.d_q8_glu, ((M / 8) as u32, 1), 256, &Q8GluArgs { gw: moe.shared_gate.w, gs: moe.shared_gate.s, uw: moe.shared_up.w, us: moe.shared_up.s, x: sc.xn, mid: sc.shared_mid, k: H as i32, rows: M as i32 });
-                    s.launch(kern.d_q8, ((H / 8) as u32, 1), 256, &Q8Args { w: moe.shared_down.w, s: moe.shared_down.s, x: sc.shared_mid, y: sc.shared_out, k: M as i32, rows: H as i32, scale: 1.0, bias: 0 });
                     let tc = Instant::now();
                     let out_base = outs.as_mut_ptr() as usize;
                     let xptr = lat_host.as_ptr() as usize;
@@ -984,16 +990,31 @@ impl Engine {
                     let mut wp = [0 as Ptr; KX];
                     let mut tasks = [(0usize, 0usize, 0usize); KX];
                     let mut ncpu = 0usize;
+                    let mut staged = 0usize;
                     for k in 0..KX {
                         let eid = layer_base + ids[k] as usize;
                         used.push(eid);
                         if mask & (1 << k) != 0 {
-                            wp[k] = self.expert_ptr(eid);
+                            let ptr = self.expert_ptr(eid);
+                            if ptr != 0 { wp[k] = ptr; }
+                            else {
+                                if !self.m.store.has(eid) { self.m.ensure_loaded(&[eid]).expect("loading a Hy4 expert from the SSD"); }
+                                assert!(staged < STAGE_SLOTS, "Hy4 staging buffer overflow in decode");
+                                let dst = self.stage + (staged * self.stage_size) as Ptr;
+                                self.copy_expert(&self.copy, dst, eid);
+                                wp[k] = dst;
+                                staged += 1;
+                            }
                         } else {
                             tasks[ncpu] = (eid, xptr, out_base + k * LATENT * 4);
                             ncpu += 1;
                         }
                     }
+                    if staged > 0 { self.copy.record(self.stage_ev); }
+                    // The shared expert runs on the GPU while the copy engine fills the staging slots and the CPU works.
+                    s.launch(kern.d_q8_glu, ((M / 8) as u32, 1), 256, &Q8GluArgs { gw: moe.shared_gate.w, gs: moe.shared_gate.s, uw: moe.shared_up.w, us: moe.shared_up.s, x: sc.xn, mid: sc.shared_mid, k: H as i32, rows: M as i32 });
+                    s.launch(kern.d_q8, ((H / 8) as u32, 1), 256, &Q8Args { w: moe.shared_down.w, s: moe.shared_down.s, x: sc.shared_mid, y: sc.shared_out, k: M as i32, rows: H as i32, scale: 1.0, bias: 0 });
+                    if staged > 0 { self.s.wait_event(self.stage_ev); }
                     if mask != 0 {
                         s.launch(kern.d_experts1, ((M / 32) as u32, KX as u32), 192, &Experts1Args { w: wp, x: sc.lat_in, mid: sc.expert_mid, kind });
                         s.launch(kern.d_experts2, ((LATENT / 64) as u32, KX as u32), 192, &Experts2Args { w: wp, mid: sc.expert_mid, y: sc.expert_out, kind });
@@ -1072,6 +1093,9 @@ impl Engine {
         self.times[4] += total;
         self.times[5] += total;
         self.block_count += 1;
+        drop(_hot);
+        let every = std::env::var("PYROCLAST_HY4_REBALANCE").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1);
+        if every > 0 && self.stats.passes % every as u64 == 0 { self.rebalance(); }
         (host_logits, drawn_tok)
     }
 
@@ -1138,6 +1162,11 @@ impl Engine {
         let mut cpu_us = 0u64;
         let mut cold_total = 0u64;
         let mut cpu_tasks: Vec<(usize, usize, usize)> = Vec::with_capacity(VT * KX);
+        let mut gpu_groups: Vec<PGroup> = Vec::with_capacity(EXPERTS);
+        let mut gpu_toks: Vec<i32> = Vec::with_capacity(VT * KX);
+        let mut gpu_dsts: Vec<i32> = Vec::with_capacity(VT * KX);
+        let mut hot_pairs: Vec<(usize, usize, usize)> = Vec::with_capacity(VT * KX);
+        let mut cold_pairs: Vec<(usize, usize, usize)> = Vec::with_capacity(VT * KX);
         for b in 0..BLOCKS {
             let blk = &model.blocks[b];
             let sparse = model::is_sparse(b);
@@ -1225,20 +1254,24 @@ impl Engine {
                     let out_base = outs.as_mut_ptr() as usize;
                     let x_base = lat_host.as_ptr() as usize;
                     let layer_base = (b - 1) * EXPERTS;
-                    let mut masks = [0u32; VT];
+                    let mut masks = vec![0u32; t_len];
                     for i in 0..t_len {
                         let (m, c) = self.route_mask(layer_base, &routes[i].ids);
                         masks[i] = m;
                         cold_total += c;
                     }
                     pairs.clear();
-                    let mut gpu_pairs: Vec<(usize, usize, usize)> = Vec::with_capacity(t_len * KX);
+                    hot_pairs.clear();
+                    cold_pairs.clear();
                     for i in 0..t_len { for kk in 0..KX {
                         let eid = layer_base + routes[i].ids[kk] as usize;
-                        if masks[i] >> kk & 1 != 0 { gpu_pairs.push((eid, i, kk)); } else { pairs.push((eid, i, kk)); }
+                        if masks[i] >> kk & 1 != 0 {
+                            if self.expert_ptr(eid) != 0 { hot_pairs.push((eid, i, kk)); } else { cold_pairs.push((eid, i, kk)); }
+                        } else { pairs.push((eid, i, kk)); }
                     } }
                     pairs.sort_unstable();
-                    gpu_pairs.sort_unstable();
+                    hot_pairs.sort_unstable();
+                    cold_pairs.sort_unstable();
                     groups.clear();
                     let mut at = 0;
                     while at < pairs.len() {
@@ -1251,25 +1284,62 @@ impl Engine {
                     let keep = (1.0 - 1.0 / self.opt.memory.max(1.0)).powi(t_len as i32);
                     let mut counts = [0u16; EXPERTS];
                     for i in 0..t_len { for kk in 0..KX { counts[routes[i].ids[kk] as usize] += 1; } }
-                    for e in 0..EXPERTS { self.heat[layer_base + e] = self.heat[layer_base + e] * keep + (1.0 - keep) * (counts[e] as f32 / t_len as f32); }
+                    for e in 0..EXPERTS {
+                        self.heat[layer_base + e] = self.heat[layer_base + e] * keep + (1.0 - keep) * (counts[e] as f32 / t_len as f32);
+                    }
                     let kind = model.kinds[b - 1] as i32;
-                    let mut gstart = 0usize;
-                    while gstart < gpu_pairs.len() {
-                        let eid = gpu_pairs[gstart].0;
-                        let mut gend = gstart + 1;
-                        while gend < gpu_pairs.len() && gpu_pairs[gend].0 == eid { gend += 1; }
-                        let n = gend - gstart;
-                        let mut toks = [0i32; VT];
-                        let mut dst = [0i32; VT];
-                        for j in 0..n {
-                            let (_, t, kk) = gpu_pairs[gstart + j];
-                            toks[j] = t as i32;
-                            dst[j] = (t * KX + kk) as i32;
+                    gpu_groups.clear();
+                    gpu_toks.clear();
+                    gpu_dsts.clear();
+                    let mut hstart = 0usize;
+                    while hstart < hot_pairs.len() {
+                        let eid = hot_pairs[hstart].0;
+                        let mut hend = hstart + 1;
+                        while hend < hot_pairs.len() && hot_pairs[hend].0 == eid { hend += 1; }
+                        gpu_groups.push(PGroup { w: self.expert_ptr(eid), off: gpu_toks.len() as u32, cnt: (hend - hstart) as u32 });
+                        for &(_, t, kk) in &hot_pairs[hstart..hend] {
+                            gpu_toks.push(t as i32);
+                            gpu_dsts.push((t * KX + kk) as i32);
                         }
-                        let wp = self.expert_ptr(eid);
-                        s.launch(kern.p_experts1, ((M / 32) as u32, 1), 192, &PExperts1Args { w: wp, x: sc.lat_in, mid: sc.expert_mid, kind, n: n as i32, toks });
-                        s.launch(kern.p_experts2, ((LATENT / 64) as u32, 1), 192, &PExperts2Args { w: wp, mid: sc.expert_mid, y: sc.expert_out, kind, n: n as i32, dst });
-                        gstart = gend;
+                        hstart = hend;
+                    }
+                    if !gpu_groups.is_empty() {
+                        s.copy_h2d(sc.p_groups, gpu_groups.as_ptr() as *const u8, gpu_groups.len() * std::mem::size_of::<PGroup>());
+                        s.copy_h2d(sc.p_tok, gpu_toks.as_ptr() as *const u8, gpu_toks.len() * 4);
+                        s.copy_h2d(sc.p_dst, gpu_dsts.as_ptr() as *const u8, gpu_dsts.len() * 4);
+                        let ng = gpu_groups.len() as u32;
+                        s.launch(kern.p_groups1, ((M / 32) as u32, ng), 192, &PGroups1Args { groups: sc.p_groups, toks: sc.p_tok, x: sc.lat_in, mid: sc.p_mid, kind });
+                        s.launch(kern.p_groups2, ((LATENT / 64) as u32, ng), 192, &PGroups2Args { groups: sc.p_groups, dsts: sc.p_dst, mid: sc.p_mid, y: sc.expert_out, kind });
+                        if !cold_pairs.is_empty() { s.sync(); }
+                    }
+                    let mut cstart = 0usize;
+                    while cstart < cold_pairs.len() {
+                        gpu_groups.clear();
+                        gpu_toks.clear();
+                        gpu_dsts.clear();
+                        let mut staged = 0usize;
+                        while cstart < cold_pairs.len() && staged < STAGE_SLOTS {
+                            let eid = cold_pairs[cstart].0;
+                            let mut cend = cstart + 1;
+                            while cend < cold_pairs.len() && cold_pairs[cend].0 == eid { cend += 1; }
+                            if !self.m.store.has(eid) { self.m.ensure_loaded(&[eid]).expect("loading a Hy4 expert from the SSD"); }
+                            let dst = self.stage + (staged * self.stage_size) as Ptr;
+                            self.copy_expert(&self.s, dst, eid);
+                            gpu_groups.push(PGroup { w: dst, off: gpu_toks.len() as u32, cnt: (cend - cstart) as u32 });
+                            for &(_, t, kk) in &cold_pairs[cstart..cend] {
+                                gpu_toks.push(t as i32);
+                                gpu_dsts.push((t * KX + kk) as i32);
+                            }
+                            staged += 1;
+                            cstart = cend;
+                        }
+                        s.copy_h2d(sc.p_groups, gpu_groups.as_ptr() as *const u8, gpu_groups.len() * std::mem::size_of::<PGroup>());
+                        s.copy_h2d(sc.p_tok, gpu_toks.as_ptr() as *const u8, gpu_toks.len() * 4);
+                        s.copy_h2d(sc.p_dst, gpu_dsts.as_ptr() as *const u8, gpu_dsts.len() * 4);
+                        let ng = gpu_groups.len() as u32;
+                        s.launch(kern.p_groups1, ((M / 32) as u32, ng), 192, &PGroups1Args { groups: sc.p_groups, toks: sc.p_tok, x: sc.lat_in, mid: sc.p_mid, kind });
+                        s.launch(kern.p_groups2, ((LATENT / 64) as u32, ng), 192, &PGroups2Args { groups: sc.p_groups, dsts: sc.p_dst, mid: sc.p_mid, y: sc.expert_out, kind });
+                        s.sync();
                     }
                     let model_ref = &self.m;
                     if model_ref.store.on_ssd && !groups.is_empty() {
@@ -1286,7 +1356,16 @@ impl Engine {
                         self.cpu_experts(&cpu_tasks, mid);
                     }
                     s.copy_h2d(sc.host_out, outs.as_ptr() as *const u8, t_len * KX * LATENT * 4);
-                    s.launch(kern.d_mix, (LATENT.div_ceil(256) as u32, t_len as u32), 256, &MixExpertArgs { gpu: sc.expert_out, cpu: sc.host_out, wts: sc.route + 64, y: sc.lat_out, rows: t_len as i32, wt_stride: 32, masks });
+                    for g0 in (0..t_len).step_by(VT) {
+                        let m = (t_len - g0).min(VT);
+                        let mut mg = [0u32; VT];
+                        mg[..m].copy_from_slice(&masks[g0..g0 + m]);
+                        s.launch(kern.d_mix, (LATENT.div_ceil(256) as u32, m as u32), 256, &MixExpertArgs {
+                            gpu: sc.expert_out + (g0 * KX * LATENT * 4) as Ptr, cpu: sc.host_out + (g0 * KX * LATENT * 4) as Ptr,
+                            wts: sc.route + (g0 * 128 + 64) as Ptr, y: sc.lat_out + (g0 * LATENT * 4) as Ptr,
+                            rows: m as i32, wt_stride: 32, masks: mg,
+                        });
+                    }
                     cpu_us += tc.elapsed().as_micros() as u64;
                     s.launch(kern.p_q8, ((H / 8) as u32, 1), 256, &P8Args { w: moe.routed_up.w, s: moe.routed_up.s, x: sc.lat_out, y: sc.routed_full, bias: 0, k: LATENT as i32, rows: H as i32, t: t_len as i32, scale: 1.0 });
                     let flat = H * t_len;
@@ -1306,31 +1385,35 @@ impl Engine {
             s.launch(kern.d_ihc_head, (t_len as u32, 1), 256, &IhcHeadArgs { h: sc.st, f: hm.func, scale: hm.scale, base: hm.base, y: sc.cur_h, n: H as i32, t: t_len as i32 });
             s.launch(kern.d_rms_norm, (t_len as u32, 1), 256, &RmsArgs { x: sc.cur_h, w: model.output_norm, y: hptr, n: H as i32, rows: t_len as i32, eps: NORM_EPS });
             if want_logits {
-                s.launch(kern.p_head_bf16, (VOCAB.div_ceil(8) as u32, 1), 256, &PHeadArgs { w: model.head.w, x: hptr, y: sc.logits, k: H as i32, rows: VOCAB as i32, t: t_len as i32, scale: 1.0, stride: LOGITS as i32 });
-                if let Some((sp, us)) = gpu {
-                    self.draw(0, t_len, sp, us, seq);
-                    s.sync();
-                    drawn = (0..t_len).map(|i| self.drawn(i, seq)).collect();
-                    if drawn.iter().any(|d| d.is_none()) {
-                        host_logits = vec![Vec::new(); t_len];
-                        for (i, d) in drawn.iter().enumerate() {
-                            if d.is_none() {
-                                let mut v = vec![0f32; VOCAB];
-                                s.copy_d2h(v.as_mut_ptr() as *mut u8, sc.logits + (i * LOGITS * 4) as Ptr, VOCAB * 4);
-                                host_logits[i] = v;
+                if gpu.is_some() { drawn.reserve(t_len); } else { host_logits.reserve(t_len); }
+                for g0 in (0..t_len).step_by(VT) {
+                    let g = (t_len - g0).min(VT);
+                    s.launch(kern.p_head_bf16, (VOCAB.div_ceil(8) as u32, 1), 256, &PHeadArgs { w: model.head.w, x: hptr + (g0 * H * 4) as Ptr, y: sc.logits, k: H as i32, rows: VOCAB as i32, t: g as i32, scale: 1.0, stride: LOGITS as i32 });
+                    if let Some((sp, us)) = gpu {
+                        self.draw(0, g, sp, &us[g0..g0 + g], seq);
+                        s.sync();
+                        let local: Vec<Option<u32>> = (0..g).map(|i| self.drawn(i, seq)).collect();
+                        if local.iter().any(|d| d.is_none()) {
+                            host_logits.resize(t_len, Vec::new());
+                            for (i, d) in local.iter().enumerate() {
+                                if d.is_none() {
+                                    let mut v = vec![0f32; VOCAB];
+                                    s.copy_d2h(v.as_mut_ptr() as *mut u8, sc.logits + (i * LOGITS * 4) as Ptr, VOCAB * 4);
+                                    host_logits[g0 + i] = v;
+                                }
                             }
+                            s.sync();
+                        }
+                        drawn.extend(local);
+                    } else {
+                        s.sync();
+                        for i in 0..g {
+                            let mut v = vec![0f32; VOCAB];
+                            s.copy_d2h(v.as_mut_ptr() as *mut u8, sc.logits + (i * LOGITS * 4) as Ptr, VOCAB * 4);
+                            host_logits.push(v);
                         }
                         s.sync();
                     }
-                } else {
-                    s.sync();
-                    host_logits = Vec::with_capacity(t_len);
-                    for i in 0..t_len {
-                        let mut v = vec![0f32; VOCAB];
-                        s.copy_d2h(v.as_mut_ptr() as *mut u8, sc.logits + (i * LOGITS * 4) as Ptr, VOCAB * 4);
-                        host_logits.push(v);
-                    }
-                    s.sync();
                 }
             } else { s.sync(); }
         } else {
@@ -1524,6 +1607,7 @@ impl Drop for Engine {
     fn drop(&mut self) {
         self.s.sync();
         self.copy.sync();
+        self.stage_ev.free();
         hip::free(self.swa); hip::free(self.sparse); hip::free(self.indexer);
         hip::free(self.turns_sparse); hip::free(self.turns_swa);
         hip::free(self.nextn_h); hip::free(self.draft_hidden);
@@ -1534,6 +1618,7 @@ impl Drop for Engine {
         hip::host_free(self.outs as *mut u8);
         hip::host_free(self.route_host as *mut u8);
         if self.arena != 0 { hip::free(self.arena); }
+        if self.stage != 0 { hip::free(self.stage); }
     }
 }
 

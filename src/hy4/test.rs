@@ -72,6 +72,9 @@ fn wide(v: &[f32]) -> Vec<f64> { v.iter().map(|x| *x as f64).collect() }
 #[repr(C)] #[derive(Clone, Copy)] struct Experts2Args { w: [Ptr; KX], mid: Ptr, y: Ptr, kind: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PExperts1Args { w: Ptr, x: Ptr, mid: Ptr, kind: i32, n: i32, toks: [i32; VT] }
 #[repr(C)] #[derive(Clone, Copy)] struct PExperts2Args { w: Ptr, mid: Ptr, y: Ptr, kind: i32, n: i32, dst: [i32; VT] }
+#[repr(C)] #[derive(Clone, Copy)] struct PGroupDesc { w: Ptr, off: u32, cnt: u32 }
+#[repr(C)] #[derive(Clone, Copy)] struct PGroups1Args { groups: Ptr, toks: Ptr, x: Ptr, mid: Ptr, kind: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct PGroups2Args { groups: Ptr, dsts: Ptr, mid: Ptr, y: Ptr, kind: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct DMixArgs { gpu: Ptr, cpu: Ptr, wts: Ptr, y: Ptr, rows: i32, wt_stride: i32, masks: [u32; VT] }
 #[repr(C)] #[derive(Clone, Copy)] struct HeadArgs { w: Ptr, x: Ptr, y: Ptr, k: i32, rows: i32, scale: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct HvNormArgs { x: Ptr, w: Ptr, y: Ptr, n: i32, eps: f32 }
@@ -529,6 +532,21 @@ fn experts_batched(l: &mut Lab) {
             l.same_bits(&format!("kind {kind}: p_experts2 token {t} equals decode"), got, &dec);
             for p in [psm2, pso2] { hip::free(p); }
         }
+        // The grouped prompt kernels must give the same bits as the single-expert prompt kernels.
+        let groups = [PGroupDesc { w: pw, off: 0, cnt: 5 }, PGroupDesc { w: pw2, off: 5, cnt: 2 }];
+        let gtoks = [0i32, 2, 5, 11, 15, 1, 3];
+        let gdsts = [1i32, 5, 16, 40, 77, 100, 200];
+        let (pg, pt, pd, pgm, pgy) = (l.up(&groups), l.up(&gtoks), l.up(&gdsts), l.room(7 * XM * 4), l.room(VT * KX * LAT * 4));
+        l.run("p_groups1", (XM / 32, 2), 192, &PGroups1Args { groups: pg, toks: pt, x: px, mid: pgm, kind: kind as i32 });
+        l.run("p_groups2", (LAT / 64, 2), 192, &PGroups2Args { groups: pg, dsts: pd, mid: pgm, y: pgy, kind: kind as i32 });
+        let gout = l.get::<f32>(pgy, VT * KX * LAT);
+        for (j, &t) in toks.iter().enumerate() { l.same_bits(&format!("kind {kind}: p_groups token {t} equals p_experts"), &gout[dsts[j] * LAT..(dsts[j] + 1) * LAT], &poutv[dsts[j] * LAT..(dsts[j] + 1) * LAT]); }
+        let xv = x[LAT..2 * LAT].to_vec();
+        let mut want = vec![0f32; LAT];
+        let mut tmp = Vec::new();
+        unsafe { super::maths::expert(super::maths::E::new(slot2.as_ptr(), kind + 1), &[xv.as_ptr()], &[want.as_mut_ptr()], &mut tmp); }
+        l.near(&format!("kind {kind}: p_groups second expert token 1 against CPU maths::expert"), &gout[100 * LAT..101 * LAT], &wide(&want), 5e-5);
+        for p in [pg, pt, pd, pgm, pgy] { hip::free(p); }
         for p in [pw, pw2, px, pmid, pout, psm, pso, pmid2, py] { hip::free(p); }
     }
     let weights: Vec<f32> = (0..KX).map(|_| l.num()).collect();

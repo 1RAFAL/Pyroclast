@@ -551,6 +551,43 @@ KERNEL WG(192) void p_experts2(PExperts2Args a) {
     }
 }
 
+// Grouped prompt experts: one grid covers many experts of a layer, each with its own token list.
+struct PGroupDesc { const u8* w; u32 off, cnt; };
+struct PGroups1Args { const PGroupDesc* groups; const i32* toks; const f32* x; f32* mid; i32 kind; };
+KERNEL WG(192) void p_groups1(PGroups1Args a) {
+    const PGroupDesc g = a.groups[gidy()];
+    const int grp = gid(), l = tid();
+    const i64 up_at = a.kind == 2 ? kq_size(6, X2) : kq_size(4, X2);
+    const u8* w = g.w + up_at;
+    for (u32 j = 0; j < g.cnt; ++j) {
+        const u32 p = g.off + j;
+        const f32* x = a.x + (i64)a.toks[p] * LAT;
+        f32* mid = a.mid + (i64)p * XM;
+        const auto out = [&](auto sum) {
+            if (l < 32) {
+                f32 gv = sum(l), uv = sum(32 + l);
+                gv = gv < CLAMP ? gv : CLAMP;
+                uv = uv < -CLAMP ? -CLAMP : (uv > CLAMP ? CLAMP : uv);
+                mid[grp * 32 + l] = silu(gv) * uv;
+            }
+        };
+        tilek<4, LAT, LAT / 256, X1>(w, x, grp * 64, out);
+    }
+}
+struct PGroups2Args { const PGroupDesc* groups; const i32* dsts; const f32* mid; f32* y; i32 kind; };
+KERNEL WG(192) void p_groups2(PGroups2Args a) {
+    const PGroupDesc g = a.groups[gidy()];
+    const int grp = gid(), l = tid();
+    for (u32 j = 0; j < g.cnt; ++j) {
+        const u32 p = g.off + j;
+        const f32* mid = a.mid + (i64)p * XM;
+        f32* y = a.y + (i64)a.dsts[p] * LAT;
+        const auto out = [&](auto sum) { if (l < 64) y[grp * 64 + l] = sum(l); };
+        if (a.kind == 2) tilek<6, XM, XM / 256, X2>(g.w, mid, grp * 64, out);
+        else tilek<4, XM, XM / 256, X2>(g.w, mid, grp * 64, out);
+    }
+}
+
 struct MixExpertArgs { const f32* gpu; const f32* cpu; const f32* wts; f32* y; i32 rows, wt_stride; u32 masks[P_VT]; };
 KERNEL WG(256) void d_mix(MixExpertArgs a) {
     const int i = gid() * 256 + tid(), t = gidy();
