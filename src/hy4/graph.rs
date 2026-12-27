@@ -67,7 +67,7 @@ fn touch(m: &Model, e: usize, p: usize, _: usize) {
 
 kernels! {
     d_table d_token d_copy d_flag d_stamp s_adjust s_max s_gum s_sum s_pick t_hist t_pick t_count t_emit m_sum m_pick
-    d_rms_norm d_q8 p_q8 d_rope p_rope d_add d_ihc_pre p_ihc_post d_ihc_head d_sandwich p_sandwich
+    d_rms_norm d_q8 p_q8 d_rope p_rope d_add d_ihc_pre d_ihc_post d_ihc_head d_sandwich p_sandwich
     d_q8_glu p_q8_glu d_routed_up d_routed_down d_f32_rows p_f32_rows d_gate_mul
     d_absorb_q p_absorb_q d_mla_kv d_attn_swa p_attn_swa p_attn_swa_long d_attn_sparse p_attn_sparse
     d_indexer_store p_indexer_store d_indexer_pool d_pool_norm d_indexer_weights p_indexer_weights d_indexer_score d_indexer_topk
@@ -524,7 +524,7 @@ impl Engine {
                 if starts.iter().enumerate().any(|(i, &s)| pos0 + i + 1 - s as usize > model::SWA) {
                     s.launch(k.p_attn_swa_long, (HEADS_SWA as u32, 1), 256, &args);
                 } else {
-                    s.launch(k.p_attn_swa, (HEADS_SWA as u32, n as u32), 256, &args);
+                    s.launch(k.p_attn_swa, ((HEADS_SWA / 2) as u32, n as u32), 256, &args);
                 }
                 let total = (n * KEY_LEN) as u32;
                 s.launch(k.p_kv_store, (total.div_ceil(256), 1), 256, &PKvStoreArgs { src: sc.kv_chunk, dst: base, pos0: pos0 as i32, n: n as i32, slots: 0 });

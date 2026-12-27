@@ -1491,7 +1491,7 @@ fn prompt_parity(l: &mut Lab) {
             l.run("d_q8", (rows / 8, 1), 256, &Q8Args { w: pw1, s: ps1, x: px + (i * k * 4) as Ptr, y: pd, k: k as i32, rows: rows as i32, scale: 1.25, bias: 0 });
             want.extend(l.get::<f32>(pd, rows));
         }
-        l.run("p_q8", (rows / 8, 1), 256, &P8Args { w: pw1, s: ps1, x: px, y: pp, bias: 0, k: k as i32, rows: rows as i32, t: t as i32, scale: 1.25 });
+        l.run("p_q8", (rows / 16, 1), 256, &P8Args { w: pw1, s: ps1, x: px, y: pp, bias: 0, k: k as i32, rows: rows as i32, t: t as i32, scale: 1.25 });
         ok &= l.get::<f32>(pp, t * rows) == want;
     }
     let gd = l.room(rows * 4);

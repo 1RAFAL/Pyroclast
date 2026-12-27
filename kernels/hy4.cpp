@@ -1805,57 +1805,68 @@ KERNEL WG(256) void p_kv_store(PKvStoreArgs a) {
 
 struct PAttnSwaArgs { const f32* q; const u8* ring; const u8* fresh; const f32* sinks; const u8* vw; const u8* vs; f32* out; f32* work; const i32* starts; i32 pos0, T; };
 KERNEL WG(256) void p_attn_swa(PAttnSwaArgs a) {
-    LDS f32 ql[KEY_LEN];
+    LDS f32 ql0[KEY_LEN], ql1[KEY_LEN];
     LDS f32 lat[KVR];
-    LDS f32 logits[SWA_WINDOW];
+    LDS f32 logits0[SWA_WINDOW], logits1[SWA_WINDOW];
     LDS f32 red[8];
-    const int l = tid(), lane = l & 31, wave = l >> 5, head = gid(), t = gidy();
-    if (head >= HEADS_SWA || t >= a.T) return;
+    const int l = tid(), lane = l & 31, wave = l >> 5, head = gid() * 2, t = gidy();
+    if (head + 1 >= HEADS_SWA || t >= a.T) return;
     const i32 pos = a.pos0 + t;
     const i32 start = a.starts[t];
     const int n = pos - start + 1;
     if (n > SWA_WINDOW) return;
-    const f32* qh = a.q + ((i64)t * HEADS_SWA + head) * KEY_LEN;
-    for (int i = l; i < KEY_LEN; i += 256) ql[i] = qh[i];
+    const f32* q0 = a.q + ((i64)t * HEADS_SWA + head) * KEY_LEN;
+    const f32* q1 = q0 + KEY_LEN;
+    for (int i = l; i < KEY_LEN; i += 256) { ql0[i] = q0[i]; ql1[i] = q1[i]; }
     barrier();
     for (int i = wave; i < n; i += 8) {
         const int qp = start + i;
         const f16* key = qp >= a.pos0 ? (const f16*)(a.fresh + (i64)(qp - a.pos0) * KEY_LEN * 2)
                                       : (const f16*)(a.ring + (i64)qp * KEY_LEN * 2);
-        f32 acc = 0;
-        for (int k = lane; k < KEY_LEN; k += 32) acc += ql[k] * (f32)key[k];
-        acc = lane_sum<32>(acc) * KQ_SCALE;
-        if (lane == 0) logits[i] = acc;
-    }
-    barrier();
-    f32 mx = -__builtin_inff();
-    for (int i = l; i < n; i += 256) { const f32 v = logits[i]; if (v > mx) mx = v; }
-    mx = block_max(mx, red, lane, wave);
-    const f32 sk = a.sinks[head];
-    if (sk > mx) mx = sk;
-    f32 ss = 0;
-    for (int i = l; i < n; i += 256) { const f32 w = __ocml_exp_f32(logits[i] - mx); logits[i] = w; ss += w; }
-    ss = block_sum(ss, red, lane, wave) + __ocml_exp_f32(sk - mx);
-    barrier();
-    const f32 invz = 1.0f / ss;
-    for (int half = 0; half < 2; ++half) {
-        const int d = l + half * 256;
-        f32 acc = 0;
-        for (int i = 0; i < n; ++i) {
-            const int qp = start + i;
-            const f16* row = qp >= a.pos0 ? (const f16*)(a.fresh + (i64)(qp - a.pos0) * KEY_LEN * 2)
-                                          : (const f16*)(a.ring + (i64)qp * KEY_LEN * 2);
-            acc += logits[i] * invz * (f32)row[d];
+        f32 acc0 = 0, acc1 = 0;
+        for (int k = lane; k < KEY_LEN; k += 32) {
+            const f32 kv = (f32)key[k];
+            acc0 += ql0[k] * kv;
+            acc1 += ql1[k] * kv;
         }
-        lat[d] = acc;
+        acc0 = lane_sum<32>(acc0) * KQ_SCALE;
+        acc1 = lane_sum<32>(acc1) * KQ_SCALE;
+        if (lane == 0) { logits0[i] = acc0; logits1[i] = acc1; }
     }
     barrier();
-    const u8* vw = a.vw + (i64)head * VAL_MLA * KVR;
-    const u8* vs = a.vs + (i64)head * (VAL_MLA * KVR / 16);
-    for (int row = wave; row < VAL_MLA; row += 8) {
-        const f32 v = tiled_q8_row(vw, vs, row, KVR, lat, lane);
-        if (lane == 0) a.out[((i64)t * HEADS_SWA + head) * VAL_MLA + row] = v;
-    }
+    auto softmax = [&](f32* logits, int h) {
+        f32 mx = -__builtin_inff();
+        for (int i = l; i < n; i += 256) { const f32 v = logits[i]; if (v > mx) mx = v; }
+        mx = block_max(mx, red, lane, wave);
+        const f32 sk = a.sinks[h];
+        if (sk > mx) mx = sk;
+        f32 ss = 0;
+        for (int i = l; i < n; i += 256) { const f32 w = __ocml_exp_f32(logits[i] - mx); logits[i] = w; ss += w; }
+        ss = block_sum(ss, red, lane, wave) + __ocml_exp_f32(sk - mx);
+        barrier();
+        const f32 invz = 1.0f / ss;
+        for (int half = 0; half < 2; ++half) {
+            const int d = l + half * 256;
+            f32 acc = 0;
+            for (int i = 0; i < n; ++i) {
+                const int qp = start + i;
+                const f16* row = qp >= a.pos0 ? (const f16*)(a.fresh + (i64)(qp - a.pos0) * KEY_LEN * 2)
+                                              : (const f16*)(a.ring + (i64)qp * KEY_LEN * 2);
+                acc += logits[i] * invz * (f32)row[d];
+            }
+            lat[d] = acc;
+        }
+        barrier();
+        const u8* vw = a.vw + (i64)h * VAL_MLA * KVR;
+        const u8* vs = a.vs + (i64)h * (VAL_MLA * KVR / 16);
+        for (int row = wave; row < VAL_MLA; row += 8) {
+            const f32 v = tiled_q8_row(vw, vs, row, KVR, lat, lane);
+            if (lane == 0) a.out[((i64)t * HEADS_SWA + h) * VAL_MLA + row] = v;
+        }
+        barrier();
+    };
+    softmax(logits0, head);
+    softmax(logits1, head + 1);
 }
 
 // SWA for visible windows wider than one block's LDS (picture tokens): one block per head, tokens in order.
