@@ -4,7 +4,8 @@
 //
 // An expert is its first matrix, then its second. Their formats are the lower 12 bits of the arena's address, first | second << 6, as for the
 // files of anyx.h: i-quants are their number in GGUF files + 32, 39 is MXFP4, which the draft head's experts have. A slot's number counts pages
-// of 4096 bytes.
+// of 4096 bytes. In the kernels built with MORE an expert's matrices may also be in Q2_K to Q6_K, Q8_0 and IQ4_XS, by their numbers + 32 too, and
+// those of prompts in MXFP4: for the many files that have a few layers so, beside others in i-quants.
 //
 // Large matrices may have parts of several formats. `w` and `s` of a launch: without bit 62 of s, weights and scales in Q8_0. With bits 62 and
 // 63, w is the only part's address, and s has its rows (from bit 8 on) and format. With bit 62 alone, the rest of s is the address of a list.
@@ -138,6 +139,15 @@ template <class Do> DEV void x_pick(int f, Do run) {
         case F_IQ2XS: run(Mix<F_IQ2XS>()); break;
         case F_IQ2S: run(Mix<F_IQ2S>()); break;
         case F_IQ3XXS: run(Mix<F_IQ3XXS>()); break;
+#ifdef MORE
+        case F_Q2K: run(Mix<F_Q2K>()); break;
+        case F_Q3K: run(Mix<F_Q3K>()); break;
+        case F_Q4K: run(Mix<F_Q4K>()); break;
+        case F_Q5K: run(Mix<F_Q5K>()); break;
+        case F_Q6K: run(Mix<F_Q6K>()); break;
+        case F_Q8: run(Mix<F_Q8>()); break;
+        case F_IQ4XS: run(Mix<F_IQ4XS>()); break;
+#endif
         default: run(Mix<F_IQ3S>());
     }
 }
@@ -155,6 +165,16 @@ template <int F, int LPR, int BPL, int NW, int RW, class Store> DEV void iq_gemv
     f32x4 xv[BPL * 8];
 #pragma unroll
     for (int i = 0; i < BPL * 8; ++i) xv[i] = ((const f32x4*)(x + blk0 * 32))[i];
+    f32 xs[BPL][2];                                        // sum of the inputs that each scale meets
+    if constexpr (MIX_LOW<F>)
+#pragma unroll
+        for (int b = 0; b < BPL; ++b)
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                xs[b][h] = 0;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) { const f32x4 y = xv[b * 8 + h * 4 + i]; xs[b][h] += (y.x + y.y) + (y.z + y.w); }
+            }
     LDS f32 part[NW][RW * PER];
 #pragma unroll 1
     for (int r = 0; r < RW; ++r) {
@@ -178,6 +198,7 @@ template <int F, int LPR, int BPL, int NW, int RW, class Store> DEV void iq_gemv
                 s += (f32)e[2].x * z.x; s += (f32)e[2].y * z.y; s += (f32)e[3].x * z.z; s += (f32)e[3].y * z.w;
             }
             if constexpr (MIX_TWO<F>) v += d[0] * c.a[0] + d[1] * c.a[1]; else v += (d[0] + d[1]) * c.a[0];
+            if constexpr (MIX_LOW<F>) v -= xs[b][0] * c.c[0] + xs[b][1] * c.c[1];
         }
         v = lane_sum<LPR>(v);
         if constexpr (NW > 1) { if (sub == 0) part[wave][q] = v; } else if (sub == 0) store(row0 + q, v);
@@ -203,11 +224,17 @@ constexpr int X_SECOND = L / 16;                           // groups per expert
 template <class Store> DEV void x_whole(const u8* w, int f, const f32* x, int q, Store store) {
     x_pick(f, [&](auto f_) { iq_gemv<decltype(f_)::FMT, 8, 4, 4, 4>(w, I / 32, x, q * 16, tid() >> 5, store); });
 }
-// The two halves of an expert for a prompt: TW * 64 tokens x 256 rows. Prompts have no use for the draft head, so none is MXFP4.
+// The two halves of an expert for a prompt: TW * 64 tokens x 256 rows. Prompts have no use for the draft head, so without MORE none is MXFP4.
 template <int TW, class M, class XRow> DEV void x_expert1(M& m, const u8* expert, int kind, int r0, int cnt, XRow xrow, Acc<4, 4>& c) {
+#ifdef MORE
+    if (x_mx(kind & 63)) { gemm<MX4, TW, 4, 4, 4, 32>(m, expert, expert + W_NIB, L, r0, I, cnt, xrow, c); return; }
+#endif
     x_pick(kind & 63, [&](auto f) { gemm<MIXED + decltype(f)::FMT, TW, 4, 4, 4, 32>(m, expert, 0, L, r0, I, cnt, xrow, c); });
 }
 template <int TW, class M, class XRow> DEV void x_expert2(M& m, const u8* expert, int kind, int r0, int cnt, XRow xrow, Acc<4, 4>& c) {
     const u8* w = expert + x_size(kind & 63);
+#ifdef MORE
+    if (x_mx(kind >> 6)) { gemm<MX4C, TW, 4, 4, 4, 64>(m, w, w + W_NIB, I, r0, L, cnt, xrow, c); return; }
+#endif
     x_pick(kind >> 6, [&](auto f) { gemm<MIXED + decltype(f)::FMT, TW, 4, 4, 4, 64>(m, w, 0, I, r0, L, cnt, xrow, c); });
 }

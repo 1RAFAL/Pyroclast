@@ -113,8 +113,8 @@ fn hip_library_in(dir: &Path) -> Option<PathBuf> {
 }
 
 /// (chip, NemoChonk's kernels, Qwen4's, probe kernels, Qwen4's for 4-bit files, Muse's, Qwen4's for files with NVFP4 experts, Qwen4's for
-/// 3-bit files, Qwen4's for files with experts in i-quants, Qwen4's for files with mixed experts, DeepSeek's), one entry per chip build.rs compiled for.
-type Code = (&'static str, &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8]);
+/// 3-bit files, Qwen4's for files with experts in i-quants, Qwen4's for files with mixed experts, DeepSeek's, and so on as the functions of `Gpu` say), one entry per chip build.rs compiled for.
+type Code = (&'static str, &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8]);
 static CODES: &[Code] = include!(concat!(env!("OUT_DIR"), "/codes.rs"));
 
 /// `siblings`: how many graphics units HIP sees, with this one.
@@ -162,6 +162,8 @@ impl Gpu {
     pub fn nemochonka(&self) -> &'static [u8] { self.codes().unwrap().13 }
     /// For files with experts in i-quants.
     pub fn nemochonki(&self) -> &'static [u8] { self.codes().unwrap().14 }
+    /// For files with experts in i-quants beside others in Q2_K to Q8_0 or MXFP4.
+    pub fn nemochonkm(&self) -> &'static [u8] { self.codes().unwrap().17 }
     /// Qwen3.8-Flash-Next in any of the common formats, see qwen4/any.rs
     pub fn qwen4g(&self) -> &'static [u8] { self.codes().unwrap().15 }
     /// DeepSeek with experts in IQ1_S, IQ2_S or IQ3_XXS, see deepseek/raw.rs
