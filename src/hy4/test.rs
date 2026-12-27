@@ -70,6 +70,8 @@ fn wide(v: &[f32]) -> Vec<f64> { v.iter().map(|x| *x as f64).collect() }
 #[repr(C)] #[derive(Clone, Copy)] struct Expert2Args { w: Ptr, mid: Ptr, y: Ptr, kind: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Experts1Args { w: [Ptr; KX], x: Ptr, mid: Ptr, kind: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Experts2Args { w: [Ptr; KX], mid: Ptr, y: Ptr, kind: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct ExpertsShared1Args { arena: Ptr, ram: Ptr, route: Ptr, x: Ptr, mid: Ptr, kind: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct ExpertsShared2Args { arena: Ptr, ram: Ptr, route: Ptr, mid: Ptr, y: Ptr, kind: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PExperts1Args { w: Ptr, x: Ptr, mid: Ptr, kind: i32, n: i32, toks: [i32; VT] }
 #[repr(C)] #[derive(Clone, Copy)] struct PExperts2Args { w: Ptr, mid: Ptr, y: Ptr, kind: i32, n: i32, dst: [i32; VT] }
 #[repr(C)] #[derive(Clone, Copy)] struct PGroupDesc { w: Ptr, off: u32, cnt: u32 }
@@ -1167,6 +1169,39 @@ fn selection(l: &mut Lab) {
     l.told("d_indexer_topk: 600 distinct scores, 511 picks in index order", ok, format!("first picked pools {:?}", &order[..4]));
 }
 
+/// Exercises the shared decode expert kernels with the weights in VRAM and in page-locked RAM.
+pub fn verify_share() -> Result<String, String> {
+    let mut l = Lab::new()?;
+    let kind = 2usize;
+    let (slot, _) = make_expert(&mut l, kind);
+    let n = slot.len().next_multiple_of(4096);
+    let host = crate::mem::big_host(n)?;
+    unsafe { std::ptr::copy_nonoverlapping(slot.as_ptr(), host, slot.len()); }
+    let ram = hip::host_register(host, n).map_err(|e| format!("share test: {e}"))?;
+    let arena = l.up(&slot);
+    let x = l.nums(LAT, 4.0);
+    let px = l.up(&x);
+    let (pmid1, pout1, pmid2, pout2) = (l.room(KX * XM * 4), l.room(KX * LAT * 4), l.room(KX * XM * 4), l.room(KX * LAT * 4));
+    let off = 4 + KX * 4 + KX * 4;
+    let mut route = vec![0u8; 4 + KX * 12];
+    for k in 0..KX { route[off + k * 4..off + k * 4 + 4].copy_from_slice(&(-1i32).to_le_bytes()); }
+    route[off..off + 4].copy_from_slice(&0i32.to_le_bytes());
+    let proute1 = l.up(&route);
+    route[off..off + 4].copy_from_slice(&((1i32 << 30) | 0).to_le_bytes());
+    let proute2 = l.up(&route);
+    let kind = kkind(kind);
+    l.run("d_experts_shared1", (XM / 32, KX), 192, &ExpertsShared1Args { arena, ram: 0, route: proute1, x: px, mid: pmid1, kind });
+    l.run("d_experts_shared2", (LAT / 64, KX), 192, &ExpertsShared2Args { arena, ram: 0, route: proute1, mid: pmid1, y: pout1, kind });
+    l.run("d_experts_shared1", (XM / 32, KX), 192, &ExpertsShared1Args { arena, ram, route: proute2, x: px, mid: pmid2, kind });
+    l.run("d_experts_shared2", (LAT / 64, KX), 192, &ExpertsShared2Args { arena, ram, route: proute2, mid: pmid2, y: pout2, kind });
+    let a = l.get::<f32>(pout1, LAT);
+    let b = l.get::<f32>(pout2, LAT);
+    let same = a == b;
+    for p in [arena, px, pmid1, pout1, pmid2, pout2, proute1, proute2] { hip::free(p); }
+    hip::host_unregister(host);
+    if same { Ok("shared experts from RAM and VRAM are bit-identical".into()) } else { Err("shared experts from RAM and VRAM differ".into()) }
+}
+
 pub fn verify_indexer() -> Result<String, String> {
     let mut l = Lab::new()?;
     // A compact GPU-vs-plain round of the score and top-k selection kernels.
@@ -1196,7 +1231,7 @@ pub fn verify_indexer() -> Result<String, String> {
     ok &= selected == visible * 4 && cells[2044] == 99 && cells[2045] == u32::MAX;
     for p in [pq, pk, pw, pm, ps] { hip::free(p); }
     if ok { Ok(format!("Hy4 pooled indexer: score off {e:.1e}, {selected} cells selected from {visible} pools, mask and tail agree")) }
-    else { Err(format!("Hy4 pooled indexer mismatch: score off {e:.1e}, selected {selected} of {visible}")) }
+    else { Err(format!("Hy4 pooled indexer mismatch: score off {e:.1e}, selected {selected} of {visible}, tail {:?}, masked_ok {masked_ok}", &cells[2044..2048])) }
 }
 
 fn engine_helpers(l: &mut Lab) {
@@ -1558,6 +1593,8 @@ pub fn run() -> Result<(), String> {
     let r = runtime();
     let vi = verify_indexer()?;
     println!("  {vi}");
+    let vs = verify_share()?;
+    println!("  {vs}");
     println!("{} s", t0.elapsed().as_secs());
     if !l.fail { r } else { Err("a kernel does not compute what it should".into()) }
 }

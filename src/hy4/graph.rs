@@ -34,7 +34,7 @@ const ABATCH: usize = 128;
 const TOPN: usize = 2048;
 const PICKS: usize = 512;
 const OFFER: usize = 16384;
-const SHARES: bool = false;
+const SHARES: bool = true; // the GPU helps with experts that are not in VRAM
 const DRAFT_WORTH: f32 = 0.5;
 const DRAFT_LEAVES: bool = false;
 const DRAFTS: usize = 3;
@@ -70,7 +70,7 @@ kernels! {
     d_absorb_q p_absorb_q d_mla_kv d_attn_swa p_attn_swa d_attn_sparse p_attn_sparse
     d_indexer_store p_indexer_store d_indexer_pool d_pool_norm d_indexer_weights p_indexer_weights d_indexer_score d_indexer_topk
     d_put4 d_embed d_engram_norm d_engram_kv d_engram_delta d_head_bf16 p_head_bf16 p_kv_store
-    d_route_shared d_experts_shared1 d_experts_shared2 d_merge_shared
+    d_route_shared d_route_share d_experts_shared1 d_experts_shared2 d_merge_shared
     p_route_shared p_groups_s1 p_groups_s2 p_merge_shared
 }
 
@@ -131,7 +131,7 @@ impl Scratch {
             pool_cells, pool_mask, pool_pos,
             tail: g(get, n * 4), scores: g(get, max_pool), selected: g(get, n * TOP_K), kv_chunk: get(n * KEY_LEN * 2), chunk_pos: g(get, n * 3), chunk_start: g(get, n),
             pic_buf: g(get, n * H), swa_work: g(get, HEADS_SWA * SWA_RING),
-            expert_mid: g(get, VT * KX * M), expert_out: g(get, VT * KX * LATENT), part: g(get, n * KX * LATENT),
+            expert_mid: g(get, n * KX * M), expert_out: g(get, VT * KX * LATENT), part: g(get, n * KX * LATENT),
             ..Scratch::default()
         };
         let strm = Stream::new();
@@ -189,7 +189,7 @@ impl Engine {
     fn draft(&mut self, _: u32, _: usize, _: (f32, [f32; ROWS])) -> (Ptr, Vec<(u32, f32)>) { (p(self.h_ids) + 32, vec![]) }
     fn restored(&self) { self.sync_pos(); }
     fn turned(&mut self) { self.sync_pos(); }
-    fn share_test(&self) -> Result<String, String> { Err("Hy4 has no GPU share kernels".into()) }
+    fn share_test(&self) -> Result<String, String> { super::test::verify_share() }
     pub fn verify_indexer(&self) -> Result<String, String> { super::test::verify_indexer() }
 }
 
@@ -233,8 +233,9 @@ impl Engine {
 #[repr(C)] #[derive(Clone, Copy)] struct PHeadArgs { w: Ptr, x: Ptr, y: Ptr, k: i32, rows: i32, t: i32, scale: f32, stride: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Put4Args { x: Ptr, st: Ptr, t: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct RouteSharedArgs { logits: Ptr, bias: Ptr, x: Ptr, table: Ptr, route: Ptr, mail: Ptr, seq: u32, batch: u32 }
-#[repr(C)] #[derive(Clone, Copy)] struct ExpertsShared1Args { arena: Ptr, route: Ptr, x: Ptr, mid: Ptr, kind: i32 }
-#[repr(C)] #[derive(Clone, Copy)] struct ExpertsShared2Args { arena: Ptr, route: Ptr, mid: Ptr, y: Ptr, kind: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct RouteShareArgs { logits: Ptr, bias: Ptr, x: Ptr, table: Ptr, route: Ptr, mail: Ptr, seq: u32, batch: u32, cpu: f32, gpu: f32, begin: f32 }
+#[repr(C)] #[derive(Clone, Copy)] struct ExpertsShared1Args { arena: Ptr, ram: Ptr, route: Ptr, x: Ptr, mid: Ptr, kind: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct ExpertsShared2Args { arena: Ptr, ram: Ptr, route: Ptr, mid: Ptr, y: Ptr, kind: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct MergeSharedArgs { route: Ptr, gpu: Ptr, cpu: Ptr, flag: Ptr, y: Ptr, seq: u32, batch: u32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PRouteSArgs { logits: Ptr, bias: Ptr, ids: Ptr, wts: Ptr }
 #[repr(C)] #[derive(Clone, Copy)] struct PGroupsS1Args { groups: Ptr, tasks: Ptr, x: Ptr, mid: Ptr, kind: i32 }
@@ -563,11 +564,16 @@ impl Engine {
                     if decode {
                         let seq = seq_of(self.step, mi);
                         let mail = self.mails as Ptr + (mi * VT * MAIL) as Ptr;
-                        s.launch(k.d_route_shared, (n as u32, 1), 32, &RouteSharedArgs { logits: sc.route_logits, bias: moe.bias, x: sc.latf, table: self.table + (mi * EXPERTS * 4) as Ptr, route: sc.route, mail, seq, batch: n as u32 });
+                        if let Some(h) = self.share {
+                            s.launch(k.d_route_share, (n as u32, 1), 32, &RouteShareArgs { logits: sc.route_logits, bias: moe.bias, x: sc.latf, table: self.table + (mi * EXPERTS * 4) as Ptr, route: sc.route, mail, seq, batch: n as u32, cpu: h.cpu, gpu: h.gpu, begin: h.begin });
+                        } else {
+                            s.launch(k.d_route_shared, (n as u32, 1), 32, &RouteSharedArgs { logits: sc.route_logits, bias: moe.bias, x: sc.latf, table: self.table + (mi * EXPERTS * 4) as Ptr, route: sc.route, mail, seq, batch: n as u32 });
+                        }
+                        let ram = self.share.map_or(0, |h| h.ram);
                         s.launch(k.p_q8_glu, ((M / 8) as u32, 1), 256, &P8GluArgs { gw: moe.shared_gate.w, gs: moe.shared_gate.s, uw: moe.shared_up.w, us: moe.shared_up.s, x: sc.xn, mid: sc.shared_mid, k: H as i32, rows: M as i32, t: n as i32 });
                         s.launch(k.p_q8, ((H / 8) as u32, 1), 256, &P8Args { w: moe.shared_down.w, s: moe.shared_down.s, x: sc.shared_mid, y: sc.shared_out, bias: 0, k: M as i32, rows: H as i32, t: n as i32, scale: 1.0 });
-                        s.launch(k.d_experts_shared1, ((M / 32) as u32, (n * KX) as u32), 192, &ExpertsShared1Args { arena: self.arena, route: sc.route, x: sc.latf, mid: sc.expert_mid, kind });
-                        s.launch(k.d_experts_shared2, ((LATENT / 64) as u32, (n * KX) as u32), 192, &ExpertsShared2Args { arena: self.arena, route: sc.route, mid: sc.expert_mid, y: sc.expert_out, kind });
+                        s.launch(k.d_experts_shared1, ((M / 32) as u32, (n * KX) as u32), 192, &ExpertsShared1Args { arena: self.arena, ram, route: sc.route, x: sc.latf, mid: sc.expert_mid, kind });
+                        s.launch(k.d_experts_shared2, ((LATENT / 64) as u32, (n * KX) as u32), 192, &ExpertsShared2Args { arena: self.arena, ram, route: sc.route, mid: sc.expert_mid, y: sc.expert_out, kind });
                         let cpu = self.replies as Ptr + (mi * VT * XO * 4) as Ptr;
                         let flag = self.reply_flags as Ptr + (mi * 64) as Ptr;
                         s.launch(k.d_merge_shared, (LATENT.div_ceil(256) as u32, n as u32), 256, &MergeSharedArgs { route: sc.route, gpu: sc.expert_out, cpu, flag, y: sc.lat_out, seq, batch: n as u32 });

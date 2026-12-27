@@ -538,7 +538,7 @@ impl Model {
         let (t, all) = (std::time::Instant::now(), direct.len());
         let (sizes, class) = (self.places(), (0..all).map(|e| self.class(e)).collect());
         let group = sizes.group() * if places < all { 1 } else { 8 };
-        self.store = Store::sized(sizes, class, places, group, 3, direct, skip.contains(&true))?;
+        self.store = Store::sized_contiguous(sizes, class, places, group, 3, direct, skip.contains(&true))?;
         crate::mem::told(self.store.sizes.at(self.store.locked), self.store.places - self.store.locked, t);
         let skipped = skip.iter().filter(|&&s| s).count();
         eprintln!("  experts in RAM: {:.1} GiB in {:.1} s{}", self.store.sizes.at(self.store.places) as f64 / (1u64 << 30) as f64, t.elapsed().as_secs_f32(),

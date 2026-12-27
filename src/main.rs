@@ -317,9 +317,6 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     if let Loaded::H(ref m) = m {
         opt.chunk = opt.chunk.min(128);
         opt.park = 0;
-        // Decode sends every non-resident expert to the CPU service; keep prompts on the same path for bit parity.
-        opt.prefill_cpu_cost = 0.0;
-        opt.prefill_cpu_cost_1k = None;
         let reserve = (opt.reserve.max(0.0) * (1u64 << 30) as f64) as usize;
         opt.ctx = opt.ctx.min(hy4::engine::context_limit(hip::mem_info().0, reserve, m.ctx)).max(1);
     }
