@@ -1119,8 +1119,10 @@ KERNEL WG(256) void d_add(AddArgs a) {
     if (i < a.n) a.a[i] += a.b[i];
 }
 
-// ================================================================ prompt chunks (2 to 16 tokens)
+// ================================================================ prompt chunks (2 to 128 tokens)
 // Each token keeps the accumulation order of its decode kernel, so prompt and decode logits agree bit for bit.
+// Sixteen tokens share one weight read; each token's sum still runs in the same block order.
+constexpr int PT = 32;
 struct P8Args { const u8* w; const u8* s; const f32* x; f32* y; const f32* bias; i32 k, rows, T; f32 scale; };
 KERNEL WG(256) void p_q8(P8Args a) {
     const int l = tid(), wave = l >> 5, lane = l & 31, row = gid() * 8 + wave;
@@ -1128,21 +1130,21 @@ KERNEL WG(256) void p_q8(P8Args a) {
     const int nb = a.k / 32, sub = lane & 7, first = lane >> 3;
     const u8* wr = a.w + (i64)row * a.k;
     const f16* sc = (const f16*)(a.s + (i64)row * (a.k / 16));
-    for (int t0 = 0; t0 < a.T; t0 += 4) {
-        const int n = a.T - t0 < 4 ? a.T - t0 : 4;
-        f32 acc[4] = {0, 0, 0, 0};
+    for (int t0 = 0; t0 < a.T; t0 += PT) {
+        const int n = a.T - t0 < PT ? a.T - t0 : PT;
+        f32 acc[PT] = {};
         for (int b = first; b < nb; b += 4) {
             const int at = b * 32 + sub * 4;
             const u32 q = *(const u32*)(wr + at);
             const f32 sv = (f32)sc[b];
 #pragma unroll
-            for (int r = 0; r < 4; ++r) if (r < n) {
+            for (int r = 0; r < PT; ++r) if (r < n) {
                 const f32x4 xv = *(const f32x4*)(a.x + (i64)(t0 + r) * a.k + at);
                 acc[r] += dot4_q8(q, xv) * sv;
             }
         }
 #pragma unroll
-        for (int r = 0; r < 4; ++r) if (r < n) {
+        for (int r = 0; r < PT; ++r) if (r < n) {
             const f32 v = lane_sum<32>(acc[r]);
             if (lane == 0) {
                 f32 y = v * a.scale;
@@ -1162,22 +1164,22 @@ KERNEL WG(256) void p_q8_glu(P8GluArgs a) {
     const u8* uwr = a.uw + (i64)row * a.k;
     const f16* gsr = (const f16*)(a.gs + (i64)row * (a.k / 16));
     const f16* usr = (const f16*)(a.us + (i64)row * (a.k / 16));
-    for (int t0 = 0; t0 < a.T; t0 += 4) {
-        const int n = a.T - t0 < 4 ? a.T - t0 : 4;
-        f32 g[4] = {0, 0, 0, 0}, u[4] = {0, 0, 0, 0};
+    for (int t0 = 0; t0 < a.T; t0 += PT) {
+        const int n = a.T - t0 < PT ? a.T - t0 : PT;
+        f32 g[PT] = {}, u[PT] = {};
         for (int b = first; b < nb; b += 4) {
             const int at = b * 32 + sub * 4;
             const u32 gq = *(const u32*)(gwr + at), uq = *(const u32*)(uwr + at);
             const f32 gsv = (f32)gsr[b], usv = (f32)usr[b];
 #pragma unroll
-            for (int r = 0; r < 4; ++r) if (r < n) {
+            for (int r = 0; r < PT; ++r) if (r < n) {
                 const f32x4 xv = *(const f32x4*)(a.x + (i64)(t0 + r) * a.k + at);
                 g[r] += dot4_q8(gq, xv) * gsv;
                 u[r] += dot4_q8(uq, xv) * usv;
             }
         }
 #pragma unroll
-        for (int r = 0; r < 4; ++r) if (r < n) {
+        for (int r = 0; r < PT; ++r) if (r < n) {
             const f32 gg = lane_sum<32>(g[r]), uu = lane_sum<32>(u[r]);
             if (lane == 0) a.mid[(i64)(t0 + r) * a.rows + row] = silu(gg) * uu;
         }
@@ -1189,16 +1191,16 @@ KERNEL WG(256) void p_f32_rows(PF32Args a) {
     const int l = tid(), wave = l >> 5, lane = l & 31, row = gid() * 8 + wave;
     if (row >= a.rows) return;
     const f32* wr = a.w + (i64)row * a.k;
-    for (int t0 = 0; t0 < a.T; t0 += 4) {
-        const int n = a.T - t0 < 4 ? a.T - t0 : 4;
-        f32 acc[4] = {0, 0, 0, 0};
+    for (int t0 = 0; t0 < a.T; t0 += PT) {
+        const int n = a.T - t0 < PT ? a.T - t0 : PT;
+        f32 acc[PT] = {};
         for (int i = lane; i < a.k; i += 32) {
             const f32 wv = wr[i];
 #pragma unroll
-            for (int r = 0; r < 4; ++r) if (r < n) acc[r] += wv * a.x[(i64)(t0 + r) * a.k + i];
+            for (int r = 0; r < PT; ++r) if (r < n) acc[r] += wv * a.x[(i64)(t0 + r) * a.k + i];
         }
 #pragma unroll
-        for (int r = 0; r < 4; ++r) if (r < n) {
+        for (int r = 0; r < PT; ++r) if (r < n) {
             const f32 v = lane_sum<32>(acc[r]);
             if (lane == 0) a.y[(i64)(t0 + r) * a.rows + row] = v;
         }
