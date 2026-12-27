@@ -16,9 +16,9 @@ On this page you get models, start and stop them, change their settings, chat, a
 | | |
 | --- | --- |
 | **Status** | reading and writing speed, graphs of the last minute, every agent, what limits the speed right now, how busy the PC is and what fills the graphics memory. If a model does not start, it says why |
-| **Chat** | a simple chat with the running model |
-| **Models** | the GGUF files in the folder `models` and in one more that you can name. Each says whether Pyroclast can run it, and if not, why |
-| **Get models** | a search on Hugging Face for the five models and their finetunes. It says whether a file can run and fits your PC |
+| **Chat** | a chat with the running model |
+| **Models** | the GGUF files in the folder `models` and in one more that you can name. Each says whether Pyroclast can run it, and if not, why. They can be [deleted](#delete-a-model) here too |
+| **Get models** | a search on Hugging Face for the five models and their finetunes. It says whether a file can run and fits your PC, and can be filtered by that and by bits |
 | **Settings** | how a model starts: longest chat, graphics memory left for other programs, agents at once and 16 more (fewer for Muse Glimmer), each one explained. [More](#settings) |
 | **Setup** | three steps for a first start (your PC, a model, start it), and a check of the graphics card, driver, HIP library, processor, RAM and room for models. It opens by itself as long as there is no model. [opencode](#opencode) is connected here too |
 
@@ -29,10 +29,21 @@ On this page you get models, start and stop them, change their settings, chat, a
 Earlier chats are at the side. They are kept in the folder `chats` beside `pyroclast.ps1`, on this PC only, until you delete them. You can attach text files (code, notes, CSV, up to 4 MiB)
 and, if the model can see them, pictures. Word, Excel and PDF files cannot be read.
 
+- **Below a message** are buttons to copy it, to have the last answer written again, and to change one of your own messages. A changed message replaces the old one and everything after it.
+- **Code** has a button to copy it.
+- **Without a model** the page offers to start one.
+
+### Delete a model
+
+**Delete** on the Models page first shows the files that belong to the model, with their sizes, and deletes them only after you confirm. A draft model, picture reader or word table beside it goes too, unless another
+model of the same family is on the PC: that one may use it. A running model is stopped first. The files do not go to the recycle bin, so this cannot be undone.
+
 ### Get models
 
 <img src="img/page-get.png" width="820" alt="The page Get models: a search for finetunes of Qwen3.8-Flash-Next, with the files of one project">
 
+- **Filters:** by family, words in the name, bits per number, and whether a file fits your PC. The list can be ordered by downloads, likes, last change or age. Nothing is asked on the internet before your first search.
+- **"Fits this PC"** goes by the sizes that were tested. In the list of projects it is an estimate from the bits in the file names; the check before a download is exact.
 - **Before the download** of anything large, the first megabytes of a file are read, and the same check as at a start says whether it can run. A draft model and a picture reader
   come along if the file has none and there is none on the PC.
 - **Downloads** can be paused, go on after a crash or a restart, and are compared with the checksum on Hugging Face. They need the program `curl`, which is part of Windows 10 and 11.

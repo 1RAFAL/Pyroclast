@@ -2,6 +2,17 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
+## 0.6.23 - not published yet
+
+**New**
+- **Models can be deleted** on the Models page. It first shows which files that means and how much room they take.
+- **Filters** on Get models: bits per number, whether it fits your PC, all families at once, and the order (downloads, likes, last change, newest).
+- **Chat:** copy an answer or its code, have the last answer written again, change an earlier message, search earlier chats, and start a model right there.
+
+**Better**
+- The chat has a new design. It fills the window: the list of chats and the box for your message stay in place while the messages scroll.
+- Answers show lists inside lists, code inside lists, quotes, italics and plain links as such, and code in colours.
+
 ## 0.6.22 - 2026-12-27
 
 **New**

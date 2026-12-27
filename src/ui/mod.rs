@@ -12,6 +12,7 @@ mod jobs;
 mod keeper;
 mod models;
 mod pc;
+mod remove;
 mod sensors;
 mod settings;
 mod watch;
@@ -160,6 +161,26 @@ impl Ui {
         let id = body.get("id").and_then(J::str).unwrap_or("");
         self.scan.lock().unwrap().list.iter().find(|f| f.id == id).cloned().ok_or_else(|| "This model is no longer there. Look for models again.".into())
     }
+    /// Whether this model is loaded or being loaded, by this program or by a script.
+    fn runs(&self, f: &models::Found) -> bool {
+        let mine = { let o = self.own.lock().unwrap(); matches!(o.phase, Phase::Loading | Phase::Ready) && o.what.id == f.id };
+        mine || { let s = self.seen.lock().unwrap(); s.theirs().is_some() && s.name == f.name }
+    }
+    fn look(&self, f: &models::Found) -> remove::Look { let s = self.scan.lock().unwrap(); remove::look(f, &s.list, &s.folders) }
+    /// Deletes the files that the page has shown, after ending the engine if it uses them.
+    fn delete(&self, b: &J) -> Result<(), String> {
+        if self.scan.lock().unwrap().busy { return Err("Pyroclast is still looking for models. Try again in a moment.".into()); }
+        let f = self.found(b)?;
+        let l = self.look(&f);
+        if b.get("ticket").and_then(J::str) != Some(&l.ticket) { return Err("Its files have changed meanwhile, so nothing was deleted. Look at the list again.".into()); }
+        if self.jobs.uses(&l.files) { return Err("A part of it is still being downloaded. Pause that download and delete it there.".into()); }
+        if self.runs(&f) { self.tell(Do::Stop)?; }
+        else if { let s = self.seen.lock().unwrap(); s.up && s.name == f.name } && self.own.lock().unwrap().phase == Phase::None { return Err("It is running, started in another way. Stop it there first.".into()); }
+        let folders = self.scan.lock().unwrap().folders.clone();
+        let r = l.delete(&folders);
+        if r.is_ok() { self.jobs.deleted(&l.files); self.scan.lock().unwrap().list.retain(|x| x.id != f.id); }
+        r
+    }
     fn tell(&self, what: impl FnOnce(Sender<Result<(), String>>) -> Do) -> Result<(), String> {
         let (tx, rx) = channel();
         let dead = |_| "The engine's keeper has ended. Start this program again.".to_string();
@@ -265,8 +286,8 @@ fn answer(ui: &Arc<Ui>, method: &str, path: &str, body: &[u8]) -> Option<Result<
             Ok(format!("{{\"offers\":{},\"jobs\":{},\"folder\":{},\"room\":{},\"curl\":{},\"card\":{card}}}", hub::Hub::offers(card, ram), ui.jobs.json(), q(&store.to_string_lossy()), hub::room(&store).map_or("null".into(), |r| r.to_string()), fetch::there()))
         }
         ("GET", "/api/get/jobs") => Ok(ui.jobs.json()),
-        ("POST", "/api/get/search") => sent().and_then(|b| ui.hub.search(&b)),
-        ("POST", "/api/get/project") => sent().and_then(|b| ui.hub.project(&b)),
+        ("POST", "/api/get/search") => sent().and_then(|b| { let (card, ram) = ui.sizes(); ui.hub.search(&b, card, ram) }),
+        ("POST", "/api/get/project") => sent().and_then(|b| { let (card, ram) = ui.sizes(); ui.hub.project(&b, card, ram) }),
         ("POST", "/api/get/plan") => sent().and_then(|b| { let (card, ram) = ui.sizes(); ui.hub.plan(&b, &ui.store(), card, ram) }),
         ("POST", "/api/get/start") => done(sent().and_then(|b| ui.hub.planned(&b)).and_then(|p| ui.jobs.add(&ui.root, p))),
         ("POST", "/api/get/change") => done(sent().and_then(|b| ui.jobs.change(&ui.root, &b))),
@@ -281,6 +302,8 @@ fn answer(ui: &Arc<Ui>, method: &str, path: &str, body: &[u8]) -> Option<Result<
         ("POST", "/api/chats/delete") => done(sent().and_then(|b| chats::delete(&ui.root, &b))),
         ("POST", "/api/start") => done(sent().and_then(|b| ui.found(&b)).and_then(|f| ui.start(&f, None))),
         ("POST", "/api/stop") => done(ui.tell(Do::Stop)),
+        ("POST", "/api/models/look") => sent().and_then(|b| ui.found(&b)).map(|f| ui.look(&f).json(ui.runs(&f))),
+        ("POST", "/api/models/delete") => done(sent().and_then(|b| { let r = ui.delete(&b); rescan(ui); r })),
         ("POST", "/api/scan") => { rescan(ui); Ok("{}".into()) }
         ("POST", "/api/folder") => done(sent().and_then(|b| {
             let path = b.get("path").and_then(J::str).unwrap_or("").trim().trim_matches('"').to_string();
@@ -294,8 +317,7 @@ fn answer(ui: &Arc<Ui>, method: &str, path: &str, body: &[u8]) -> Option<Result<
             let old = settings::load(&ui.root, f.key());
             let new = settings::check(b.get("values").unwrap_or(&J::Null), f.verdict.kind.who(), &old, &ui.limits())?;
             settings::save(&ui.root, f.key(), &new)?;
-            let runs = { let o = ui.own.lock().unwrap(); matches!(o.phase, Phase::Loading | Phase::Ready) && o.what.id == f.id } || { let s = ui.seen.lock().unwrap(); s.theirs().is_some() && s.name == f.name };
-            if b.get("restart").is_some_and(J::is_true) && runs { ui.start(&f, Some(old)) } else { Ok(()) }
+            if b.get("restart").is_some_and(J::is_true) && ui.runs(&f) { ui.start(&f, Some(old)) } else { Ok(()) }
         })),
         _ => return None,
     })
@@ -336,12 +358,16 @@ mod tests {
     #[test] fn starts_only_what_was_found() {
         let (tx, _rx) = channel();
         let verdict = models::Verdict { kind: models::Kind::Muse, ok: false, why: "no".into(), detail: String::new() };
-        let one = models::Found { id: "00ff".into(), file: "m.gguf".into(), name: "m".into(), title: "m".into(), quant: String::new(), bits: None, bytes: 1, known: None, pictures: false, verdict };
+        let one = models::Found { id: "00ff".into(), file: "m.gguf".into(), parts: vec![("m.gguf".into(), 1)], name: "m".into(), title: "m".into(), quant: String::new(), bits: None, bytes: 1, known: None, pictures: false, verdict };
         let root = std::env::temp_dir().join(format!("pyroclast-ui-{}-none", std::process::id()));
         let ui = Arc::new(Ui { port: 1, engine: vec![1], root, extra: None, card: None, keeper: Mutex::new(tx), own: Mutex::default(), seen: Mutex::default(), scan: Mutex::new(Scan { list: vec![one], ..Scan::default() }), kept: Mutex::default(), asked: Mutex::default(), connections: AtomicUsize::new(0), hub: Default::default(), jobs: Default::default(), link: Mutex::default() });
         let start = |b: &str| answer(&ui, "POST", "/api/start", b.as_bytes()).unwrap().unwrap_err();
         for b in [r#"{"id":"C:\\Windows\\notepad.exe"}"#, r#"{"id":"m.gguf"}"#, r#"{"id":"../m"}"#, r#"{"id":""}"#, r#"{"path":"m.gguf"}"#, "{}"] { assert!(start(b).contains("no longer there"), "{b}"); }
         assert_eq!(start(r#"{"id":"00ff"}"#), "no"); // found, but it cannot run
+        // nothing is deleted without the list that was shown
+        let delete = |b: &str| ui.delete(&J::parse(b).unwrap()).unwrap_err();
+        for b in [r#"{"id":"m.gguf"}"#, r#"{"id":"C:\\Windows\\notepad.exe"}"#, "{}"] { assert!(delete(b).contains("no longer there"), "{b}"); }
+        for b in [r#"{"id":"00ff"}"#, r#"{"id":"00ff","ticket":""}"#, r#"{"id":"00ff","ticket":"0000000000000000"}"#] { assert!(delete(b).contains("nothing was deleted"), "{b}"); }
         assert!(answer(&ui, "POST", "/api/folder", br#"{"path":"models"}"#).unwrap().is_err()); // no relative paths
         assert!(answer(&ui, "GET", "/api/start", b"{}").is_none() && answer(&ui, "GET", "/ui.json", b"").is_none());
     }
