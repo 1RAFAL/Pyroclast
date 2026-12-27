@@ -110,10 +110,12 @@ fn model_dir(a: &Args) -> Result<PathBuf, String> {
 
 fn gpu_wanted(a: &Args) -> Result<Option<usize>, String> { a.str("gpu").map(|_| a.num("gpu", 0)).transpose() }
 
-/// What the model's path says until its own tokenizer is read.
-fn family_guess(a: &Args) -> tok::Family {
+/// What the model is by its header, which is read once, and whether it is Qwen3.8-Flash-Next. A finetune's name need not tell.
+fn family_guess(a: &Args) -> (tok::Family, bool) {
+    static SEEN: std::sync::OnceLock<Option<(tok::Family, bool)>> = std::sync::OnceLock::new();
+    if let Some(f) = SEEN.get_or_init(|| { let g = gguf::Gguf::open(&model_dir(a).ok()?).ok()?; Some((tok::Family::of(&g), is_next(&g))) }) { return *f; }
     let m = model_dir(a).map_or(String::new(), |m| m.to_string_lossy().to_lowercase());
-    if m.contains("qwen") { tok::Family::Qwen } else if m.contains("muse") { tok::Family::Muse } else if m.contains("deepseek") { tok::Family::DeepSeek } else { tok::Family::Tekken }
+    (if m.contains("qwen") { tok::Family::Qwen } else if m.contains("muse") { tok::Family::Muse } else if m.contains("deepseek") { tok::Family::DeepSeek } else { tok::Family::Tekken }, m.contains("flash-next"))
 }
 
 /// The picture reader's file: models\NemoChonk-llama\mmproj-*.gguf, for Qwen4 and Muse mmproj-*.gguf beside the model or one folder up, or --eyes FILE.
@@ -127,10 +129,10 @@ fn eyes_file(a: &Args) -> Option<PathBuf> {
     let up = dir.parent()?.to_path_buf();
     // a finetune without one: more training rarely touches the picture reader, so that of another model of its family will do
     let near = |kind: picture::Kind, wide: i64| gguf::draft_near(&dir, is, |g| picture::Kind::of(g) == Some(kind) && g.int("clip.vision.projection_dim").is_none_or(|n| n == wide));
-    if family_guess(a) == tok::Family::DeepSeek { return find(dir, picture::Kind::Deep).or_else(|| find(up, picture::Kind::Deep)); }
-    let next = dir.to_string_lossy().to_lowercase().contains("flash-next");
-    if family_guess(a) == tok::Family::Qwen { return find(dir.clone(), picture::Kind::Qwen).or_else(|| find(up, picture::Kind::Qwen)).or_else(|| near(picture::Kind::Qwen, if next { flash::model::H } else { qwen4::model::H } as i64)); }
-    if family_guess(a) == tok::Family::Muse { return find(dir.clone(), picture::Kind::Muse).or_else(|| find(up, picture::Kind::Muse)).or_else(|| near(picture::Kind::Muse, muse::model::H as i64)); }
+    let (family, next) = family_guess(a);
+    if family == tok::Family::DeepSeek { return find(dir, picture::Kind::Deep).or_else(|| find(up, picture::Kind::Deep)); }
+    if family == tok::Family::Qwen { return find(dir.clone(), picture::Kind::Qwen).or_else(|| find(up, picture::Kind::Qwen)).or_else(|| near(picture::Kind::Qwen, if next { flash::model::H } else { qwen4::model::H } as i64)); }
+    if family == tok::Family::Muse { return find(dir.clone(), picture::Kind::Muse).or_else(|| find(up, picture::Kind::Muse)).or_else(|| near(picture::Kind::Muse, muse::model::H as i64)); }
     find(up.join("NemoChonk-llama"), picture::Kind::Nemo).or_else(|| near(picture::Kind::Nemo, nemochonk::model::H as i64)).or_else(|| find(dir, picture::Kind::Qwen)).or_else(|| find(up, picture::Kind::Qwen))
 }
 
@@ -723,7 +725,7 @@ fn tailscale_discovery() {
 fn serve(a: &Args) -> Result<(), String> {
     let ports: Vec<u16> = a.str("port").unwrap_or("8083,8082").split(',').map(|p| p.trim().parse().map_err(|_| format!("--port: '{p}' is not a port"))).collect::<Result<_, _>>()?;
     let hosts = a.str("hosts").unwrap_or("").split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect();
-    let s = server::Server::open(&ports, { model_dir(a)?; family_guess(a) }, served_name(a)?, hosts, tailscale_host(a.str("tailscale"))?, a.str("bind").unwrap_or("127.0.0.1"))?;
+    let s = server::Server::open(&ports, { model_dir(a)?; family_guess(a).0 }, served_name(a)?, hosts, tailscale_host(a.str("tailscale"))?, a.str("bind").unwrap_or("127.0.0.1"))?;
     // Without the engine nothing can be answered: if one of its threads fails, the whole program ends and says why.
     let old = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |i| { old(i); if !std::thread::current().name().is_some_and(|n| n.starts_with("http")) { std::process::exit(3); } }));

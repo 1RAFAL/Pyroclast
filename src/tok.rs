@@ -26,6 +26,12 @@ pub const SETTINGS_END: u32 = 37;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Family { Tekken, Qwen, Muse, DeepSeek }
+impl Family {
+    /// By the header of a model's file.
+    pub fn of(g: &Gguf) -> Family {
+        match g.meta.get("tokenizer.ggml.pre") { Some(Value::Str(p)) if p.starts_with(b"qwen") => Family::Qwen, Some(Value::Str(p)) if p == b"llama4" || p == b"inkling2" => Family::Muse, Some(Value::Str(p)) if p == b"joyai-llm" => Family::DeepSeek, _ => Family::Tekken }
+    }
+}
 /// The control tokens the engine asks for. Muse has none for thoughts and tool calls: there `think` and the others are never written.
 #[derive(Clone, Copy)]
 pub struct Control { pub eos: u32, pub think: u32, pub think_end: u32, pub calls: u32 }
@@ -79,7 +85,7 @@ impl Tokenizer {
     pub fn load(g: &Gguf) -> Result<Tokenizer, String> {
         let Some(Value::Strs(toks)) = g.meta.get("tokenizer.ggml.tokens") else { return Err("the model file has no tokenizer".into()) };
         let Some(Value::Ints(types)) = g.meta.get("tokenizer.ggml.token_type") else { return Err("the model file has no token types".into()) };
-        let family = match g.meta.get("tokenizer.ggml.pre") { Some(Value::Str(p)) if p.starts_with(b"qwen") => Family::Qwen, Some(Value::Str(p)) if p == b"llama4" || p == b"inkling2" => Family::Muse, Some(Value::Str(p)) if p == b"joyai-llm" => Family::DeepSeek, _ => Family::Tekken };
+        let family = Family::of(g);
         let (usual, c) = match family {
             Family::Tekken => (types.iter().take_while(|&&t| t == 3).count() as u32..toks.len() as u32, Control { eos: EOS, think: THINK, think_end: THINK_END, calls: CALLS }),
             Family::Qwen => {
