@@ -119,7 +119,7 @@ impl Cache {
 fn draw_mode(sp: &Sampling) -> i32 { if sp.temp <= 0.0 { 1 } else if sp.top_p >= 1.0 && sp.top_k <= 0 { 2 } else { 0 } }
 /// If slots have classes, a prompt's staging ring cannot borrow any slot: the ones beyond `PARTS` get so many bytes beside the buffers
 /// of a chunk of `t` tokens.
-fn lent(sizes: &Sizes, t: usize) -> usize { if sizes.classes() == 1 { 0 } else { ((t / 128).clamp(PARTS, MAX_PARTS) - PARTS) * STAGE * sizes.large() } }
+fn lent(sizes: &Sizes, t: usize) -> usize { if sizes.classes() == 1 { 0 } else { ((t / RING_DIV).clamp(PARTS, MAX_PARTS) - PARTS) * STAGE * sizes.large() } }
 /// Who moves in for whom: the hottest of `want` for the coldest of `have` of the same class. Both are sorted.
 fn pairs(want: Vec<(f32, usize)>, have: Vec<(f32, usize)>, sizes: &Sizes, class: impl Fn(usize) -> u8) -> Vec<((f32, usize), (f32, usize))> {
     let mut of: Vec<VecDeque<(f32, usize)>> = vec![VecDeque::new(); sizes.classes()];
@@ -2294,7 +2294,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
             // at most an eighth of the experts in VRAM, and no more than a layer streams
             let streamed = self.missing().saturating_sub(self.svc.cache.lock().unwrap().0.ahead.len());
             let most = if self.sizes.classes() == 1 { self.loose() / (8 * STAGE) } else { MAX_PARTS };
-            self.ring_of((t / 128).min(most).min(streamed.div_ceil(STAGE)).clamp(PARTS, MAX_PARTS));
+            self.ring_of((t / RING_DIV).min(most).min(streamed.div_ceil(STAGE)).clamp(PARTS, MAX_PARTS));
             if self.svc.cache.lock().unwrap().0.slots.contains(&-1) { self.fill(); }
             self.last_chunk = at + t == ids.len();
             self.early.clear();
@@ -3033,7 +3033,8 @@ mod tests {
         assert_eq!(p.len(), 3);
         for (w, h) in &p { assert_eq!(class[w.1], s.class(h.1)); }
         assert!(p[0].1.1 < p[1].1.1); // the hottest gets the coldest
-        assert_eq!((lent(&s, 100), lent(&s, 1 << 20)), (0, (MAX_PARTS - PARTS) * STAGE * 8192));
+        let first = ((100 / RING_DIV).clamp(PARTS, MAX_PARTS) - PARTS) * STAGE * 8192;
+        assert_eq!((lent(&s, 100), lent(&s, 1 << 20)), (first, (MAX_PARTS - PARTS) * STAGE * 8192));
     }
     #[test] fn draft_experts_give_way_last() {
         let main = MOE * EXPERTS;

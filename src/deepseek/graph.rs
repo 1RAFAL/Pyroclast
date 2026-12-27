@@ -34,6 +34,7 @@ const TURNS: bool = true;
 const HINT: usize = 20992; // where in a mail the guess at the next layer's experts is; 0: there is none
 const SSD_CHUNK: usize = 16384; // the longest chunk of a prompt if some experts stay on the SSD
 const MAX_PARTS: usize = 20; // of the staging ring while a prompt is read
+const RING_DIV: usize = 128; // tokens per extra staging-ring part, see `lent`
 fn prompt_c(t: usize, chunk: usize) -> usize { t.next_multiple_of(SUB).min(chunk) }
 const ABATCH: usize = 128; // prompt tokens per attention batch
 const TOPN: usize = 2048; // tokens that a draw may choose from

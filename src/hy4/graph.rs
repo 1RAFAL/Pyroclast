@@ -29,7 +29,8 @@ const WARMED: f32 = 1.0;
 const TURNS: bool = false;
 const HINT: usize = 0;
 const SSD_CHUNK: usize = PVT;
-const MAX_PARTS: usize = PARTS;
+const MAX_PARTS: usize = 40;
+const RING_DIV: usize = 32; // tokens per extra staging-ring part, see `lent`
 fn prompt_c(t: usize, chunk: usize) -> usize { t.min(chunk) }
 const ABATCH: usize = 128;
 const TOPN: usize = 2048;
@@ -191,7 +192,7 @@ impl Engine {
     fn near_over(&mut self) {}
     fn near_next(&mut self, _: &[u32], _: Option<usize>) {}
     fn complete(&self) -> bool { true }
-    fn tokens_after(&self, _: usize) -> usize { 0 }
+    fn tokens_after(&self, t: usize) -> usize { t }
     fn prompt_pairs(&mut self, _: &[u32], _: usize, _: usize) {}
     fn profile_decode(&mut self) { println!("no timings of single kernels for this model"); }
     pub fn profile_prefill(&mut self) {}
@@ -502,20 +503,20 @@ impl Engine {
                 let mi = model::engram_index(b).unwrap();
                 let rows_ptr = sc.eng_rows + (mi * ENGRAM_COLS * row_bytes) as Ptr;
                 s.launch(k.d_engram_norm, (n as u32, 1), 256, &EngramNormArgs { rows: rows_ptr, norm: eng.lookup_norm, valid: sc.valid, y: sc.eng_norm, t: n as i32, row_stride: near_bytes as i32, row_bytes: row_bytes as i32, kind: engram_kind });
-                s.launch(k.p_q8, ((5 * H / 8) as u32, 1), 256, &P8Args { w: eng.kv.w, s: eng.kv.s, x: sc.eng_norm, y: sc.eng_kv, bias: eng.kv_b, k: eng.kv.k as i32, rows: eng.kv.n as i32, t: n as i32, scale: 1.0 });
+                s.launch(k.p_q8, ((5 * H / 16) as u32, 1), 256, &P8Args { w: eng.kv.w, s: eng.kv.s, x: sc.eng_norm, y: sc.eng_kv, bias: eng.kv_b, k: eng.kv.k as i32, rows: eng.kv.n as i32, t: n as i32, scale: 1.0 });
                 s.launch(k.d_engram_delta, (n as u32, 1), 256, &EngramDeltaArgs { st: sc.st, kv: sc.eng_kv, gate: eng.gate, pre_gamma: eng.pre_gamma, hc_scale: eng.hc_scale, valid: sc.valid, t: n as i32 });
             }
             let hc = &blk.hc_attn;
             s.launch(k.d_ihc_pre, (n as u32, 1), 256, &IhcPreArgs { h: sc.st, f: hc.func, scale: hc.scale, base: hc.base, cur: sc.cur, mix: sc.mix1, n: H as i32, t: n as i32 });
             s.launch(k.d_rms_norm, (n as u32, 1), 256, &RmsArgs { x: sc.cur, w: blk.attn.norm, y: sc.xn, n: H as i32, rows: n as i32, eps: NORM_EPS as f32 });
             let att = &blk.attn;
-            s.launch(k.p_q8, ((QR / 8) as u32, 1), 256, &P8Args { w: att.q_a.w, s: att.q_a.s, x: sc.xn, y: sc.qr_raw, bias: 0, k: H as i32, rows: QR as i32, t: n as i32, scale: 1.0 });
+            s.launch(k.p_q8, ((QR / 16) as u32, 1), 256, &P8Args { w: att.q_a.w, s: att.q_a.s, x: sc.xn, y: sc.qr_raw, bias: 0, k: H as i32, rows: QR as i32, t: n as i32, scale: 1.0 });
             s.launch(k.d_rms_norm, (n as u32, 1), 256, &RmsArgs { x: sc.qr_raw, w: att.q_a_norm, y: sc.qr, n: QR as i32, rows: n as i32, eps: NORM_EPS as f32 });
             let qrows = heads * KEY_MLA;
-            s.launch(k.p_q8, ((qrows / 8) as u32, 1), 256, &P8Args { w: att.q_b.w, s: att.q_b.s, x: sc.qr, y: sc.qraw, bias: 0, k: QR as i32, rows: qrows as i32, t: n as i32, scale: 1.0 });
+            s.launch(k.p_q8, ((qrows / 16) as u32, 1), 256, &P8Args { w: att.q_b.w, s: att.q_b.s, x: sc.qr, y: sc.qraw, bias: 0, k: QR as i32, rows: qrows as i32, t: n as i32, scale: 1.0 });
             s.launch(k.p_rope, (heads as u32, n as u32), 32, &PRopeArgs { x: sc.qraw, turns, pos: sc.chunk_pos, p0: 0, p1: 0, p2: 0, n: heads as i32, stride: KEY_MLA as i32, off: NOPE as i32, mrope, t: n as i32 });
             s.launch(k.p_absorb_q, ((heads * (KVR / 8)) as u32, n as u32), 256, &PAbsorbArgs { qraw: sc.qraw, qcur: sc.qcur, kw: att.k_b.w, ks: att.k_b.s, heads: heads as i32, t: n as i32 });
-            s.launch(k.p_q8, ((KEY_LEN / 8) as u32, 1), 256, &P8Args { w: att.kv_a_mqa.w, s: att.kv_a_mqa.s, x: sc.xn, y: sc.kvraw, bias: 0, k: H as i32, rows: KEY_LEN as i32, t: n as i32, scale: 1.0 });
+            s.launch(k.p_q8, ((KEY_LEN / 16) as u32, 1), 256, &P8Args { w: att.kv_a_mqa.w, s: att.kv_a_mqa.s, x: sc.xn, y: sc.kvraw, bias: 0, k: H as i32, rows: KEY_LEN as i32, t: n as i32, scale: 1.0 });
             s.launch(k.d_mla_kv, (n as u32, 1), 256, &MlaKvArgs { raw: sc.kvraw, norm: att.kv_a_norm, out: sc.kv_chunk, turns, pos: sc.chunk_pos, p0: 0, p1: 0, p2: 0, n: n as i32, mrope });
             if !sparse {
                 let base = self.swa_base(b);
@@ -531,9 +532,9 @@ impl Engine {
                 let ix = att.indexer.as_ref().expect("sparse block has an indexer");
                 let ibase = self.indexer_base(b);
                 let sbase = self.sparse_base(b);
-                s.launch(k.p_q8, ((INDEXER_HEADS * INDEXER_KEY / 8) as u32, 1), 256, &P8Args { w: ix.attn_q_b.w, s: ix.attn_q_b.s, x: sc.qr, y: sc.idx_q, bias: 0, k: QR as i32, rows: (INDEXER_HEADS * INDEXER_KEY) as i32, t: n as i32, scale: 1.0 });
+                s.launch(k.p_q8, ((INDEXER_HEADS * INDEXER_KEY / 16) as u32, 1), 256, &P8Args { w: ix.attn_q_b.w, s: ix.attn_q_b.s, x: sc.qr, y: sc.idx_q, bias: 0, k: QR as i32, rows: (INDEXER_HEADS * INDEXER_KEY) as i32, t: n as i32, scale: 1.0 });
                 s.launch(k.p_rope, (INDEXER_HEADS as u32, n as u32), 32, &PRopeArgs { x: sc.idx_q, turns, pos: sc.chunk_pos, p0: 0, p1: 0, p2: 0, n: INDEXER_HEADS as i32, stride: INDEXER_KEY as i32, off: (INDEXER_KEY - ROT) as i32, mrope, t: n as i32 });
-                s.launch(k.p_q8, ((INDEXER_KEY / 8) as u32, 1), 256, &P8Args { w: ix.attn_k.w, s: ix.attn_k.s, x: sc.xn, y: sc.idx_ik_raw, bias: 0, k: H as i32, rows: INDEXER_KEY as i32, t: n as i32, scale: 1.0 });
+                s.launch(k.p_q8, ((INDEXER_KEY / 16) as u32, 1), 256, &P8Args { w: ix.attn_k.w, s: ix.attn_k.s, x: sc.xn, y: sc.idx_ik_raw, bias: 0, k: H as i32, rows: INDEXER_KEY as i32, t: n as i32, scale: 1.0 });
                 s.launch(k.d_rms_norm, (n as u32, 1), 256, &RmsArgs { x: sc.idx_ik_raw, w: ix.k_norm, y: sc.idx_ik, n: INDEXER_KEY as i32, rows: n as i32, eps: NORM_EPS as f32 });
                 s.launch(k.p_indexer_store, ((2 * INDEXER_KEY / 8) as u32, n as u32), 256, &PIdxStoreArgs { ik: sc.idx_ik, vw: ix.comp_value.w, vs: ix.comp_value.s, gw: ix.comp_gate.w, gs: ix.comp_gate.s, vf: ix.comp_value_f32, gf: ix.comp_gate_f32, out: ibase + (pos0 * IDX_BYTES) as Ptr, t: n as i32 });
                 let iw_scale = 1.0f32 / ((INDEXER_KEY * INDEXER_HEADS) as f32).sqrt();
@@ -555,10 +556,10 @@ impl Engine {
                 s.launch(k.p_attn_sparse, (HEADS_SPARSE as u32, n as u32), 256, &PAttnSparseArgs { q: sc.qcur, cache: sbase, cells: sc.selected, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, n_cells: TOP_K as i32, t: n as i32 });
             }
             let vdim = heads * VAL_MLA;
-            s.launch(k.p_q8, ((vdim / 8) as u32, 1), 256, &P8Args { w: att.gate.w, s: att.gate.s, x: sc.xn, y: sc.gate_logits, bias: 0, k: H as i32, rows: vdim as i32, t: n as i32, scale: 1.0 });
+            s.launch(k.p_q8, ((vdim / 16) as u32, 1), 256, &P8Args { w: att.gate.w, s: att.gate.s, x: sc.xn, y: sc.gate_logits, bias: 0, k: H as i32, rows: vdim as i32, t: n as i32, scale: 1.0 });
             let flat = vdim * n;
             s.launch(k.d_gate_mul, (flat.div_ceil(256) as u32, 1), 256, &GateArgs { a: sc.attn_lat, g: sc.gate_logits, n: flat as i32 });
-            s.launch(k.p_q8, ((H / 8) as u32, 1), 256, &P8Args { w: att.output.w, s: att.output.s, x: sc.attn_lat, y: sc.attn_out, bias: 0, k: vdim as i32, rows: H as i32, t: n as i32, scale: 1.0 });
+            s.launch(k.p_q8, ((H / 16) as u32, 1), 256, &P8Args { w: att.output.w, s: att.output.s, x: sc.attn_lat, y: sc.attn_out, bias: 0, k: vdim as i32, rows: H as i32, t: n as i32, scale: 1.0 });
             s.launch(k.p_sandwich, (n as u32, 1), 256, &PSandwichArgs { x: sc.attn_out, w: blk.attn.post_norm, st: sc.st, mix: sc.mix1, n: H as i32, t: n as i32 });
             let hf = &blk.hc_ffn;
             s.launch(k.d_ihc_pre, (n as u32, 1), 256, &IhcPreArgs { h: sc.st, f: hf.func, scale: hf.scale, base: hf.base, cur: sc.cur2, mix: sc.mix2, n: H as i32, t: n as i32 });
@@ -567,12 +568,12 @@ impl Engine {
             match &blk.ffn {
                 Ffn::Dense { gate, up, down } => {
                     s.launch(k.p_q8_glu, ((DENSE_FFN / 8) as u32, 1), 256, &P8GluArgs { gw: gate.w, gs: gate.s, uw: up.w, us: up.s, x: sc.xn, mid: sc.ffn_mid, k: H as i32, rows: DENSE_FFN as i32, t: n as i32 });
-                    s.launch(k.p_q8, ((H / 8) as u32, 1), 256, &P8Args { w: down.w, s: down.s, x: sc.ffn_mid, y: sc.ffn_out, bias: 0, k: DENSE_FFN as i32, rows: H as i32, t: n as i32, scale: 1.0 });
+                    s.launch(k.p_q8, ((H / 16) as u32, 1), 256, &P8Args { w: down.w, s: down.s, x: sc.ffn_mid, y: sc.ffn_out, bias: 0, k: DENSE_FFN as i32, rows: H as i32, t: n as i32, scale: 1.0 });
                     ffn_src = sc.ffn_out;
                 }
                 Ffn::Moe(moe) => {
                     s.launch(k.p_f32_rows, ((EXPERTS / 8) as u32, 1), 256, &PF32Args { w: moe.router, x: sc.xn, y: sc.route_logits, k: H as i32, rows: EXPERTS as i32, t: n as i32 });
-                    s.launch(k.p_q8, ((LATENT / 8) as u32, 1), 256, &P8Args { w: moe.routed_down.w, s: moe.routed_down.s, x: sc.xn, y: sc.latf, bias: 0, k: H as i32, rows: LATENT as i32, t: n as i32, scale: 1.0 });
+                    s.launch(k.p_q8, ((LATENT / 16) as u32, 1), 256, &P8Args { w: moe.routed_down.w, s: moe.routed_down.s, x: sc.xn, y: sc.latf, bias: 0, k: H as i32, rows: LATENT as i32, t: n as i32, scale: 1.0 });
                     let mi = b - 1;
                     let kind = model::Model::kernel_kind(model.kinds[mi]);
                     if decode {
@@ -585,7 +586,7 @@ impl Engine {
                         }
                         let ram = self.share.map_or(0, |h| h.ram);
                         s.launch(k.p_q8_glu, ((M / 8) as u32, 1), 256, &P8GluArgs { gw: moe.shared_gate.w, gs: moe.shared_gate.s, uw: moe.shared_up.w, us: moe.shared_up.s, x: sc.xn, mid: sc.shared_mid, k: H as i32, rows: M as i32, t: n as i32 });
-                        s.launch(k.p_q8, ((H / 8) as u32, 1), 256, &P8Args { w: moe.shared_down.w, s: moe.shared_down.s, x: sc.shared_mid, y: sc.shared_out, bias: 0, k: M as i32, rows: H as i32, t: n as i32, scale: 1.0 });
+                        s.launch(k.p_q8, ((H / 16) as u32, 1), 256, &P8Args { w: moe.shared_down.w, s: moe.shared_down.s, x: sc.shared_mid, y: sc.shared_out, bias: 0, k: M as i32, rows: H as i32, t: n as i32, scale: 1.0 });
                         s.launch(k.d_experts_shared1, ((M / 32) as u32, (n * KX) as u32), 192, &ExpertsShared1Args { arena: self.arena, ram, route: sc.route, x: sc.latf, mid: sc.expert_mid, kind });
                         s.launch(k.d_experts_shared2, ((LATENT / 64) as u32, (n * KX) as u32), 192, &ExpertsShared2Args { arena: self.arena, ram, route: sc.route, mid: sc.expert_mid, y: sc.expert_out, kind });
                         let cpu = self.replies as Ptr + (mi * VT * XO * 4) as Ptr;
@@ -597,11 +598,11 @@ impl Engine {
                         let seq = self.signal();
                         self.flush();
                         s.launch(k.p_q8_glu, ((M / 8) as u32, 1), 256, &P8GluArgs { gw: moe.shared_gate.w, gs: moe.shared_gate.s, uw: moe.shared_up.w, us: moe.shared_up.s, x: sc.xn, mid: sc.shared_mid, k: H as i32, rows: M as i32, t: n as i32 });
-                        s.launch(k.p_q8, ((H / 8) as u32, 1), 256, &P8Args { w: moe.shared_down.w, s: moe.shared_down.s, x: sc.shared_mid, y: sc.shared_out, bias: 0, k: M as i32, rows: H as i32, t: n as i32, scale: 1.0 });
+                        s.launch(k.p_q8, ((H / 16) as u32, 1), 256, &P8Args { w: moe.shared_down.w, s: moe.shared_down.s, x: sc.shared_mid, y: sc.shared_out, bias: 0, k: M as i32, rows: H as i32, t: n as i32, scale: 1.0 });
                         let cpu = self.experts(mi, n, seq);
                         s.launch(k.p_merge_shared, (LATENT.div_ceil(256) as u32, n as u32), 256, &PMergeSArgs { wts: self.h_wts as Ptr, on: self.h_on as Ptr, part: sc.part, cpu: if cpu { self.h_cpu as Ptr } else { 0 }, y: sc.lat_out });
                     }
-                    s.launch(k.p_q8, ((H / 8) as u32, 1), 256, &P8Args { w: moe.routed_up.w, s: moe.routed_up.s, x: sc.lat_out, y: sc.routed_full, bias: 0, k: LATENT as i32, rows: H as i32, t: n as i32, scale: 1.0 });
+                    s.launch(k.p_q8, ((H / 16) as u32, 1), 256, &P8Args { w: moe.routed_up.w, s: moe.routed_up.s, x: sc.lat_out, y: sc.routed_full, bias: 0, k: LATENT as i32, rows: H as i32, t: n as i32, scale: 1.0 });
                     let flat = H * n;
                     s.launch(k.d_add, (flat.div_ceil(256) as u32, 1), 256, &AddArgs { a: sc.routed_full, b: sc.shared_out, n: flat as i32 });
                     ffn_src = sc.routed_full;

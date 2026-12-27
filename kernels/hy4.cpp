@@ -1549,59 +1549,79 @@ KERNEL WG(256) void d_add(AddArgs a) {
 
 // ================================================================ prompt chunks (2 to 128 tokens)
 // Each token keeps the accumulation order of its decode kernel, so prompt and decode logits agree bit for bit.
-// Sixteen tokens share one weight read; each token's sum still runs in the same block order.
-constexpr int PT = 32;
+// Sixteen tokens share one weight read per row; two rows share each activation load and keep the exact block order.
+constexpr int PT = 32, QPT = 16;
 struct P8Args { const u8* w; const u8* s; const f32* x; f32* y; const f32* bias; i32 k, rows, T; f32 scale; };
 KERNEL WG(256) void p_q8(P8Args a) {
-    const int l = tid(), wave = l >> 5, lane = l & 31, row = gid() * 8 + wave;
-    if (row >= a.rows) return;
+    const int l = tid(), wave = l >> 5, lane = l & 31;
+    const int r0 = gid() * 16 + wave * 2;
+    if (r0 >= a.rows) return;
+    const int r1 = r0 + 1;
+    const bool has1 = r1 < a.rows;
+    const int rb = has1 ? r1 : r0;
     const int nb = a.k / 32, sub = lane & 7, first = lane >> 3;
-    const u8* wr = a.w + (i64)row * a.k;
-    const f16* sc = (const f16*)(a.s + (i64)row * (a.k / 16));
-    const int full = a.T / PT;
+    const u8* w0 = a.w + (i64)r0 * a.k;
+    const u8* w1 = a.w + (i64)rb * a.k;
+    const f16* s0 = (const f16*)(a.s + (i64)r0 * (a.k / 16));
+    const f16* s1 = (const f16*)(a.s + (i64)rb * (a.k / 16));
+    const int full = a.T / QPT;
     for (int ch = 0; ch < full; ++ch) {
-        const int t0 = ch * PT;
-        f32 acc[PT] = {};
+        const int t0 = ch * QPT;
+        f32 a0[QPT] = {}, a1[QPT] = {};
         for (int b = first; b < nb; b += 4) {
             const int at = b * 32 + sub * 4;
-            const f32x4 wq = q8_weights(*(const u32*)(wr + at));
-            const f32 sv = (f32)sc[b];
+            const f32x4 q0 = q8_weights(*(const u32*)(w0 + at));
+            const f32x4 q1 = q8_weights(*(const u32*)(w1 + at));
+            const f32 v0 = (f32)s0[b], v1 = (f32)s1[b];
 #pragma unroll
-            for (int r = 0; r < PT; ++r) {
+            for (int r = 0; r < QPT; ++r) {
                 const f32x4 xv = *(const f32x4*)(a.x + (i64)(t0 + r) * a.k + at);
-                acc[r] += dot4_q8w(wq, xv) * sv;
+                a0[r] += dot4_q8w(q0, xv) * v0;
+                a1[r] += dot4_q8w(q1, xv) * v1;
             }
         }
 #pragma unroll
-        for (int r = 0; r < PT; ++r) {
-            const f32 v = lane_sum<32>(acc[r]);
+        for (int r = 0; r < QPT; ++r) {
+            const f32 v_0 = lane_sum<32>(a0[r]), v_1 = lane_sum<32>(a1[r]);
             if (lane == 0) {
-                f32 y = v * a.scale;
-                if (a.bias) y += a.bias[row];
-                a.y[(i64)(t0 + r) * a.rows + row] = y;
+                f32 y = v_0 * a.scale;
+                if (a.bias) y += a.bias[r0];
+                a.y[(i64)(t0 + r) * a.rows + r0] = y;
+                if (has1) {
+                    f32 y = v_1 * a.scale;
+                    if (a.bias) y += a.bias[r1];
+                    a.y[(i64)(t0 + r) * a.rows + r1] = y;
+                }
             }
         }
     }
-    const int t0 = full * PT, n = a.T - t0;
+    const int t0 = full * QPT, n = a.T - t0;
     if (n > 0) {
-        f32 acc[PT] = {};
+        f32 a0[QPT] = {}, a1[QPT] = {};
         for (int b = first; b < nb; b += 4) {
             const int at = b * 32 + sub * 4;
-            const f32x4 wq = q8_weights(*(const u32*)(wr + at));
-            const f32 sv = (f32)sc[b];
+            const f32x4 q0 = q8_weights(*(const u32*)(w0 + at));
+            const f32x4 q1 = q8_weights(*(const u32*)(w1 + at));
+            const f32 v0 = (f32)s0[b], v1 = (f32)s1[b];
 #pragma unroll
-            for (int r = 0; r < PT; ++r) if (r < n) {
+            for (int r = 0; r < QPT; ++r) if (r < n) {
                 const f32x4 xv = *(const f32x4*)(a.x + (i64)(t0 + r) * a.k + at);
-                acc[r] += dot4_q8w(wq, xv) * sv;
+                a0[r] += dot4_q8w(q0, xv) * v0;
+                a1[r] += dot4_q8w(q1, xv) * v1;
             }
         }
 #pragma unroll
-        for (int r = 0; r < PT; ++r) if (r < n) {
-            const f32 v = lane_sum<32>(acc[r]);
+        for (int r = 0; r < QPT; ++r) if (r < n) {
+            const f32 v_0 = lane_sum<32>(a0[r]), v_1 = lane_sum<32>(a1[r]);
             if (lane == 0) {
-                f32 y = v * a.scale;
-                if (a.bias) y += a.bias[row];
-                a.y[(i64)(t0 + r) * a.rows + row] = y;
+                f32 y = v_0 * a.scale;
+                if (a.bias) y += a.bias[r0];
+                a.y[(i64)(t0 + r) * a.rows + r0] = y;
+                if (has1) {
+                    f32 y = v_1 * a.scale;
+                    if (a.bias) y += a.bias[r1];
+                    a.y[(i64)(t0 + r) * a.rows + r1] = y;
+                }
             }
         }
     }
