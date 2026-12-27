@@ -1,8 +1,8 @@
 // A routed expert of DeepSeek: down(silu(min(gate x, 10)) * clamp(up x, -10, 10)). Its bytes are those of the file, the three matrices one
 // after the other, wherever it lies; see raw.rs. This is the maths of those that are not in VRAM.
 use super::raw;
-use crate::gguf::{IQ2_XS, IQ3_XXS};
-#[cfg(test)] use crate::gguf::{IQ1_M, IQ1_S, IQ2_S, IQ2_XXS};
+use crate::gguf::{IQ2_XS, MXFP4};
+#[cfg(test)] use crate::gguf::{IQ1_M, IQ1_S, IQ2_S, IQ2_XXS, IQ3_S, IQ3_XXS, Q2_K, Q3_K};
 use crate::qwen4::experts::glu;
 
 pub const H: usize = 5120;
@@ -21,11 +21,11 @@ impl Kind {
     pub const fn size(self) -> usize { self.down_at() + raw::bytes(self.down, N) }
     /// Whether the kernels made for three formats alone take it.
     pub fn usual(self) -> bool { raw::usual(self.up) && raw::usual(self.down) }
-    /// What the kernels call it: the format of gate and up, and that of down times three, or six in the kernels for `more` formats.
-    pub fn number(self, more: bool) -> i32 { let n = |t: u32| raw::ALL.iter().position(|&x| x == t).unwrap() as i32; n(self.up) + if more { 6 } else { 3 } * n(self.down) }
+    /// What the kernels call it: the format of gate and up, and that of down times three, or ten in the kernels for `more` formats.
+    pub fn number(self, more: bool) -> i32 { let n = |t: u32| raw::ALL.iter().position(|&x| x == t).unwrap() as i32; n(self.up) + if more { 10 } else { 3 } * n(self.down) }
 }
 /// Room for any of them, and for those of the usual formats.
-pub const LARGEST: usize = Kind { up: IQ3_XXS, down: IQ3_XXS }.size();
+pub const LARGEST: usize = Kind { up: MXFP4, down: MXFP4 }.size();
 pub const USUAL: usize = Kind { up: IQ2_XS, down: IQ2_XS }.size();
 
 /// An expert in RAM.
@@ -85,9 +85,10 @@ pub mod tests {
     use super::super::raw::tests::{dice, made_up};
     use super::*;
     use crate::cpu::{choose, cores, pin, Pool};
-    use crate::qwen4::iq::tests::plain;
+    use super::super::raw::tests::plain;
     use std::sync::atomic::{AtomicUsize, Ordering::*};
-    pub const KINDS: [Kind; 6] = [Kind { up: IQ1_M, down: IQ2_XXS }, Kind { up: IQ2_XXS, down: IQ2_XS }, Kind { up: IQ2_XS, down: IQ1_M }, Kind { up: IQ1_S, down: IQ2_S }, Kind { up: IQ2_S, down: IQ3_XXS }, Kind { up: IQ3_XXS, down: IQ1_S }];
+    pub const KINDS: [Kind; 10] = [Kind { up: IQ1_M, down: IQ2_XXS }, Kind { up: IQ2_XXS, down: IQ2_XS }, Kind { up: IQ2_XS, down: IQ1_M }, Kind { up: IQ1_S, down: IQ2_S }, Kind { up: IQ2_S, down: IQ3_XXS }, Kind { up: IQ3_XXS, down: IQ1_S },
+        Kind { up: IQ3_S, down: Q3_K }, Kind { up: Q3_K, down: MXFP4 }, Kind { up: MXFP4, down: IQ3_S }, Kind { up: IQ2_XXS, down: Q2_K }];
     /// An expert of random weights, its matrices row after row.
     pub fn made_up_expert(k: Kind, next: &mut impl FnMut() -> u32) -> Vec<u8> {
         let mut e = vec![];

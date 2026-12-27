@@ -71,7 +71,7 @@ fn main() {
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(jobs.len());
     std::thread::scope(|s| for _ in 0..threads {
         s.spawn(|| while let Some((name, chip)) = jobs.get(next.fetch_add(1, Relaxed)) {
-            // qwen4k, qwen4k3, qwen4km, qwen4n, qwen4i: the kernels of Qwen4 once more, for 4-bit files, 3-bit files, files with mixed experts, files with NVFP4 experts and files with experts in i-quants; qwen4f: for Qwen3.8-Flash-Next; qwen4a and qwen4g: for files of the two in any other of the common formats; nemochonka: NemoChonk's for such files; nemochonki: NemoChonk's for files with experts in i-quants; deepseekm: DeepSeek's for files with experts in one of three more i-quants
+            // qwen4k, qwen4k3, qwen4km, qwen4n, qwen4i: the kernels of Qwen4 once more, for 4-bit files, 3-bit files, files with mixed experts, files with NVFP4 experts and files with experts in i-quants; qwen4f: for Qwen3.8-Flash-Next; qwen4a and qwen4g: for files of the two in any other of the common formats; nemochonka: NemoChonk's for such files; nemochonki: NemoChonk's for files with experts in i-quants; deepseekm: DeepSeek's for files in any other of the common formats
             let src = root.join("kernels").join(format!("{}.cpp", if name.starts_with("qwen4") { "qwen4" } else if name.starts_with("nemochonk") { "nemochonk" } else if name.starts_with("deepseek") { "deepseek" } else { name }));
             let mut cmd = match &ccache {
                 Some(c) => { let mut cmd = Command::new(c); cmd.arg(&clang); cmd }
@@ -86,7 +86,7 @@ fn main() {
                 .args(as_rdna2.then_some("-DAS_RDNA2"))
                 .args((name.starts_with("qwen4k") || matches!(*name, "qwen4f" | "qwen4a" | "qwen4g")).then_some("-DK4"))
                 .args(matches!(*name, "qwen4f" | "qwen4g").then_some("-DNEXT"))
-                .args(matches!(*name, "qwen4a" | "qwen4g" | "nemochonka").then_some("-DANY"))
+                .args(matches!(*name, "qwen4a" | "qwen4g" | "nemochonka" | "deepseekm").then_some("-DANY"))
                 .args(matches!(*name, "qwen4a" | "qwen4g" | "deepseekm").then_some("-DMORE"))
                 .args((*name == "qwen4k3").then_some("-DK3"))
                 .args((*name == "qwen4km").then_some("-DKM"))

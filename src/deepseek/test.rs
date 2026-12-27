@@ -3,9 +3,9 @@ use super::args::*;
 use super::experts::{self, Kind, M};
 use super::plain::{self, *};
 use super::raw;
-use crate::gguf::{bf16_to_f32, f16_to_f32, f32_to_f16, IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_XXS, Q5_K};
+use crate::gguf::{self, bf16_to_f32, f16_to_f32, f32_to_f16, BF16, F16, F8, IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, MXFP4, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0};
 use crate::hip::{self, Module, Ptr, Stream};
-use crate::qwen4::kq;
+use crate::qwen4::{any, kq};
 pub use rayon_free::each;
 use std::time::Instant;
 
@@ -25,9 +25,10 @@ mod rayon_free {
 
 struct Lab { s: Stream, m: Module, wider: Module, more: bool, seed: u64, fail: bool }
 /// The formats that are tried, and whether with the kernels for more than the usual three.
-const KINDS: [(bool, Kind); 9] = {
-    const K: [Kind; 6] = [Kind { up: IQ1_M, down: IQ2_XXS }, Kind { up: IQ2_XXS, down: IQ2_XS }, Kind { up: IQ2_XS, down: IQ1_M }, Kind { up: IQ1_S, down: IQ2_S }, Kind { up: IQ2_S, down: IQ3_XXS }, Kind { up: IQ3_XXS, down: IQ1_S }];
-    [(false, K[0]), (false, K[1]), (false, K[2]), (true, K[3]), (true, K[4]), (true, K[5]), (true, K[0]), (true, K[1]), (true, K[2])]
+const KINDS: [(bool, Kind); 14] = {
+    const K: [Kind; 11] = [Kind { up: IQ1_M, down: IQ2_XXS }, Kind { up: IQ2_XXS, down: IQ2_XS }, Kind { up: IQ2_XS, down: IQ1_M }, Kind { up: IQ1_S, down: IQ2_S }, Kind { up: IQ2_S, down: IQ3_XXS }, Kind { up: IQ3_XXS, down: IQ1_S },
+        Kind { up: IQ3_S, down: Q3_K }, Kind { up: Q3_K, down: MXFP4 }, Kind { up: MXFP4, down: IQ3_S }, Kind { up: Q2_K, down: Q2_K }, Kind { up: MXFP4, down: MXFP4 }];
+    [(false, K[0]), (false, K[1]), (false, K[2]), (true, K[3]), (true, K[4]), (true, K[5]), (true, K[0]), (true, K[1]), (true, K[2]), (true, K[6]), (true, K[7]), (true, K[8]), (true, K[9]), (true, K[10])]
 };
 impl Lab {
     fn next(&mut self) -> u32 { let s = &mut self.seed; *s ^= *s << 13; *s ^= *s >> 7; *s ^= *s << 17; (*s >> 16) as u32 }
@@ -76,6 +77,155 @@ fn five(l: &mut Lab, n: usize, k: usize) -> (Vec<u8>, Vec<f32>) {
         unsafe { kq::store(Q5_K, &kq::read(Q5_K, &b), kq::parts(m.as_mut_ptr(), n * k), i, |c| i * 8 + c) };
     }
     (m, w)
+}
+/// What a matrix, the words or the table may have besides.
+const ODD: [u32; 21] = [Q6_K, Q8_0, BF16, Q4_K, Q5_K, F16, IQ3_S, Q3_K, Q2_K, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M, IQ1_S, gguf::IQ4_XS, gguf::IQ4_NL, gguf::Q4_0, gguf::Q4_1, gguf::Q5_0, gguf::Q5_1];
+/// Blocks of 256 weights in the format of the file, and the weights: their size is `by`.
+fn blocks(l: &mut Lab, ty: u32, n: usize, by: f32) -> (Vec<u8>, Vec<f32>) {
+    let (mut d, mut w) = (vec![], Vec::with_capacity(n * 256));
+    for _ in 0..n {
+        if matches!(ty, BF16 | F16) {
+            for _ in 0..256 { let x = l.num() * by; let h = if ty == F16 { f32_to_f16(x) } else { (x.to_bits() >> 16) as u16 }; d.extend(h.to_le_bytes()); w.push(if ty == F16 { f16_to_f32(h) } else { bf16_to_f32(h) }); }
+            continue;
+        }
+        if ty == F8 { let b: Vec<u8> = (0..256).map(|_| (l.next() & 0xBF) as u8).collect(); w.extend(super::whole::decode(ty, &b)); d.extend(b); continue; }
+        if matches!(ty, IQ1_S | IQ1_M | IQ2_XXS | IQ2_XS) { let b = raw::made_up(ty, &mut || l.next()); w.extend(kq::values(ty, &b)); d.extend(b); continue; }
+        let mut b: Vec<u8> = (0..kq::bytes(ty)).map(|_| l.next() as u8).collect();
+        let at = kq::halves_at(ty);
+        let set = |b: &mut Vec<u8>, by: f32| for (i, &a) in at.iter().enumerate() { b[a..a + 2].copy_from_slice(&f32_to_f16(by * (1.0 + i as f32 * 0.01)).to_le_bytes()); };
+        set(&mut b, 1.0);
+        let size = (kq::values(ty, &b).iter().map(|x| x * x).sum::<f32>() / 256.0).sqrt();
+        set(&mut b, by / size);
+        w.extend(kq::values(ty, &b));
+        d.extend(b);
+    }
+    (d, w)
+}
+/// A matrix in one of these formats as the wider kernels want it, and its weights.
+fn odd(l: &mut Lab, ty: u32, n: usize, k: usize) -> (Vec<u8>, Vec<f32>) {
+    let (d, w) = blocks(l, ty, n * k / 256, 0.015);
+    if matches!(ty, BF16 | F16) { return (d, w); }
+    let own = any::own(ty);
+    let mut m = vec![0u8; any::size(own, n * k)];
+    let to = kq::parts_in(own, m.as_mut_ptr(), n * k);
+    for (i, b) in d.chunks_exact(kq::bytes(ty)).enumerate() { unsafe { kq::store(own, &kq::read(ty, b), to, i, |c| i * 8 + c) }; }
+    (m, w)
+}
+fn mark(p: Ptr, ty: u32) -> Ptr { p + any::own(ty) as Ptr }
+/// The kernels for any format: matrices, the table's rows, the words.
+fn any_format(l: &mut Lab) {
+    println!("Any format");
+    l.more = true;
+    for ty in ODD {
+        let mut all = 0f64;
+        let mut bad = vec![];
+        // the entries of the 1-bit formats are small against the number that makes them positive: their sums round more
+        let more = if matches!(ty, IQ1_M | IQ1_S) { 10.0 } else { 1.0 };
+        let mut check = |name: &str, e: f64, limit: f64| { if !(e < limit * if limit < 1e-5 { more } else { 1.0 }) { bad.push(format!("{name}: {e:.1e}")); } if limit < 1e-5 { all = all.max(e); } };
+        // (kernel, columns, threads, rows per group, parts of the result, rows)
+        for (name, k, local, per, parts, two) in [("d_in", H, 160, 4, 0, [256, 160]), ("d_qb", QR, 160, 16, 0, [256, 64]), ("d_outa", 4096, 128, 4, 8, [8192, 0]), ("d_mul_8192", 8192, 256, 4, 1, [64, 0]), ("d_mul_5120", H, 160, 4, 1, [64, 0]), ("d_mul_6144", 6144, 192, 4, 1, [64, 0])] {
+            let made: Vec<(Vec<u8>, Vec<f32>)> = two.iter().map(|&n| if n > 0 { odd(l, ty, n, k) } else { (vec![0; 4], vec![]) }).collect();
+            let p: Vec<Ptr> = made.iter().map(|m| l.up(&m.0)).collect();
+            let (n, width) = (two[0] + two[1], k * parts.max(1));
+            let x = l.nums(6 * width, 1.0);
+            let (px, y) = (l.up(&x), l.room(6 * n * 4));
+            let want: Vec<f64> = (0..6).flat_map(|t| {
+                let x = wide(&x[t * width..(t + 1) * width]);
+                if parts == 8 { (0..8).flat_map(|g| times(&made[0].1[g * 1024 * k..(g + 1) * 1024 * k], &x[g * k..(g + 1) * k])).collect() } else { made.iter().flat_map(|m| times(&m.1, &x)).collect::<Vec<_>>() }
+            }).collect();
+            for t in 1..=6 {
+                l.s.zero(y, 6 * n * 4);
+                let groups = two[0] / per + two[1] / per;
+                if parts == 0 { l.run(&format!("{name}_t{t}"), (groups, 1), local, &InArgs { a: Part { w: mark(p[0], ty), n: two[0] as i32, at: 0 }, b: Part { w: mark(p[1], ty), n: two[1] as i32, at: two[0] as i32 }, x: px, y, stride: n as i32, pad: 0 }); }
+                else { l.run(&format!("{name}_t{t}"), (groups, 1), local, &MulArgs { w: mark(p[0], ty), x: px, y, n: n as i32, stride: n as i32 }); }
+                check(&format!("{name}_t{t}"), off(&l.get::<f32>(y, t * n), &want[..t * n]), 1e-6);
+            }
+            for p in p.into_iter().chain([px, y]) { hip::free(p); }
+        }
+        // the gate; gate and up of the shared expert, two matrices one after the other
+        let ((g, gw), (mut w, mut ww), (w2, v2)) = (odd(l, ty, EXPERTS, H), odd(l, ty, M, H), odd(l, ty, M, H));
+        w.extend(w2); ww.extend(v2);
+        let x = l.nums(6 * H, 1.5);
+        let (pg, pw, px, lo, mid) = (l.up(&g), l.up(&w), l.up(&x), l.room(6 * EXPERTS * 4), l.room(6 * M * 4));
+        let act = |a: &[f64], b: &[f64]| -> Vec<f64> { a.iter().zip(b).map(|(g, u)| silu(g.min(10.0)) * u.clamp(-10.0, 10.0)).collect() };
+        let want: Vec<(Vec<f64>, Vec<f64>)> = (0..6).map(|t| { let x = wide(&x[t * H..(t + 1) * H]); (times(&gw, &x), act(&times(&ww[..M * H], &x), &times(&ww[M * H..], &x))) }).collect();
+        for t in 1..=6 {
+            l.run(&format!("d_gates_t{t}"), (EXPERTS / 4 + M / 2, 1), 160, &GateArgs { gate: mark(pg, ty), w: mark(pw, ty), x: px, logits: lo, mid });
+            check("d_gates", off(&l.get::<f32>(lo, t * EXPERTS), &want[..t].iter().flat_map(|w| w.0.clone()).collect::<Vec<_>>()), 1e-6);
+            check("d_gates, shared", off(&l.get::<f32>(mid, t * M), &want[..t].iter().flat_map(|w| w.1.clone()).collect::<Vec<_>>()), 1e-6);
+        }
+        for p in [lo, mid, px, pg] { hip::free(p); }
+        // prompts
+        const T: usize = 130;
+        for (name, k, n) in [("p_mul_q8", H, 300usize), ("p_mul_b", H, 384), ("p_mul_b", QR, 200), ("p_mul_k", M, 256), ("p_mul_k", 8192, 128), ("p_outa", 4096, 8192)] {
+            let n = if matches!(ty, BF16 | F16) { n } else { n.next_multiple_of(64) };
+            let (w, v) = odd(l, ty, n, k);
+            let width = if name == "p_outa" { HEADS * HD } else { k };
+            let (x, xw) = halves(&l.nums(T * width, 1.0));
+            let (pw, px, y) = (l.up(&w), l.up(&x), l.room(T * n * 4));
+            let want: Vec<f64> = (0..T).flat_map(|t| { let x = &xw[t * width..(t + 1) * width]; if width > k { (0..8).flat_map(|g| times(&v[g * 1024 * k..(g + 1) * 1024 * k], &x[g * k..(g + 1) * k])).collect() } else { times(&v, x) } }).collect();
+            for rows in [0, 1] {
+                let (a, b) = (T.div_ceil(128), n.div_ceil(128));
+                let args = PMulArgs { w: mark(pw, ty), x: px, y, t: T as i32, k: k as i32, n: n as i32, stride: n as i32, rows, pad: 0 };
+                l.run(name, if rows == 1 { (b, a) } else { (a, b) }, 128, &args);
+                let read = |l: &Lab, y: Ptr| if width > k { from_half(&l.get::<u16>(y, T * n)) } else { l.get::<f32>(y, T * n) };
+                let got = read(l, y);
+                check(name, off(&got, &want), 6e-4);
+                if let Some(tall) = match name { "p_mul_k" => Some("p_mul_k_tall"), "p_outa" => Some("p_outa_tall"), _ => None } {
+                    let (b, y2) = (n.div_ceil(256), l.room(T * n * 4));
+                    l.run(tall, if rows == 1 { (b, a) } else { (a, b) }, 256, &PMulArgs { y: y2, ..args });
+                    if got.iter().zip(&read(l, y2)).any(|(a, b)| a.to_bits() != b.to_bits()) { check(tall, 9.0, 1.0); }
+                    hip::free(y2);
+                }
+            }
+            for p in [pw, px, y] { hip::free(p); }
+        }
+        let (x, xw) = halves(&l.nums(T * H, 1.0));
+        let (px, mid) = (l.up(&x), l.room(T * M * 2));
+        l.run("p_shared1", (M / 64, T.div_ceil(128)), 128, &PSharedArgs { w: mark(pw, ty), x: px, y: mid, t: T as i32, pad: 0 });
+        let want: Vec<f64> = (0..T).flat_map(|t| { let x = &xw[t * H..(t + 1) * H]; act(&times(&ww[..M * H], x), &times(&ww[M * H..], x)) }).collect();
+        check("p_shared1", off(&from_half(&l.get::<u16>(mid, T * M)), &want), 6e-4);
+        for p in [pw, px, mid] { hip::free(p); }
+        // words: three rows of all there are
+        const V: usize = super::model::VOCAB;
+        if any::ALL.contains(&any::own(ty)) || matches!(ty, BF16 | F16) {
+            let own = any::own(ty);
+            let ids = [7u32, V as u32 - 1, 0];
+            let table = l.room(any::size(own, V * H));
+            let mut want = vec![];
+            for &i in &ids {
+                let first = i as usize * H;
+                let (d, w) = blocks(l, ty, H / 256, 0.015);
+                want.extend(wide(&w));
+                if matches!(ty, BF16 | F16) { l.s.copy_h2d(table + first as Ptr * 2, d.as_ptr(), d.len()); l.s.sync(); continue; }
+                let mut m = vec![0u8; any::size(own, H)];
+                let part = kq::parts_in(own, m.as_mut_ptr(), H);
+                for (i, b) in d.chunks_exact(kq::bytes(ty)).enumerate() { unsafe { kq::store(own, &kq::read(ty, b), part, i, |c| i * 8 + c) }; }
+                let upper = match kq::upper(own, 32) { 0 => 0, n => 32 / n };
+                for (j, (at, per)) in [(0, 2), (kq::sc_at(V * H), 16), (kq::sup_at(V * H), if kq::adds(own) { 16 } else { 64 }), (kq::ext_of(own, V * H), upper)].into_iter().enumerate() { if per != 0 { l.s.copy_h2d(table + (at + first / per) as Ptr, part[j], H / per); } }
+                l.s.sync();
+            }
+            let (pi, u) = (l.up(&ids), l.room(3 * H * 4));
+            l.run("d_embed", (3, 1), 160, &EmbedArgs { table: mark(table, ty), ids: pi, u });
+            check("d_embed", off(&l.get::<f32>(u, 3 * H), &want), 1e-6);
+            for p in [table, pi, u] { hip::free(p); }
+        }
+        let good = bad.is_empty();
+        l.told(&format!("type {ty}"), good, if good { format!("off by {all:.1e}") } else { bad.join(", ") });
+    }
+    // rows of the table, as they are in the file
+    for ty in [Q8_0, F8, Q6_K, Q5_K, Q4_K, Q3_K, Q2_K, BF16, F16, gguf::Q4_0, gguf::Q4_1, gguf::Q5_0, gguf::Q5_1] {
+        const T: usize = 3;
+        let (d, w) = blocks(l, ty, T * 24, 0.5);
+        let (pr, y) = (l.up(&d), l.room(T * 6144 * 4));
+        l.run("d_near", (T, 1), 192, &NearArgs { rows: pr, y: y + ty as Ptr });
+        let e = off(&l.get::<f32>(y, T * 6144), &wide(&w));
+        l.run("p_near", (T, 1), 192, &NearArgs { rows: pr, y: y + ty as Ptr });
+        let same = l.get::<u16>(y, T * 6144).iter().zip(&w).filter(|(h, w)| (f16_to_f32(**h) - **w).abs() <= 1e-3 * w.abs() + 1e-6).count();
+        l.told(&format!("the table's rows, type {ty}"), e < 1e-6 && same == T * 6144, format!("off by {e:.1e}"));
+        for p in [pr, y] { hip::free(p); }
+    }
+    l.more = false;
 }
 /// Rows of w times x.
 pub fn times(w: &[f32], x: &[f64]) -> Vec<f64> { let k = x.len(); each(w.len() / k, |r| w[r * k..(r + 1) * k].iter().zip(x).map(|(w, x)| *w as f64 * x).sum()) }
@@ -212,6 +362,7 @@ fn attention(l: &mut Lab) {
     } }
     let pm = l.up(&mem);
     let end = pm + mem.len() as u64;
+    let (pm2, pfind2) = (l.up(&mem), l.up(&fw.iter().map(|x| *x as f32).collect::<Vec<_>>()));
     let (win, pairs, qr) = (l.room(256 * HD * 2), l.room(16 * 1024 * 4), l.room(6 * QR * 4));
     let y = l.nums(N * STRIDE, 1.0);
     let py = l.up(&y);
@@ -227,7 +378,11 @@ fn attention(l: &mut Lab) {
             l.run("d_prep", (t, 1), 256, &PrepArgs { y: yy, qn: pqn, kn: pkn, turns: pt, qr, win, pairs: if src < 3 { pairs } else { 0 }, pos: pos as i32, stride: STRIDE as i32, ring: 255, pring: 15 });
             squeezed.extend(l.get::<f32>(qr, t * QR));
             let (j0, j1) = (pos / ratio, (pos + t) / ratio);
-            l.run("d_latent", (j1 - j0, 1), 256, &LatentArgs { y: yy, pairs, norm: pcn, find: pfind, fnorm: pfn, turns: pt, end, src: src as i32, first: j0 as i32, pos: pos as i32, stride: STRIDE as i32, pring: 15, pad: 0 });
+            let a = LatentArgs { y: yy, pairs, norm: pcn, find: pfind, fnorm: pfn, turns: pt, end, src: src as i32, first: j0 as i32, pos: pos as i32, stride: STRIDE as i32, pring: 15, pad: 0 };
+            l.run("d_latent", (j1 - j0, 1), 256, &a);
+            l.more = true;
+            l.run("d_latent", (j1 - j0, 1), 256, &LatentArgs { find: pfind2 + 1, end: pm2 + mem.len() as u64, ..a });
+            l.more = false;
             at += t;
         }
         let of = |p: usize, a: usize, n: usize| wide(&y[(p - first) * STRIDE + a..(p - first) * STRIDE + a + n]);
@@ -247,6 +402,8 @@ fn attention(l: &mut Lab) {
         }
         l.few(&format!("source {src}: the keys that stay"), &g.0, &w.0, 5e-4);
         l.few(&format!("source {src}: the keys to find them by"), &g.1, &w.1, 5e-4);
+        let same = l.get::<u8>(pm2, mem.len()) == mem;
+        l.told(&format!("source {src}: the same with a matrix in f32"), same, String::new());
     }
     // the search: three tokens; source 1 as it is, source 3 with the blocks it offers to later layers
     const T: usize = 3;
@@ -320,7 +477,7 @@ fn attention(l: &mut Lab) {
         }
         hip::free(half);
     }
-    for p in [pqn, pkn, pcn, pfn, pfind, pt, pm, win, pairs, qr, py, pq, pw, fq, dq, ds, o, lists, blocks] { hip::free(p); }
+    for p in [pqn, pkn, pcn, pfn, pfind, pfind2, pm2, pt, pm, win, pairs, qr, py, pq, pw, fq, dq, ds, o, lists, blocks] { hip::free(p); }
 }
 #[repr(C)] #[derive(Clone, Copy)] struct Top { v: Ptr, hist: Ptr, meta: Ptr, cnt: Ptr, out: Ptr, stride: i32, n0: i32, inc: i32, level: i32 }
 
@@ -400,11 +557,11 @@ fn mixture(l: &mut Lab) {
     const T: usize = 2;
     for (more, kind) in KINDS {
         l.more = more;
-        let name = format!("kind {}{}", kind.number(more), if more { " of 36" } else { "" });
+        let name = format!("kind {}{}", kind.number(more), if more { " of 100" } else { "" });
         let slot = experts::LARGEST.next_multiple_of(4096) + 32;     // not every expert begins at a multiple of 64
         let (logits, bias) = (l.nums(T * EXPERTS, 2.0), l.nums(EXPERTS, 0.3));
         let (x, shared) = (l.nums(T * H, 1.0), l.nums(T * M, 1.0));
-        let (sw, sv) = five(l, H, M);
+        let (sw, sv) = if more { odd(l, Q6_K, H, M) } else { five(l, H, M) };
         let chosen: Vec<Vec<(usize, f64)>> = (0..T).map(|t| choose(&wide(&logits[t * EXPERTS..(t + 1) * EXPERTS]), &wide(&bias))).collect();
         // two of each token's experts are not in VRAM
         let mut table = vec![-1i32; EXPERTS];
@@ -458,7 +615,7 @@ fn mixture(l: &mut Lab) {
                 && *(mail.add(t * MAIL) as *const u32) == 41
         });
         l.told(&format!("{name}: the guess at the next layer's experts"), good, String::new());
-        let a = FfnArgs { arena: pa, route, x: px, y: y1, w: ps, mid: pm, u, slot: slot as i64, kind: kind.number(more), t: T as i32 };
+        let a = FfnArgs { arena: pa, route, x: px, y: y1, w: if more { mark(ps, Q6_K) } else { ps }, mid: pm, u, slot: slot as i64, kind: kind.number(more), t: T as i32 };
         l.run("d_ffn1", (T * KX * M / 2, 1), 160, &a);
         l.run("d_ffn2", (T * (KX + 1) * H / 16, 1), 288, &FfnArgs { x: y1, y: y2, ..a });
         l.run("d_merge", (T, 1), 256, &MergeArgs { route, part: y2, flag: flag as u64, cpu: pc, u, seq: 41, pad: 0 });
@@ -530,7 +687,7 @@ fn prompts(l: &mut Lab) {
     }
     for (more, kind) in KINDS {
         l.more = more;
-        let name = format!("kind {}{}", kind.number(more), if more { " of 36" } else { "" });
+        let name = format!("kind {}{}", kind.number(more), if more { " of 100" } else { "" });
         const N: usize = 3; // experts: one with a full group and two more tokens, one with 5 tokens, one with 1
         let slot = experts::LARGEST.next_multiple_of(4096) + 32;
         let mut arena = vec![0u8; N * slot];
@@ -730,6 +887,7 @@ pub fn run() -> Result<(), String> {
     let mut l = Lab { s: Stream::new(), m: Module::load(hip::gpu().deepseek())?, wider: Module::load(hip::gpu().deepseekm())?, more: false, seed: 0x9E37_79B9_7F4A_7C15, fail: false };
     streams(&mut l);
     matrices(&mut l);
+    any_format(&mut l);
     attention(&mut l);
     far(&mut l);
     mixture(&mut l);

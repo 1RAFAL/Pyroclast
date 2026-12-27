@@ -487,12 +487,18 @@ hf download ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF --include "*IQ2_XX
 
 ### DeepSeek finetunes and other files
 
-Other files of the same model can run if their experts are in these formats, another one in every block if need be: IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S and IQ3_XXS. Within a block, the first two matrices of its experts have to have the same one.
+Any finetune of DeepSeek V4.1 Flash can run, and any other file of it, such as [those from Unsloth](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF) from UD-IQ1_S to UD-Q8_K_XL.
 
-- **Only IQ1_M, IQ2_XXS and IQ2_XS were run with a real model.** The other three were checked with made-up weights, on the graphics card and on the processor.
-- **The word table for the layers is needed too.** It is a file with "engram" in its name, 103 GiB, and belongs beside the model.
-- **Larger files keep more experts on the SSD** and are slower.
-- Files with experts in other formats, such as IQ3_S, Q2_K, MXFP4 or 4-bit ones, cannot run. The page says so before a download.
+| Part of the model | Formats it can have |
+| --- | --- |
+| Experts, another one in every block if need be | IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, Q2_K, Q3_K, MXFP4 |
+| All other matrices, the output and the words | those, IQ4_XS, IQ4_NL, Q4_0, Q4_1, Q4_K, Q5_0, Q5_1, Q5_K, Q6_K, Q8_0, BF16 and F16 |
+| Word table for the layers | IQ4_NL, Q2_K, Q3_K, Q4_0, Q4_1, Q4_K, Q5_0, Q5_1, Q5_K, Q6_K, Q8_0, F8 (MXFP8), BF16, F16 |
+
+- **Within a block,** the first two matrices of its experts have to have the same format.
+- **The original's experts are in MXFP4,** so Q8_0 and UD-Q8_K_XL have them exactly as DeepSeek made them. Files with experts in 8 or 16 bits cannot run: the page says so before a download.
+- **The word table is needed too.** It is the last part of the model, or a file with "engram" in its name that belongs beside it. That of another file of the same model fits as well, in any of these formats.
+- **Larger files keep more experts on the SSD,** and that costs a lot: every expert that is not in memory takes 2 ms or more to fetch.
 
 Numbers and checks: [0.5.9](bench-results/v0.5.9/README.md) · [0.5.7](bench-results/v0.5.7/README.md)
 

@@ -127,6 +127,8 @@ pub fn fit(kind: Kind, main: u64, draft: u64, card: f64, ram: f64) -> (Level, St
             // Flash-Next was run with 104 GiB of files and 96 GB of RAM: its word table stays on the SSD, a part of the experts lies on the card.
             // With less RAM for it, the rarest experts stayed on the SSD too
             if ram >= 88.0 && card > 19.0 && kind == Kind::FlashNext && main > ram + 12.0 { (Slow, format!("Larger than what fits into your RAM ({ram:.0} GB): a part of it stays on the drive, which has to be an SSD. It runs, but slower.")) }
+            // DeepSeek's smallest file, 241 GiB, 103 of them its word table, holds two thirds of its experts in memory. Of a larger one most stay on the SSD
+            else if ram >= 88.0 && card > 19.0 && kind == Kind::DeepSeek && main > 255.0 { (Slow, format!("Much larger than your RAM ({ram:.0} GB) and card together: a large part of it is read from the SSD for every word. It runs, but slowly.")) }
             else if ram >= 88.0 && card > 19.0 { (Good, "Your PC has the memory it was tested with.".into()) }
             else { (No, format!("It was only tested with 96 GB of RAM and a card with 24 GB. Your PC has {ram:.0} and {card:.0} GB.")) }
         }
@@ -526,6 +528,7 @@ mod tests {
         assert_eq!(fit(Kind::NemoChonk, g(49.7), g(3.3), 16.0, 16.0).0, Level::No);
         assert_eq!(fit(Kind::DeepSeek, g(232.0), g(7.9), 24.0, 64.0).0, Level::No);
         assert_eq!(fit(Kind::DeepSeek, g(232.0), g(7.9), 24.0, 94.0).0, Level::Good);
+        assert_eq!(fit(Kind::DeepSeek, g(311.8), g(7.9), 24.0, 94.0).0, Level::Slow);
         assert_eq!(fit(Kind::FlashNext, g(103.7), g(2.6), 24.0, 94.0).0, Level::Good);
         assert_eq!(fit(Kind::FlashNext, g(178.4), g(2.6), 24.0, 94.0).0, Level::Slow);
         assert_eq!(fit(Kind::Qwen4, g(33.7), 0, 0.0, 64.0).0, Level::Unknown);

@@ -9,25 +9,44 @@
 //
 // For a few tokens AVX-512 has code of its own (`few`), which multiplies a block's scales in at the end instead of first. It is as exact,
 // but adds in another order: its last bits differ from those of the code for many tokens and of AVX2.
+//
+// IQ3_S, Q2_K, Q3_K and MXFP4 (`simple`) are for files that are much larger than any RAM they were made for, where the SSD sets the pace.
+// Their rows are opened to f32 as a whole and then added up, with any number of tokens in the same order.
 use crate::cpu::wide;
-use crate::gguf::{f16_to_f32, IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_XXS};
+use crate::gguf::{f16_to_f32, IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, MXFP4, Q2_K, Q3_K};
 use crate::qwen4::{iq, kq};
 use crate::qwen4::grids::{LEVELS3X, X3_AT};
 use std::arch::x86_64::*;
 use std::sync::OnceLock;
 
 /// The formats an expert may have, in the kernels' order; those for the first three are made for them alone.
-pub const ALL: [u32; 6] = [IQ1_M, IQ2_XXS, IQ2_XS, IQ1_S, IQ2_S, IQ3_XXS];
+pub const ALL: [u32; 10] = [IQ1_M, IQ2_XXS, IQ2_XS, IQ1_S, IQ2_S, IQ3_XXS, IQ3_S, Q2_K, Q3_K, MXFP4];
+const fn simple(ty: u32) -> bool { matches!(ty, IQ3_S | Q2_K | Q3_K | MXFP4) }
 pub fn usual(ty: u32) -> bool { ALL[..3].contains(&ty) }
 /// Bytes of 256 weights.
-pub const fn block(ty: u32) -> usize { match ty { IQ1_S => 50, IQ1_M => 56, IQ2_XXS => 66, IQ2_XS => 74, IQ2_S => 82, IQ3_XXS => 98, _ => 0 } }
+pub const fn block(ty: u32) -> usize { match ty { IQ1_S => 50, IQ1_M => 56, IQ2_XXS => 66, IQ2_XS => 74, IQ2_S => 82, IQ3_XXS => 98, IQ3_S | Q3_K => 110, Q2_K => 84, MXFP4 => 136, _ => 0 } }
 /// Whether the entries have their signs, as those of the codebook of IQ1_M and IQ1_S do, and no bits for them follow.
 const fn one(ty: u32) -> bool { ty == IQ1_M || ty == IQ1_S }
 /// What a format multiplies every weight by besides the block's f16.
 const fn eighths(ty: u32) -> f32 { if ty == IQ3_XXS { 0.25 } else { 0.125 } }
 /// The weights of a block of the file, and one with whatever in it: for checks.
-pub fn values(ty: u32, b: &[u8]) -> Vec<f32> { if ty == IQ1_S { kq::values(ty, b) } else { iq::values(ty, b) } }
-pub use iq::made_up;
+pub fn values(ty: u32, b: &[u8]) -> Vec<f32> {
+    match ty {
+        MXFP4 => b.chunks_exact(17).flat_map(|b| (0..32).map(|i| { let c = b[1 + i % 16] >> (i / 16 * 4) & 15; TWICE[c as usize] as f32 * e8(b[0]) * 0.5 })).collect(),
+        IQ1_S | IQ3_S | Q2_K | Q3_K => kq::values(ty, b),
+        _ => iq::values(ty, b),
+    }
+}
+pub fn made_up(ty: u32, next: &mut impl FnMut() -> u32) -> Vec<u8> {
+    if !matches!(ty, MXFP4 | Q2_K | Q3_K) { return iq::made_up(ty, next); }
+    let mut b: Vec<u8> = (0..block(ty)).map(|_| next() as u8).collect();
+    let mut half = |at: usize, next: &mut dyn FnMut() -> u32| b[at..at + 2].copy_from_slice(&(0x1000u16 | (next() & 0x0FFF) as u16 | ((next() & 1) << 15) as u16).to_le_bytes());
+    match ty { Q2_K => { half(80, next); half(82, next) } Q3_K => half(108, next), _ => for i in 0..8 { b[i * 17] = 108 + (next() % 12) as u8; } }
+    b
+}
+/// Twice the value of an FP4 code, and what a scale byte of MXFP4 means.
+const TWICE: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+fn e8(e: u8) -> f32 { if e == 0 { f32::from_bits(0x0040_0000) } else { f32::from_bits((e as u32) << 23) } }
 /// Bytes of `n` weights.
 pub const fn bytes(ty: u32, n: usize) -> usize { n / 256 * block(ty) }
 pub fn known(ty: u32) -> bool { block(ty) != 0 }
@@ -79,8 +98,77 @@ unsafe fn unit<const TY: u32>(b: *const u8) -> u16 {
     ((v >> 12 & 0xF) | (v >> 24 & 0xF0) | (v >> 36 & 0xF00) | (v >> 48 & 0xF000)) as u16
 }
 
+/// 256 weights of a `simple` format as f32: exact but for Q2_K's, which are rounded once.
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn floats<const TY: u32>(b: *const u8, out: *mut f32) {
+    let half = |at: usize| _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((b.add(at) as *const u16).read_unaligned() as i32)));
+    let (d, dm) = match TY { Q2_K => (half(80), half(82)), Q3_K => (half(108), 0.0), IQ3_S => (half(0), 0.0), _ => (0.0, 0.0) };
+    for c in 0..8 {
+        // the weights as whole numbers, and what the first and the second 16 are multiplied by
+        let (w, s, o): (__m256i, [f32; 2], [f32; 2]) = match TY {
+            Q2_K => {
+                let q = _mm256_loadu_si256(b.add(16 + c / 4 * 32) as _);
+                let sc = |i: usize| *b.add(c * 2 + i);
+                (_mm256_and_si256(_mm256_srl_epi16(q, _mm_cvtsi32_si128(c as i32 % 4 * 2)), _mm256_set1_epi8(3)), [d * (sc(0) & 15) as f32, d * (sc(1) & 15) as f32], [dm * (sc(0) >> 4) as f32, dm * (sc(1) >> 4) as f32])
+            }
+            Q3_K => {
+                let (q, h) = (_mm256_loadu_si256(b.add(32 + c / 4 * 32) as _), _mm256_loadu_si256(b as _));
+                let low = _mm256_and_si256(_mm256_srl_epi16(q, _mm_cvtsi32_si128(c as i32 % 4 * 2)), _mm256_set1_epi8(3));
+                let high = _mm256_slli_epi16::<2>(_mm256_and_si256(_mm256_srl_epi16(h, _mm_cvtsi32_si128(c as i32)), _mm256_set1_epi8(1)));
+                let sc = |j: usize| d * (((*b.add(96 + j % 8) >> (j / 8 * 4) & 15) as i32 | ((*b.add(104 + j % 4) >> (j / 4 * 2) & 3) as i32) << 4) - 32) as f32;
+                (_mm256_sub_epi8(_mm256_or_si256(low, high), _mm256_set1_epi8(4)), [sc(c * 2), sc(c * 2 + 1)], [0.0; 2])
+            }
+            IQ3_S => {
+                let (more, book) = (*b.add(66 + c) as usize, &iq::tables().four);
+                let e = |i: usize| *book.get_unchecked(*b.add(2 + c * 8 + i) as usize | (more >> i & 1) << 8) as i32;
+                let v = _mm256_setr_epi32(e(0), e(1), e(2), e(3), e(4), e(5), e(6), e(7));
+                let bits = _mm256_shuffle_epi8(_mm256_set1_epi32((b.add(74 + c * 4) as *const i32).read_unaligned()), _mm256_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3));
+                let one = _mm256_set1_epi64x(0x8040_2010_0804_0201u64 as i64);
+                let minus = _mm256_cmpeq_epi8(_mm256_and_si256(bits, one), one);
+                let s = d * (2 * (*b.add(106 + c / 2) >> (c % 2 * 4) & 15) + 1) as f32;
+                (_mm256_sub_epi8(_mm256_xor_si256(v, minus), minus), [s; 2], [0.0; 2])
+            }
+            _ => {
+                let p = b.add(c * 17);
+                let (q, low, t) = (_mm_loadu_si128(p.add(1) as _), _mm_set1_epi8(15), _mm_loadu_si128(TWICE.as_ptr() as _));
+                (_mm256_set_m128i(_mm_shuffle_epi8(t, _mm_and_si128(_mm_srli_epi16::<4>(q), low)), _mm_shuffle_epi8(t, _mm_and_si128(q, low))), [0.5 * e8(*p); 2], [0.0; 2])
+            }
+        };
+        let (l, h) = (_mm256_castsi256_si128(w), _mm256_extracti128_si256::<1>(w));
+        for (i, v) in [l, _mm_srli_si128::<8>(l), h, _mm_srli_si128::<8>(h)].into_iter().enumerate() {
+            let v = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v));
+            let v = if TY == Q2_K { _mm256_fmsub_ps(v, _mm256_set1_ps(s[i / 2]), _mm256_set1_ps(o[i / 2])) } else { _mm256_mul_ps(v, _mm256_set1_ps(s[i / 2])) };
+            _mm256_storeu_ps(out.add(c * 32 + i * 8), v);
+        }
+    }
+}
+/// A row of a `simple` format, opened.
+#[repr(C, align(64))]
+struct Row([f32; LONGEST * 256]);
+
 mod w512 {
     use super::*;
+    /// `rows` for the `simple` formats.
+    #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,f16c,avx2,fma")]
+    pub unsafe fn whole<const TY: u32>(m: *const u8, kb: usize, r0: usize, r1: usize, x: &[*const f32], y: &[*mut f32]) {
+        let mut row = std::mem::MaybeUninit::<Row>::uninit();
+        let w = row.as_mut_ptr() as *mut f32;
+        let mut p = m.add(r0 * kb * block(TY));
+        for r in r0..r1 {
+            for b in 0..kb {
+                _mm_prefetch::<_MM_HINT_T0>(p.add(AHEAD) as _);
+                _mm_prefetch::<_MM_HINT_T0>(p.add(AHEAD + 64) as _);
+                floats::<TY>(p, w.add(b * 256));
+                p = p.add(block(TY));
+            }
+            for (x, y) in x.iter().zip(y) {
+                let mut a = [_mm512_setzero_ps(); 4];
+                for i in (0..kb * 256).step_by(64) { for (j, a) in a.iter_mut().enumerate() { *a = _mm512_fmadd_ps(_mm512_load_ps(w.add(i + j * 16)), _mm512_loadu_ps(x.add(i + j * 16)), *a); } }
+                *y.add(r - r0) = _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(a[0], a[1]), _mm512_add_ps(a[2], a[3])));
+            }
+        }
+    }
     /// The same with the entries' codes in place of their numbers: of two entries per word. With IQ1_M, IQ1_S (two bytes) and IQ3_XXS (one)
     /// the numbers as they are.
     #[repr(C, align(64))]
@@ -504,11 +592,11 @@ mod w512 {
                     let p = m.add(((q + r) * kb + b) * block(TY));
                     _mm_prefetch::<_MM_HINT_T0>(p.add(block(TY)) as _);
                     _mm_prefetch::<_MM_HINT_T0>(p.add(block(TY) + 64) as _);
-                    open::<TY>(p, t, o.get_unchecked_mut(r));
+                    if simple(TY) { floats::<TY>(p, pp.add(r * 256)); } else { open::<TY>(p, t, o.get_unchecked_mut(r)); }
                 }
-                for r in 0..n {
+                if !simple(TY) { for r in 0..n {
                     for c in 0..8 { let w = weights::<TY>(o.get_unchecked(r), t, c); _mm512_store_ps(pp.add(r * 256 + c * 32), w[0]); _mm512_store_ps(pp.add(r * 256 + c * 32 + 16), w[1]); }
-                }
+                } }
                 for (i, xt) in x.iter().enumerate() {
                     let xp = xt.add(b * 256);
                     for r in (0..n).step_by(4) { // four rows share a load of x; rows past the last are whatever was there and go nowhere
@@ -662,7 +750,25 @@ mod w256 {
          w(2, _mm256_setr_epi32(15, 14, 13, 12, 11, 10, 9, 8)), w(3, _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0))]
     }
     #[target_feature(enable = "avx2,fma,f16c")]
+    unsafe fn whole<const TY: u32>(m: *const u8, kb: usize, r0: usize, r1: usize, x: *const f32, out: *mut f32) {
+        let mut row = std::mem::MaybeUninit::<Row>::uninit();
+        let w = row.as_mut_ptr() as *mut f32;
+        let mut p = m.add(r0 * kb * block(TY));
+        for r in r0..r1 {
+            for b in 0..kb {
+                _mm_prefetch::<_MM_HINT_T0>(p.add(AHEAD) as _);
+                _mm_prefetch::<_MM_HINT_T0>(p.add(AHEAD + 64) as _);
+                floats::<TY>(p, w.add(b * 256));
+                p = p.add(block(TY));
+            }
+            let mut a = [_mm256_setzero_ps(); 8];
+            for i in (0..kb * 256).step_by(64) { for (j, a) in a.iter_mut().enumerate() { *a = _mm256_fmadd_ps(_mm256_load_ps(w.add(i + j * 8)), _mm256_loadu_ps(x.add(i + j * 8)), *a); } }
+            *out.add(r - r0) = sum16(add2(add2([a[0], a[1]], [a[2], a[3]]), add2([a[4], a[5]], [a[6], a[7]])));
+        }
+    }
+    #[target_feature(enable = "avx2,fma,f16c")]
     pub unsafe fn rows<const TY: u32>(m: *const u8, kb: usize, r0: usize, r1: usize, x: *const f32, out: *mut f32) {
+        if simple(TY) { return whole::<TY>(m, kb, r0, r1, x, out); }
         let (t, mut row) = (tables(), [EMPTY; LONGEST]);
         let mut p = m.add(r0 * kb * block(TY));
         for r in r0..r1 {
@@ -701,11 +807,11 @@ mod w256 {
                     let p = m.add(((q + r) * kb + b) * block(TY));
                     _mm_prefetch::<_MM_HINT_T0>(p.add(block(TY)) as _);
                     _mm_prefetch::<_MM_HINT_T0>(p.add(block(TY) + 64) as _);
-                    open::<TY>(p, o.get_unchecked_mut(r));
+                    if simple(TY) { floats::<TY>(p, pp.add(r * 256)); } else { open::<TY>(p, o.get_unchecked_mut(r)); }
                 }
-                for r in 0..n {
+                if !simple(TY) { for r in 0..n {
                     for c in 0..8 { for (l, w) in weights::<TY>(o.get_unchecked(r), t, c).into_iter().enumerate() { _mm256_store_ps(pp.add(r * 256 + c * 32 + l * 8), w); } }
-                }
+                } }
                 for (i, xt) in x.iter().enumerate() {
                     let xp = xt.add(b * 256);
                     for r in 0..n {
@@ -724,15 +830,20 @@ mod w256 {
 }
 
 macro_rules! by_type { ($ty:expr, $m:ident :: $f:ident ( $($a:expr),* )) => { match $ty { IQ1_M => $m::$f::<IQ1_M>($($a),*), IQ2_XXS => $m::$f::<IQ2_XXS>($($a),*), IQ2_XS => $m::$f::<IQ2_XS>($($a),*), IQ1_S => $m::$f::<IQ1_S>($($a),*), IQ2_S => $m::$f::<IQ2_S>($($a),*), IQ3_XXS => $m::$f::<IQ3_XXS>($($a),*), _ => unreachable!("type {} is not read here", $ty) } } }
+macro_rules! by_any { ($ty:expr, $m:ident :: $f:ident ( $($a:expr),* )) => { match $ty { IQ3_S => $m::$f::<IQ3_S>($($a),*), Q2_K => $m::$f::<Q2_K>($($a),*), Q3_K => $m::$f::<Q3_K>($($a),*), MXFP4 => $m::$f::<MXFP4>($($a),*), _ => by_type!($ty, $m::$f($($a),*)) } } }
 /// Tokens up to which `rows` is the faster way.
 pub const FEW: usize = 6;
 /// Whether the processor has what `dense` needs: Zen 4 and later, Ice Lake and later.
-pub fn bytewise(ty: u32) -> bool { static B: OnceLock<bool> = OnceLock::new(); *B.get_or_init(|| is_x86_feature_detected!("avx512vbmi") && is_x86_feature_detected!("avx512vnni")) && !one(ty) }
+pub fn bytewise(ty: u32) -> bool { static B: OnceLock<bool> = OnceLock::new(); *B.get_or_init(|| is_x86_feature_detected!("avx512vbmi") && is_x86_feature_detected!("avx512vnni")) && !one(ty) && !simple(ty) }
 /// Rows `r0..r1` of matrices of type `ty` with `k` columns, times each x: `m` lists them with a place for each result, which begins with
 /// row r0. The bits do not depend on how many tokens there are, up to FEW of them.
 pub unsafe fn rows(ty: u32, m: &[(*const u8, &[*mut f32])], k: usize, r0: usize, r1: usize, x: &[*const f32]) {
     assert!(k / 256 <= LONGEST && x.len() <= FEW);
-    if !wide() { for (m, y) in m { if let ([x], [y]) = (x, y) { by_type!(ty, w256::rows(*m, k / 256, r0, r1, *x, *y)) } else { gemm(ty, *m, k, r0, r1, x, y) } } return; }
+    if !wide() { for (m, y) in m { if let ([x], [y]) = (x, y) { by_any!(ty, w256::rows(*m, k / 256, r0, r1, *x, *y)) } else { gemm(ty, *m, k, r0, r1, x, y) } } return; }
+    if simple(ty) {
+        for (m, y) in m { match ty { IQ3_S => w512::whole::<IQ3_S>(*m, k / 256, r0, r1, x, y), Q2_K => w512::whole::<Q2_K>(*m, k / 256, r0, r1, x, y), Q3_K => w512::whole::<Q3_K>(*m, k / 256, r0, r1, x, y), _ => w512::whole::<MXFP4>(*m, k / 256, r0, r1, x, y) } }
+        return;
+    }
     thread_local! { static X: std::cell::RefCell<Vec<__m512>> = const { std::cell::RefCell::new(vec![]) }; }
     X.with(|v| {
         let v = &mut *v.borrow_mut();
@@ -752,8 +863,9 @@ pub unsafe fn rows(ty: u32, m: &[(*const u8, &[*mut f32])], k: usize, r0: usize,
 /// The same for many vectors: other last bits with AVX-512, because it adds in another order.
 pub unsafe fn gemm(ty: u32, m: *const u8, k: usize, r0: usize, r1: usize, x: &[*const f32], y: &[*mut f32]) {
     thread_local! { static A: std::cell::RefCell<(Vec<__m512>, Vec<__m256>)> = const { std::cell::RefCell::new((vec![], vec![])) }; }
-    A.with(|a| { let (a, b) = &mut *a.borrow_mut(); if wide() { by_type!(ty, w512::gemm(m, k / 256, r0, r1, x, y, a)) } else { by_type!(ty, w256::gemm(m, k / 256, r0, r1, x, y, b)) } })
-}/// The f32 every weight of a block is multiplied by, besides its scale: for checks.
+    A.with(|a| { let (a, b) = &mut *a.borrow_mut(); if wide() { by_any!(ty, w512::gemm(m, k / 256, r0, r1, x, y, a)) } else { by_any!(ty, w256::gemm(m, k / 256, r0, r1, x, y, b)) } })
+}
+/// The f32 every weight of a block is multiplied by, besides its scale: for checks.
 #[allow(dead_code)]
 pub fn unit_of(ty: u32, b: &[u8]) -> f32 { f16_to_f32(unsafe { match ty { IQ1_M => unit::<IQ1_M>(b.as_ptr()), _ => unit::<IQ2_XS>(b.as_ptr()) } }) * eighths(ty) }
 
@@ -761,11 +873,14 @@ pub fn unit_of(ty: u32, b: &[u8]) -> f32 { f16_to_f32(unsafe { match ty { IQ1_M 
 pub mod tests {
     use super::*;
     use crate::cpu::tests::same;
-    use crate::qwen4::iq::tests::plain;
+    /// The weights as the format's description has them, and the size of what they are made of: more than their own where an offset is taken off.
+    pub fn plain(ty: u32, b: &[u8]) -> Vec<f64> {
+        match ty { Q2_K | Q3_K => kq::tests::plain(ty, b).into_iter().map(|v| v as f64).collect(), MXFP4 => values(ty, b).into_iter().map(|v| v as f64).collect(), _ => iq::tests::plain(ty, b) }
+    }
     pub fn dice(mut seed: u32) -> impl FnMut() -> u32 { move || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); seed >> 8 } }
     /// A made-up matrix with rows of `kb` blocks, and room behind it, as every matrix but the last has.
     pub fn made_up(ty: u32, rows: usize, kb: usize, next: &mut impl FnMut() -> u32) -> Vec<u8> {
-        let mut m: Vec<u8> = (0..rows * kb).flat_map(|_| iq::made_up(ty, next)).collect();
+        let mut m: Vec<u8> = (0..rows * kb).flat_map(|_| super::made_up(ty, next)).collect();
         m.resize(m.len() + 4096, 0);
         m
     }
@@ -847,8 +962,8 @@ pub mod tests {
             let ap: Vec<_> = a.iter_mut().map(|y| y.as_mut_ptr()).collect();
             let bp: Vec<_> = b.iter_mut().map(|y| y.as_mut_ptr()).collect();
             unsafe {
-                rows(ty, &[(m.as_ptr(), &ap[3..])], 2304, 0, 33, &xp[..1]); by_type!(ty, w256::rows(m.as_ptr(), 9, 0, 33, xp[0], bp[3]));
-                by_type!(ty, w512::gemm(m.as_ptr(), 9, 0, 33, &xp, &ap[..3], &mut vec![])); by_type!(ty, w256::gemm(m.as_ptr(), 9, 0, 33, &xp, &bp[..3], &mut vec![]));
+                rows(ty, &[(m.as_ptr(), &ap[3..])], 2304, 0, 33, &xp[..1]); by_any!(ty, w256::rows(m.as_ptr(), 9, 0, 33, xp[0], bp[3]));
+                by_any!(ty, w512::gemm(m.as_ptr(), 9, 0, 33, &xp, &ap[..3], &mut vec![])); by_any!(ty, w256::gemm(m.as_ptr(), 9, 0, 33, &xp, &bp[..3], &mut vec![]));
             }
             assert!(a.concat().iter().all(|v| v.is_finite() && *v != 0.0));
             same(&a[..3].concat(), &b[..3].concat(), &format!("type {ty}"));

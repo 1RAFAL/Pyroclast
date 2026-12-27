@@ -187,7 +187,7 @@ pub fn judge(mut g: Gguf) -> Verdict {
             use crate::deepseek::model::*;
             if !(has(&g, "embedding_length", H) && has(&g, "block_count", BLOCKS) && has(&g, "expert_count", EXPERTS)) { return another(Kind::DeepSeek); }
             if let Err(why) = word_table(&mut g) { return no(Kind::DeepSeek, why, "per_layer_token_embd.weight".into()); }
-            (Kind::DeepSeek, only(&g, "_exps.weight", &crate::deepseek::raw::ALL))
+            (Kind::DeepSeek, Model::formats(&g).map(|_| ()))
         }
         _ => return no(Kind::Other, "Pyroclast has no GPU code for this kind of model. It runs NemoChonk Nano 95B, Qwen4 35B-A3B, Muse Glimmer 1.5 30B, Qwen3.8-Flash-Next and DeepSeek V4.1 Flash.", format!("architecture {arch}")),
     };

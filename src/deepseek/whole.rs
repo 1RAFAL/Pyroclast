@@ -9,14 +9,25 @@ use crate::gguf::{self, f16_to_f32, Aligned, Gguf};
 use crate::qwen4::kq;
 
 /// A tensor's numbers.
-fn numbers(g: &Gguf, name: &str) -> Result<Vec<f32>, String> {
+pub fn numbers(g: &Gguf, name: &str) -> Result<Vec<f32>, String> {
     let t = g.tensor(name)?;
     let mut b = Aligned::new();
-    Ok(match t.ty {
-        gguf::Q8_0 => g.read(t, 0, t.count(), &mut b)?.chunks_exact(34).flat_map(|x| { let s = f16_to_f32(u16::from_le_bytes([x[0], x[1]])); x[2..].iter().map(move |q| *q as i8 as f32 * s) }).collect(),
-        gguf::Q5_K => g.read(t, 0, t.count(), &mut b)?.chunks_exact(kq::bytes(gguf::Q5_K)).flat_map(|x| kq::values(gguf::Q5_K, x)).collect(),
-        _ => g.floats(name)?,
-    })
+    Ok(decode(t.ty, g.read(t, 0, t.count(), &mut b)?))
+}
+/// The numbers of whole blocks in a format that a matrix, the words or the table may have.
+pub fn decode(ty: u32, d: &[u8]) -> Vec<f32> {
+    let halves = |f: fn(u16) -> f32| d.chunks_exact(2).map(|x| f(u16::from_le_bytes([x[0], x[1]]))).collect();
+    match ty {
+        gguf::F32 => d.chunks_exact(4).map(|x| f32::from_le_bytes(x.try_into().unwrap())).collect(),
+        gguf::F16 => halves(f16_to_f32),
+        gguf::BF16 => halves(gguf::bf16_to_f32),
+        gguf::F8 => d.iter().map(|&b| { // E4M3
+            let (e, m) = ((b >> 3 & 15) as i32, (b & 7) as f32);
+            (if e == 0 { m / 8.0 * 2f32.powi(-6) } else { (1.0 + m / 8.0) * 2f32.powi(e - 7) }) * if b > 127 { -1.0 } else { 1.0 }
+        }).collect(),
+        gguf::Q8_0 => d.chunks_exact(34).flat_map(|x| { let s = f16_to_f32(u16::from_le_bytes([x[0], x[1]])); x[2..].iter().map(move |q| *q as i8 as f32 * s) }).collect(),
+        _ => d.chunks_exact(kq::bytes(ty)).flat_map(|x| kq::values(ty, x)).collect(),
+    }
 }
 fn wide(v: &[f32]) -> Vec<f64> { v.iter().map(|x| *x as f64).collect() }
 
@@ -31,8 +42,7 @@ pub fn run(g: &Gguf, ids: &[u32], layers: usize) -> Result<Vec<Vec<f32>>, String
     for &t in ids {
         let e = g.tensor("token_embd.weight")?;
         let row = g.read(e, t as usize * H, H, &mut buf)?;
-        let v: Vec<f64> = row.chunks_exact(34).flat_map(|x| { let s = f16_to_f32(u16::from_le_bytes([x[0], x[1]])) as f64; x[2..].iter().map(move |q| *q as i8 as f64 * s) }).collect();
-        h.push(v.repeat(S));
+        h.push(wide(&decode(e.ty, row)).repeat(S));
     }
     let mut pre = vec![[1.0, 0.0, 0.0, 0.0]; n];
     let (mut keys, mut finds): (Vec<Vec<f64>>, Vec<Vec<f64>>) = (vec![], vec![]); // of the last source
@@ -46,14 +56,7 @@ pub fn run(g: &Gguf, ids: &[u32], layers: usize) -> Result<Vec<Vec<f32>>, String
             for i in 0..n {
                 let near = std::array::from_fn(|k| if i >= k { words[i - k] } else { NONE });
                 let mut x = vec![];
-                for r in table.rows_of(near)[l] {
-                    for c in g.read(t, r as usize * 256, 256, &mut buf)?.chunks_exact(18) {
-                        let s = f16_to_f32(u16::from_le_bytes([c[0], c[1]])) as f64;
-                        let v = |q: u8| (kq::NL[q as usize] as f64 - 128.0) * s;
-                        x.extend(c[2..].iter().map(|q| v(q & 15)));
-                        x.extend(c[2..].iter().map(|q| v(q >> 4)));
-                    }
-                }
+                for r in table.rows_of(near)[l] { x.extend(wide(&decode(t.ty, g.read(t, r as usize * 256, 256, &mut buf)?))); }
                 engram(&mut h[i], &times(&kv, &x), &gate);
             }
         }

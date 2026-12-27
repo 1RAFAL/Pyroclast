@@ -145,10 +145,10 @@ impl Scratch {
 
 /// The rows of the word table for the next pass or chunk. They are asked for as early as possible: a token's as soon as it is known.
 const NEAR: usize = 32; // passes that may be queued at once: `feed` queues 16
-const NEAR_BYTES: usize = 2 * TABLE_ROWS * 144; // per token
 type Words = [u32; LAST];
 #[derive(Default)]
 struct Near {
+    bytes: usize,                      // of a token's rows
     ring: usize,                       // page-locked: rows of the last NEAR passes
     soon: Vec<(Words, Arc<Fetched>)>,  // tokens that may come
     now: Vec<u32>,                     // the tokens of the next pass
@@ -159,7 +159,7 @@ struct Near {
     holes: bool,                       // the last layers have not seen the newest tokens
     told: usize,                       // page-locked: the experts the guesser chose, [layer][token][3]
 }
-impl Near { fn new(_: &Model, chunk: usize) -> Near { Near { ring: hip::host_alloc(NEAR * VT * NEAR_BYTES, true) as usize, big: hip::host_alloc(chunk * NEAR_BYTES, true) as usize, text: hip::host_alloc(chunk * 4, true) as usize, told: hip::host_alloc(4096, true) as usize, ..Near::default() } } }
+impl Near { fn new(m: &Model, chunk: usize) -> Near { let bytes = 2 * TABLE_ROWS * m.rows.row(); Near { bytes, ring: hip::host_alloc(NEAR * VT * bytes, true) as usize, big: hip::host_alloc(chunk * bytes, true) as usize, text: hip::host_alloc(chunk * 4, true) as usize, told: hip::host_alloc(4096, true) as usize, ..Near::default() } } }
 impl Engine {
     fn share_test(&self) -> Result<String, String> { Err("this model has no kernels that read experts from RAM".into()) }
     /// The word of the token at position `i` of the sequence, or of `more` behind it.
@@ -187,12 +187,12 @@ impl Engine {
     }
     /// Waits for the rows of a pass; where the GPU finds them: those of the first layer for all tokens, then those of the second.
     fn near_pass(&self, n: usize) -> Ptr {
-        let to = self.near.ring + self.step as usize % NEAR * VT * NEAR_BYTES;
+        let to = self.near.ring + self.step as usize % NEAR * VT * self.near.bytes;
         assert!(self.near.now.len() == n);
         for i in 0..n {
             let w = self.words(&self.near.now, self.tokens.len() + i);
             let b = &self.near.soon.iter().find(|x| x.0 == w).expect("asked for in `now`").1;
-            for (l, x) in b.own().chunks_exact(NEAR_BYTES / 2).enumerate() { unsafe { std::ptr::copy_nonoverlapping(x.as_ptr(), (to + (l * VT + i) * NEAR_BYTES / 2) as *mut u8, x.len()) }; }
+            for (l, x) in b.own().chunks_exact(self.near.bytes / 2).enumerate() { unsafe { std::ptr::copy_nonoverlapping(x.as_ptr(), (to + (l * VT + i) * self.near.bytes / 2) as *mut u8, x.len()) }; }
         }
         to as Ptr
     }
@@ -207,7 +207,7 @@ impl Engine {
         let (n, at) = (ids.len(), self.tokens.len());
         let mut rows: [Vec<u32>; 2] = [Vec::with_capacity(n * TABLE_ROWS), Vec::with_capacity(n * TABLE_ROWS)];
         for i in 0..n { let r = self.m.table.rows_of(self.words(ids, at + i)); for l in 0..2 { rows[l].extend_from_slice(&r[l]); } }
-        std::array::from_fn(|l| { let to = self.near.big + l * n * NEAR_BYTES / 2; (to as Ptr, self.m.rows.fetch(&rows[l], Some(to as *mut u8))) })
+        std::array::from_fn(|l| { let to = self.near.big + l * n * self.near.bytes / 2; (to as Ptr, self.m.rows.fetch(&rows[l], Some(to as *mut u8))) })
     }
 }
 
@@ -271,7 +271,7 @@ impl Engine {
             if let Some((w, gate)) = &blk.table {
                 if near == 0 { near = self.near_pass(n); }
                 let at = TABLES.iter().position(|&t| t == b).unwrap();
-                s.launch(k.d_near, (tn, 1), 192, &NearArgs { rows: near + (at * VT * NEAR_BYTES / 2) as Ptr, y: sc.near });
+                s.launch(k.d_near, (tn, 1), 192, &NearArgs { rows: near + (at * VT * self.near.bytes / 2) as Ptr, y: sc.near + m.near as Ptr });
                 self.gemv(w, sc.near, sc.nkv, n);
                 s.launch(k.d_engram, (tn, 1), 256, &EngramArgs { st: sc.st, u: sc.u, mix: sc.mix, kv: sc.nkv, gate: *gate, on: 0, how, pad: 0 });
                 how = 2;
@@ -494,7 +494,7 @@ impl Engine {
                 let (n, sc) = (PSUB.min(t - o), &self.sc);
                 let mut how = how;
                 if let Some(((w, gate), at)) = near {
-                    s.launch(k.p_near, (n as u32, 1), 192, &NearArgs { rows: at + (o * NEAR_BYTES / 2) as Ptr, y: sc.near });
+                    s.launch(k.p_near, (n as u32, 1), 192, &NearArgs { rows: at + (o * self.near.bytes / 2) as Ptr, y: sc.near + m.near as Ptr });
                     self.gemm(k.p_mul_k, w.w, (w.k, w.n), sc.near, sc.nkv, n, w.n);
                     s.launch(k.d_engram, (n as u32, 1), 256, &EngramArgs { st: sc.st + (o * 4 * H * 4) as Ptr, u: sc.u + (o * H * 4) as Ptr, mix: sc.mix + (o * 24 * 4) as Ptr, kv: sc.nkv, gate, on: if text == 0 { 0 } else { text + (o * 4) as Ptr }, how, pad: 0 });
                     how = 2;
