@@ -46,6 +46,7 @@ const ENGRAM_ROW: usize = model::ENGRAM_ROW;
 const NORM_EPS: f32 = 1e-5;
 const GIB: usize = 1 << 30;
 const VT: usize = graph::VT;
+const PVT: usize = graph::PVT;
 const STAGE_SLOTS: usize = 32;
 const LOGITS: usize = 262144; // floats per logits row, as qwen4/graph.rs and kernels/sample.h
 const SAMPLE_ROWS: usize = 8; // most rows the sampling kernels draw in one launch
@@ -177,8 +178,9 @@ struct Scratch {
 }
 fn alloc(own: &mut usize, n: usize) -> Ptr { let n = n.max(256); *own += n; hip::malloc(n) }
 impl Scratch {
-    fn new(max_pool: usize, tokens: usize) -> (Scratch, usize) {
+    fn new(max_pool: usize) -> (Scratch, usize) {
         let mut own = 0usize;
+        let tokens = PVT;
         let f = |own: &mut usize, n: usize| alloc(own, n * tokens * 4);
         let g = |own: &mut usize, n: usize| alloc(own, n * 4);
         let s = Scratch {
@@ -251,8 +253,9 @@ pub struct Engine {
     keep_ram: bool,
     gpu_us: f64,
     share: Option<(f32, f32, f32)>,
-    /// Hidden states of the last processed pass, for the nextn draft head: [VT][H].
+    /// Hidden states of the last processed pass, for the nextn draft head: [PVT][H].
     nextn_h: Ptr,
+    nextn_pos: usize,
     draft_hidden: Ptr,
     draft_kv: Ptr,
     draft_idx: Ptr,
@@ -323,7 +326,7 @@ impl Engine {
         let sparse = hip::malloc(graph::sparse_bytes(ctx));
         let indexer = hip::malloc(graph::indexer_bytes(ctx));
         let layout = CacheLayout::new(swa, sparse, indexer, ctx);
-        let (sc, sc_own) = Scratch::new(max_pool, VT);
+        let (sc, sc_own) = Scratch::new(max_pool);
         s.zero(sc.hist, VT * 2048 * 4);
         let vac = vec![f32::NEG_INFINITY; LOGITS - VOCAB];
         for t in 0..VT { s.copy_h2d(sc.logits + ((t * LOGITS + VOCAB) * 4) as Ptr, vac.as_ptr() as _, vac.len() * 4); }
@@ -339,8 +342,8 @@ impl Engine {
         s.copy_h2d(sc.pool_cells, cells.as_ptr() as _, cells.len() * 4);
         s.copy_h2d(sc.pool_pos, pos3.as_ptr() as _, pos3.len() * 4);
         s.zero(sc.pool_mask, max_pool * 4);
-        let near_buf = hip::host_alloc(graph::NEAR_BYTES * VT, true) as usize;
-        let nextn_h = hip::malloc(H * VT * 4);
+        let near_buf = hip::host_alloc(graph::NEAR_BYTES * PVT, true) as usize;
+        let nextn_h = hip::malloc(H * PVT * 4);
         let draft_hidden = hip::malloc(H * 4);
         let (draft_kv, draft_idx) = if m.nextn.is_some() {
             let kv = hip::malloc(ctx * KV_BYTES);
@@ -350,7 +353,7 @@ impl Engine {
             (kv, idx)
         } else { (0, 0) };
         s.sync();
-        let draft_vram = H * VT * 4 + H * 4 + if m.nextn.is_some() { ctx * (KV_BYTES + IDX_BYTES) } else { 0 };
+        let draft_vram = H * PVT * 4 + H * 4 + if m.nextn.is_some() { ctx * (KV_BYTES + IDX_BYTES) } else { 0 };
         let stage_size = sizes.large();
         let stage_bytes = STAGE_SLOTS * stage_size;
         let own_vram = graph::SWA_BYTES + graph::sparse_bytes(ctx) + graph::indexer_bytes(ctx) + sc_own + graph::ROPE_TURNS * 16 + draft_vram + stage_bytes;
@@ -462,9 +465,9 @@ impl Engine {
         Ok(Engine {
             m, k, kern, s, opt, pool, ctx, layout, swa, sparse, indexer, turns_sparse, turns_swa, sc,
             arena, arena_len, stage, stage_size, stage_ev, ferry, n_slots, vram_slot, slot_expert, heat: vec![0.0; all], copy, keep_ram, gpu_us, share,
-            nextn_h, draft_hidden, draft_kv, draft_idx, last_n: 0, near_buf, own_vram,
-            lat_host: hip::host_alloc(VT * LATENT * 4, true) as *mut f32, outs: hip::host_alloc(VT * KX * LATENT * 4, true) as *mut f32, route_host: hip::host_alloc(VT * 128, true) as *mut Route,
-            cpu_mid: vec![0.0; VT * KX * M],
+            nextn_h, nextn_pos: 0, draft_hidden, draft_kv, draft_idx, last_n: 0, near_buf, own_vram,
+            lat_host: hip::host_alloc(PVT * LATENT * 4, true) as *mut f32, outs: hip::host_alloc(PVT * KX * LATENT * 4, true) as *mut f32, route_host: hip::host_alloc(PVT * 128, true) as *mut Route,
+            cpu_mid: vec![0.0; PVT * KX * M],
             sample_out: unsafe { let p = hip::host_alloc(VT * 64, true); std::ptr::write_bytes(p, 0, VT * 64); p }, draw_seq: std::cell::Cell::new(0),
             chunk_groups: vec![], chunk_pairs: vec![], chunk_need: vec![],
             tokens: vec![], marks: vec![], parked: vec![], splits: vec![], passing_n: 0,
@@ -845,7 +848,8 @@ impl Engine {
         for j in 0..c {
             let p = l - c + j;
             let tok = if p + 1 < l { self.tokens[p + 1] } else { input };
-            let hidden = self.nextn_h + ((j * H * 4) as Ptr);
+            let row = p.checked_sub(self.nextn_pos).expect("draft hidden state before the last pass");
+            let hidden = self.nextn_h + ((row * H * 4) as Ptr);
             logits = self.nextn_step(hidden, tok, p, pos_for(p), j + 1 == c);
         }
         let mut logits = logits;
@@ -1078,6 +1082,7 @@ impl Engine {
         self.tokens.push(tok);
         self.tpos.push(p3[0]);
         self.next_pos = new_pos;
+        self.nextn_pos = pos;
         self.last_n = if model.nextn.is_some() { 1 } else { 0 };
         let total = t_start.elapsed().as_secs_f64();
         let decay = 1.0 - 1.0 / self.opt.memory.max(1.0);
@@ -1103,11 +1108,11 @@ impl Engine {
         let _hot = Hot::new(&self.pool);
         let seq = self.next_seq();
         let t_len = toks.len();
-        assert!((2..=VT).contains(&t_len), "Hy4 prompt chunks hold 2 to {VT} tokens");
+        assert!((2..=PVT).contains(&t_len), "Hy4 prompt chunks hold 2 to {PVT} tokens");
         let pos0 = self.tokens.len();
         if pos0 + t_len > self.ctx { panic!("Hy4 context is full: {} tokens, chunk at {pos0} of {t_len}", self.ctx); }
-        let lat_host = unsafe { std::slice::from_raw_parts_mut(self.lat_host, VT * LATENT) };
-        let outs = unsafe { std::slice::from_raw_parts_mut(self.outs, VT * KX * LATENT) };
+        let lat_host = unsafe { std::slice::from_raw_parts_mut(self.lat_host, PVT * LATENT) };
+        let outs = unsafe { std::slice::from_raw_parts_mut(self.outs, PVT * KX * LATENT) };
         let route_host = self.route_host;
         let mut groups = std::mem::take(&mut self.chunk_groups);
         let mut pairs = std::mem::take(&mut self.chunk_pairs);
@@ -1161,12 +1166,12 @@ impl Engine {
         s.copy_h2d(sc.eng_rows, self.near_buf as *const u8, t_len * graph::NEAR_BYTES);
         let mut cpu_us = 0u64;
         let mut cold_total = 0u64;
-        let mut cpu_tasks: Vec<(usize, usize, usize)> = Vec::with_capacity(VT * KX);
+        let mut cpu_tasks: Vec<(usize, usize, usize)> = Vec::with_capacity(PVT * KX);
         let mut gpu_groups: Vec<PGroup> = Vec::with_capacity(EXPERTS);
-        let mut gpu_toks: Vec<i32> = Vec::with_capacity(VT * KX);
-        let mut gpu_dsts: Vec<i32> = Vec::with_capacity(VT * KX);
-        let mut hot_pairs: Vec<(usize, usize, usize)> = Vec::with_capacity(VT * KX);
-        let mut cold_pairs: Vec<(usize, usize, usize)> = Vec::with_capacity(VT * KX);
+        let mut gpu_toks: Vec<i32> = Vec::with_capacity(PVT * KX);
+        let mut gpu_dsts: Vec<i32> = Vec::with_capacity(PVT * KX);
+        let mut hot_pairs: Vec<(usize, usize, usize)> = Vec::with_capacity(PVT * KX);
+        let mut cold_pairs: Vec<(usize, usize, usize)> = Vec::with_capacity(PVT * KX);
         for b in 0..BLOCKS {
             let blk = &model.blocks[b];
             let sparse = model::is_sparse(b);
@@ -1355,7 +1360,7 @@ impl Engine {
                         let mid = self.cpu_mid.as_mut_ptr();
                         self.cpu_experts(&cpu_tasks, mid);
                     }
-                    s.copy_h2d(sc.host_out, outs.as_ptr() as *const u8, t_len * KX * LATENT * 4);
+                    if !pairs.is_empty() { s.copy_h2d(sc.host_out, outs.as_ptr() as *const u8, t_len * KX * LATENT * 4); }
                     for g0 in (0..t_len).step_by(VT) {
                         let m = (t_len - g0).min(VT);
                         let mut mg = [0u32; VT];
@@ -1425,6 +1430,7 @@ impl Engine {
         self.tokens.extend_from_slice(toks);
         self.tpos.extend(posv.iter().map(|p| p[0]));
         self.next_pos = new_pos;
+        self.nextn_pos = pos0;
         self.last_n = if model.nextn.is_some() { t_len } else { 0 };
         let total = t_start.elapsed().as_secs_f64();
         self.stats.passes += 1;
@@ -1690,7 +1696,7 @@ impl crate::run::Engine for Engine {
         let mut at = reused;
         while at < want && !self.cancel.load(Relaxed) {
             let next_split = splits.iter().copied().filter(|&s| s > at && s <= want).min();
-            let mut take = (want - at).min(VT);
+            let mut take = (want - at).min(PVT);
             if let Some(s) = next_split { take = take.min(s - at); }
             if take >= 2 {
                 let chunk = ids[at..at + take].to_vec();
@@ -1806,7 +1812,7 @@ impl crate::run::Engine for Engine {
     }
     fn feed(&mut self, ids: &[u32], n: usize, mut logits: Option<&mut dyn FnMut(&[f32])>) {
         self.sync_mode();
-        let step = n.max(1).min(VT);
+        let step = n.max(1).min(PVT);
         let mut at = 0;
         while at < ids.len() {
             let take = (ids.len() - at).min(step);
@@ -1826,7 +1832,7 @@ impl crate::run::Engine for Engine {
         self.sync_mode();
         let mut at = 0;
         while at < ids.len() {
-            let take = (ids.len() - at).min(VT);
+            let take = (ids.len() - at).min(PVT);
             if take >= 2 {
                 let _ = self.process_chunk(&ids[at..at + take], Ask::No);
             } else {
@@ -1839,7 +1845,7 @@ impl crate::run::Engine for Engine {
         self.sync_mode();
         let mut at = 0;
         while at < ids.len() {
-            let take = (ids.len() - at).min(VT);
+            let take = (ids.len() - at).min(PVT);
             let need = at + take > from;
             if take >= 2 {
                 let chunk = &ids[at..at + take];

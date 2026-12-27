@@ -11,8 +11,10 @@ use std::sync::Arc;
 pub const NEAR_BYTES: usize = ENGRAM_MODULES * ENGRAM_COLS * ENGRAM_ROW;
 pub const ROWS_PER_TOKEN: usize = ENGRAM_MODULES * ENGRAM_COLS;
 pub const LOOKAHEAD: usize = 32; // passes that may be queued at once, as DeepSeek's table ring
-/// Prompt tokens processed in one chunked pass; decode runs one token per pass.
+/// Decode verification pass width and the kernel argument arrays' token limit.
 pub const VT: usize = 16;
+/// Prompt tokens processed in one chunked pass, so each expert weight is read for many tokens.
+pub const PVT: usize = 128;
 pub type NearWords = [Option<u32>; ENGRAM_NGRAM];
 
 /// The 64 row ids of one token in fetch order: module by module, sixteen columns each; and the fifteen-column mask of the layer.
