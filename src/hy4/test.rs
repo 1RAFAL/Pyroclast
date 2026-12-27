@@ -58,7 +58,7 @@ fn wide(v: &[f32]) -> Vec<f64> { v.iter().map(|x| *x as f64).collect() }
 #[repr(C)] #[derive(Clone, Copy)] struct IhcPreArgs { h: Ptr, f: Ptr, scale: Ptr, base: Ptr, cur: Ptr, mix: Ptr, n: i32, t: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct IhcPostArgs { st: Ptr, cur: Ptr, post: Ptr, n: i32, t: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct IhcHeadArgs { h: Ptr, f: Ptr, scale: Ptr, base: Ptr, y: Ptr, n: i32, t: i32 }
-#[repr(C)] #[derive(Clone, Copy)] struct EngramNormArgs { rows: Ptr, norm: Ptr, valid: Ptr, y: Ptr, t: i32, row_stride: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct EngramNormArgs { rows: Ptr, norm: Ptr, valid: Ptr, y: Ptr, t: i32, row_stride: i32, row_bytes: i32, kind: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct EngramDeltaArgs { st: Ptr, kv: Ptr, gate: Ptr, pre_gamma: Ptr, hc_scale: Ptr, valid: Ptr, t: i32 }
 #[repr(C)] #[derive(Clone, Copy, Default)] struct Route { ids: [u32; KX], wts: [f32; KX] }
 #[repr(C)] #[derive(Clone, Copy)] struct RouteArgs { logits: Ptr, bias: Ptr, route: Ptr, t: i32 }
@@ -255,7 +255,7 @@ fn engram(l: &mut Lab) {
     valid[3] = 0.0; valid[15] = 1.0;
     for c in 0..16 { valid[16 + c] = 0.0; }
     let (prows, pnorm, pvalid, py) = (l.up(&rows), l.up(&norm), l.up(&valid), l.room(T * E_DIM * 4));
-    l.run("d_engram_norm", (T, 1), 256, &EngramNormArgs { rows: prows, norm: pnorm, valid: pvalid, y: py, t: T as i32, row_stride: E_DIM as i32 });
+    l.run("d_engram_norm", (T, 1), 256, &EngramNormArgs { rows: prows, norm: pnorm, valid: pvalid, y: py, t: T as i32, row_stride: E_DIM as i32, row_bytes: ENGRAM_ROW as i32, kind: 0 });
     let got = l.get::<f32>(py, T * E_DIM);
     let mut want = vec![0f64; T * E_DIM];
     for t in 0..T {
@@ -266,6 +266,45 @@ fn engram(l: &mut Lab) {
         }
     }
     l.near("d_engram_norm (F8 rows, per-head RMSNorm, valid mask)", &got, &want, 1e-5);
+
+    // IQ4_NL rows: 3 blocks of 32 values, each an f16 scale and 16 bytes of nibbles.
+    const IQ4_ROW: usize = 54;
+    let row_stride = 16 * IQ4_ROW;
+    let mut qrows = vec![0u8; T * row_stride];
+    for t in 0..T {
+        for c in 0..16 {
+            for b in 0..3 {
+                let at = t * row_stride + c * IQ4_ROW + b * 18;
+                let sc = f32_to_f16(1e-3 + (l.next() % 100) as f32 * 1e-5);
+                qrows[at..at + 2].copy_from_slice(&sc.to_le_bytes());
+                for j in 0..16 { qrows[at + 2 + j] = (l.next() & 255) as u8; }
+            }
+        }
+    }
+    let pqrows = l.up(&qrows);
+    let py2 = l.room(T * E_DIM * 4);
+    l.run("d_engram_norm", (T, 1), 256, &EngramNormArgs { rows: pqrows, norm: pnorm, valid: pvalid, y: py2, t: T as i32, row_stride: row_stride as i32, row_bytes: IQ4_ROW as i32, kind: 1 });
+    let got2 = l.get::<f32>(py2, T * E_DIM);
+    let mut want2 = vec![0f64; T * E_DIM];
+    for t in 0..T {
+        for c in 0..16 {
+            let base = t * row_stride + c * IQ4_ROW;
+            let mut v = vec![0f64; 96];
+            for b in 0..3 {
+                let at = base + b * 18;
+                let sc = f16_to_f32(u16::from_le_bytes([qrows[at], qrows[at + 1]])) as f64;
+                for j in 0..32 {
+                    let x = qrows[at + 2 + (j % 16)];
+                    let q = if j < 16 { x & 15 } else { x >> 4 };
+                    v[b * 32 + j] = sc * kq::STEPS[q as usize] as f64;
+                }
+            }
+            let r = plain::rrms(&v, ENGRAM_EPS_);
+            for i in 0..96 { want2[t * E_DIM + c * 96 + i] = v[i] * r * norm[c * 96 + i] as f64 * valid[t * 16 + c] as f64; }
+        }
+    }
+    l.near("d_engram_norm (IQ4_NL rows, per-head RMSNorm, valid mask)", &got2, &want2, 1e-5);
+    hip::free(pqrows); hip::free(py2);
 
     // kv projection: Q8 [5H][1536] plus bias
     let (kv_w, kv_b) = (q8_make(l, 5 * H, E_DIM), l.nums(5 * H, 1.0));
@@ -655,7 +694,7 @@ fn runtime() -> Result<(), String> {
 #[repr(C)] #[derive(Clone, Copy)] struct GateArgs { a: Ptr, g: Ptr, n: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct AttnSwaArgs { q: Ptr, ring: Ptr, sinks: Ptr, vw: Ptr, vs: Ptr, out: Ptr, work: Ptr, pos: i32, start: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct AttnSparseArgs { q: Ptr, cache: Ptr, cells: Ptr, sinks: Ptr, vw: Ptr, vs: Ptr, out: Ptr, n_cells: i32 }
-#[repr(C)] #[derive(Clone, Copy)] struct IdxStoreArgs { ik: Ptr, vw: Ptr, vs: Ptr, gw: Ptr, gs: Ptr, out: Ptr }
+#[repr(C)] #[derive(Clone, Copy)] struct IdxStoreArgs { ik: Ptr, vw: Ptr, vs: Ptr, gw: Ptr, gs: Ptr, vf: Ptr, gf: Ptr, out: Ptr }
 #[repr(C)] #[derive(Clone, Copy)] struct IdxPoolArgs { cache: Ptr, cells: Ptr, ape: Ptr, out: Ptr, n: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PoolNormArgs { x: Ptr, w: Ptr, y: Ptr, n: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct IdxWArgs { w: Ptr, x: Ptr, out: Ptr, scale: f32 }
@@ -935,7 +974,7 @@ fn indexer(l: &mut Lab) {
     let idxrow = l.room(IDX_F16 * 2);
     l.run("d_q8", (INDEXER_KEY / 8, 1), 256, &Q8Args { w: pak, s: pak + (INDEXER_KEY * H) as Ptr, x: pcur, y: ikraw, k: H as i32, rows: INDEXER_KEY as i32, scale: 1.0, bias: 0 });
     l.run("d_rms_norm", (1, 1), 256, &RmsArgs { x: ikraw, w: pkn, y: ik, n: INDEXER_KEY as i32, rows: 1, eps: NORM_EPS_ });
-    l.run("d_indexer_store", (IDX_F16.div_ceil(8), 1), 256, &IdxStoreArgs { ik, vw: pcv, vs: pcv + (INDEXER_KEY * INDEXER_KEY) as Ptr, gw: pcg, gs: pcg + (INDEXER_KEY * INDEXER_KEY) as Ptr, out: idxrow });
+    l.run("d_indexer_store", (IDX_F16.div_ceil(8), 1), 256, &IdxStoreArgs { ik, vw: pcv, vs: pcv + (INDEXER_KEY * INDEXER_KEY) as Ptr, gw: pcg, gs: pcg + (INDEXER_KEY * INDEXER_KEY) as Ptr, vf: 0, gf: 0, out: idxrow });
     let ik_ref = plain::norm(&plain::mul(&ak_deq, &wide(&cur)), &wide(&k_norm), NORM_EPS);
     let got_ik = l.get::<f32>(ik, INDEXER_KEY);
     l.near("indexer attn_k RMSNorm", &got_ik, &ik_ref, 2e-5);
@@ -943,7 +982,17 @@ fn indexer(l: &mut Lab) {
     let got_row = f16_bits_to_f32(&got_bits);
     let want_row: Vec<f64> = val_ref.iter().chain(&gate_ref).copied().collect();
     l.near("d_indexer_store: value and gate f16 row", &got_row, &want_row, 2e-3);
-    for p in [pcur, pkn, pak, pcv, pcg, ikraw, ik, idxrow] { hip::free(p); }
+    // F32 compressor matrices.
+    let cv_f32 = l.nums(INDEXER_KEY * INDEXER_KEY, 0.02);
+    let cg_f32 = l.nums(INDEXER_KEY * INDEXER_KEY, 0.02);
+    let (pcvf, pcgf) = (l.up(&cv_f32), l.up(&cg_f32));
+    let idxrow_f = l.room(IDX_F16 * 2);
+    l.run("d_indexer_store", (IDX_F16.div_ceil(8), 1), 256, &IdxStoreArgs { ik, vw: 0, vs: 0, gw: 0, gs: 0, vf: pcvf, gf: pcgf, out: idxrow_f });
+    let (val_f, gate_f) = plain::indexer_key(&wide(&cur), &ak_deq, &wide(&k_norm), &wide(&cv_f32), &wide(&cg_f32));
+    let got_f = f16_bits_to_f32(&l.get::<u16>(idxrow_f, IDX_F16));
+    let want_f: Vec<f64> = val_f.iter().chain(&gate_f).copied().collect();
+    l.near("d_indexer_store: F32 compressor f16 row", &got_f, &want_f, 2e-3);
+    for p in [pcur, pkn, pak, pcv, pcg, pcvf, pcgf, ikraw, ik, idxrow, idxrow_f] { hip::free(p); }
 
     // Pool builder, pooled RMSNorm and pooled rope (text and M-RoPE) vs plain::indexer_pool.
     let n_pool = N_POOL_TEST;

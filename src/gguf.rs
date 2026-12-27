@@ -145,7 +145,8 @@ fn open_part(path: &Path, whole: Option<u64>) -> Result<(File, HashMap<String, V
         let name = String::from_utf8_lossy(&r.str()?).into_owned();
         let nd = r.u32()?;
         let mut dims = (0..nd).map(|_| r.u64().map(|x| x as usize)).collect::<Result<Vec<_>, _>>()?;
-        while dims.len() > 2 && dims.last() == Some(&1) { dims.pop(); } // some programs always write four sizes: [128, 160003584, 1, 1]
+        // Some programs always write four sizes: [128, 160003584, 1, 1], [4, 1, 1, 1]. Keep a genuine 2D [4, 1] as it is.
+        if dims.len() > 2 { while dims.len() > 1 && dims.last() == Some(&1) { dims.pop(); } }
         let (ty, off) = (r.u32()?, r.u64()?);
         tensors.push(Tensor { name, ty, dims, file: 0, off });
     }
@@ -393,7 +394,7 @@ mod tests {
         let t = |name, dims| T { name, ty: F8, dims, data: &[1, 2, 3, 4] };
         write_gguf(&p, &[], &[t("a", &[2, 2, 1, 1]), t("b", &[4, 1, 1, 1]), t("c", &[1, 2, 2, 1]), t("d", &[4, 1]), t("e", &[4]), t("f", &[2, 2])]);
         let g = Gguf::open(&p).unwrap();
-        for (name, dims) in [("a", &[2, 2][..]), ("b", &[4, 1]), ("c", &[1, 2, 2]), ("d", &[4, 1]), ("e", &[4]), ("f", &[2, 2])] {
+        for (name, dims) in [("a", &[2, 2][..]), ("b", &[4]), ("c", &[1, 2, 2]), ("d", &[4, 1]), ("e", &[4]), ("f", &[2, 2])] {
             let t = g.tensor(name).unwrap();
             assert_eq!((t.dims.as_slice(), t.count()), (dims, 4), "{name}");
         }

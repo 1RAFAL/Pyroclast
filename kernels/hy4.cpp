@@ -182,8 +182,20 @@ DEV f32 e4m3(u32 b) {
     return b & 128 ? -v : v;
 }
 
+// The numbers of IQ4_NL, each signed byte.
+DEV f32 iq4nl_n(u32 c) {
+    const u32 q = c & 15;
+    return (f32)(i32)(i8)((q < 8 ? 0xF6EADDCFBFAD9881ull : 0x7159453526190D01ull) >> ((q & 7) * 8));
+}
+DEV f32 engram_val(const u8* r, int i, i32 kind) {
+    if (!kind) return e4m3(r[i]);
+    const int b = i / 32, j = i - b * 32;
+    const u8 q = r[b * 18 + 2 + (j & 15)];
+    return (f32)*(const f16*)(r + b * 18) * iq4nl_n(j & 16 ? q >> 4 : q & 15);
+}
 // The layer's 16 columns x 96 rows, decoded, RMS-normalized per head (eps 1.1920929e-7), scaled by lookup_norm and valid.
-struct EngramNormArgs { const u8* rows; const f32* norm; const f32* valid; f32* y; i32 t, row_stride; };
+// kind 0: F8 (96 bytes per column); kind 1: IQ4_NL (54 bytes per column, 3 blocks of 32).
+struct EngramNormArgs { const u8* rows; const f32* norm; const f32* valid; f32* y; i32 t, row_stride, row_bytes, kind; };
 KERNEL WG(256) void d_engram_norm(EngramNormArgs a) {
     const int l = tid(), lane = l & 31, wave = l >> 5, t = gid();
     if (t >= a.t) return;
@@ -192,9 +204,9 @@ KERNEL WG(256) void d_engram_norm(EngramNormArgs a) {
 #pragma unroll
     for (int cc = 0; cc < 2; ++cc) {
         const int c = wave * 2 + cc;
-        const u8* r = src + c * E_ROW;
+        const u8* r = src + c * a.row_bytes;
         const int i = lane * 3;
-        const f32 v0 = e4m3(r[i]), v1 = e4m3(r[i + 1]), v2 = e4m3(r[i + 2]);
+        const f32 v0 = engram_val(r, i, a.kind), v1 = engram_val(r, i + 1, a.kind), v2 = engram_val(r, i + 2, a.kind);
         const f32 ss = lane_sum<32>(v0 * v0 + v1 * v1 + v2 * v2);
         const f32 rr = rsqrt(ss * (1.0f / E_ROW) + ENGRAM_EPS);
         const f32 m = a.valid[(i64)t * E_HEADS + c];
@@ -1091,16 +1103,23 @@ KERNEL WG(256) void d_attn_sparse(AttnSparseArgs a) {
 }
 
 // ================================================================ pooled lightning indexer
-// Cache write: comp_value and comp_gate are Q8 [128][128]; out is 256 f16: value[128], gate[128].
-struct IdxStoreArgs { const f32* ik; const u8* vw; const u8* vs; const u8* gw; const u8* gs; u8* out; };
+// Cache write: comp_value and comp_gate are Q8 or F32 [128][128]; out is 256 f16: value[128], gate[128].
+DEV f32 idx_store(const f32* vf, const u8* w, const u8* s, const f32* x, int r, int lane) {
+    if (vf) {
+        const f32* row = vf + (i64)r * INDEXER_KEY;
+        f32 acc = 0;
+        for (int i = lane; i < INDEXER_KEY; i += 32) acc += row[i] * x[i];
+        return lane_sum<32>(acc);
+    }
+    return q8_warp(w + r * INDEXER_KEY, s + r * (INDEXER_KEY / 16), x, INDEXER_KEY, lane);
+}
+struct IdxStoreArgs { const f32* ik; const u8* vw; const u8* vs; const u8* gw; const u8* gs; const f32* vf; const f32* gf; u8* out; };
 KERNEL WG(256) void d_indexer_store(IdxStoreArgs a) {
     const int l = tid(), wave = l >> 5, lane = l & 31, row = gid() * 8 + wave;
     if (row >= IDX_ROW) return;
     const bool gate = row >= INDEXER_KEY;
     const int r = gate ? row - INDEXER_KEY : row;
-    const u8* w = gate ? a.gw : a.vw;
-    const u8* s = gate ? a.gs : a.vs;
-    const f32 v = q8_warp(w + r * INDEXER_KEY, s + r * (INDEXER_KEY / 16), a.ik, INDEXER_KEY, lane);
+    const f32 v = idx_store(gate ? a.gf : a.vf, gate ? a.gw : a.vw, gate ? a.gs : a.vs, a.ik, r, lane);
     if (lane == 0) ((f16*)a.out)[row] = (f16)v;
 }
 
@@ -1622,15 +1641,13 @@ KERNEL WG(256) void p_attn_sparse(PAttnSparseArgs a) {
     }
 }
 
-struct PIdxStoreArgs { const f32* ik; const u8* vw; const u8* vs; const u8* gw; const u8* gs; u8* out; i32 T; };
+struct PIdxStoreArgs { const f32* ik; const u8* vw; const u8* vs; const u8* gw; const u8* gs; const f32* vf; const f32* gf; u8* out; i32 T; };
 KERNEL WG(256) void p_indexer_store(PIdxStoreArgs a) {
     const int l = tid(), wave = l >> 5, lane = l & 31, row = gid() * 8 + wave, t = gidy();
     if (row >= IDX_ROW || t >= a.T) return;
     const bool gate = row >= INDEXER_KEY;
     const int r = gate ? row - INDEXER_KEY : row;
-    const u8* w = gate ? a.gw : a.vw;
-    const u8* s = gate ? a.gs : a.vs;
-    const f32 v = q8_warp(w + r * INDEXER_KEY, s + r * (INDEXER_KEY / 16), a.ik + (i64)t * INDEXER_KEY, INDEXER_KEY, lane);
+    const f32 v = idx_store(gate ? a.gf : a.vf, gate ? a.gw : a.vw, gate ? a.gs : a.vs, a.ik + (i64)t * INDEXER_KEY, r, lane);
     if (lane == 0) ((f16*)(a.out + (i64)t * IDX_ROW * 2))[row] = (f16)v;
 }
 
