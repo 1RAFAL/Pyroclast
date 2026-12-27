@@ -1080,6 +1080,30 @@ KERNEL WG(256) void p_ihc_post(PIhcPostArgs a) {
     }
 }
 
+struct PSandwichArgs { const f32* x; const f32* w; f32* st; const f32* mix; i32 n, t; };
+KERNEL WG(256) void p_sandwich(PSandwichArgs a) {
+    LDS f32 sums[8];
+    const int l = tid(), t = gid();
+    if (t >= a.t) return;
+    const f32* x = a.x + (i64)t * a.n;
+    f32* st = a.st + (i64)t * WIDE;
+    const f32* post = a.mix + (i64)t * 8 + 4;
+    f32 ss = 0;
+    for (int i = l; i < a.n; i += 256) { const f32 v = x[i]; ss += v * v; }
+    ss = lane_sum<32>(ss);
+    if ((l & 31) == 0) sums[l >> 5] = ss;
+    barrier();
+    f32 tot = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) tot += sums[i];
+    const f32 r = rsqrt(tot / (f32)a.n + NORM_EPS);
+    const f32 p0 = post[0], p1 = post[1], p2 = post[2], p3 = post[3];
+    for (int i = l; i < a.n; i += 256) {
+        const f32 v = x[i] * r * a.w[i];
+        st[i] += v * p0; st[a.n + i] += v * p1; st[2 * a.n + i] += v * p2; st[3 * a.n + i] += v * p3;
+    }
+}
+
 struct PRopeArgs { f32* x; const double* turns; const i32* pos; i32 p0, p1, p2, n, stride, off, mrope, T; };
 KERNEL WG(32) void p_rope(PRopeArgs a) {
     LDS f32 t0[32], t1[32];

@@ -39,6 +39,11 @@ impl Lab {
         let e = off(got, want);
         self.told(what, e < limit, format!("off by {e:.1e}"));
     }
+    fn same_bits(&mut self, what: &str, got: &[f32], want: &[f32]) {
+        let good = got.len() == want.len() && got.iter().zip(want).all(|(a, b)| a.to_bits() == b.to_bits());
+        let msg = if good { "bit for bit equal" } else { "bits differ" };
+        self.told(what, good, format!("{} values, {msg}", got.len()));
+    }
 }
 fn off(got: &[f32], want: &[f64]) -> f64 {
     let (e, b) = got.iter().zip(want).fold((0f64, 0f64), |a, (g, w)| (a.0 + (*g as f64 - w).powi(2), a.1 + w * w));
@@ -49,6 +54,7 @@ fn wide(v: &[f32]) -> Vec<f64> { v.iter().map(|x| *x as f64).collect() }
 // ---------------------------------------------------------------- kernel argument layouts (match kernels/hy4.cpp)
 #[repr(C)] #[derive(Clone, Copy)] struct RmsArgs { x: Ptr, w: Ptr, y: Ptr, n: i32, rows: i32, eps: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct SandwichArgs { x: Ptr, w: Ptr, st: Ptr, post: Ptr, n: i32, t: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct PSandwichArgs { x: Ptr, w: Ptr, st: Ptr, mix: Ptr, n: i32, t: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct IhcPreArgs { h: Ptr, f: Ptr, scale: Ptr, base: Ptr, cur: Ptr, mix: Ptr, n: i32, t: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct IhcPostArgs { st: Ptr, cur: Ptr, post: Ptr, n: i32, t: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct IhcHeadArgs { h: Ptr, f: Ptr, scale: Ptr, base: Ptr, y: Ptr, n: i32, t: i32 }
@@ -138,6 +144,31 @@ fn norms_and_ihc(l: &mut Lab) {
     }).collect();
     l.near("d_sandwich (post norm + identity hc_post)", &got, &want, 1e-5);
 
+    let pseq_y = l.room(t * H * 4);
+    let pseq_st = l.room(t * WIDE * 4);
+    l.s.copy_h2d(pseq_st, st.as_ptr() as _, t * WIDE * 4);
+    l.s.sync();
+    l.run("d_rms_norm", (t, 1), 256, &RmsArgs { x: pxs, w: pww, y: pseq_y, n: H as i32, rows: t as i32, eps: NORM_EPS_ });
+    l.run("d_ihc_post", (t, 1), 256, &IhcPostArgs { st: pseq_st, cur: pseq_y, post: ppost, n: H as i32, t: t as i32 });
+    let seq = l.get::<f32>(pseq_st, t * WIDE);
+    l.same_bits("d_sandwich equals d_rms_norm + d_ihc_post", &got, &seq);
+
+    #[repr(C)] #[derive(Clone, Copy)] struct PIhcPostArgs { st: Ptr, cur: Ptr, mix: Ptr, n: i32, t: i32 }
+    let mixv = l.nums(t * 8, 1.0);
+    let psmix = l.up(&mixv);
+    let ps_y = l.room(t * H * 4);
+    let ps_seq = l.room(t * WIDE * 4);
+    let ps_out = l.room(t * WIDE * 4);
+    l.s.copy_h2d(ps_seq, st.as_ptr() as _, t * WIDE * 4);
+    l.s.copy_h2d(ps_out, st.as_ptr() as _, t * WIDE * 4);
+    l.s.sync();
+    l.run("d_rms_norm", (t, 1), 256, &RmsArgs { x: pxs, w: pww, y: ps_y, n: H as i32, rows: t as i32, eps: NORM_EPS_ });
+    l.run("p_ihc_post", (t, 1), 256, &PIhcPostArgs { st: ps_seq, cur: ps_y, mix: psmix, n: H as i32, t: t as i32 });
+    l.run("p_sandwich", (t, 1), 256, &PSandwichArgs { x: pxs, w: pww, st: ps_out, mix: psmix, n: H as i32, t: t as i32 });
+    let seq = l.get::<f32>(ps_seq, t * WIDE);
+    let sand = l.get::<f32>(ps_out, t * WIDE);
+    l.same_bits("p_sandwich equals d_rms_norm + p_ihc_post", &sand, &seq);
+
     let (fnw, base, scale) = (l.nums(8 * WIDE, 0.02), l.nums(8, 1.0), vec![0.9f32, 1.3]);
     let h: Vec<f32> = (0..t * WIDE).map(|_| l.num()).collect();
     let (pf, pb, ps, ph) = (l.up(&fnw), l.up(&base), l.up(&scale), l.up(&h));
@@ -175,7 +206,7 @@ fn norms_and_ihc(l: &mut Lab) {
     let want: Vec<f64> = (0..t).flat_map(|i| plain::hc_head(&wide(&h[i * WIDE..(i + 1) * WIDE]), &wide(&hfn), &wide(&hscale), &wide(&hbase))).collect();
     l.near("d_ihc_head (4 mixes)", &got, &want, 3e-5);
     let _ = mixes;
-    for p in [pw, px, py, pxs, pww, ppost, pst1, pf, pb, ps, ph, pcur, pmix, pcp, pp4, pst2, phf, phb, phs, phh, phy] { hip::free(p); }
+    for p in [pw, px, py, pxs, pww, ppost, pst1, pseq_y, pseq_st, psmix, ps_y, ps_seq, ps_out, pf, pb, ps, ph, pcur, pmix, pcp, pp4, pst2, phf, phb, phs, phh, phy] { hip::free(p); }
 }
 
 // ---------------------------------------------------------------- Engram
