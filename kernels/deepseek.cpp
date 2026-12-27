@@ -1226,7 +1226,13 @@ template <int FORM, int LPR, int NW, int RW, class At, class Fin> DEV void rawv(
         return v;
     });
 }
-// The experts in VRAM that the tokens chose. `kind`: the form of gate and up, and three times that of down.
+// The experts in VRAM that the tokens chose. `kind`: the form of gate and up, and FORMS times that of down. With MORE, for files that have one
+// of three more formats, there are six; the kernels for the usual three stay as they are.
+#ifdef MORE
+#define FORMS 6
+#else
+#define FORMS 3
+#endif
 struct FfnArgs { const u8* arena; const Route* route; const f32* x; f32* y; const u8* w; const f32* mid; f32* u; i64 slot; i32 kind, t; };
 template <int FORM> DEV void ffn1(const FfnArgs& a) {
     const int g = gid(), e = g / (XM / 2), r0 = g % (XM / 2) * 2, t = e / KX;
@@ -1239,14 +1245,18 @@ template <int FORM> DEV void ffn1(const FfnArgs& a) {
     });
 }
 KERNEL WG(160) void d_ffn1(FfnArgs a) {
+#ifdef MORE
+    switch (a.kind % 6) { case 0: ffn1<0>(a); break; case 1: ffn1<1>(a); break; case 2: ffn1<2>(a); break; case 3: ffn1<3>(a); break; case 4: ffn1<4>(a); break; default: ffn1<5>(a); }
+#else
     switch (a.kind % 3) { case 0: ffn1<0>(a); break; case 1: ffn1<1>(a); break; default: ffn1<2>(a); }
+#endif
 }
 // Their second layers, 16 rows per group, and the same of the expert that every token uses (w, mid, u; Q5_K).
 template <int FORM> DEV void ffn2(const FfnArgs& a, int g) {
     const int e = g / (H / 16), r0 = g % (H / 16) * 16, t = e / KX;
     const i32 slot = a.route[t].slots[e % KX];
     if (slot < 0) return;
-    const u8* p = a.arena + slot * a.slot + 2 * raw_size(a.kind % 3);
+    const u8* p = a.arena + slot * a.slot + 2 * raw_size(a.kind % FORMS);
     rawv<FORM, 8, 9, 4>(a.x + (i64)e * XM, [&](int q) { return p + (i64)(r0 + q) * (XM / 256 * raw_bytes(FORM)); }, [&](auto sum) {
         const int j = tid();
         if (j < 16) a.y[(i64)e * H + r0 + j] = sum(j);
@@ -1264,7 +1274,11 @@ KERNEL WG(288) void d_ffn2(FfnArgs a) {
         return;
     }
     g -= a.t * (H / 16);
+#ifdef MORE
+    switch (a.kind / 6) { case 0: ffn2<0>(a, g); break; case 1: ffn2<1>(a, g); break; case 2: ffn2<2>(a, g); break; case 3: ffn2<3>(a, g); break; case 4: ffn2<4>(a, g); break; default: ffn2<5>(a, g); }
+#else
     switch (a.kind / 3) { case 0: ffn2<0>(a, g); break; case 1: ffn2<1>(a, g); break; default: ffn2<2>(a, g); }
+#endif
 }
 // All experts of a token together. If some are not in VRAM, the GPU waits here for the CPU's sum; nothing else ever waits for the host.
 struct MergeArgs { const Route* route; const f32* part; const volatile u32* flag; const f32* cpu; f32* u; u32 seq, pad; };
@@ -1341,11 +1355,22 @@ KERNEL WG(256) void p_expert1(ExpertArgs a) {
     if (tid() < g.cnt) token[tid()] = a.tasks[g.off + tid()] / KX;
     barrier();
     const auto x = [&](int t) { return a.x + (i64)token[t] * H; };
+#ifdef MORE
+    switch (a.kind % 6) {
+        case 0: gemm<RAW0, 2, 4, 4, 4, 64>(m, g.expert, 0, H, y * 128, 2 * XM, g.cnt, x, c, 0, GateUp{}); break;
+        case 1: gemm<RAW1, 2, 4, 4, 4, 64>(m, g.expert, 0, H, y * 128, 2 * XM, g.cnt, x, c, 0, GateUp{}); break;
+        case 2: gemm<RAW2, 2, 4, 4, 4, 64>(m, g.expert, 0, H, y * 128, 2 * XM, g.cnt, x, c, 0, GateUp{}); break;
+        case 3: gemm<RAW3, 2, 4, 4, 4, 64>(m, g.expert, 0, H, y * 128, 2 * XM, g.cnt, x, c, 0, GateUp{}); break;
+        case 4: gemm<RAW4, 2, 4, 4, 4, 64>(m, g.expert, 0, H, y * 128, 2 * XM, g.cnt, x, c, 0, GateUp{}); break;
+        default: gemm<RAW5, 2, 4, 4, 4, 64>(m, g.expert, 0, H, y * 128, 2 * XM, g.cnt, x, c, 0, GateUp{});
+    }
+#else
     switch (a.kind % 3) {
         case 0: gemm<RAW0, 2, 4, 4, 4, 64>(m, g.expert, 0, H, y * 128, 2 * XM, g.cnt, x, c, 0, GateUp{}); break;
         case 1: gemm<RAW1, 2, 4, 4, 4, 64>(m, g.expert, 0, H, y * 128, 2 * XM, g.cnt, x, c, 0, GateUp{}); break;
         default: gemm<RAW2, 2, 4, 4, 4, 64>(m, g.expert, 0, H, y * 128, 2 * XM, g.cnt, x, c, 0, GateUp{});
     }
+#endif
     meet_out(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.inter[(i64)(g.off + t) * XM + y * 128 + r] = (f16)v; });
 }
 KERNEL WG(256) void p_expert2(ExpertArgs a) {
@@ -1354,12 +1379,23 @@ KERNEL WG(256) void p_expert2(ExpertArgs a) {
     const int r0 = gid() * 256;
     Acc<4, 4> c;
     const auto x = [&](int t) { return a.inter + (i64)(g.off + t) * XM; };
-    const u8* w = g.expert + 2 * raw_size(a.kind % 3);
+    const u8* w = g.expert + 2 * raw_size(a.kind % FORMS);
+#ifdef MORE
+    switch (a.kind / 6) {
+        case 0: gemm<RAW0, 2, 4, 4, 4, 64>(m, w, 0, XM, r0, H, g.cnt, x, c); break;
+        case 1: gemm<RAW1, 2, 4, 4, 4, 64>(m, w, 0, XM, r0, H, g.cnt, x, c); break;
+        case 2: gemm<RAW2, 2, 4, 4, 4, 64>(m, w, 0, XM, r0, H, g.cnt, x, c); break;
+        case 3: gemm<RAW3, 2, 4, 4, 4, 64>(m, w, 0, XM, r0, H, g.cnt, x, c); break;
+        case 4: gemm<RAW4, 2, 4, 4, 4, 64>(m, w, 0, XM, r0, H, g.cnt, x, c); break;
+        default: gemm<RAW5, 2, 4, 4, 4, 64>(m, w, 0, XM, r0, H, g.cnt, x, c);
+    }
+#else
     switch (a.kind / 3) {
         case 0: gemm<RAW0, 2, 4, 4, 4, 64>(m, w, 0, XM, r0, H, g.cnt, x, c); break;
         case 1: gemm<RAW1, 2, 4, 4, 4, 64>(m, w, 0, XM, r0, H, g.cnt, x, c); break;
         default: gemm<RAW2, 2, 4, 4, 4, 64>(m, w, 0, XM, r0, H, g.cnt, x, c);
     }
+#endif
     gemm_out<2, 4, 4>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * H + r0 + r] = (f16)v; });
 }
 // Adds a token's experts to u, which has the one that all use: those of the GPU by their weights, then the CPU's sum of its own.

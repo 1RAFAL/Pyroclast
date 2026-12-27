@@ -214,7 +214,7 @@ impl Engine {
 impl Engine {
     fn run_experts(&self, layer: usize, b: &Batch, (_, th, first, second): (usize, u32, Kernel, Kernel)) {
         let (sc, n) = (&self.sc, (b.g1 - b.g0) as u32);
-        let x = ExpertArgs { groups: sc.groups + (b.g0 * 16) as Ptr, tasks: sc.tasks + (b.t0 * 4) as Ptr, x: sc.lat, inter: sc.inter, part: sc.part, kind: self.m.blocks[layer].kind.number(), pad: 0 };
+        let x = ExpertArgs { groups: sc.groups + (b.g0 * 16) as Ptr, tasks: sc.tasks + (b.t0 * 4) as Ptr, x: sc.lat, inter: sc.inter, part: sc.part, kind: self.m.number(layer), pad: 0 };
         self.main.launch(first, (XG.0, n), th, &x);
         self.main.launch(second, (XG.1, n), th, &x);
     }
@@ -291,7 +291,7 @@ impl Engine {
             self.stamp("router");
             self.foresee(b, n, seq);
             self.stamp("look-ahead");
-            let f = FfnArgs { arena: self.arena, route: sc.route, x: sc.xa, y: sc.y1, w: blk.shared[1].w, mid: sc.mid, u: sc.u, slot: 4096, kind: blk.kind.number(), t: n as i32 };
+            let f = FfnArgs { arena: self.arena, route: sc.route, x: sc.xa, y: sc.y1, w: blk.shared[1].w, mid: sc.mid, u: sc.u, slot: 4096, kind: self.m.number(b), t: n as i32 };
             s.launch(k.d_ffn1, (tn * (KX * XM / 2) as u32, 1), 160, &f);
             s.launch(k.d_ffn2, (tn * ((KX + 1) * H / 16) as u32, 1), 288, &FfnArgs { x: sc.y1, y: sc.part, ..f });
             self.stamp("experts in VRAM");

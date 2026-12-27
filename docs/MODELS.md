@@ -485,6 +485,15 @@ hf download ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF --include "*IQ2_XX
 - Nothing is ever written to the drive.
 - Two bits per number is little. GSQ-RCO spreads them so that it hurts least, but the original model is better.
 
+### DeepSeek finetunes and other files
+
+Other files of the same model can run if their experts are in these formats, another one in every block if need be: IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S and IQ3_XXS. Within a block, the first two matrices of its experts have to have the same one.
+
+- **Only IQ1_M, IQ2_XXS and IQ2_XS were run with a real model.** The other three were checked with made-up weights, on the graphics card and on the processor.
+- **The word table for the layers is needed too.** It is a file with "engram" in its name, 103 GiB, and belongs beside the model.
+- **Larger files keep more experts on the SSD** and are slower.
+- Files with experts in other formats, such as IQ3_S, Q2_K, MXFP4 or 4-bit ones, cannot run. The page says so before a download.
+
 Numbers and checks: [0.5.9](bench-results/v0.5.9/README.md) · [0.5.7](bench-results/v0.5.7/README.md)
 
 ## Pictures

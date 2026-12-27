@@ -161,8 +161,8 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
             }
 #endif
 #ifdef RAW
-        } else if constexpr (FMT == RAW0 || FMT == RAW1 || FMT == RAW2) { // as in the file, row after row: see raw.h
-            constexpr int FORM = FMT - RAW0;
+        } else if constexpr (FMT == RAW0 || FMT == RAW1 || FMT == RAW2 || FMT >= RAW3) { // as in the file, row after row: see raw.h
+            constexpr int FORM = FMT >= RAW3 ? FMT - RAW3 + 3 : FMT - RAW0;
 #pragma unroll
             for (int q = l; q < NN * (KS / 32); q += NT) {
                 const int r = q / (KS / 32), off = (q % (KS / 32)) * 32, row = row0 + at_row(r), c = (k0 + off) >> 5;

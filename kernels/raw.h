@@ -1,9 +1,14 @@
 // Weights in 1.75 to 2.3 bits as llama.cpp's files have them (IQ1_M, IQ2_XXS, IQ2_XS), read as they are: blocks of 256 weights that begin at
-// any even address. FORM 0: IQ1_M (56 bytes), 1: IQ2_XXS (66), 2: IQ2_XS (74). Only whole words at their own addresses are read.
+// any even address. FORM 0: IQ1_M (56 bytes), 1: IQ2_XXS (66), 2: IQ2_XS (74); in the kernels built with MORE also 3: IQ1_S (50), 4: IQ2_S
+// (82), 5: IQ3_XXS (98). Only whole words at their own addresses are read.
 #pragma once
 #include "gemv.h"
 
+#ifdef MORE
+DEV constexpr int raw_bytes(int form) { return form == 0 ? 56 : form == 1 ? 66 : form == 2 ? 74 : form == 3 ? 50 : form == 4 ? 82 : 98; }
+#else
 DEV constexpr int raw_bytes(int form) { return form == 0 ? 56 : form == 1 ? 66 : 74; }
+#endif
 template <int N> DEV void raw_words(const u8* p, u32 (&w)[N]) {
     const u64 at = (u64)p;
     const u32* q = (const u32*)(at & ~3ull);
@@ -39,6 +44,37 @@ template <int FORM> DEV Raw raw_block(const u8* p, int c) {
         for (int i = 0; i < 4; ++i) sgn |= even_sign(w[i >> 1] >> ((i & 1) * 16 + 9) & 127u) << i * 8;
         r.s[0] = d * (f32)(2u * (s & 15u) + 1u);
         r.s[1] = d * (f32)(2u * (s >> 4) + 1u);
+#ifdef MORE
+    } else if constexpr (FORM == 3) {
+        u32 w[1];
+        const f32 d = (f32) * (const f16*)p * 0.125f;
+        const u32 h = *(const u16*)(p + 34 + c * 2);                         // three bits for each index, three of scale, whether an eighth is taken off
+        raw_words(p + 2 + c * 4, w);
+        const u32 at = (GRID2_ONE + (h >> 15) * 2048u) * 0x10001u;
+        idx.x = ((w[0] & 255u) | (w[0] << 8 & 0xFF0000u) | (h & 7u) << 8 | (h >> 3 & 7u) << 24) + at;
+        idx.y = ((w[0] >> 16 & 255u) | (w[0] >> 8 & 0xFF0000u) | (h >> 6 & 7u) << 8 | (h >> 9 & 7u) << 24) + at;
+        r.s[0] = r.s[1] = d * (f32)(2u * (h >> 12 & 7u) + 1u);
+    } else if constexpr (FORM == 4) {
+        u32 w[1], g[1];
+        const f32 d = (f32) * (const f16*)p * 0.125f;
+        const u32 h = p[66 + c], s = p[74 + c];
+        raw_words(p + 2 + c * 4, w);
+        raw_words(p + 34 + c * 4, g);
+        idx.x = ((w[0] & 255u) | (w[0] << 8 & 0xFF0000u) | (h & 3u) << 8 | (h >> 2 & 3u) << 24) + 768u * 0x10001u;
+        idx.y = ((w[0] >> 16 & 255u) | (w[0] >> 8 & 0xFF0000u) | (h >> 4 & 3u) << 8 | (h >> 6) << 24) + 768u * 0x10001u;
+        sgn = g[0];
+        r.s[0] = d * (f32)(2u * (s & 15u) + 1u);
+        r.s[1] = d * (f32)(2u * (s >> 4) + 1u);
+    } else if constexpr (FORM == 5) {
+        u32 w[2];
+        const f32 d = (f32) * (const f16*)p * 0.25f;
+        const u32 g = (u32) * (const u16*)(p + 66 + c * 4) | (u32) * (const u16*)(p + 68 + c * 4) << 16;   // in halves: nothing behind the block is read
+        raw_words(p + 2 + c * 8, w);
+        idx.x = w[0]; idx.y = w[1];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) sgn |= even_sign(g >> i * 7 & 127u) << i * 8;
+        r.s[0] = r.s[1] = d * (f32)(2u * (g >> 28) + 1u);
+#endif
     } else {
         // the whole block begins at a multiple of 8 of its matrix, and so do its parts
         const u32 lo = *(const u32*)(p + c * 4), hi = *(const u16*)(p + 32 + c * 2);
@@ -51,6 +87,6 @@ template <int FORM> DEV Raw raw_block(const u8* p, int c) {
         r.s[0] = d * (f32)(2u * (s & 7u) + 1u);
         r.s[1] = d * (f32)(2u * (s >> 3 & 7u) + 1u);
     }
-    r.g = iq_bytes<0>(idx, sgn, 0);
+    r.g = iq_bytes<FORM == 5 ? 2 : 0>(idx, sgn, 0);
     return r;
 }

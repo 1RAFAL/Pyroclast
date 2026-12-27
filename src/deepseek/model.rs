@@ -30,8 +30,8 @@ pub const FINDERS: [usize; 8] = [2, 8, 14, 20, 24, 28, 32, 36];
 pub const OFFERS: usize = 20;
 /// The layers before which the table of word groups is added.
 pub const TABLES: [usize; 2] = [1, 14];
-/// Room for any expert: whole pages, so that places can be page-locked.
-pub const SLOT: usize = super::experts::LARGEST.next_multiple_of(4096);
+/// Room for any expert of the usual formats: whole pages, so that places can be page-locked.
+pub const SLOT: usize = super::experts::USUAL.next_multiple_of(4096);
 /// In how many pieces an expert is read from the SSD: when it is needed at once, and when many are.
 const PIECES: [u8; 2] = [6, 3];
 
@@ -74,6 +74,8 @@ pub struct Model {
     pub draft: Option<Draft>, /// the class of each layer's experts, and the sizes
     classes: (Vec<u8>, crate::store::Sizes),
     pub blocks: Vec<Block>,
+    /// whether an expert has a format that is not one of the usual three
+    pub more: bool,
     pub head: Mat,
     pub norm: Ptr,
     pub turns: [Ptr; 2],      // turns per position: the plain way (layers 0 and 1), the stretched way
@@ -179,7 +181,7 @@ impl Loader<'_> {
         let ty = |g: &Gguf, which: usize| -> Result<u32, String> {
             let t = g.tensor(&exps(b, which))?;
             let k = if which == 2 { M } else { H };
-            if t.dims != [k, N / k, EXPERTS] || !matches!(t.ty, gguf::IQ1_M | gguf::IQ2_XXS | gguf::IQ2_XS) { return Err(format!("{}: experts of type {} {:?} are not supported", t.name, t.ty, t.dims)); }
+            if t.dims != [k, N / k, EXPERTS] || !super::raw::known(t.ty) { return Err(format!("{}: experts of type {} {:?} are not supported", t.name, t.ty, t.dims)); }
             Ok(t.ty)
         };
         let kind = Kind { up: ty(self.g, 0)?, down: ty(self.g, 2)? };
@@ -389,7 +391,8 @@ impl Model {
                 (Some(d), (vram, VOCAB * 512))
             }
         };
-        Ok(Model { draft, classes, blocks, head, norm, turns, table, rows, store: Store::none(), names: vec![], source: None, later, host: n + crate::rows::CACHE + more.1, embed_dev, ctx, vram: l.v.total + more.0 })
+        let wider = blocks.iter().any(|b| !b.kind.usual());
+        Ok(Model { draft, classes, more: wider, blocks, head, norm, turns, table, rows, store: Store::none(), names: vec![], source: None, later, host: n + crate::rows::CACHE + more.1, embed_dev, ctx, vram: l.v.total + more.0 })
     }
     fn kinds(&self) -> Vec<Kind> { self.blocks.iter().map(|b| b.kind).collect() }
     /// Loads the experts into `places` places in RAM; the ones with an address in `direct` end up there, in VRAM, and only there.
@@ -425,8 +428,11 @@ impl Model {
     }
     pub fn all(&self) -> usize { MOE * EXPERTS }
     pub fn moe_blocks(&self) -> Vec<usize> { (0..BLOCKS).collect() }
-    pub fn code(&self) -> &'static [u8] { hip::gpu().deepseek() }
-    pub fn slot(&self) -> usize { SLOT }
+    /// Files with experts in the usual three formats have kernels made for those alone.
+    pub fn code(&self) -> &'static [u8] { if self.more { hip::gpu().deepseekm() } else { hip::gpu().deepseek() } }
+    /// What those kernels call the experts of a layer.
+    pub fn number(&self, layer: usize) -> i32 { self.blocks[layer].kind.number(self.more) }
+    pub fn slot(&self) -> usize { SLOT.max(self.classes.1.large()) }
     /// The layers differ by a third: places come in classes.
     pub fn places(&self) -> crate::store::Sizes { self.classes.1.clone() }
     pub fn class(&self, id: usize) -> u8 { self.classes.0[id / EXPERTS] }

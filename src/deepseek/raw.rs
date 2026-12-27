@@ -1,40 +1,57 @@
-// Rows of weights in IQ1_M, IQ2_XXS and IQ2_XS times a vector, straight from the bytes of the model file, FP32 sums.
+// Rows of weights in IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S and IQ3_XXS times a vector, straight from the bytes of the model file, FP32 sums.
 //
 // Qwen4's experts are sorted into another layout (qwen4/iq.rs), which takes 3.6 bits per weight. Here that would be nearly twice the
-// file's 1.75 to 2.3 bits, and memory is what DeepSeek is short of. So an expert stays as it is, wherever it lies: on the SSD, in RAM, in VRAM.
+// file's 1.6 to 3.1 bits, and memory is what DeepSeek is short of. So an expert stays as it is, wherever it lies: on the SSD, in RAM, in VRAM.
 //
-// A block has 256 weights of a row. It is opened first: which entry of a codebook each group of 8 weights is, which weights are negative,
+// A block has 256 weights of a row. It is opened first: which entry of a codebook each group of 8 weights (4 with IQ3_XXS) is, which weights are negative,
 // and what each 16 of them are multiplied by. Entry times scale is exact in f32. Every row has four sums of 16 lanes, weights 0-15, 16-31,
 // 32-47 and 48-63 of every 64; the AVX2 code does the same in the same order.
 //
 // For a few tokens AVX-512 has code of its own (`few`), which multiplies a block's scales in at the end instead of first. It is as exact,
 // but adds in another order: its last bits differ from those of the code for many tokens and of AVX2.
 use crate::cpu::wide;
-use crate::gguf::{f16_to_f32, IQ1_M, IQ2_XS, IQ2_XXS};
-use crate::qwen4::iq;
+use crate::gguf::{f16_to_f32, IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_XXS};
+use crate::qwen4::{iq, kq};
+use crate::qwen4::grids::{LEVELS3X, X3_AT};
 use std::arch::x86_64::*;
 use std::sync::OnceLock;
 
+/// The formats an expert may have, in the kernels' order; those for the first three are made for them alone.
+pub const ALL: [u32; 6] = [IQ1_M, IQ2_XXS, IQ2_XS, IQ1_S, IQ2_S, IQ3_XXS];
+pub fn usual(ty: u32) -> bool { ALL[..3].contains(&ty) }
 /// Bytes of 256 weights.
-pub const fn block(ty: u32) -> usize { match ty { IQ1_M => 56, IQ2_XXS => 66, IQ2_XS => 74, _ => 0 } }
+pub const fn block(ty: u32) -> usize { match ty { IQ1_S => 50, IQ1_M => 56, IQ2_XXS => 66, IQ2_XS => 74, IQ2_S => 82, IQ3_XXS => 98, _ => 0 } }
+/// Whether the entries have their signs, as those of the codebook of IQ1_M and IQ1_S do, and no bits for them follow.
+const fn one(ty: u32) -> bool { ty == IQ1_M || ty == IQ1_S }
+/// What a format multiplies every weight by besides the block's f16.
+const fn eighths(ty: u32) -> f32 { if ty == IQ3_XXS { 0.25 } else { 0.125 } }
+/// The weights of a block of the file, and one with whatever in it: for checks.
+pub fn values(ty: u32, b: &[u8]) -> Vec<f32> { if ty == IQ1_S { kq::values(ty, b) } else { iq::values(ty, b) } }
+pub use iq::made_up;
 /// Bytes of `n` weights.
 pub const fn bytes(ty: u32, n: usize) -> usize { n / 256 * block(ty) }
 pub fn known(ty: u32) -> bool { block(ty) != 0 }
 
-/// `two`: the sizes of IQ2_XXS's 256 entries, then of IQ2_XS's 512, as f32. `one`: IQ1_M's 4096 as signed bytes; as f32 they would not
+/// `two`: the sizes of IQ2_XXS's 256 entries, then of IQ2_XS's 512 and IQ2_S's 1024, as f32. `one`: IQ1_M's 4096 as signed bytes; as f32 they would not
 /// fit into the first-level cache.
 #[repr(C, align(64))]
 /// For AVX-512, which takes the entries apart in its registers: `code2` has 2 bits for each of an entry's 8 sizes, which one of `size2` it is,
 /// `code1` 4 bits for each of IQ1_M's, which one of `size1`. `bytes2`: the 4 sizes and the same below zero, 64 too large, over and over.
-struct Tables { two: [[f32; 8]; 768], one: [u64; 4096], code2: [u16; 768], code1: [u32; 4096], size2: [f32; 16], size1: [f32; 16], bytes2: [u8; 64] }
+/// IQ3_XXS's 256 entries of 4 weights: `three` as f32, `four` as bytes, `bytes3` the first weight of all, then the second and so on;
+/// `code3` 3 bits for each, which one of `size3`.
+struct Tables { two: [[f32; 8]; S_END], one: [u64; 4096], code2: [u16; S_END], code1: [u32; 4096], size2: [f32; 16], size1: [f32; 16], bytes2: [u8; 64],
+    size3: [f32; 16], bytes3: [[u8; 256]; 4], code3: [u16; 256], four: [u32; 256], three: [[f32; 4]; 256] }
+const S_AT: usize = 768;     // where IQ2_S's begin
+const S_END: usize = 1792;
 const ONE_AT: usize = 1792; // where IQ1_M's entries begin in iq::Grids
 fn tables() -> &'static Tables {
     static T: OnceLock<Box<Tables>> = OnceLock::new();
     T.get_or_init(|| {
         let g = &iq::tables().eight;
+        let four = &iq::tables().four[X3_AT..];
         // the different numbers that entries consist of: few
         let few = |of: &[u64]| { let mut v: Vec<i8> = of.iter().flat_map(|e| e.to_le_bytes()).map(|b| b as i8).collect(); v.sort(); v.dedup(); v };
-        let (s2, s1) = (few(&g[..768]), few(&g[ONE_AT..ONE_AT + 4096]));
+        let (s2, s1) = (few(&g[..S_END]), few(&g[ONE_AT..ONE_AT + 4096]));
         assert!(s2.len() <= 4 && s1.len() <= 16 && s2.iter().all(|v| v.abs() < 64));
         let code = |e: u64, s: &[i8], bits: usize| (0..8).map(|i| (s.iter().position(|&v| v == (e >> (8 * i)) as i8).unwrap() as u32) << (bits * i)).sum::<u32>();
         Box::new(Tables {
@@ -42,6 +59,9 @@ fn tables() -> &'static Tables {
             code2: std::array::from_fn(|e| code(g[e], &s2, 2) as u16), code1: std::array::from_fn(|e| code(g[ONE_AT + e], &s1, 4)),
             size2: std::array::from_fn(|i| s2.get(i % 4).map_or(0.0, |&v| v as f32)), size1: std::array::from_fn(|i| s1.get(i).map_or(0.0, |&v| v as f32)),
             bytes2: std::array::from_fn(|i| { let v = s2.get(i % 4).map_or(0, |&v| v as i32); (64 + if i & 4 > 0 { -v } else { v }) as u8 }),
+            size3: std::array::from_fn(|i| LEVELS3X[i % 8] as f32), bytes3: std::array::from_fn(|j| std::array::from_fn(|e| (four[e] >> (8 * j)) as u8)),
+            code3: std::array::from_fn(|e| (0..4).map(|j| (LEVELS3X.iter().position(|&v| v == (four[e] >> (8 * j)) as u8).unwrap() as u16) << (3 * j)).sum()),
+            four: std::array::from_fn(|e| four[e]), three: std::array::from_fn(|e| std::array::from_fn(|j| (four[e] >> (8 * j)) as u8 as f32)),
         })
     })
 }
@@ -61,7 +81,8 @@ unsafe fn unit<const TY: u32>(b: *const u8) -> u16 {
 
 mod w512 {
     use super::*;
-    /// The same with the entries' codes in place of their numbers: of two entries per word, or of one with IQ1_M.
+    /// The same with the entries' codes in place of their numbers: of two entries per word. With IQ1_M, IQ1_S (two bytes) and IQ3_XXS (one)
+    /// the numbers as they are.
     #[repr(C, align(64))]
     struct Codes { code: [u32; 32], sc: [f32; 16], sgn: [u32; 8] }
     const NO_CODES: Codes = Codes { code: [0; 32], sc: [0.0; 16], sgn: [0; 8] };
@@ -80,7 +101,7 @@ mod w512 {
         // not through a register whose other parts are kept: every block would wait for the one before
         let half: __m128i;
         std::arch::asm!("vmovd {}, {:e}", out(xmm_reg) half, in(reg) unit::<TY>(b) as u32, options(pure, nomem, nostack, preserves_flags));
-        let d = _mm512_broadcastss_ps(_mm_mul_ss(_mm_cvtph_ps(half), _mm_set_ss(0.125)));
+        let d = _mm512_broadcastss_ps(_mm_mul_ss(_mm_cvtph_ps(half), _mm_set_ss(eighths(TY))));
         let scales = |s: __m512i| _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_or_si512(_mm512_slli_epi32::<1>(s), _mm512_set1_epi32(1))), d);
         let mut sgn = _mm256_setzero_si256();
         let (idx, sc): (__m512i, __m512i) = { let (idx, sc): (__m512i, __m512i);
@@ -104,6 +125,39 @@ mod w512 {
                 let low = _mm_set1_epi8(15);
                 sc = _mm512_cvtepu8_epi32(_mm_unpacklo_epi8(_mm_and_si128(v, low), _mm_and_si128(_mm_srli_epi16::<4>(v), low)));
             }
+            // the low bytes of 32 indices; per 32 weights three more bits for each, 3 bits of scale, and which half of the codebook
+            IQ1_S => {
+                let q = _mm_loadu_si128(b.add(34) as _);
+                let w = _mm512_cvtepu16_epi64(q);
+                let w = _mm512_or_si512(w, _mm512_slli_epi64::<16>(w));
+                let w = _mm512_or_si512(w, _mm512_slli_epi64::<32>(w));
+                let more = _mm512_and_si512(_mm512_srlv_epi16(w, _mm512_set1_epi64(0x0009_0006_0003_0000)), _mm512_set1_epi16(7));
+                let half = _mm512_and_si512(_mm512_srli_epi16::<4>(w), _mm512_set1_epi16(0x800));
+                idx = _mm512_or_si512(_mm512_or_si512(_mm512_cvtepu8_epi16(_mm256_loadu_si256(b.add(2) as _)), _mm512_slli_epi16::<8>(more)), half);
+                let s = _mm256_and_si256(_mm256_srli_epi32::<12>(_mm256_cvtepu16_epi32(q)), _mm256_set1_epi32(7));
+                sc = _mm512_permutexvar_epi32(_mm512_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7), _mm512_castsi256_si512(s));
+            }
+            // the low bytes of 32 indices, all signs, two more bits for each index, then the scales, 4 bits each
+            IQ2_S => {
+                let w = _mm512_cvtepu8_epi64(_mm_loadl_epi64(b.add(66) as _));
+                let w = _mm512_or_si512(w, _mm512_slli_epi64::<16>(w));
+                let w = _mm512_or_si512(w, _mm512_slli_epi64::<32>(w));
+                let more = _mm512_and_si512(_mm512_srlv_epi16(w, _mm512_set1_epi64(0x0006_0004_0002_0000)), _mm512_set1_epi16(3));
+                idx = _mm512_or_si512(_mm512_cvtepu8_epi16(_mm256_loadu_si256(b.add(2) as _)), _mm512_slli_epi16::<8>(more));
+                sgn = _mm256_loadu_si256(b.add(34) as _);
+                let v = _mm_loadl_epi64(b.add(74) as _);
+                let low = _mm_set1_epi8(15);
+                sc = _mm512_cvtepu8_epi32(_mm_unpacklo_epi8(_mm_and_si128(v, low), _mm_and_si128(_mm_srli_epi16::<4>(v), low)));
+            }
+            // 64 indices, then 8 times four times 7 bits of signs and the scale
+            IQ3_XXS => {
+                idx = _mm512_loadu_si512(b.add(2) as _);
+                let a = _mm256_loadu_si256(b.add(66) as _);
+                let part = |v: __m256i, m: i32| _mm256_and_si256(v, _mm256_set1_epi32(m));
+                let s = _mm256_or_si256(_mm256_or_si256(part(a, 0x7F), part(_mm256_slli_epi32::<1>(a), 0x7F00)), _mm256_or_si256(part(_mm256_slli_epi32::<2>(a), 0x7F0000), part(_mm256_slli_epi32::<3>(a), 0x7F000000)));
+                sgn = eighth(s);
+                sc = _mm512_permutexvar_epi32(_mm512_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7), _mm512_castsi256_si512(_mm256_srli_epi32::<28>(a)));
+            }
             // the low bytes of 32 indices, four more bits for each, four words with four scales of 3 bits
             _ => {
                 let (v, low) = (_mm_loadu_si128(b.add(32) as _), _mm_set1_epi8(15));
@@ -123,6 +177,7 @@ mod w512 {
         let code = match TY {
             IQ2_XXS => four(0, bit(64), bit(128)),
             IQ2_XS => { let (b6, b7) = (bit(64), bit(128)); _mm512_mask_blend_epi16(bit(256), four(8, b6, b7), four(16, b6, b7)) }
+            IQ2_S => { let (b6, b7, b8) = (bit(64), bit(128), bit(256)); _mm512_mask_blend_epi16(bit(512), _mm512_mask_blend_epi16(b8, four(24, b6, b7), four(32, b6, b7)), _mm512_mask_blend_epi16(b8, four(40, b6, b7), four(48, b6, b7))) }
             _ => idx,
         };
         (code, sgn, scales(sc))
@@ -132,7 +187,7 @@ mod w512 {
     unsafe fn open<const TY: u32>(b: *const u8, t: &Tables, o: &mut Codes) {
         let (code, sgn, sc) = parts::<TY>(b, t);
         _mm512_store_si512(o.code.as_mut_ptr() as _, code);
-        if TY != IQ1_M { _mm256_store_si256(o.sgn.as_mut_ptr() as _, sgn); }
+        if !one(TY) { _mm256_store_si256(o.sgn.as_mut_ptr() as _, sgn); }
         _mm512_store_ps(o.sc.as_mut_ptr(), sc);
         // read back piece by piece: left alone, the compiler replaces the 48 cheap loads by twice as many shuffles
         std::arch::asm!("/* {0} */", in(reg) o as *mut Codes, options(nostack, preserves_flags));
@@ -142,7 +197,16 @@ mod w512 {
     #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
     unsafe fn weights<const TY: u32>(o: &Codes, t: &Tables, c: usize) -> [__m512; 2] {
         let sc = |i: usize| _mm512_set1_ps(*o.sc.get_unchecked(c * 2 + i));
-        if TY == IQ1_M {
+        let s = (o.sgn.as_ptr() as *const __mmask16).add(c * 2);
+        if TY == IQ3_XXS {
+            let w = |i: usize, k: __mmask16| {
+                let e = |l: usize| *t.four.get_unchecked(*(o.code.as_ptr() as *const u8).add(c * 8 + i * 4 + l) as usize) as i32;
+                let v = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_setr_epi32(e(0), e(1), e(2), e(3)))), sc(i));
+                _mm512_mask_xor_ps(v, k, v, _mm512_set1_ps(-0.0))
+            };
+            return [w(0, _load_mask16(s)), w(1, _load_mask16(s.add(1)))];
+        }
+        if one(TY) {
             let size = _mm512_load_ps(t.size1.as_ptr());
             let by = _mm512_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28, 0, 4, 8, 12, 16, 20, 24, 28);
             let w = |i: usize| {
@@ -158,7 +222,6 @@ mod w512 {
             let v = _mm512_mul_ps(_mm512_permutevar_ps(size, _mm512_srlv_epi32(_mm512_set1_epi32(*o.code.get_unchecked(c * 2 + i) as i32), by)), sc(i));
             _mm512_mask_xor_ps(v, k, v, _mm512_set1_ps(-0.0))
         };
-        let s = (o.sgn.as_ptr() as *const __mmask16).add(c * 2);
         [w(0, _load_mask16(s)), w(1, _load_mask16(s.add(1)))]
     }
     /// The vector x as `few` wants it: of every 256 numbers first those that the 16 scales of a block meet first, then the next 16.
@@ -193,7 +256,7 @@ mod w512 {
         macro_rules! all { ($f:ident: $($j:literal)*) => { $( $f!($j); )* } }
         let t = tables();
         let mut p = m.add(r0 * kb * block(TY));
-        let (size, minus) = (if TY == IQ1_M { _mm512_load_ps(t.size1.as_ptr()) } else { _mm512_load_ps(t.size2.as_ptr()) }, _mm512_set1_epi32(i32::MIN));
+        let (size, minus) = (if one(TY) { _mm512_load_ps(t.size1.as_ptr()) } else { _mm512_load_ps(t.size2.as_ptr()) }, _mm512_set1_epi32(i32::MIN));
         let mut sum = [_mm512_setzero_ps(); T];
         let (mut b, mut r) = (0, 0);
         macro_rules! end { ($a:ident, $s:expr) => {
@@ -202,7 +265,7 @@ mod w512 {
             if b == kb { for i in 0..T { *out[i].add(r) = _mm512_reduce_add_ps(sum[i]); sum[i] = _mm512_setzero_ps(); } (b, r) = (0, r + 1); }
         } }
         let n = (r1 - r0) * kb;
-        if TY == IQ1_M {
+        if one(TY) {
             // An entry is one of too many for registers: they are looked up one by one. A block is opened, its entries are looked up one
             // round later, and it is used three rounds after that: by then what was stored can be read again in larger pieces, and the
             // three kinds of work, which need different parts of the core, go on side by side.
@@ -237,6 +300,35 @@ mod w512 {
                     end!(a, sc[c]);
                 }
             }
+        } else if TY == IQ3_XXS {
+            // four entries for each 16 weights: the codes of two of them fit into a lane, so there are two registers
+            let size = _mm512_load_ps(t.size3.as_ptr());
+            let part = |i: usize| _mm512_load_si512(t.code3.as_ptr().add(i * 32) as _);
+            let look = |x: __m512i| {
+                let (b6, b7) = (_mm512_test_epi16_mask(x, _mm512_set1_epi16(64)), _mm512_test_epi16_mask(x, _mm512_set1_epi16(128)));
+                let two = |i: usize| _mm512_permutex2var_epi16(part(i), x, part(i + 1));
+                _mm512_mask_blend_epi16(b7, _mm512_mask_blend_epi16(b6, two(0), two(2)), _mm512_mask_blend_epi16(b6, two(4), two(6)))
+            };
+            let (even, odd) = (_mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30), _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31));
+            for _ in 0..n {
+                _mm_prefetch::<_MM_HINT_T0>(p.add(AHEAD) as _);
+                _mm_prefetch::<_MM_HINT_T0>(p.add(AHEAD + 64) as _);
+                let (idx, sgn, s) = parts::<TY>(p, t);
+                p = p.add(block(TY));
+                let (l, h) = (look(_mm512_cvtepu8_epi16(_mm512_castsi512_si256(idx))), look(_mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64::<1>(idx))));
+                let (c0, c1) = (_mm512_permutex2var_epi32(l, even, h), _mm512_permutex2var_epi32(l, odd, h));
+                let mut sgn = _mm512_slli_epi32::<16>(_mm512_cvtepu16_epi32(sgn));
+                let mut a = [[_mm512_setzero_ps(); 4]; T];
+                macro_rules! one { ($j:literal) => {
+                    let c = _mm512_srli_epi32::<{ $j % 8 / 4 * 16 + $j % 4 * 3 }>(if $j < 8 { c0 } else { c1 });
+                    let v = _mm512_castsi512_ps(_mm512_ternarylogic_epi32::<0x78>(_mm512_castps_si512(_mm512_permutexvar_ps(c, size)), sgn, minus));
+                    sgn = double(sgn);
+                    for i in 0..T { a[i][$j % 4] = _mm512_fmadd_ps(v, _mm512_load_ps(x[i].add(b * 256 + $j * 16)), a[i][$j % 4]); }
+                } }
+                all!(one: 15 14 13 12 11 10 9 8 7 6 5 4 3 2 1 0);
+                let _ = sgn;
+                end!(a, s);
+            }
         } else {
             for _ in 0..n {
                 _mm_prefetch::<_MM_HINT_T0>(p.add(AHEAD) as _);
@@ -258,6 +350,11 @@ mod w512 {
                 end!(a, s);
             }
         }
+    }
+    #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,f16c")]
+    pub unsafe fn few_n<const TY: u32>(m: *const u8, kb: usize, r0: usize, r1: usize, x: &[*const f32], y: &[*mut f32]) {
+        macro_rules! by { ($($n:literal)*) => { match x.len() { $($n => few::<TY, $n>(m, kb, r0, r1, x.try_into().unwrap(), y.try_into().unwrap()),)* _ => unreachable!() } } }
+        by!(1 2 3 4 5 6)
     }
     #[cfg(test)] #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,f16c")]
     pub unsafe fn few_one<const TY: u32>(m: *const u8, kb: usize, r0: usize, r1: usize, x: *const f32, y: *mut f32) { few::<TY, 1>(m, kb, r0, r1, &[x], &[y]) }
@@ -334,7 +431,7 @@ mod w512 {
         }
         Spread(s)
     };
-    /// What `few` does with IQ2_XXS and IQ2_XS, with vectors that went through `digits`. 64 weights share a register, and 16 of them that have
+    /// What `few` does with formats whose signs lie apart, with vectors that went through `digits`. 64 weights share a register, and 16 of them that have
     /// the same scale are summed as whole numbers, digit by digit, without any rounding. With any T the bits are the same.
     #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,f16c,avx512vbmi,avx512vnni")]
     pub unsafe fn dense<const TY: u32, const T: usize>(m: *const u8, kb: usize, r0: usize, r1: usize, x: &[*const f32; T], out: &[*mut f32; T]) {
@@ -368,6 +465,20 @@ mod w512 {
             let (code, sgn, s) = parts::<TY>(p, t);
             p = p.add(block(TY));
             let sgn = _mm512_cvtepu16_epi32(sgn);
+            if TY == IQ3_XXS {
+                // the entries of the same quarter of all sixteens beside each other; then the four weights of each, from four tables
+                let idx = _mm512_shuffle_epi8(code, _mm512_set4_epi32(0x0F0B0703, 0x0E0A0602, 0x0D090501, 0x0C080400));
+                let top = _mm512_movepi8_mask(idx);
+                let part = |j: usize, i: usize| _mm512_load_si512(t.bytes3.as_ptr().cast::<u8>().add(j * 256 + i * 64) as _);
+                let look = |j: usize| _mm512_mask_blend_epi8(top, _mm512_permutex2var_epi8(part(j, 0), idx, part(j, 1)), _mm512_permutex2var_epi8(part(j, 2), idx, part(j, 3)));
+                let (e0, e1, e2, e3) = (look(0), look(1), look(2), look(3));
+                let (l, h, m, n) = (_mm512_unpacklo_epi8(e0, e1), _mm512_unpackhi_epi8(e0, e1), _mm512_unpacklo_epi8(e2, e3), _mm512_unpackhi_epi8(e2, e3));
+                let over = _mm512_set1_epi8(OVER);
+                let one = |r: usize, v: __m512i| _mm512_mask_sub_epi8(_mm512_add_epi8(over, v), _mm512_test_epi8_mask(spread(4 + r, sgn), _mm512_set1_epi8(4)), over, v);
+                let w = [one(0, _mm512_unpacklo_epi16(l, m)), one(1, _mm512_unpackhi_epi16(l, m)), one(2, _mm512_unpacklo_epi16(h, n)), one(3, _mm512_unpackhi_epi16(h, n))];
+                meet!(w, s);
+                continue;
+            }
             // two bits say which size, the third which sign; the table does not mind the others
             let one = |r: usize| _mm512_permutexvar_epi8(_mm512_ternarylogic_epi32::<0xE4>(spread(r, code), spread(4 + r, sgn), three), bytes);
             let w = [one(0), one(1), one(2), one(3)];
@@ -439,7 +550,7 @@ mod w256 {
     #[inline]
     #[target_feature(enable = "avx2,fma,f16c")]
     unsafe fn open<const TY: u32>(b: *const u8, o: &mut Open) {
-        let d = _mm256_broadcastss_ps(_mm_mul_ss(_mm_cvtph_ps(_mm_cvtsi32_si128(unit::<TY>(b) as i32)), _mm_set_ss(0.125)));
+        let d = _mm256_broadcastss_ps(_mm_mul_ss(_mm_cvtph_ps(_mm_cvtsi32_si128(unit::<TY>(b) as i32)), _mm_set_ss(eighths(TY))));
         let scales = |s: __m256i| _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_or_si256(_mm256_slli_epi32::<1>(s), _mm256_set1_epi32(1))), d);
         let low = _mm_set1_epi8(15);
         let ip = o.idx.as_mut_ptr();
@@ -470,6 +581,51 @@ mod w256 {
                 _mm256_store_ps(sp, scales(_mm256_cvtepu8_epi32(n)));
                 _mm256_store_ps(sp.add(8), scales(_mm256_cvtepu8_epi32(_mm_srli_si128::<8>(n))));
             }
+            // the numbers' upper bits are moved to their place by a product, as words cannot be shifted one by one here
+            IQ1_S => {
+                let q = _mm_loadu_si128(b.add(34) as _);
+                let entry = |at: usize, q: __m128i| {
+                    let w = _mm256_cvtepu16_epi64(q);
+                    let w = _mm256_or_si256(w, _mm256_slli_epi64::<16>(w));
+                    let w = _mm256_or_si256(w, _mm256_slli_epi64::<32>(w));
+                    let more = _mm256_and_si256(_mm256_srli_epi16::<1>(_mm256_mullo_epi16(w, _mm256_set1_epi64x(0x0001_0008_0040_0200))), _mm256_set1_epi16(0x700));
+                    let half = _mm256_and_si256(_mm256_srli_epi16::<4>(w), _mm256_set1_epi16(0x800));
+                    _mm256_or_si256(_mm256_cvtepu8_epi16(_mm_loadu_si128(b.add(at) as _)), _mm256_or_si256(more, half))
+                };
+                _mm256_store_si256(ip as _, entry(2, q));
+                _mm256_store_si256(ip.add(16) as _, entry(18, _mm_srli_si128::<8>(q)));
+                let s = _mm256_and_si256(_mm256_srli_epi32::<12>(_mm256_cvtepu16_epi32(q)), _mm256_set1_epi32(7));
+                _mm256_store_ps(sp, scales(_mm256_permutevar8x32_epi32(s, _mm256_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3))));
+                _mm256_store_ps(sp.add(8), scales(_mm256_permutevar8x32_epi32(s, _mm256_setr_epi32(4, 4, 5, 5, 6, 6, 7, 7))));
+            }
+            IQ2_S => {
+                let q = _mm_loadl_epi64(b.add(66) as _);
+                let entry = |at: usize, q: __m128i| {
+                    let w = _mm256_cvtepu8_epi64(q);
+                    let w = _mm256_or_si256(w, _mm256_slli_epi64::<16>(w));
+                    let w = _mm256_or_si256(w, _mm256_slli_epi64::<32>(w));
+                    let more = _mm256_and_si256(_mm256_mullo_epi16(w, _mm256_set1_epi64x(0x0004_0010_0040_0100)), _mm256_set1_epi16(0x300));
+                    _mm256_add_epi16(_mm256_or_si256(_mm256_cvtepu8_epi16(_mm_loadu_si128(b.add(at) as _)), more), _mm256_set1_epi16(S_AT as i16))
+                };
+                _mm256_store_si256(ip as _, entry(2, q));
+                _mm256_store_si256(ip.add(16) as _, entry(18, _mm_srli_si128::<4>(q)));
+                _mm256_store_si256(o.sgn.as_mut_ptr() as _, _mm256_loadu_si256(b.add(34) as _));
+                let v = _mm_loadl_epi64(b.add(74) as _);
+                let n = _mm_unpacklo_epi8(_mm_and_si128(v, low), _mm_and_si128(_mm_srli_epi16::<4>(v), low));
+                _mm256_store_ps(sp, scales(_mm256_cvtepu8_epi32(n)));
+                _mm256_store_ps(sp.add(8), scales(_mm256_cvtepu8_epi32(_mm_srli_si128::<8>(n))));
+            }
+            IQ3_XXS => { // the numbers of its 64 entries stay bytes
+                _mm256_store_si256(ip as _, _mm256_loadu_si256(b.add(2) as _));
+                _mm256_store_si256(ip.add(16) as _, _mm256_loadu_si256(b.add(34) as _));
+                let a = _mm256_loadu_si256(b.add(66) as _);
+                let part = |v: __m256i, m: i32| _mm256_and_si256(v, _mm256_set1_epi32(m));
+                let s = _mm256_or_si256(_mm256_or_si256(part(a, 0x7F), part(_mm256_slli_epi32::<1>(a), 0x7F00)), _mm256_or_si256(part(_mm256_slli_epi32::<2>(a), 0x7F0000), part(_mm256_slli_epi32::<3>(a), 0x7F000000)));
+                _mm256_store_si256(o.sgn.as_mut_ptr() as _, eighth(s));
+                let sc = _mm256_srli_epi32::<28>(a);
+                _mm256_store_ps(sp, scales(_mm256_permutevar8x32_epi32(sc, _mm256_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3))));
+                _mm256_store_ps(sp.add(8), scales(_mm256_permutevar8x32_epi32(sc, _mm256_setr_epi32(4, 4, 5, 5, 6, 6, 7, 7))));
+            }
             _ => {
                 let v = _mm_loadu_si128(b.add(32) as _);
                 let (l, h) = (_mm_and_si128(v, low), _mm_and_si128(_mm_srli_epi16::<4>(v), low));
@@ -489,14 +645,18 @@ mod w256 {
     unsafe fn weights<const TY: u32>(o: &Open, t: &Tables, c: usize) -> [__m256; 4] {
         let e = |l: usize| *o.idx.get_unchecked(c * 4 + l) as usize;
         let sc = |l: usize| _mm256_broadcast_ss(o.sc.get_unchecked(c * 2 + l / 2));
-        if TY == IQ1_M {
+        if one(TY) {
             let w = |l: usize| _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(t.one.as_ptr().add(e(l)) as _))), sc(l));
             return [w(0), w(1), w(2), w(3)];
         }
         let s = _mm256_set1_epi32(*o.sgn.get_unchecked(c) as i32);
         let w = |l: usize, up: __m256i| {
             let minus = _mm256_and_ps(_mm256_castsi256_ps(_mm256_sllv_epi32(s, up)), _mm256_set1_ps(-0.0));
-            _mm256_xor_ps(_mm256_mul_ps(_mm256_load_ps(t.two.get_unchecked(e(l)).as_ptr()), sc(l)), minus)
+            let sizes = if TY == IQ3_XXS {
+                let half = |i: usize| _mm_load_ps(t.three.get_unchecked(*(o.idx.as_ptr() as *const u8).add(c * 8 + l * 2 + i) as usize).as_ptr());
+                _mm256_set_m128(half(1), half(0))
+            } else { _mm256_load_ps(t.two.get_unchecked(e(l)).as_ptr()) };
+            _mm256_xor_ps(_mm256_mul_ps(sizes, sc(l)), minus)
         };
         [w(0, _mm256_setr_epi32(31, 30, 29, 28, 27, 26, 25, 24)), w(1, _mm256_setr_epi32(23, 22, 21, 20, 19, 18, 17, 16)),
          w(2, _mm256_setr_epi32(15, 14, 13, 12, 11, 10, 9, 8)), w(3, _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0))]
@@ -563,11 +723,11 @@ mod w256 {
     }
 }
 
-macro_rules! by_type { ($ty:expr, $m:ident :: $f:ident ( $($a:expr),* )) => { match $ty { IQ1_M => $m::$f::<IQ1_M>($($a),*), IQ2_XXS => $m::$f::<IQ2_XXS>($($a),*), IQ2_XS => $m::$f::<IQ2_XS>($($a),*), _ => unreachable!("type {} is not read here", $ty) } } }
+macro_rules! by_type { ($ty:expr, $m:ident :: $f:ident ( $($a:expr),* )) => { match $ty { IQ1_M => $m::$f::<IQ1_M>($($a),*), IQ2_XXS => $m::$f::<IQ2_XXS>($($a),*), IQ2_XS => $m::$f::<IQ2_XS>($($a),*), IQ1_S => $m::$f::<IQ1_S>($($a),*), IQ2_S => $m::$f::<IQ2_S>($($a),*), IQ3_XXS => $m::$f::<IQ3_XXS>($($a),*), _ => unreachable!("type {} is not read here", $ty) } } }
 /// Tokens up to which `rows` is the faster way.
 pub const FEW: usize = 6;
 /// Whether the processor has what `dense` needs: Zen 4 and later, Ice Lake and later.
-pub fn bytewise(ty: u32) -> bool { static B: OnceLock<bool> = OnceLock::new(); *B.get_or_init(|| is_x86_feature_detected!("avx512vbmi") && is_x86_feature_detected!("avx512vnni")) && ty != IQ1_M }
+pub fn bytewise(ty: u32) -> bool { static B: OnceLock<bool> = OnceLock::new(); *B.get_or_init(|| is_x86_feature_detected!("avx512vbmi") && is_x86_feature_detected!("avx512vnni")) && !one(ty) }
 /// Rows `r0..r1` of matrices of type `ty` with `k` columns, times each x: `m` lists them with a place for each result, which begins with
 /// row r0. The bits do not depend on how many tokens there are, up to FEW of them.
 pub unsafe fn rows(ty: u32, m: &[(*const u8, &[*mut f32])], k: usize, r0: usize, r1: usize, x: &[*const f32]) {
@@ -583,8 +743,8 @@ pub unsafe fn rows(ty: u32, m: &[(*const u8, &[*mut f32])], k: usize, r0: usize,
         for (i, &x) in x.iter().enumerate() { if dense { w512::digits(x, k / 256, to.add(i * len)); } else { w512::turn(x, k / 256, to.add(i * len)); } }
         for (m, y) in m {
             macro_rules! tokens { ($($n:literal)*) => { match x.len() { $($n => { let (x, y): ([*const f32; $n], [*mut f32; $n]) = (std::array::from_fn(|i| to.add(i * len) as _), std::array::from_fn(|i| y[i]));
-                if dense { match ty { IQ2_XXS => w512::dense::<IQ2_XXS, $n>(*m, k / 256, r0, r1, &x, &y), IQ2_XS => w512::dense::<IQ2_XS, $n>(*m, k / 256, r0, r1, &x, &y), _ => unreachable!("type {ty} is not read here") } }
-                else { match ty { IQ1_M => w512::few::<IQ1_M, $n>(*m, k / 256, r0, r1, &x, &y), IQ2_XXS => w512::few::<IQ2_XXS, $n>(*m, k / 256, r0, r1, &x, &y), IQ2_XS => w512::few::<IQ2_XS, $n>(*m, k / 256, r0, r1, &x, &y), _ => unreachable!("type {ty} is not read here") } } })* _ => unreachable!() } } }
+                if dense { match ty { IQ2_XXS => w512::dense::<IQ2_XXS, $n>(*m, k / 256, r0, r1, &x, &y), IQ2_XS => w512::dense::<IQ2_XS, $n>(*m, k / 256, r0, r1, &x, &y), IQ2_S => w512::dense::<IQ2_S, $n>(*m, k / 256, r0, r1, &x, &y), IQ3_XXS => w512::dense::<IQ3_XXS, $n>(*m, k / 256, r0, r1, &x, &y), _ => unreachable!("type {ty} is not read here") } }
+                else { by_type!(ty, w512::few_n(*m, k / 256, r0, r1, &x, &y)) } })* _ => unreachable!() } } }
             tokens!(1 2 3 4 5 6);
         }
     })
@@ -595,14 +755,13 @@ pub unsafe fn gemm(ty: u32, m: *const u8, k: usize, r0: usize, r1: usize, x: &[*
     A.with(|a| { let (a, b) = &mut *a.borrow_mut(); if wide() { by_type!(ty, w512::gemm(m, k / 256, r0, r1, x, y, a)) } else { by_type!(ty, w256::gemm(m, k / 256, r0, r1, x, y, b)) } })
 }/// The f32 every weight of a block is multiplied by, besides its scale: for checks.
 #[allow(dead_code)]
-pub fn unit_of(ty: u32, b: &[u8]) -> f32 { f16_to_f32(unsafe { match ty { IQ1_M => unit::<IQ1_M>(b.as_ptr()), _ => unit::<IQ2_XS>(b.as_ptr()) } }) * 0.125 }
+pub fn unit_of(ty: u32, b: &[u8]) -> f32 { f16_to_f32(unsafe { match ty { IQ1_M => unit::<IQ1_M>(b.as_ptr()), _ => unit::<IQ2_XS>(b.as_ptr()) } }) * eighths(ty) }
 
 #[cfg(test)]
 pub mod tests {
     use super::*;
     use crate::cpu::tests::same;
     use crate::qwen4::iq::tests::plain;
-    pub const ALL: [u32; 3] = [IQ1_M, IQ2_XXS, IQ2_XS];
     pub fn dice(mut seed: u32) -> impl FnMut() -> u32 { move || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); seed >> 8 } }
     /// A made-up matrix with rows of `kb` blocks, and room behind it, as every matrix but the last has.
     pub fn made_up(ty: u32, rows: usize, kb: usize, next: &mut impl FnMut() -> u32) -> Vec<u8> {
@@ -638,7 +797,7 @@ pub mod tests {
         let (mut news, mut olds) = (0.0, 0.0);
         let mut next = dice(17);
         let mut even = || (next() % 2000001) as f64 / 1e6 - 1.0;
-        for ty in [IQ2_XXS, IQ2_XS] { for (name, power) in [("even", 1), ("a few large ones", 9), ("many tiny ones", 25)] {
+        for ty in [IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS] { for (name, power) in [("even", 1), ("a few large ones", 9), ("many tiny ones", 25)] {
             let (n, k, kb) = (2304, 5120, 20);
             let m = made_up(ty, n, kb, &mut dice(power as u32));
             let x: Vec<f32> = (0..k).map(|_| (even().powi(power) * 7.3) as f32).collect();
@@ -649,7 +808,7 @@ pub mod tests {
                 unsafe {
                     let mut to = vec![std::mem::zeroed::<__m512>(); kb * w512::DIGITS / 16];
                     let (to, y) = (to.as_mut_ptr() as *mut f32, y.as_mut_ptr());
-                    if old { w512::turn(x.as_ptr(), kb, to); by_type!(ty, w512::few_one(m.as_ptr(), kb, 0, n, to, y)); } else { w512::digits(x.as_ptr(), kb, to); if ty == IQ2_XS { w512::dense_one::<IQ2_XS>(m.as_ptr(), kb, 0, n, to, y) } else { w512::dense_one::<IQ2_XXS>(m.as_ptr(), kb, 0, n, to, y) } }
+                    if old { w512::turn(x.as_ptr(), kb, to); by_type!(ty, w512::few_one(m.as_ptr(), kb, 0, n, to, y)); } else { w512::digits(x.as_ptr(), kb, to); by_type!(ty, w512::dense_one(m.as_ptr(), kb, 0, n, to, y)); }
                 }
                 ((0..n).map(|r| (y[r] as f64 - want[r]).powi(2)).sum::<f64>() / n as f64).sqrt() / size
             };

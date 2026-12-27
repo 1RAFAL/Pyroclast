@@ -3,9 +3,9 @@ use super::args::*;
 use super::experts::{self, Kind, M};
 use super::plain::{self, *};
 use super::raw;
-use crate::gguf::{bf16_to_f32, f16_to_f32, f32_to_f16, IQ1_M, IQ2_XS, IQ2_XXS, Q5_K};
+use crate::gguf::{bf16_to_f32, f16_to_f32, f32_to_f16, IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_XXS, Q5_K};
 use crate::hip::{self, Module, Ptr, Stream};
-use crate::qwen4::{iq, kq};
+use crate::qwen4::kq;
 pub use rayon_free::each;
 use std::time::Instant;
 
@@ -23,7 +23,12 @@ mod rayon_free {
     }
 }
 
-struct Lab { s: Stream, m: Module, seed: u64, fail: bool }
+struct Lab { s: Stream, m: Module, wider: Module, more: bool, seed: u64, fail: bool }
+/// The formats that are tried, and whether with the kernels for more than the usual three.
+const KINDS: [(bool, Kind); 9] = {
+    const K: [Kind; 6] = [Kind { up: IQ1_M, down: IQ2_XXS }, Kind { up: IQ2_XXS, down: IQ2_XS }, Kind { up: IQ2_XS, down: IQ1_M }, Kind { up: IQ1_S, down: IQ2_S }, Kind { up: IQ2_S, down: IQ3_XXS }, Kind { up: IQ3_XXS, down: IQ1_S }];
+    [(false, K[0]), (false, K[1]), (false, K[2]), (true, K[3]), (true, K[4]), (true, K[5]), (true, K[0]), (true, K[1]), (true, K[2])]
+};
 impl Lab {
     fn next(&mut self) -> u32 { let s = &mut self.seed; *s ^= *s << 13; *s ^= *s >> 7; *s ^= *s << 17; (*s >> 16) as u32 }
     /// About as normal numbers are: most of them small, some large.
@@ -32,7 +37,7 @@ impl Lab {
     fn up<T: Copy>(&self, v: &[T]) -> Ptr { let n = std::mem::size_of_val(v); let p = hip::malloc(n.max(256)); self.s.copy_h2d(p, v.as_ptr() as _, n); self.s.sync(); p }
     fn room(&self, n: usize) -> Ptr { let p = hip::malloc(n); self.s.zero(p, n); self.s.sync(); p }
     fn get<T: Copy + Default>(&self, p: Ptr, n: usize) -> Vec<T> { let mut v = vec![T::default(); n]; self.s.copy_d2h(v.as_mut_ptr() as _, p, std::mem::size_of_val(&v[..])); self.s.sync(); v }
-    fn run<A: Copy>(&self, name: &str, groups: (usize, usize), local: u32, a: &A) { self.s.launch(self.m.get(name), (groups.0 as u32, groups.1 as u32), local, a); self.s.sync(); }
+    fn run<A: Copy>(&self, name: &str, groups: (usize, usize), local: u32, a: &A) { self.s.launch(if self.more { &self.wider } else { &self.m }.get(name), (groups.0 as u32, groups.1 as u32), local, a); self.s.sync(); }
     fn told(&mut self, what: &str, good: bool, how: String) { self.fail |= !good; println!("  {what:58} {how}{}", if good { "" } else { "  <-- FAIL" }); }
     /// Relative error of all together.
     fn near(&mut self, what: &str, got: &[f32], want: &[f64], limit: f64) {
@@ -393,8 +398,9 @@ fn far(l: &mut Lab) {
 fn mixture(l: &mut Lab) {
     println!("Experts");
     const T: usize = 2;
-    for kind in [Kind { up: IQ1_M, down: IQ2_XXS }, Kind { up: IQ2_XXS, down: IQ2_XS }, Kind { up: IQ2_XS, down: IQ1_M }] {
-        let name = format!("kind {}", kind.number());
+    for (more, kind) in KINDS {
+        l.more = more;
+        let name = format!("kind {}{}", kind.number(more), if more { " of 36" } else { "" });
         let slot = experts::LARGEST.next_multiple_of(4096) + 32;     // not every expert begins at a multiple of 64
         let (logits, bias) = (l.nums(T * EXPERTS, 2.0), l.nums(EXPERTS, 0.3));
         let (x, shared) = (l.nums(T * H, 1.0), l.nums(T * M, 1.0));
@@ -410,7 +416,7 @@ fn mixture(l: &mut Lab) {
             let mut next = || l.next();
             let mut b: Vec<u8> = vec![];
             let mut w = vec![];
-            for ty in [kind.up, kind.up, kind.down] { let mut v = Vec::with_capacity(experts::N); for _ in 0..experts::N / 256 { let q = iq::made_up(ty, &mut next); v.extend(iq::values(ty, &q)); b.extend(q); } w.push(v); }
+            for ty in [kind.up, kind.up, kind.down] { let mut v = Vec::with_capacity(experts::N); for _ in 0..experts::N / 256 { let q = raw::made_up(ty, &mut next); v.extend(raw::values(ty, &q)); b.extend(q); } w.push(v); }
             assert_eq!(b.len(), raw::bytes(kind.up, experts::N) * 2 + raw::bytes(kind.down, experts::N));
             if table[e] >= 0 { let at = table[e] as usize * slot; arena[at..at + b.len()].copy_from_slice(&b); }
             made.insert(e, w);
@@ -452,7 +458,7 @@ fn mixture(l: &mut Lab) {
                 && *(mail.add(t * MAIL) as *const u32) == 41
         });
         l.told(&format!("{name}: the guess at the next layer's experts"), good, String::new());
-        let a = FfnArgs { arena: pa, route, x: px, y: y1, w: ps, mid: pm, u, slot: slot as i64, kind: kind.number(), t: T as i32 };
+        let a = FfnArgs { arena: pa, route, x: px, y: y1, w: ps, mid: pm, u, slot: slot as i64, kind: kind.number(more), t: T as i32 };
         l.run("d_ffn1", (T * KX * M / 2, 1), 160, &a);
         l.run("d_ffn2", (T * (KX + 1) * H / 16, 1), 288, &FfnArgs { x: y1, y: y2, ..a });
         l.run("d_merge", (T, 1), 256, &MergeArgs { route, part: y2, flag: flag as u64, cpu: pc, u, seq: 41, pad: 0 });
@@ -461,6 +467,7 @@ fn mixture(l: &mut Lab) {
         for p in [pl, pb, px, pt, pa, ps, pm, pc, route, y1, y2, u] { hip::free(p); }
         hip::host_free(mail); hip::host_free(flag);
     }
+    l.more = false;
 }
 
 fn halves(v: &[f32]) -> (Vec<u16>, Vec<f64>) { let h: Vec<u16> = v.iter().map(|x| f32_to_f16(*x)).collect(); let w = h.iter().map(|x| f16_to_f32(*x) as f64).collect(); (h, w) }
@@ -521,8 +528,9 @@ fn prompts(l: &mut Lab) {
         l.told(&format!("{name}, {k} columns"), worst < 4e-4, format!("off by {worst:.1e}"));
         for p in [pw, px, y] { hip::free(p); }
     }
-    for kind in [Kind { up: IQ1_M, down: IQ2_XXS }, Kind { up: IQ2_XXS, down: IQ2_XS }, Kind { up: IQ2_XS, down: IQ1_M }] {
-        let name = format!("kind {}", kind.number());
+    for (more, kind) in KINDS {
+        l.more = more;
+        let name = format!("kind {}{}", kind.number(more), if more { " of 36" } else { "" });
         const N: usize = 3; // experts: one with a full group and two more tokens, one with 5 tokens, one with 1
         let slot = experts::LARGEST.next_multiple_of(4096) + 32;
         let mut arena = vec![0u8; N * slot];
@@ -530,7 +538,7 @@ fn prompts(l: &mut Lab) {
         for e in 0..N {
             let mut next = || l.next();
             let (mut b, mut w): (Vec<u8>, Vec<Vec<f32>>) = (vec![], vec![]);
-            for ty in [kind.up, kind.up, kind.down] { let mut v = Vec::with_capacity(experts::N); for _ in 0..experts::N / 256 { let q = iq::made_up(ty, &mut next); v.extend(iq::values(ty, &q)); b.extend(q); } w.push(v); }
+            for ty in [kind.up, kind.up, kind.down] { let mut v = Vec::with_capacity(experts::N); for _ in 0..experts::N / 256 { let q = raw::made_up(ty, &mut next); v.extend(raw::values(ty, &q)); b.extend(q); } w.push(v); }
             arena[e * slot..e * slot + b.len()].copy_from_slice(&b);
             made.push(w);
         }
@@ -542,7 +550,7 @@ fn prompts(l: &mut Lab) {
         let groups = [Group { at: pa, off: 0, cnt: 128 }, Group { at: pa, off: 128, cnt: 2 }, Group { at: pa + slot as u64, off: 130, cnt: 5 }, Group { at: pa + 2 * slot as u64, off: 135, cnt: 1 }];
         let (pg, pt, px) = (l.up(&groups), l.up(&of.iter().map(|o| o.1).collect::<Vec<_>>()), l.up(&x));
         let (inter, part) = (l.room(of.len() * M * 2), l.room(T * KX * H * 2));
-        let a = ExpertArgs { groups: pg, tasks: pt, x: px, inter, part, kind: kind.number(), pad: 0 };
+        let a = ExpertArgs { groups: pg, tasks: pt, x: px, inter, part, kind: kind.number(more), pad: 0 };
         l.run("p_expert1", (M / 128, 4), 256, &a);
         l.run("p_expert2", (H / 256, 4), 256, &a);
         let one = |e: usize, x: &[f64]| { let w: &Vec<Vec<f32>> = &made[e]; let mid: Vec<f64> = times(&w[0], x).iter().zip(&times(&w[1], x)).map(|(g, u)| silu(g.min(10.0)) * u.clamp(-10.0, 10.0)).collect(); times(&w[2], &mid) };
@@ -570,6 +578,7 @@ fn prompts(l: &mut Lab) {
         l.near(&format!("{name}: all together"), &got, &want, 6e-4);
         for p in [pa, pg, pt, px, inter, part, p1, p2, mid, u, pw, po, pc] { hip::free(p); }
     }
+    l.more = false;
     let (logits, bias) = (l.nums(T * EXPERTS, 2.0), l.nums(EXPERTS, 0.3));
     let (pl, pb, ids, wts) = (l.up(&logits), l.up(&bias), l.room(T * KX * 4), l.room(T * KX * 4));
     l.run("p_route", (T, 1), 32, &PRouteArgs { logits: pl, bias: pb, ids, wts });
@@ -718,7 +727,7 @@ fn guesser(l: &mut Lab) {
 
 pub fn run() -> Result<(), String> {
     let t0 = Instant::now();
-    let mut l = Lab { s: Stream::new(), m: Module::load(hip::gpu().deepseek())?, seed: 0x9E37_79B9_7F4A_7C15, fail: false };
+    let mut l = Lab { s: Stream::new(), m: Module::load(hip::gpu().deepseek())?, wider: Module::load(hip::gpu().deepseekm())?, more: false, seed: 0x9E37_79B9_7F4A_7C15, fail: false };
     streams(&mut l);
     matrices(&mut l);
     attention(&mut l);
