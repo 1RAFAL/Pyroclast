@@ -11,6 +11,7 @@ Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from versio
 
 **Better**
 - Get models: one search for all five models, in place of a list of tested ones. It also finds finetunes that have a name of their own.
+- Get models says when a file of Qwen3.8-Flash-Next is larger than what fits into your RAM, so that a part of it stays on the SSD.
 
 **Fixed**
 - Qwen4 files that write the sizes of a matrix with two more ones at the end (`[128, 160003584, 1, 1]`) were refused. That was the case for all files of Agent-Venus-35BA3B from bartowski.
