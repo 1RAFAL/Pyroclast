@@ -235,6 +235,7 @@ pub struct Engine {
     heat: Vec<f32>,
     copy: Stream,
     ram_ptr: Vec<Ptr>,
+    gpu_us: f64,
     share: Option<(f32, f32, f32)>,
     /// Hidden states of the last processed pass, for the nextn draft head: [VT][H].
     nextn_h: Ptr,
@@ -249,6 +250,8 @@ pub struct Engine {
     draw_seq: std::cell::Cell<u32>,
     outs: *mut f32,
     route_host: *mut Route,
+    /// Middle values of the CPU's routed experts, one M-wide row per (token, expert) pair.
+    cpu_mid: Vec<f32>,
     chunk_groups: Vec<(usize, usize, usize)>,
     chunk_pairs: Vec<(usize, usize, usize)>,
     chunk_need: Vec<usize>,
@@ -374,21 +377,40 @@ impl Engine {
         let own_vram = own_vram + arena_len;
         let pool = Pool::new(opt.threads.clamp(1, 16));
         if opt.cpu_pace.is_none() { opt.cpu_pace = Some(pace_cpu(&m, &pool)); }
+        // Time the routed-expert kernels themselves on locked RAM: a plain copy does not see what the kernels pay for
+        // reading the blocks through PCIe. Several sets of experts keep the L2 cache from hiding the transfer.
         let gpu_us = if any_ram {
-            let e0 = (0..trunk_all).find(|&e| ram_ptr[e] != 0).unwrap();
-            let bytes = m.size(e0).max(1);
-            let mut us = 0.0;
-            if let Ok(tmp) = hip::try_malloc(m.store.sizes.large()) {
-                let cp = Stream::new();
-                cp.copy_h2d(tmp, m.store.at(e0) as *const u8, bytes);
-                cp.sync();
-                let t = Instant::now();
-                for _ in 0..8 { cp.copy_h2d(tmp, m.store.at(e0) as *const u8, bytes); }
-                cp.sync();
-                hip::free(tmp);
-                us = t.elapsed().as_secs_f64() * 1e6 / 8.0 * (m.store.sizes.mean() as f64 / bytes as f64);
+            let mut sets: Vec<[usize; KX]> = Vec::new();
+            let mut kind = 0i32;
+            for b in 0..model::MOE_COUNT {
+                let k = m.kinds[b] as i32;
+                if !matches!(k, 2 | 6) { continue; }
+                let mut ids = Vec::with_capacity(KX * 4);
+                for e in b * EXPERTS..((b + 1) * EXPERTS).min(trunk_all) {
+                    if ram_ptr[e] != 0 { ids.push(e); if ids.len() == KX * 4 { break; } }
+                }
+                if ids.len() == KX * 4 {
+                    for c in ids.chunks_exact(KX) { let mut w = [0usize; KX]; w.copy_from_slice(c); sets.push(w); }
+                    kind = k;
+                    break;
+                }
             }
-            us
+            if sets.len() >= 2 {
+                s.zero(sc.lat_in, LATENT * 4);
+                s.sync();
+                let go = |set: &[usize; KX]| {
+                    let mut w = [0 as Ptr; KX];
+                    for i in 0..KX { w[i] = ram_ptr[set[i]]; }
+                    s.launch(kern.d_experts1, ((M / 32) as u32, KX as u32), 192, &Experts1Args { w, x: sc.lat_in, mid: sc.expert_mid, kind });
+                    s.launch(kern.d_experts2, ((LATENT / 64) as u32, KX as u32), 192, &Experts2Args { w, mid: sc.expert_mid, y: sc.expert_out, kind });
+                };
+                go(&sets[0]);
+                s.sync();
+                let t = Instant::now();
+                for set in &sets[1..] { go(set); }
+                s.sync();
+                t.elapsed().as_secs_f64() * 1e6 / ((sets.len() - 1) * KX) as f64
+            } else { 0.0 }
         } else { 0.0 };
         let share = if any_ram && !m.store.on_ssd {
             let pace = opt.cpu_pace.unwrap_or((1.0, 1.0)).0;
@@ -402,9 +424,10 @@ impl Engine {
         } else { None };
         Ok(Engine {
             m, k, kern, s, opt, pool, ctx, layout, swa, sparse, indexer, turns_sparse, turns_swa, sc,
-            arena, arena_len, n_slots, vram_slot, slot_expert, heat: vec![0.0; all], copy: Stream::new(), ram_ptr, share,
+            arena, arena_len, n_slots, vram_slot, slot_expert, heat: vec![0.0; all], copy: Stream::new(), ram_ptr, gpu_us, share,
             nextn_h, draft_hidden, draft_kv, draft_idx, last_n: 0, near_buf, own_vram,
             lat_host: hip::host_alloc(VT * LATENT * 4, true) as *mut f32, outs: hip::host_alloc(VT * KX * LATENT * 4, true) as *mut f32, route_host: hip::host_alloc(VT * 128, true) as *mut Route,
+            cpu_mid: vec![0.0; VT * KX * M],
             sample_out: unsafe { let p = hip::host_alloc(VT * 64, true); std::ptr::write_bytes(p, 0, VT * 64); p }, draw_seq: std::cell::Cell::new(0),
             chunk_groups: vec![], chunk_pairs: vec![], chunk_need: vec![],
             tokens: vec![], marks: vec![], parked: vec![], splits: vec![], passing_n: 0,
@@ -530,6 +553,27 @@ impl Engine {
         if eid < self.ram_ptr.len() { return self.ram_ptr[eid]; }
         0
     }
+    /// Computes the CPU's routed experts in parts, so every thread helps with each expert instead of waiting for one.
+    fn cpu_experts(&self, tasks: &[(usize, usize, usize)], mid: *mut f32) {
+        let n = tasks.len();
+        if n == 0 { return; }
+        let (par, pieces) = (super::maths::PARTS, super::maths::PIECES);
+        let tp = tasks.as_ptr() as usize;
+        let mid = mid as usize;
+        let model = &self.m;
+        self.pool.run(n * par, &|j| unsafe {
+            let p = j / par;
+            let q = j % par;
+            let (eid, xp, _) = *(tp as *const (usize, usize, usize)).add(p);
+            super::maths::layer1(model.weights(eid), xp as *const f32, q * M / par, (q + 1) * M / par, (mid + p * M * 4) as *mut f32);
+        });
+        self.pool.run(n * pieces, &|j| unsafe {
+            let p = j / pieces;
+            let q = j % pieces;
+            let (eid, _, yp) = *(tp as *const (usize, usize, usize)).add(p);
+            super::maths::layer2(model.weights(eid), (mid + p * M * 4) as *const f32, q, yp as *mut f32);
+        });
+    }
     /// Which ranks of a token's route the GPU computes (VRAM slots and, when the split pays, page-locked RAM place); also how many go to the CPU.
     fn route_mask(&self, layer_base: usize, ids: &[u32; KX]) -> (u32, u64) {
         let (mut mask, mut cold, mut can) = (0u32, 0usize, 0usize);
@@ -541,8 +585,14 @@ impl Engine {
             if self.share.is_some() && eid < self.ram_ptr.len() && self.ram_ptr[eid] != 0 { cand[can] = k; can += 1; }
         }
         let mut take = 0usize;
-        if let Some((cpu, gpu, begin)) = self.share {
-            while take < can && begin + gpu * (take + 1) as f32 <= cpu * (cold - take) as f32 { take += 1; }
+        if let Some((cpu, gpu, _)) = self.share {
+            // The CPU only takes experts when one of its experts is cheaper than one the GPU reads itself;
+            // otherwise both would fight over the same memory bandwidth and the GPU alone is faster.
+            if cpu < gpu {
+                while take < can && gpu * (take + 1) as f32 <= cpu * (cold - take) as f32 { take += 1; }
+            } else {
+                take = can;
+            }
             for j in 0..take { mask |= 1 << cand[j]; }
         }
         (mask, (cold - take) as u64)
@@ -895,7 +945,7 @@ impl Engine {
                     let (mask, cold_cpu) = self.route_mask(layer_base, &ids);
                     cold_total += cold_cpu;
                     let mut wp = [0 as Ptr; KX];
-                    let mut cpu_idx = [0usize; KX];
+                    let mut tasks = [(0usize, 0usize, 0usize); KX];
                     let mut ncpu = 0usize;
                     for k in 0..KX {
                         let eid = layer_base + ids[k] as usize;
@@ -903,32 +953,22 @@ impl Engine {
                         if mask & (1 << k) != 0 {
                             wp[k] = self.expert_ptr(eid);
                         } else {
-                            cpu_idx[ncpu] = k;
+                            tasks[ncpu] = (eid, xptr, out_base + k * LATENT * 4);
                             ncpu += 1;
                         }
                     }
-                    let gpu_any = mask != 0;
-                    if gpu_any {
+                    if mask != 0 {
                         s.launch(kern.d_experts1, ((M / 32) as u32, KX as u32), 192, &Experts1Args { w: wp, x: sc.lat_in, mid: sc.expert_mid, kind });
                         s.launch(kern.d_experts2, ((LATENT / 64) as u32, KX as u32), 192, &Experts2Args { w: wp, mid: sc.expert_mid, y: sc.expert_out, kind });
                     }
                     let model_ref = &self.m;
                     if model_ref.store.on_ssd && ncpu > 0 {
-                        let need: Vec<usize> = cpu_idx[..ncpu].iter().map(|&k| layer_base + ids[k] as usize).collect();
+                        let need: Vec<usize> = tasks[..ncpu].iter().map(|&(eid, _, _)| eid).collect();
                         model_ref.ensure_loaded(&need).expect("loading Hy4 experts from the SSD");
                     }
                     if ncpu > 0 {
-                        let pool = &self.pool;
-                        pool.run(ncpu, &|j| {
-                            let i = cpu_idx[j];
-                            let eid = layer_base + ids[i] as usize;
-                            let out_ptr = (out_base + i * LATENT * 4) as *mut f32;
-                            let e = model_ref.weights(eid);
-                            EXP_TMP.with(|c| {
-                                let mut tmp = c.borrow_mut();
-                                unsafe { super::maths::expert(e, &[xptr as *const f32], &[out_ptr], &mut tmp); }
-                            });
-                        });
+                        let mid = self.cpu_mid.as_mut_ptr();
+                        self.cpu_experts(&tasks[..ncpu], mid);
                     }
                     let mut masks = [0u32; VT];
                     masks[0] = mask;
@@ -1060,6 +1100,7 @@ impl Engine {
         s.copy_h2d(sc.eng_rows, self.near_buf as *const u8, t_len * graph::NEAR_BYTES);
         let mut cpu_us = 0u64;
         let mut cold_total = 0u64;
+        let mut cpu_tasks: Vec<(usize, usize, usize)> = Vec::with_capacity(VT * KX);
         for b in 0..BLOCKS {
             let blk = &model.blocks[b];
             let sparse = model::is_sparse(b);
@@ -1199,21 +1240,13 @@ impl Engine {
                         need.extend(groups.iter().map(|g| g.0));
                         model_ref.ensure_loaded(&need).expect("loading Hy4 experts from the SSD");
                     }
-                    let pool = &self.pool;
-                    let pairs_ref = &pairs;
-                    let groups_ref = &groups;
-                    if !groups.is_empty() {
-                        pool.run(groups.len(), &|gi| {
-                            let (eid, from, to) = groups_ref[gi];
-                            let e = model_ref.weights(eid);
-                            let mut xs = [std::ptr::null::<f32>(); VT * KX];
-                            let mut ys = [std::ptr::null_mut::<f32>(); VT * KX];
-                            for (j, &(_, t, kk)) in pairs_ref[from..to].iter().enumerate() {
-                                xs[j] = (x_base + t * LATENT * 4) as *const f32;
-                                ys[j] = (out_base + (t * KX + kk) * LATENT * 4) as *mut f32;
-                            }
-                            EXP_TMP.with(|c| { let mut tmp = c.borrow_mut(); unsafe { super::maths::expert(e, &xs[..to - from], &ys[..to - from], &mut tmp); } });
-                        });
+                    if !pairs.is_empty() {
+                        cpu_tasks.clear();
+                        for &(eid, t, kk) in &pairs {
+                            cpu_tasks.push((eid, x_base + t * LATENT * 4, out_base + (t * KX + kk) * LATENT * 4));
+                        }
+                        let mid = self.cpu_mid.as_mut_ptr();
+                        self.cpu_experts(&cpu_tasks, mid);
                     }
                     s.copy_h2d(sc.host_out, outs.as_ptr() as *const u8, t_len * KX * LATENT * 4);
                     s.launch(kern.d_mix, (LATENT.div_ceil(256) as u32, t_len as u32), 256, &MixExpertArgs { gpu: sc.expert_out, cpu: sc.host_out, wts: sc.route + 64, y: sc.lat_out, rows: t_len as i32, wt_stride: 32, masks });
@@ -1453,6 +1486,7 @@ impl Engine {
 impl Drop for Engine {
     fn drop(&mut self) {
         self.s.sync();
+        self.copy.sync();
         hip::free(self.swa); hip::free(self.sparse); hip::free(self.indexer);
         hip::free(self.turns_sparse); hip::free(self.turns_swa);
         hip::free(self.nextn_h); hip::free(self.draft_hidden);
@@ -1752,7 +1786,7 @@ impl crate::run::Engine for Engine {
         if self.m.nextn.is_some() { "nextn draft on (guesses checked by same; topology follows AngelSpec MTP, no llama.cpp reference)".into() }
         else { "nextn draft off".into() }
     }
-    fn pcie(&self) -> f64 { 0.0 }
+    fn pcie(&self) -> f64 { self.gpu_us }
     fn max_ctx(&self) -> usize { self.ctx }
     fn vram_bytes(&self) -> usize { self.m.vram + self.own_vram }
     fn vram_experts(&self) -> usize { self.slot_expert.iter().filter(|&&e| e >= 0).count() }

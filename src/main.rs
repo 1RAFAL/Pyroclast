@@ -163,7 +163,12 @@ static NEXT_TESTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 const DECENT: usize = 65536; // tokens of context
 const LONGEST: usize = 1 << 20; // the longest any of the models was made for; each stops at its own limit
 /// Bytes of RAM Pyroclast leaves alone: for Windows and the picture reader.
-fn ram_left(a: &Args) -> usize { ((if eyes_file(a).is_some() { 1.9 } else { 1.0 }) * (1u64 << 30) as f64) as usize }
+/// RAM kept back for Windows and other programs: a sixteenth of the PC's memory, at least 4 GiB, so a large page-locked model does not leave the system with nothing to breathe.
+fn ram_left(a: &Args) -> usize {
+    let gib = (1u64 << 30) as f64;
+    let head = crate::win::total_ram().map_or(4.0 * gib, |n| (n as f64 / 16.0).max(4.0 * gib));
+    (head + if eyes_file(a).is_some() { 0.9 * gib } else { 0.0 }) as usize
+}
 
 /// Whether a file with Qwen4's architecture is the wider Qwen3.8-Flash-Next.
 fn is_next(g: &gguf::Gguf) -> bool { g.int("qwen4exp.embedding_length") == Some(flash::model::H as i64) }
