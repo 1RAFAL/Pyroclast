@@ -68,6 +68,11 @@ fn wide(v: &[f32]) -> Vec<f64> { v.iter().map(|x| *x as f64).collect() }
 #[repr(C)] #[derive(Clone, Copy)] struct EngramKvArgs { w: Ptr, s: Ptr, r: Ptr, bias: Ptr, kv: Ptr }
 #[repr(C)] #[derive(Clone, Copy)] struct Expert1Args { w: Ptr, x: Ptr, mid: Ptr, kind: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Expert2Args { w: Ptr, mid: Ptr, y: Ptr, kind: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct Experts1Args { w: [Ptr; KX], x: Ptr, mid: Ptr, kind: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct Experts2Args { w: [Ptr; KX], mid: Ptr, y: Ptr, kind: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct PExperts1Args { w: Ptr, x: Ptr, mid: Ptr, kind: i32, n: i32, toks: [i32; VT] }
+#[repr(C)] #[derive(Clone, Copy)] struct PExperts2Args { w: Ptr, mid: Ptr, y: Ptr, kind: i32, n: i32, dst: [i32; VT] }
+#[repr(C)] #[derive(Clone, Copy)] struct DMixArgs { src: Ptr, wts: Ptr, y: Ptr }
 #[repr(C)] #[derive(Clone, Copy)] struct HeadArgs { w: Ptr, x: Ptr, y: Ptr, k: i32, rows: i32, scale: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct HvNormArgs { x: Ptr, w: Ptr, y: Ptr, n: i32, eps: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct HvSplitArgs { x: Ptr, q: Ptr, k: Ptr, v: Ptr, n: i32, np: i32 }
@@ -466,6 +471,74 @@ fn experts(l: &mut Lab) {
         l.near(&format!("d_expert2 (kind {kind}): down projection"), &got, &want, 4e-5);
         for p in [pw, px, pmid, py] { hip::free(p); }
     }
+    experts_batched(l);
+}
+
+fn experts_batched(l: &mut Lab) {
+    println!("Batched routed-expert kernels");
+    for kind in [2usize, 6] {
+        let (slot, _) = make_expert(l, kind);
+        let (slot2, _) = make_expert(l, kind);
+        let x = l.nums(VT * LAT, 4.0);
+        let (pw, pw2, px) = (l.up(&slot), l.up(&slot2), l.up(&x));
+        let mut wptr = [0 as Ptr; KX];
+        wptr[0] = pw;
+        wptr[3] = pw;
+        wptr[7] = pw2;
+        let (pmid, pout) = (l.room(KX * XM * 4), l.room(KX * LAT * 4));
+        l.run("d_experts1", (XM / 32, KX), 192, &Experts1Args { w: wptr, x: px, mid: pmid, kind: kind as i32 });
+        let mid = l.get::<f32>(pmid, KX * XM);
+        l.run("d_experts2", (LAT / 64, KX), 192, &Experts2Args { w: wptr, mid: pmid, y: pout, kind: kind as i32 });
+        let out = l.get::<f32>(pout, KX * LAT);
+        let (psm, pso) = (l.room(XM * 4), l.room(LAT * 4));
+        let mut one = [0 as Ptr; KX];
+        one[0] = pw;
+        l.run("d_experts1", (XM / 32, KX), 192, &Experts1Args { w: one, x: px, mid: psm, kind: kind as i32 });
+        l.run("d_experts2", (LAT / 64, KX), 192, &Experts2Args { w: one, mid: psm, y: pso, kind: kind as i32 });
+        let one_mid = l.get::<f32>(psm, XM);
+        let one_out = l.get::<f32>(pso, LAT);
+        l.same_bits(&format!("kind {kind}: d_experts1 equals one slot"), &mid[..XM], &one_mid);
+        l.same_bits(&format!("kind {kind}: d_experts2 equals one slot"), &out[..LAT], &one_out);
+        for (k, slot_ref) in [(0usize, &slot), (3usize, &slot), (7usize, &slot2)] {
+            let xv = x[..LAT].to_vec();
+            let mut want = vec![0f32; LAT];
+            let mut tmp = Vec::new();
+            unsafe { super::maths::expert(super::maths::E::new(slot_ref.as_ptr(), kind + 1), &[xv.as_ptr()], &[want.as_mut_ptr()], &mut tmp); }
+            l.near(&format!("kind {kind}: d_experts2 rank {k} against CPU maths::expert"), &out[k * LAT..(k + 1) * LAT], &wide(&want), 5e-5);
+        }
+        let toks = [0usize, 2, 5, 11, 15];
+        let dsts = [1usize, 5, 16, 40, 77];
+        let (mut tarr, mut darr) = ([0i32; VT], [0i32; VT]);
+        for (j, (&t, &d)) in toks.iter().zip(&dsts).enumerate() { tarr[j] = t as i32; darr[j] = d as i32; }
+        let (pmid2, py) = (l.room(VT * XM * 4), l.room(VT * KX * LAT * 4));
+        l.run("p_experts1", (XM / 32, 1), 192, &PExperts1Args { w: pw, x: px, mid: pmid2, kind: kind as i32, n: toks.len() as i32, toks: tarr });
+        l.run("p_experts2", (LAT / 64, 1), 192, &PExperts2Args { w: pw, mid: pmid2, y: py, kind: kind as i32, n: toks.len() as i32, dst: darr });
+        let poutv = l.get::<f32>(py, VT * KX * LAT);
+        for (j, &t) in toks.iter().enumerate() {
+            let xv = x[t * LAT..(t + 1) * LAT].to_vec();
+            let mut want = vec![0f32; LAT];
+            let mut tmp = Vec::new();
+            unsafe { super::maths::expert(super::maths::E::new(slot.as_ptr(), kind + 1), &[xv.as_ptr()], &[want.as_mut_ptr()], &mut tmp); }
+            let got = &poutv[dsts[j] * LAT..(dsts[j] + 1) * LAT];
+            l.near(&format!("kind {kind}: p_experts2 token {t} against CPU maths::expert"), got, &wide(&want), 5e-5);
+            let (psm2, pso2) = (l.room(XM * 4), l.room(LAT * 4));
+            let pxs = px + (t * LAT * 4) as Ptr;
+            l.run("d_experts1", (XM / 32, KX), 192, &Experts1Args { w: one, x: pxs, mid: psm2, kind: kind as i32 });
+            l.run("d_experts2", (LAT / 64, KX), 192, &Experts2Args { w: one, mid: psm2, y: pso2, kind: kind as i32 });
+            let dec = l.get::<f32>(pso2, LAT);
+            l.same_bits(&format!("kind {kind}: p_experts2 token {t} equals decode"), got, &dec);
+            for p in [psm2, pso2] { hip::free(p); }
+        }
+        for p in [pw, pw2, px, pmid, pout, psm, pso, pmid2, py] { hip::free(p); }
+    }
+    let weights: Vec<f32> = (0..KX).map(|_| l.num()).collect();
+    let src: Vec<f32> = l.nums(KX * LAT, 1.0);
+    let (ps, pwt, py) = (l.up(&src), l.up(&weights), l.room(LAT * 4));
+    l.run("d_mix", (LAT.div_ceil(256), 1), 256, &DMixArgs { src: ps, wts: pwt, y: py });
+    let got = l.get::<f32>(py, LAT);
+    let want: Vec<f64> = (0..LAT).map(|i| (0..KX).map(|k| weights[k] as f64 * src[k * LAT + i] as f64).sum()).collect();
+    l.near("d_mix: weighted sum in fixed order", &got, &want, 1e-5);
+    for p in [ps, pwt, py] { hip::free(p); }
 }
 
 // ---------------------------------------------------------------- BF16 output head

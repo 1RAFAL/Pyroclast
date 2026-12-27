@@ -33,20 +33,20 @@ Legend: `[ ]` = not started, `[~]` = in progress, `[x]` = done. A row is `[x]` o
 | 21  | [x]  | 2     | Keep the host `pick` path for rules, non-default penalties, `feed`, `prefill_logits` and `logits`                                          | `src/hy4/engine.rs`                     | Medium   |
 | 22  | [x]  | 2     | Drop the full-logits D2H copy and host sort from the generated-token path when GPU draw is active                                          | `src/hy4/engine.rs`                     | High     |
 | 23  | [x]  | 2     | Extend `verify_sampler` to compare GPU-drawn tokens with host `pick` on the same logits in four modes                                      | `src/hy4/engine.rs`                     | Medium   |
-| 24  | [ ]  | 3     | Compute the expert arena from `total - reserve - m.vram - own_vram` as the shared engine does                                              | `src/hy4/engine.rs`                     | High     |
-| 25  | [ ]  | 3     | Add a staging buffer and stream in `hy4/model.rs` and pass them to `Store::loaded` for `direct` slots                                      | `src/hy4/model.rs`                      | High     |
-| 26  | [ ]  | 3     | Choose the initial `direct` VRAM expert slots at load, class-aware and hottest first, and pass them to `load_experts`                      | `src/hy4/engine.rs`                     | High     |
-| 27  | [ ]  | 3     | Add per-expert heat counters updated per token from `route.ids`                                                                            | `src/hy4/engine.rs`                     | High     |
-| 28  | [ ]  | 3     | Replace the coldest slot with a hotter RAM expert at `prepare` boundaries using a copy stream                                              | `src/hy4/engine.rs`                     | High     |
-| 29  | [ ]  | 3     | Add the `d_experts1` batched gate/up kernel taking KX expert slot pointers                                                                 | `kernels/hy4.cpp`                       | High     |
-| 30  | [ ]  | 3     | Add the `d_experts2` batched down kernel for Q4_K and Q6_K kinds                                                                           | `kernels/hy4.cpp`                       | High     |
-| 31  | [ ]  | 3     | Add the `d_mix` weighted-sum kernel in fixed order 0..KX-1                                                                                 | `kernels/hy4.cpp`                       | Medium   |
-| 32  | [ ]  | 3     | Add `p_experts1` and `p_experts2` prompt kernels for up to VT tokens per expert                                                            | `kernels/hy4.cpp`                       | High     |
-| 33  | [ ]  | 3     | Add `hy4-test` cases for `d_experts1`, `d_experts2`, `p_experts1`, `p_experts2` and `d_mix` against CPU `maths::expert` and d/p bit parity | `src/hy4/test.rs`                       | High     |
-| 34  | [ ]  | 3     | Route each routed expert in `process` to GPU when its slot is in VRAM, else CPU                                                            | `src/hy4/engine.rs`                     | High     |
-| 35  | [ ]  | 3     | Route each routed expert in `process_chunk` with the same per-expert rule using `p_experts*`                                               | `src/hy4/engine.rs`                     | High     |
-| 36  | [ ]  | 3     | Fill `vram_experts()`, `cold`, `reads` and `swaps` from the real slot state                                                                | `src/hy4/engine.rs`                     | Medium   |
-| 37  | [ ]  | 3     | Print arena bytes and slot count in `Engine::new`                                                                                          | `src/hy4/engine.rs`                     | Low      |
+| 24  | [x]  | 3     | Compute the expert arena from `total - reserve - m.vram - own_vram` as the shared engine does                                              | `src/hy4/engine.rs`                     | High     |
+| 25  | [x]  | 3     | Add a staging buffer and stream in `hy4/model.rs` and pass them to `Store::loaded` for `direct` slots                                      | `src/hy4/model.rs`                      | High     |
+| 26  | [x]  | 3     | Choose the initial `direct` VRAM expert slots at load, class-aware and hottest first, and pass them to `load_experts`                      | `src/hy4/engine.rs`                     | High     |
+| 27  | [x]  | 3     | Add per-expert heat counters updated per token from `route.ids`                                                                            | `src/hy4/engine.rs`                     | High     |
+| 28  | [x]  | 3     | Replace the coldest slot with a hotter RAM expert at `prepare` boundaries using a copy stream                                              | `src/hy4/engine.rs`                     | High     |
+| 29  | [x]  | 3     | Add the `d_experts1` batched gate/up kernel taking KX expert slot pointers                                                                 | `kernels/hy4.cpp`                       | High     |
+| 30  | [x]  | 3     | Add the `d_experts2` batched down kernel for Q4_K and Q6_K kinds                                                                           | `kernels/hy4.cpp`                       | High     |
+| 31  | [x]  | 3     | Add the `d_mix` weighted-sum kernel in fixed order 0..KX-1                                                                                 | `kernels/hy4.cpp`                       | Medium   |
+| 32  | [x]  | 3     | Add `p_experts1` and `p_experts2` prompt kernels for up to VT tokens per expert                                                            | `kernels/hy4.cpp`                       | High     |
+| 33  | [x]  | 3     | Add `hy4-test` cases for `d_experts1`, `d_experts2`, `p_experts1`, `p_experts2` and `d_mix` against CPU `maths::expert` and d/p bit parity | `src/hy4/test.rs`                       | High     |
+| 34  | [x]  | 3     | Route each routed expert in `process` to GPU when its slot is in VRAM, else CPU                                                            | `src/hy4/engine.rs`                     | High     |
+| 35  | [x]  | 3     | Route each routed expert in `process_chunk` with the same per-expert rule using `p_experts*`                                               | `src/hy4/engine.rs`                     | High     |
+| 36  | [x]  | 3     | Fill `vram_experts()`, `cold`, `reads` and `swaps` from the real slot state                                                                | `src/hy4/engine.rs`                     | Medium   |
+| 37  | [x]  | 3     | Print arena bytes and slot count in `Engine::new`                                                                                          | `src/hy4/engine.rs`                     | Low      |
 | 38  | [ ]  | 4     | Switch Hy4 `Store` to `Store::sized` page-locked places and keep a `Ferry` bounce path for the unlocked tail                               | `src/hy4/model.rs`, `src/hy4/engine.rs` | High     |
 | 39  | [ ]  | 4     | Add `d_experts1_both` and `d_experts2_both` reading a VRAM slot or a page-locked RAM place (FROM_RAM marker)                               | `kernels/hy4.cpp`                       | High     |
 | 40  | [ ]  | 4     | Add `p_experts1_both` and `p_experts2_both` prompt variants with the same per-token bits                                                   | `kernels/hy4.cpp`                       | High     |
@@ -66,7 +66,7 @@ Legend: `[ ]` = not started, `[~]` = in progress, `[x]` = done. A row is `[x]` o
 | 0     | [x]  | Restore prompt/decode parity                                   | 0     |
 | 1     | [x]  | Host and launch overhead, no numeric change                    | 1-15  |
 | 2     | [x]  | GPU sampling from `kernels/sample.h`                           | 16-23 |
-| 3     | [ ]  | VRAM expert arena and batched GPU routed-expert kernels        | 24-37 |
+| 3     | [x]  | VRAM expert arena and batched GPU routed-expert kernels        | 24-37 |
 | 4     | [ ]  | GPU reads RAM experts over PCIe with a per-token CPU/GPU split | 38-43 |
 | 5     | [ ]  | Amortize expert reads across tokens with a fast nextn draft    | 44-50 |
 

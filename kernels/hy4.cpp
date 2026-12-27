@@ -477,6 +477,80 @@ KERNEL WG(192) void d_expert2(Expert2Args a) {
     else tilek<4, XM, XM / 256, X2>(a.w, a.mid, grp * 64, out);
 }
 
+// KX routed experts in one launch: w[k] is the slot address of expert k, 0 skips it.
+struct Experts1Args { const u8* w[KX]; const f32* x; f32* mid; i32 kind; };
+KERNEL WG(192) void d_experts1(Experts1Args a) {
+    const int k = gidy(), grp = gid(), l = tid();
+    const u8* w0 = a.w[k];
+    if (!w0) return;
+    const i64 up_at = a.kind == 2 ? kq_size(6, X2) : kq_size(4, X2);
+    const u8* w = w0 + up_at;
+    f32* mid = a.mid + k * XM;
+    const auto out = [&](auto sum) {
+        if (l < 32) {
+            f32 g = sum(l), u = sum(32 + l);
+            g = g < CLAMP ? g : CLAMP;
+            u = u < -CLAMP ? -CLAMP : (u > CLAMP ? CLAMP : u);
+            mid[grp * 32 + l] = silu(g) * u;
+        }
+    };
+    tilek<4, LAT, LAT / 256, X1>(w, a.x, grp * 64, out);
+}
+struct Experts2Args { const u8* w[KX]; const f32* mid; f32* y; i32 kind; };
+KERNEL WG(192) void d_experts2(Experts2Args a) {
+    const int k = gidy(), grp = gid(), l = tid();
+    const u8* w = a.w[k];
+    if (!w) return;
+    const f32* mid = a.mid + k * XM;
+    f32* y = a.y + k * LAT;
+    const auto out = [&](auto sum) { if (l < 64) y[grp * 64 + l] = sum(l); };
+    if (a.kind == 2) tilek<6, XM, XM / 256, X2>(w, mid, grp * 64, out);
+    else tilek<4, XM, XM / 256, X2>(w, mid, grp * 64, out);
+}
+
+// Prompt chunks: one expert over its tokens of the chunk, up to VT of them.
+static constexpr int P_VT = 16;
+struct PExperts1Args { const u8* w; const f32* x; f32* mid; i32 kind, n; i32 toks[P_VT]; };
+KERNEL WG(192) void p_experts1(PExperts1Args a) {
+    const int grp = gid(), l = tid();
+    const i64 up_at = a.kind == 2 ? kq_size(6, X2) : kq_size(4, X2);
+    const u8* w = a.w + up_at;
+    for (int j = 0; j < a.n; ++j) {
+        const f32* x = a.x + (i64)a.toks[j] * LAT;
+        f32* mid = a.mid + (i64)j * XM;
+        const auto out = [&](auto sum) {
+            if (l < 32) {
+                f32 g = sum(l), u = sum(32 + l);
+                g = g < CLAMP ? g : CLAMP;
+                u = u < -CLAMP ? -CLAMP : (u > CLAMP ? CLAMP : u);
+                mid[grp * 32 + l] = silu(g) * u;
+            }
+        };
+        tilek<4, LAT, LAT / 256, X1>(w, x, grp * 64, out);
+    }
+}
+struct PExperts2Args { const u8* w; const f32* mid; f32* y; i32 kind, n; i32 dst[P_VT]; };
+KERNEL WG(192) void p_experts2(PExperts2Args a) {
+    const int grp = gid(), l = tid();
+    for (int j = 0; j < a.n; ++j) {
+        const f32* mid = a.mid + (i64)j * XM;
+        f32* y = a.y + (i64)a.dst[j] * LAT;
+        const auto out = [&](auto sum) { if (l < 64) y[grp * 64 + l] = sum(l); };
+        if (a.kind == 2) tilek<6, XM, XM / 256, X2>(a.w, mid, grp * 64, out);
+        else tilek<4, XM, XM / 256, X2>(a.w, mid, grp * 64, out);
+    }
+}
+
+struct MixExpertArgs { const f32* src; const f32* wts; f32* y; };
+KERNEL WG(256) void d_mix(MixExpertArgs a) {
+    const int i = gid() * 256 + tid();
+    if (i >= LAT) return;
+    f32 acc = 0.0f;
+#pragma unroll
+    for (int k = 0; k < KX; ++k) acc += a.wts[k] * a.src[(i64)k * LAT + i];
+    a.y[i] = acc;
+}
+
 // ================================================================ BF16 output head
 struct HeadArgs { const u16* w; const f32* x; f32* y; i32 k, rows; f32 scale; };
 KERNEL WG(256) void d_head_bf16(HeadArgs a) {
