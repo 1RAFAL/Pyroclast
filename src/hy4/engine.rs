@@ -234,6 +234,8 @@ pub struct Engine {
     slot_expert: Vec<i32>,
     heat: Vec<f32>,
     copy: Stream,
+    ram_ptr: Vec<Ptr>,
+    share: Option<(f32, f32, f32)>,
     /// Hidden states of the last processed pass, for the nextn draft head: [VT][H].
     nextn_h: Ptr,
     draft_hidden: Ptr,
@@ -361,13 +363,46 @@ impl Engine {
             }
         }
         m.load_experts(g, opt.threads.max(1), places, direct, &skip)?;
-        eprintln!("  Hy4 expert arena: {:.2} GiB, {n_slots} slots, {placed} experts in VRAM", arena_len as f64 / GIB as f64);
+        let mut ram_ptr = vec![0 as Ptr; all];
+        for e in 0..trunk_all {
+            if m.store.has(e) && m.store.is_locked(e) {
+                if let Ok(dp) = hip::device_ptr(m.store.at(e) as *const u8) { ram_ptr[e] = dp; }
+            }
+        }
+        let any_ram = ram_ptr.iter().any(|&p| p != 0);
+        eprintln!("  Hy4 expert arena: {:.2} GiB, {n_slots} slots, {placed} experts in VRAM, {} in locked RAM for the GPU", arena_len as f64 / GIB as f64, ram_ptr.iter().filter(|&&p| p != 0).count());
         let own_vram = own_vram + arena_len;
         let pool = Pool::new(opt.threads.clamp(1, 16));
         if opt.cpu_pace.is_none() { opt.cpu_pace = Some(pace_cpu(&m, &pool)); }
+        let gpu_us = if any_ram {
+            let e0 = (0..trunk_all).find(|&e| ram_ptr[e] != 0).unwrap();
+            let bytes = m.size(e0).max(1);
+            let mut us = 0.0;
+            if let Ok(tmp) = hip::try_malloc(m.store.sizes.large()) {
+                let cp = Stream::new();
+                cp.copy_h2d(tmp, m.store.at(e0) as *const u8, bytes);
+                cp.sync();
+                let t = Instant::now();
+                for _ in 0..8 { cp.copy_h2d(tmp, m.store.at(e0) as *const u8, bytes); }
+                cp.sync();
+                hip::free(tmp);
+                us = t.elapsed().as_secs_f64() * 1e6 / 8.0 * (m.store.sizes.mean() as f64 / bytes as f64);
+            }
+            us
+        } else { 0.0 };
+        let share = if any_ram && !m.store.on_ssd {
+            let pace = opt.cpu_pace.unwrap_or((1.0, 1.0)).0;
+            let cpu_us = m.timed().map_or(128.21, |x| x.0) * pace;
+            let mut sh = Some((cpu_us as f32, gpu_us as f32, 0.0f32));
+            if let Ok(v) = std::env::var("PYROCLAST_SHARE") {
+                let p: Vec<f32> = v.split(',').filter_map(|x| x.parse().ok()).collect();
+                sh = match v.as_str() { "0" | "off" => None, _ if p.len() >= 3 => Some((p[0], p[1], p[2])), _ => sh };
+            }
+            sh
+        } else { None };
         Ok(Engine {
             m, k, kern, s, opt, pool, ctx, layout, swa, sparse, indexer, turns_sparse, turns_swa, sc,
-            arena, arena_len, n_slots, vram_slot, slot_expert, heat: vec![0.0; all], copy: Stream::new(),
+            arena, arena_len, n_slots, vram_slot, slot_expert, heat: vec![0.0; all], copy: Stream::new(), ram_ptr, share,
             nextn_h, draft_hidden, draft_kv, draft_idx, last_n: 0, near_buf, own_vram,
             lat_host: hip::host_alloc(VT * LATENT * 4, true) as *mut f32, outs: hip::host_alloc(VT * KX * LATENT * 4, true) as *mut f32, route_host: hip::host_alloc(VT * 128, true) as *mut Route,
             sample_out: unsafe { let p = hip::host_alloc(VT * 64, true); std::ptr::write_bytes(p, 0, VT * 64); p }, draw_seq: std::cell::Cell::new(0),
@@ -486,10 +521,36 @@ impl Engine {
         let o = unsafe { &*(self.sample_out.add(row * 64) as *const SampleOut) };
         if unsafe { std::ptr::read_volatile(&o.overflow) } != 0 { None } else { Some(unsafe { std::ptr::read_volatile(&o.token) }) }
     }
+    /// Device address of an expert's VRAM slot or page-locked RAM place, or 0 when the CPU has it alone.
+    fn expert_ptr(&self, eid: usize) -> Ptr {
+        if eid < self.vram_slot.len() {
+            let s = self.vram_slot[eid];
+            if s >= 0 { return self.arena + self.m.store.sizes.at(s as usize) as Ptr; }
+        }
+        if eid < self.ram_ptr.len() { return self.ram_ptr[eid]; }
+        0
+    }
+    /// Which ranks of a token's route the GPU computes (VRAM slots and, when the split pays, page-locked RAM place); also how many go to the CPU.
+    fn route_mask(&self, layer_base: usize, ids: &[u32; KX]) -> (u32, u64) {
+        let (mut mask, mut cold, mut can) = (0u32, 0usize, 0usize);
+        let mut cand = [0usize; KX];
+        for k in 0..KX {
+            let eid = layer_base + ids[k] as usize;
+            if eid < self.vram_slot.len() && self.vram_slot[eid] >= 0 { mask |= 1 << k; continue; }
+            cold += 1;
+            if self.share.is_some() && eid < self.ram_ptr.len() && self.ram_ptr[eid] != 0 { cand[can] = k; can += 1; }
+        }
+        let mut take = 0usize;
+        if let Some((cpu, gpu, begin)) = self.share {
+            while take < can && begin + gpu * (take + 1) as f32 <= cpu * (cold - take) as f32 { take += 1; }
+            for j in 0..take { mask |= 1 << cand[j]; }
+        }
+        (mask, (cold - take) as u64)
+    }
     /// At prepare boundaries: swap the coldest VRAM slots for hotter RAM experts of the same class, using the copy stream.
     fn rebalance(&mut self) {
         if self.opt.swaps == 0 || self.n_slots == 0 { return; }
-        let cap = self.opt.swaps.min(32);
+        let cap = self.opt.swaps;
         self.s.sync();
         let classes = self.m.store.sizes.classes();
         let trunk_all = (model::MOE_COUNT * EXPERTS).min(self.m.all());
@@ -528,7 +589,9 @@ impl Engine {
                 self.copy.copy_h2d(slot_ptr, src, hot_size);
                 self.copy.sync();
                 self.m.store.put(old, p_old);
+                self.ram_ptr[old] = if self.m.store.is_locked(old) { hip::device_ptr(self.m.store.at(old) as *const u8).unwrap_or(0) } else { 0 };
                 self.m.store.release(hot_e);
+                self.ram_ptr[hot_e] = 0;
                 self.slot_expert[s] = hot_e as i32;
                 self.vram_slot[old] = -1;
                 self.vram_slot[hot_e] = s as i32;
@@ -829,25 +892,22 @@ impl Engine {
                     let ids = route.ids;
                     let layer_base = (b - 1) * EXPERTS;
                     let kind = model.kinds[b - 1] as i32;
+                    let (mask, cold_cpu) = self.route_mask(layer_base, &ids);
+                    cold_total += cold_cpu;
                     let mut wp = [0 as Ptr; KX];
                     let mut cpu_idx = [0usize; KX];
                     let mut ncpu = 0usize;
-                    let mut gpu_any = false;
-                    let mut mask = 0u32;
                     for k in 0..KX {
                         let eid = layer_base + ids[k] as usize;
                         used.push(eid);
-                        let slot = if eid < self.vram_slot.len() { self.vram_slot[eid] } else { -1 };
-                        if slot >= 0 {
-                            wp[k] = self.arena + self.m.store.sizes.at(slot as usize) as Ptr;
-                            mask |= 1 << k;
-                            gpu_any = true;
+                        if mask & (1 << k) != 0 {
+                            wp[k] = self.expert_ptr(eid);
                         } else {
                             cpu_idx[ncpu] = k;
                             ncpu += 1;
                         }
                     }
-                    cold_total += ncpu as u64;
+                    let gpu_any = mask != 0;
                     if gpu_any {
                         s.launch(kern.d_experts1, ((M / 32) as u32, KX as u32), 192, &Experts1Args { w: wp, x: sc.lat_in, mid: sc.expert_mid, kind });
                         s.launch(kern.d_experts2, ((LATENT / 64) as u32, KX as u32), 192, &Experts2Args { w: wp, mid: sc.expert_mid, y: sc.expert_out, kind });
@@ -1087,9 +1147,20 @@ impl Engine {
                     let out_base = outs.as_mut_ptr() as usize;
                     let x_base = lat_host.as_ptr() as usize;
                     let layer_base = (b - 1) * EXPERTS;
+                    let mut masks = [0u32; VT];
+                    for i in 0..t_len {
+                        let (m, c) = self.route_mask(layer_base, &routes[i].ids);
+                        masks[i] = m;
+                        cold_total += c;
+                    }
                     pairs.clear();
-                    for i in 0..t_len { for kk in 0..KX { pairs.push((layer_base + routes[i].ids[kk] as usize, i, kk)); } }
+                    let mut gpu_pairs: Vec<(usize, usize, usize)> = Vec::with_capacity(t_len * KX);
+                    for i in 0..t_len { for kk in 0..KX {
+                        let eid = layer_base + routes[i].ids[kk] as usize;
+                        if masks[i] >> kk & 1 != 0 { gpu_pairs.push((eid, i, kk)); } else { pairs.push((eid, i, kk)); }
+                    } }
                     pairs.sort_unstable();
+                    gpu_pairs.sort_unstable();
                     groups.clear();
                     let mut at = 0;
                     while at < pairs.len() {
@@ -1101,28 +1172,27 @@ impl Engine {
                     }
                     let keep = (1.0 - 1.0 / self.opt.memory.max(1.0)).powi(t_len as i32);
                     let mut counts = [0u16; EXPERTS];
-                    for &(eid, _, _) in &pairs { counts[eid - layer_base] += 1; }
+                    for i in 0..t_len { for kk in 0..KX { counts[routes[i].ids[kk] as usize] += 1; } }
                     for e in 0..EXPERTS { self.heat[layer_base + e] = self.heat[layer_base + e] * keep + (1.0 - keep) * (counts[e] as f32 / t_len as f32); }
                     let kind = model.kinds[b - 1] as i32;
-                    let mut gpu_occ = 0usize;
-                    for &(eid, from, to) in &groups {
-                        let slot = if eid < self.vram_slot.len() { self.vram_slot[eid] } else { -1 };
-                        if slot < 0 { continue; }
-                        let n = to - from;
+                    let mut gstart = 0usize;
+                    while gstart < gpu_pairs.len() {
+                        let eid = gpu_pairs[gstart].0;
+                        let mut gend = gstart + 1;
+                        while gend < gpu_pairs.len() && gpu_pairs[gend].0 == eid { gend += 1; }
+                        let n = gend - gstart;
                         let mut toks = [0i32; VT];
                         let mut dst = [0i32; VT];
                         for j in 0..n {
-                            let (_, t, kk) = pairs[from + j];
+                            let (_, t, kk) = gpu_pairs[gstart + j];
                             toks[j] = t as i32;
                             dst[j] = (t * KX + kk) as i32;
                         }
-                        let wp = self.arena + self.m.store.sizes.at(slot as usize) as Ptr;
+                        let wp = self.expert_ptr(eid);
                         s.launch(kern.p_experts1, ((M / 32) as u32, 1), 192, &PExperts1Args { w: wp, x: sc.lat_in, mid: sc.expert_mid, kind, n: n as i32, toks });
                         s.launch(kern.p_experts2, ((LATENT / 64) as u32, 1), 192, &PExperts2Args { w: wp, mid: sc.expert_mid, y: sc.expert_out, kind, n: n as i32, dst });
-                        gpu_occ += n;
+                        gstart = gend;
                     }
-                    if gpu_occ > 0 { groups.retain(|&(eid, _, _)| self.vram_slot.get(eid).copied().unwrap_or(-1) < 0); }
-                    cold_total += (pairs.len() - gpu_occ) as u64;
                     let model_ref = &self.m;
                     if model_ref.store.on_ssd && !groups.is_empty() {
                         need.clear();
@@ -1144,15 +1214,6 @@ impl Engine {
                             }
                             EXP_TMP.with(|c| { let mut tmp = c.borrow_mut(); unsafe { super::maths::expert(e, &xs[..to - from], &ys[..to - from], &mut tmp); } });
                         });
-                    }
-                    let mut masks = [0u32; VT];
-                    for i in 0..t_len {
-                        let mut mask = 0u32;
-                        for kk in 0..KX {
-                            let eid = layer_base + routes[i].ids[kk] as usize;
-                            if self.vram_slot.get(eid).copied().unwrap_or(-1) >= 0 { mask |= 1 << kk; }
-                        }
-                        masks[i] = mask;
                     }
                     s.copy_h2d(sc.host_out, outs.as_ptr() as *const u8, t_len * KX * LATENT * 4);
                     s.launch(kern.d_mix, (LATENT.div_ceil(256) as u32, t_len as u32), 256, &MixExpertArgs { gpu: sc.expert_out, cpu: sc.host_out, wts: sc.route + 64, y: sc.lat_out, rows: t_len as i32, wt_stride: 32, masks });

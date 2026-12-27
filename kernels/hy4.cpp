@@ -325,11 +325,20 @@ KERNEL WG(32) void d_route(RouteArgs a) {
 // ================================================================ Q8 matrices
 // Row-major Q8_0: [rows][k] int8, then [rows][k/16] bytes of f16 scales (one per 32 weights).
 struct Q8Args { const u8* w; const u8* s; const f32* x; f32* y; i32 k, rows; f32 scale; const f32* bias; };
+DEV f32 dot4_q8(u32 q, f32x4 xv) {
+    return (f32)(i32)(i8)(q & 255) * xv.x + (f32)(i32)(i8)((q >> 8) & 255) * xv.y
+         + (f32)(i32)(i8)((q >> 16) & 255) * xv.z + (f32)(i32)(i8)(q >> 24) * xv.w;
+}
 DEV f32 q8_warp(const u8* w, const u8* s, const f32* x, int k, int lane) {
-    const int nb = k / 32;
+    const int nb = k / 32, sub = lane & 7, first = lane >> 3;
     const f16* sc = (const f16*)s;
     f32 acc = 0;
-    for (int b = 0; b < nb; ++b) acc += (f32)(i32)(i8)w[b * 32 + lane] * x[b * 32 + lane] * (f32)sc[b];
+    for (int b = first; b < nb; b += 4) {
+        const int at = b * 32 + sub * 4;
+        const u32 q = *(const u32*)(w + at);
+        const f32x4 xv = *(const f32x4*)(x + at);
+        acc += dot4_q8(q, xv) * (f32)sc[b];
+    }
     return lane_sum<32>(acc);
 }
 KERNEL WG(256) void d_q8(Q8Args a) {
@@ -368,13 +377,14 @@ KERNEL WG(256) void d_q8_glu(Q8GluArgs a) {
     const u8* uw = a.uw + (i64)row * a.k;
     const f16* gs = (const f16*)(a.gs + (i64)row * (a.k / 16));
     const f16* us = (const f16*)(a.us + (i64)row * (a.k / 16));
+    const int nb = a.k / 32, sub = lane & 7, first = lane >> 3;
     f32 g = 0, u = 0;
-    const int nb = a.k / 32;
-    for (int b = 0; b < nb; ++b) {
-        const f32 xx = a.x[b * 32 + lane];
-        const int at = b * 32 + lane;
-        g += (f32)(i32)(i8)gw[at] * xx * (f32)gs[b];
-        u += (f32)(i32)(i8)uw[at] * xx * (f32)us[b];
+    for (int b = first; b < nb; b += 4) {
+        const int at = b * 32 + sub * 4;
+        const u32 gq = *(const u32*)(gw + at), uq = *(const u32*)(uw + at);
+        const f32x4 xv = *(const f32x4*)(a.x + at);
+        g += dot4_q8(gq, xv) * (f32)gs[b];
+        u += dot4_q8(uq, xv) * (f32)us[b];
     }
     g = lane_sum<32>(g); u = lane_sum<32>(u);
     if (lane == 0) a.mid[row] = silu(g) * u;
@@ -560,13 +570,22 @@ KERNEL WG(256) void d_mix(MixExpertArgs a) {
 
 // ================================================================ BF16 output head
 struct HeadArgs { const u16* w; const f32* x; f32* y; i32 k, rows; f32 scale; };
+DEV f32 dot4_bf16(u32x2 p, f32x4 xv) {
+    const f32 a0 = as_f32((p.x & 0xFFFFu) << 16), a1 = as_f32((p.x >> 16) << 16);
+    const f32 a2 = as_f32((p.y & 0xFFFFu) << 16), a3 = as_f32((p.y >> 16) << 16);
+    return a0 * xv.x + a1 * xv.y + a2 * xv.z + a3 * xv.w;
+}
 KERNEL WG(256) void d_head_bf16(HeadArgs a) {
     const int l = tid(), wave = l >> 5, lane = l & 31;
     const int row = gid() * 8 + wave;
     if (row >= a.rows) return;
     const u16* wr = a.w + (i64)row * a.k;
     f32 acc = 0;
-    for (int j = lane; j < a.k; j += 32) acc += as_f32((u32)wr[j] << 16) * a.x[j];
+    for (int j = lane * 4; j < a.k; j += 128) {
+        const u32x2 p = *(const u32x2*)(wr + j);
+        const f32x4 xv = *(const f32x4*)(a.x + j);
+        acc += dot4_bf16(p, xv);
+    }
     acc = lane_sum<32>(acc);
     if (lane == 0) a.y[row] = acc * a.scale;
 }
@@ -1069,19 +1088,20 @@ struct P8Args { const u8* w; const u8* s; const f32* x; f32* y; const f32* bias;
 KERNEL WG(256) void p_q8(P8Args a) {
     const int l = tid(), wave = l >> 5, lane = l & 31, row = gid() * 8 + wave;
     if (row >= a.rows) return;
-    const int nb = a.k / 32;
+    const int nb = a.k / 32, sub = lane & 7, first = lane >> 3;
     const u8* wr = a.w + (i64)row * a.k;
     const f16* sc = (const f16*)(a.s + (i64)row * (a.k / 16));
     for (int t0 = 0; t0 < a.T; t0 += 4) {
         const int n = a.T - t0 < 4 ? a.T - t0 : 4;
         f32 acc[4] = {0, 0, 0, 0};
-        for (int b = 0; b < nb; ++b) {
-            const f32 wv = (f32)(i32)(i8)wr[b * 32 + lane];
+        for (int b = first; b < nb; b += 4) {
+            const int at = b * 32 + sub * 4;
+            const u32 q = *(const u32*)(wr + at);
             const f32 sv = (f32)sc[b];
 #pragma unroll
             for (int r = 0; r < 4; ++r) if (r < n) {
-                const f32 xv = a.x[(i64)(t0 + r) * a.k + b * 32 + lane];
-                acc[r] += wv * xv * sv;
+                const f32x4 xv = *(const f32x4*)(a.x + (i64)(t0 + r) * a.k + at);
+                acc[r] += dot4_q8(q, xv) * sv;
             }
         }
 #pragma unroll
@@ -1100,7 +1120,7 @@ struct P8GluArgs { const u8* gw; const u8* gs; const u8* uw; const u8* us; const
 KERNEL WG(256) void p_q8_glu(P8GluArgs a) {
     const int l = tid(), wave = l >> 5, lane = l & 31, row = gid() * 8 + wave;
     if (row >= a.rows) return;
-    const int nb = a.k / 32;
+    const int nb = a.k / 32, sub = lane & 7, first = lane >> 3;
     const u8* gwr = a.gw + (i64)row * a.k;
     const u8* uwr = a.uw + (i64)row * a.k;
     const f16* gsr = (const f16*)(a.gs + (i64)row * (a.k / 16));
@@ -1108,15 +1128,15 @@ KERNEL WG(256) void p_q8_glu(P8GluArgs a) {
     for (int t0 = 0; t0 < a.T; t0 += 4) {
         const int n = a.T - t0 < 4 ? a.T - t0 : 4;
         f32 g[4] = {0, 0, 0, 0}, u[4] = {0, 0, 0, 0};
-        for (int b = 0; b < nb; ++b) {
-            const int c = b * 32 + lane;
-            const f32 gwv = (f32)(i32)(i8)gwr[c], uwv = (f32)(i32)(i8)uwr[c];
+        for (int b = first; b < nb; b += 4) {
+            const int at = b * 32 + sub * 4;
+            const u32 gq = *(const u32*)(gwr + at), uq = *(const u32*)(uwr + at);
             const f32 gsv = (f32)gsr[b], usv = (f32)usr[b];
 #pragma unroll
             for (int r = 0; r < 4; ++r) if (r < n) {
-                const f32 xv = a.x[(i64)(t0 + r) * a.k + c];
-                g[r] += gwv * xv * gsv;
-                u[r] += uwv * xv * usv;
+                const f32x4 xv = *(const f32x4*)(a.x + (i64)(t0 + r) * a.k + at);
+                g[r] += dot4_q8(gq, xv) * gsv;
+                u[r] += dot4_q8(uq, xv) * usv;
             }
         }
 #pragma unroll
@@ -1384,10 +1404,13 @@ KERNEL WG(256) void p_head_bf16(PHeadArgs a) {
     for (int t0 = 0; t0 < a.T; t0 += 4) {
         const int n = a.T - t0 < 4 ? a.T - t0 : 4;
         f32 acc[4] = {0, 0, 0, 0};
-        for (int j = lane; j < a.k; j += 32) {
-            const f32 wv = as_f32((u32)wr[j] << 16);
+        for (int j = lane * 4; j < a.k; j += 128) {
+            const u32x2 p = *(const u32x2*)(wr + j);
 #pragma unroll
-            for (int r = 0; r < 4; ++r) if (r < n) acc[r] += wv * a.x[(i64)(t0 + r) * a.k + j];
+            for (int r = 0; r < 4; ++r) if (r < n) {
+                const f32x4 xv = *(const f32x4*)(a.x + (i64)(t0 + r) * a.k + j);
+                acc[r] += dot4_bf16(p, xv);
+            }
         }
 #pragma unroll
         for (int r = 0; r < 4; ++r) if (r < n) {
