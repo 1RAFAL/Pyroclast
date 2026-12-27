@@ -41,6 +41,11 @@ impl Jobs {
     /// Whether something is being downloaded or about to be.
     pub fn busy(&self) -> bool { self.list.lock().unwrap().iter().any(|j| matches!(j.now, Now::Waiting | Now::Loading)) }
 
+    /// Whether one of these files is being downloaded, or is to be.
+    pub fn uses(&self, files: &[(PathBuf, u64)]) -> bool { self.list.lock().unwrap().iter().any(|j| j.now != Now::Done && j.items.iter().any(|i| files.iter().any(|f| f.0 == i.to))) }
+    /// Takes finished downloads out of the list whose files have been deleted.
+    pub fn deleted(&self, files: &[(PathBuf, u64)]) { self.list.lock().unwrap().retain(|j| j.now != Now::Done || !files.iter().any(|f| f.0 == j.items[0].to)); }
+
     pub fn load(&self, root: &Path) {
         let Some(j) = std::fs::read_to_string(root.join(FILE)).ok().and_then(|t| J::parse(&t).ok()) else { return };
         let mut list = self.list.lock().unwrap();

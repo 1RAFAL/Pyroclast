@@ -96,33 +96,72 @@ function offer(o, at) {
 }
 function drawShop() { if (shop) show($("no-curl"), !shop.curl); }
 
-// ---------------------------------------------------------------- the search
+// ---------------------------------------------------------------- the search and its filters
+/// Which bits are wanted (none: all), and whether what is too large for this PC is left out.
+const sieve = { bits: new Set(), fits: false };
+const passes = (bits, fit) => (!sieve.bits.size || sieve.bits.has(bits)) && !(sieve.fits && fit === "no");
+const anySieve = () => sieve.bits.size > 0 || sieve.fits;
+/// A project passes if one of its models does; of one that was named by its address nothing is known yet.
+const inSieve = p => !anySieve() || !p.bits || (p.bits.length ? p.bits.some(b => passes(...b)) : !sieve.bits.size);
+const familyName = f => { const o = f && [...$("family").options].find(o => o.value === f); return o ? o.textContent : null; };
+const daysAgo = t => { const d = Math.floor((Date.now() - Date.parse(t)) / 864e5); return !(d >= 0) ? "" : d < 1 ? "today" : d < 2 ? "yesterday" : d < 60 ? `${d} days ago` : d < 730 ? `${Math.round(d / 30.4)} months ago` : `${Math.floor(d / 365)} years ago`; };
+const inFolder = p => models.some(m => m.where.split(/[\\/]/).includes(p.id.split("/")[1]));
+function drawSieve() {
+  const list = found && found.projects || [], there = new Set(sieve.bits);
+  for (const p of list) for (const [b] of p.bits || []) there.add(b);
+  show($("sieve"), there.size > 0);
+  keep($("sieve-bits"), [...there].sort((a, b) => a - b).map(b => [`${b}`, b]), ([, b]) => button(`${b}-bit`, "pill", () => { if (!sieve.bits.delete(b)) sieve.bits.add(b); drawFound(); }), (e, [, b]) => e.setAttribute("aria-pressed", `${sieve.bits.has(b)}`));
+  $("sieve-fit").setAttribute("aria-pressed", `${sieve.fits}`);
+  show($("sieve-off"), anySieve());
+  const n = list.filter(inSieve).length;
+  put($("sieve-text"), n === list.length ? `${n} project${n === 1 ? "" : "s"}` : `${n} of ${list.length} projects`);
+}
+$("sieve-fit").onclick = () => { sieve.fits = !sieve.fits; drawFound(); };
+$("sieve-off").onclick = () => { sieve.bits.clear(); sieve.fits = false; drawFound(); };
+/// One model of a project: its format, whether it fits, its size, and what can be done.
+function choice(p, m) {
+  const [mark, cls] = LEVEL[m.fit] || ["", ""], fit = el("span", "fit " + cls, { good: `${mark} fits`, slow: `${mark} slower`, no: `${mark} too large` }[m.fit] || "");
+  fit.title = m.say || "";
+  return el("div", "choice", el("span", "", m.quant || m.name || m.key), el("span", "dim", m.bits ? `${m.bits}-bit` : ""), fit, el("span", "right", size(m.bytes)),
+    models.some(x => x.name === m.name) ? el("span", "dim right", "on this PC") : button("Check", "small", () => plan(`${p.id} ${m.key}`, { project: p.id, key: m.key })));
+}
+function projectFiles(p) {
+  if (found.why) return [el("p", "off", found.why)];
+  if (!found.models) return [el("p", "dim", "Reading the list of files ...")];
+  if (!found.models.length) return [el("p", "dim", "There are no GGUF models in it.")];
+  const some = found.models.filter(m => passes(m.bits, m.fit)), off = found.models.length - some.length;
+  return [...some.flatMap(m => [choice(p, m), boxAt(`${p.id} ${m.key}`)].filter(x => x)), off ? el("p", "dim", `${off} more ${off === 1 ? "does" : "do"} not match what you chose above.`) : null].filter(x => x);
+}
 function drawFound() {
+  drawSieve();
   if (!found) return;
   if (found.error) { $("found").replaceChildren(el("p", "off", found.error)); return; }
   if (!found.projects) { $("found").replaceChildren(el("p", "dim", "Searching ...")); return; }
-  $("found").replaceChildren(...(found.projects.length ? found.projects.map(p => {
-    const mine = found.open === p.id, title = el("h4"); title.append(hugging(p.id));
-    const left = el("div", "", title, p.downloads == null ? null : el("p", "facts", `${count(p.downloads)} downloads`));
-    const inner = !mine ? null : el("div", "plan", ...(found.why ? [el("p", "off", found.why)] : !found.models ? [el("p", "dim", "Reading the list of files ...")] : !found.models.length ? [el("p", "dim", "There are no GGUF models in it.")]
-      : found.models.flatMap(m => [el("div", "choice", el("span", "", m.quant || m.key), el("span", "dim", m.bits ? `${m.bits}-bit` : ""), el("span", "right", size(m.bytes)), button("Check", "small", () => plan(`${p.id} ${m.key}`, { project: p.id, key: m.key }))), boxAt(`${p.id} ${m.key}`)].filter(x => x))));
-    return el("div", "item", left, el("div", "do", button(mine ? "Close" : "Show its files", "", () => project(mine ? "" : p.id))), inner);
-  }) : [el("p", "dim", "Nothing was found.")]));
+  const list = found.projects.filter(inSieve), newest = found.order === "createdAt";
+  $("found").replaceChildren(...(list.length ? list.map(p => {
+    const mine = found.open === p.id, title = el("h4"), day = daysAgo(newest ? p.made : p.changed); title.append(hugging(p.id));
+    const facts = p.downloads == null ? [] : [familyName(p.family), `${count(p.downloads)} downloads`, p.likes ? `${count(p.likes)} likes` : null, day ? `${newest ? "made" : "changed"} ${day}` : null].filter(x => x);
+    const bits = p.bits && p.bits.length ? el("p", "bits", ...p.bits.map(([b, fit]) => el("span", passes(b, fit) ? "" : "out", `${b}-bit`)), inFolder(p) ? el("span", "own", "on this PC") : null) : null;
+    return el("div", "item", el("div", "", title, facts.length ? el("p", "facts", facts.join("  ·  ")) : null, bits), el("div", "do", button(mine ? "Close" : "Show its files", "", () => project(mine ? "" : p.id))), mine ? el("div", "plan", ...projectFiles(p)) : null);
+  }) : [el("p", "dim", found.projects.length ? "None of these projects matches what you chose above." : "Nothing was found.")]));
 }
 async function project(id) {
   Object.assign(found, { open: id, models: null, why: "" });
   drawFound();
   if (!id) return;
-  try { const r = await post("/api/get/project", { project: id }); if (found.open === id) found.models = r.models; } catch (e) { found.why = e.message; }
+  const p = found.projects.find(p => p.id === id);
+  try { const r = await post("/api/get/project", { project: id, family: p && p.family }); if (found.open === id) found.models = r.models; } catch (e) { found.why = e.message; }
   drawFound();
 }
 $("search").onsubmit = async e => {
   e.preventDefault();
-  const mine = found = {};
+  const mine = found = { order: $("order").value };
   drawFound();
-  try { mine.projects = (await post("/api/get/search", { family: $("family").value, text: $("words").value })).projects; if (mine.projects.length === 1) project(mine.projects[0].id); } catch (x) { mine.error = x instanceof TypeError ? GONE : x.message; }
+  try { mine.projects = (await post("/api/get/search", { family: $("family").value, text: $("words").value, order: mine.order })).projects; if (mine.projects.length === 1) project(mine.projects[0].id); } catch (x) { mine.error = x instanceof TypeError ? GONE : x.message; }
   if (found === mine) drawFound();
 };
+// nothing is asked on the internet before the first search; after it, another family or order is a search of its own
+for (const s of ["family", "order"]) $(s).onchange = () => { if (found) $("search").requestSubmit(); };
 
 // ---------------------------------------------------------------- the first start
 /// The model to begin with: the first that fits well, by the size of the card, or else the first that runs at all.

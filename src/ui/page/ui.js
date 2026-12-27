@@ -36,13 +36,15 @@ async function act(b, go) {
 
 // ---------------------------------------------------------------- pages
 const PAGES = ["status", "chat", "models", "get", "settings", "setup"];
-let page = "";
+let page = "", slim = false;
 function turn() {
   const want = location.hash.slice(1);
   page = PAGES.includes(want) ? want : "status";
   for (const p of PAGES) show($(p), p === page);
   for (const a of document.querySelectorAll("nav a")) { if (a.hash === "#" + page) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current"); }
   show($("strip"), page !== "status");
+  // the chat fills the window and scrolls inside, under a smaller banner
+  if (document.body.classList.toggle("chatting", page === "chat") !== slim) { slim = !slim; lay(); }
   window.scrollTo(0, 0);
   if (page === "models") loadModels();
   if (page === "get") loadModels().then(loadShop).then(watchJobs);
@@ -291,10 +293,30 @@ async function loadModels() {
   drawShop(); drawJobs(); drawSteps(); // in get.js: they show which models are there
   if (scanning) waiting = setTimeout(async () => { await loadModels(); if (page === "settings" && !scanning) drawSettings(); }, 700);
 }
+/// What is about to be deleted, { id, look }: first the program says which files that means, and what the button deletes is that list.
+let parting = null;
+async function part(m) {
+  const mine = parting = { id: m.id, look: null };
+  show($("parted"), false); drawList();
+  try { mine.look = await post("/api/models/look", { id: m.id }); } catch (e) { complain(e instanceof TypeError ? GONE : e.message); if (parting === mine) parting = null; }
+  drawList();
+}
+function partBox(m, l) {
+  const box = el("div", "plan parting");
+  if (!l) { box.append(el("p", "dim", "Looking at its files ...")); return box; }
+  const keep = button("Keep it", "", () => { parting = null; drawList(); });
+  box.append(...[el("p", "", el("strong", "", `Delete ${title(m)} from this PC?`)), el("ul", "", ...l.files.map(f => el("li", "", el("span", "", f.name), el("span"), el("span", "right", size(f.bytes))))),
+    l.stays.length ? el("p", "dim", `Stays, because another model may use it: ${l.stays.join(", ")}`) : null,
+    el("p", "off", `${l.runs ? "It is running and will be stopped first. " : ""}This cannot be undone. To have it again you would have to download it again.`),
+    el("p", "buttons", button(`Delete ${size(l.bytes)}`, "danger", e => act(e.target, async () => {
+      try { await post("/api/models/delete", { id: m.id, ticket: l.ticket }); put($("parted"), `${title(m)} was deleted. ${size(l.bytes)} are free again.`); show($("parted"), true); } finally { parting = null; await loadModels(); }
+    })), keep)].filter(x => x));
+  return box;
+}
 let drawn = "";
 /// Only when something has changed, so that the keyboard's place in the list stays.
 function drawList() {
-  const key = JSON.stringify([models, scanning, state && [state.engine, state.own, state.id, state.name]]);
+  const key = JSON.stringify([models, scanning, parting, state && [state.engine, state.own, state.id, state.name]]);
   if (key === drawn) return;
   drawn = key;
   const fine = models.filter(m => m.ok).length;
@@ -312,7 +334,8 @@ function drawList() {
       if (state.own) right.append(button("Stop", "", e => act(e.target, () => post("/api/stop"))));
     } else if (m.ok && !foreign()) right.append(button(running() ? "Switch to it" : "Start", "main", e => act(e.target, async () => { await post("/api/start", { id: m.id }); location.hash = "#status"; })));
     if (m.ok && m.who !== "-") right.append(button("Settings", "", () => { which = m.id; location.hash = "#settings"; }));
-    out.push(el("div", m.ok ? "item" : "item no", left, right));
+    right.append(button("Delete", "", () => part(m)));
+    out.push(el("div", m.ok ? "item" : "item no", left, right, parting && parting.id === m.id ? partBox(m, parting.look) : null));
   }
   if (foreign()) out.unshift(el("p", "dim", "A model is running that was started in another way. Stop it there before you start one here."));
   if (!models.length && !scanning) out.push(el("p", "", "No models were found. Pyroclast looks for .gguf files in the folders below."));
