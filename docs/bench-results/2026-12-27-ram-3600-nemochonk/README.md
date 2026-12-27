@@ -4,7 +4,7 @@ Measured on 2026-12-27. Machine: AMD Radeon RX 7900 XTX (24 GiB, 303 W cap), AMD
 
 Binary: local release build `target/release/pyroclast`, Pyroclast 0.6.1, sha256 `47e555dc81b512a45a4c378034015489778c2a5f55a1dce2c496c7eefa8947d1` (`env-3600.txt`). Model: `NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE` (two shards) with its MTP head in the same folder.
 
-The 2666 MT/s baseline logs from this PC are copied into this folder as `old-2666-check.txt`, `old-2666-same.txt` and `old-2666-host-ram-bw.txt` (sources: `../2026-12-26-muse-local-optimizations/final-nemochonk-{check,same}.log` and `AMD-XTX-Qwen4-Engine/bench/results/N11-20261220/host-ram-bw.log`). The old Pyroclast logs report version 0.6.1 but record no binary hash and no full command; the commands below match their printed settings and output. Generated text fingerprints differ in 5 of 6 `same` cases, so prompt text or cache state may differ between the old and new runs. Treat the old/new comparisons as observed across the logs, not as a build-controlled A/B.
+The 2666 MT/s baseline logs from this PC are copied into this folder as `old-2666-check.txt`, `old-2666-same.txt` and `old-2666-host-ram-bw.txt` (from earlier local runs on this PC, not otherwise included in this PR). The old Pyroclast logs report version 0.6.1 but record no binary hash and no full command; the commands below match their printed settings and output. Generated text fingerprints differ in 5 of 6 `same` cases, so prompt text or cache state may differ between the old and new runs. Treat the old/new comparisons as observed across the logs, not as a build-controlled A/B.
 
 Commands use:
 

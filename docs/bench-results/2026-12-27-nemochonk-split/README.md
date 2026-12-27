@@ -6,9 +6,9 @@ Binary: local release build `target/release/pyroclast`, Pyroclast 0.6.1, sha256 
 
 ```sh
 M=/home/nicky/Desktop/LocalAI/models/NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE/NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE-00001-of-00002.gguf
-PYROCLAST_PACE=1 ./target/release/pyroclast bench --model "$M" --ctx 16384 --reserve 3 --pp 4096 --tg 256 --rounds 3 --timeline 1 > bench-split.log 2>&1
-./target/release/pyroclast check --model "$M" --ctx 16384 --reserve 3 --at 1,60,1500,2040,2200,3000,5000 --n 12 > check-split.log 2>&1
-./target/release/pyroclast same --model "$M" --ctx 16384 --reserve 3 --at 900,5000 --n 200 > same-split.log 2>&1
+PYROCLAST_PACE=1 ./target/release/pyroclast bench --model "$M" --ctx 16384 --reserve 3 --pp 4096 --tg 256 --rounds 3 --timeline 1 > bench-split.txt 2>&1
+./target/release/pyroclast check --model "$M" --ctx 16384 --reserve 3 --at 1,60,1500,2040,2200,3000,5000 --n 12 > check-split.txt 2>&1
+./target/release/pyroclast same --model "$M" --ctx 16384 --reserve 3 --at 900,5000 --n 200 > same-split.txt 2>&1
 ```
 
 ## Change
@@ -41,10 +41,10 @@ New warm read (4,157–4,347 tok/s) is above BetterBench 2K (4,094) and the pre-
 
 ## Checks
 
-- `cargo test --release --offline`: 194 passed, 0 failed, 13 ignored (`cargo-test.log`).
-- `check`: exit 0 (`check-split.log`). Best token 11/12 at position 1 and 12/12 at the other six; mean KL at most 0.000818, worst 0.002548 at position 2040 (earlier check at 3600 MT/s with binary `47e555dc...` in `../2026-12-27-ram-3600-nemochonk/check-3600.txt`: mean at most 0.000735, worst 0.001853 at position 1); identical to the last bit by tokens per pass 2–8 at all positions; indexer matches a plain sort exactly at 2040, 2200, 3000 and 5000; drawing checks match.
-- `same`: exit 0 (`same-split.log`). 200/200 identical control and guessed text at each of the six prompt/temperature cases (900 and 5,000 tokens; temperatures 0, 0.7, 1). Mean guessed 132.7 tok/s, control 105.0 tok/s (prompt text differs from the earlier save).
-- `tools/server_test.py`: all 45 checks passed, exit 0, with a server started as `serve --model "$M" --ctx 131072 --reserve 3 --port 8083,8082` (`server-test-ctx131072.log`; ready after 123.3 s, 4,590 experts in VRAM, 131,072 context). A first run with `--ctx 16384` passed 38 checks and then stopped at the 5,000-line prompt (about 66,400 tokens; the server refused it because the context was 16,384), not because of the split change (`server-test-ctx16384.log`).
+- `cargo test --release --offline`: 194 passed, 0 failed, 13 ignored (`cargo-test.txt`).
+- `check`: exit 0 (`check-split.txt`). Best token 11/12 at position 1 and 12/12 at the other six; mean KL at most 0.000818, worst 0.002548 at position 2040 (earlier check at 3600 MT/s with binary `47e555dc...` in `../2026-12-27-ram-3600-nemochonk/check-3600.txt`: mean at most 0.000735, worst 0.001853 at position 1); identical to the last bit by tokens per pass 2–8 at all positions; indexer matches a plain sort exactly at 2040, 2200, 3000 and 5000; drawing checks match.
+- `same`: exit 0 (`same-split.txt`). 200/200 identical control and guessed text at each of the six prompt/temperature cases (900 and 5,000 tokens; temperatures 0, 0.7, 1). Mean guessed 132.7 tok/s, control 105.0 tok/s (prompt text differs from the earlier save).
+- `tools/server_test.py`: all 45 checks passed, exit 0, with a server started as `serve --model "$M" --ctx 131072 --reserve 3 --port 8083,8082` (`server-test-ctx131072.txt`; ready after 123.3 s, 4,590 experts in VRAM, 131,072 context). A first run with `--ctx 16384` passed 38 checks and then stopped at the 5,000-line prompt (about 66,400 tokens; the server refused it because the context was 16,384), not because of the split change (`server-test-ctx16384.txt`).
 
 ## Result
 
