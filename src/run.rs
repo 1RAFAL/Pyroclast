@@ -105,6 +105,8 @@ pub trait Engine: Send {
     /// Most tokens in one decode pass.
     fn widest(&self) -> usize;
     fn verify_indexer(&mut self) -> Result<String, String>;
+    /// With several chats: does a token get the same bits in a pass with other chats as alone? Empty: `chats-test` answers that.
+    fn verify_chats(&mut self) -> Result<String, String> { Ok(String::new()) }
     fn verify_sampler(&mut self) -> Result<String, String>;
     fn verify_experts(&mut self) -> Result<String, String>;
     fn profile(&mut self);

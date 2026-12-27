@@ -2,6 +2,12 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
+## 0.6.24 - 2026-12-27
+
+**New**
+- **Several agents at once with Muse Glimmer,** with `--slots` or **Agents at once** in the settings: eight agents get [about 2.4 times as much in total](docs/bench-results/2026-12-27-muse-several-chats/README.md) as one, and each gets
+  the text it would get alone. It works with chat memory in fewer bits (`--kv`) too, but not with `--kv-spill`.
+
 ## 0.6.23 - 2026-12-27
 
 **New**

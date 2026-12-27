@@ -589,6 +589,8 @@ fn same_chats(e: &mut dyn run::Engine, ids: &[u32], start: u32, n: usize) -> Res
         println!("chat {i}, {} tokens, temperature {}: control {c}/{n} identical, beside {} others {g}/{n} identical", prompts[i].len(), draws[i].temp, k - 1);
     }
     println!("{k} chats one after another {:.0} tok/s, at once {:.0} tok/s", (n * k) as f64 / t1, (n * k) as f64 / t2);
+    let bits = e.verify_chats()?;
+    if !bits.is_empty() { println!("{bits}"); }
     if bad > 0 { Err(format!("{bad} of {k} chats got another text")) } else { Ok(()) }
 }
 fn same(a: &Args) -> Result<(), String> {
