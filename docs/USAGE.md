@@ -253,6 +253,9 @@ questions on different topics:
 for Prometheus, named as in llama.cpp) and `/props`. While the model loads, `/health` answers with
 code 503 and `"status":"loading"`; chat requests wait until it is ready.
 
+During a long wait both streaming endpoints send an SSE comment every 15 seconds of silence.
+Clients reading the stream line by line should ignore lines starting with `:`. These comments carry no tokens.
+
 | Setting | Notes |
 | --- | --- |
 | `temperature`, `top_p`, `min_p`, `top_k`, `seed` | choosing words |

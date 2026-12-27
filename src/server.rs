@@ -649,11 +649,30 @@ fn chat(s: &mut TcpStream, rq: &Request, sh: &Shared, jobs: &Sender<Job>, respon
     r.map(|k| k.unwrap_or(false))
 }
 
+// Queues, long prompts and buffered tool calls can leave an event stream silent.
+// An SSE comment keeps the connection alive without sending an event to the client.
+const KEEPALIVE: Duration = Duration::from_secs(15);
+fn write_sse(s: &mut impl Write, sent: &mut Option<Instant>, bytes: &[u8], now: Instant) -> std::io::Result<()> {
+    let Some(last) = sent else { return Ok(()) }; // a single JSON reply
+    if !bytes.is_empty() {
+        s.write_all(bytes)?;
+    } else if now.duration_since(*last) >= KEEPALIVE {
+        s.write_all(b": keepalive\n\n")?;
+    } else { return Ok(()); }
+    *last = now;
+    Ok(())
+}
+
 /// The next event, or None if the client went away or the engine died.
-fn next(s: &TcpStream, ev: &Receiver<Event>, seen: &mut Instant) -> Option<Event> {
+fn next(s: &mut TcpStream, ev: &Receiver<Event>, seen: &mut Instant, sent: &mut Option<Instant>) -> std::io::Result<Option<Event>> {
+    let poll = Duration::from_millis(250);
     loop {
-        if seen.elapsed() > Duration::from_millis(250) { *seen = Instant::now(); if gone(s) { return None; } }
-        match ev.recv_timeout(Duration::from_millis(250)) { Ok(e) => return Some(e), Err(RecvTimeoutError::Timeout) => {} Err(_) => return None }
+        if seen.elapsed() >= poll { *seen = Instant::now(); if gone(s) { return Ok(None); } }
+        match ev.recv_timeout(poll) {
+            Ok(e) => return Ok(Some(e)),
+            Err(RecvTimeoutError::Timeout) => write_sse(s, sent, b"", Instant::now())?,
+            Err(RecvTimeoutError::Disconnected) => return Ok(None),
+        }
     }
 }
 fn call_json(index: Option<usize>, id: &str, n: usize, name: &str, args: &str) -> String {
@@ -675,10 +694,11 @@ fn streamed(s: &mut TcpStream, rq: &Request, b: &J, ev: &Receiver<Event>, id: &s
     let head = format!("{{\"id\":\"{id}\",\"object\":\"chat.completion.chunk\",\"created\":{made},\"model\":{}", q(model));
     let chunk = |delta: &str, finish: &str, more: &str| format!("data: {head},\"choices\":[{{\"index\":0,\"delta\":{delta},\"finish_reason\":{finish}}}]{more}}}\n\n");
     s.write_all(chunk("{\"role\":\"assistant\",\"content\":\"\"}", "null", "").as_bytes())?;
+    let mut sent = Some(Instant::now());
     let (mut seen, mut n) = (Instant::now(), 0);
     let mut last_processed = None;
     loop {
-        let Some(mut e) = next(s, ev, &mut seen) else { return Ok(None) };
+        let Some(mut e) = next(s, ev, &mut seen, &mut sent)? else { return Ok(None) };
         // everything that is already there goes out in one write
         let mut o = String::new();
         loop {
@@ -704,16 +724,17 @@ fn streamed(s: &mut TcpStream, rq: &Request, b: &J, ev: &Receiver<Event>, id: &s
             }
             match ev.try_recv() { Ok(x) => e = x, Err(_) => break }
         }
-        s.write_all(o.as_bytes())?;
+        write_sse(s, &mut sent, o.as_bytes(), Instant::now())?;
     }
 }
 
 /// The answer to a Responses API request, streamed or whole.
 fn answer(s: &mut TcpStream, rq: &Request, ev: &Receiver<Event>, w: &mut crate::responses::Writer) -> std::io::Result<Option<bool>> {
     if w.stream { s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n{}Connection: close\r\n\r\n{}", cors(Some(rq)), w.start()).as_bytes())?; }
+    let mut sent = w.stream.then(Instant::now);
     let mut seen = Instant::now();
     loop {
-        let Some(mut e) = next(s, ev, &mut seen) else { return Ok(None) };
+        let Some(mut e) = next(s, ev, &mut seen, &mut sent)? else { return Ok(None) };
         let mut o = String::new();
         loop {
             match e {
@@ -730,7 +751,7 @@ fn answer(s: &mut TcpStream, rq: &Request, ev: &Receiver<Event>, w: &mut crate::
             }
             match ev.try_recv() { Ok(x) => e = x, Err(_) => break }
         }
-        if !o.is_empty() { s.write_all(o.as_bytes())?; }
+        write_sse(s, &mut sent, o.as_bytes(), Instant::now())?;
     }
 }
 
@@ -738,7 +759,7 @@ fn whole(s: &mut TcpStream, rq: &Request, ev: &Receiver<Event>, id: &str, made: 
     let (mut think, mut text, mut calls) = (String::new(), String::new(), vec![]);
     let mut seen = Instant::now();
     loop {
-        match next(s, ev, &mut seen) {
+        match next(s, ev, &mut seen, &mut None)? {
             None => return Ok(None),
             Some(Event::Piece(Piece::Think(t))) => think += &t,
             Some(Event::Piece(Piece::Text(t))) => text += &t,
@@ -761,6 +782,32 @@ mod tests {
     use super::{progress_advances, progress_callback, progress_chunk, welcome, Event, Progress, Report, Shared};
     use std::sync::{mpsc::channel, Arc};
     use std::time::Instant;
+
+    #[test]
+    fn idle_stream_comments_restart_after_each_write() {
+        use super::{write_sse, Instant, KEEPALIVE};
+        let start = Instant::now();
+        let mut sent = Some(start);
+        let mut out = vec![];
+        let mut write = |bytes: &[u8], at| write_sse(&mut out, &mut sent, bytes, start + at).unwrap();
+        write(b"", KEEPALIVE / 2);
+        write(b"", KEEPALIVE);
+        write(b"", KEEPALIVE * 2);
+        write(b"data: {}\n\n", KEEPALIVE * 2 + KEEPALIVE / 2);
+        write(b"", KEEPALIVE * 3);
+        assert_eq!(out, b": keepalive\n\n: keepalive\n\ndata: {}\n\n");
+    }
+
+    #[test]
+    fn no_comments_for_json_and_failed_writes_do_not_reset_the_timer() {
+        use super::{write_sse, Instant, KEEPALIVE};
+        let start = Instant::now();
+        let mut full: &mut [u8] = &mut [];
+        write_sse(&mut full, &mut None, b"", start + KEEPALIVE).unwrap();
+        let mut sent = Some(start);
+        assert!(write_sse(&mut full, &mut sent, b"", start + KEEPALIVE).is_err());
+        assert_eq!(sent, Some(start));
+    }
 
     #[test]
     fn timings_carries_draft_tokens() {
