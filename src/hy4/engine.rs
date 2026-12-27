@@ -100,6 +100,7 @@ const SAMPLE_ROWS: usize = 8; // most rows the sampling kernels draw in one laun
 #[repr(C)] #[derive(Clone, Copy)] struct PExperts1Args { w: Ptr, x: Ptr, mid: Ptr, kind: i32, n: i32, toks: [i32; VT] }
 #[repr(C)] #[derive(Clone, Copy)] struct PExperts2Args { w: Ptr, mid: Ptr, y: Ptr, kind: i32, n: i32, dst: [i32; VT] }
 #[repr(C)] #[derive(Clone, Copy)] struct MixExpertArgs { gpu: Ptr, cpu: Ptr, wts: Ptr, y: Ptr, rows: i32, wt_stride: i32, masks: [u32; VT] }
+#[repr(C)] #[derive(Clone, Copy)] struct CopyArgs { dst: Ptr, src: Ptr }
 #[derive(Clone, Copy)] enum Ask<'a> { No, Host, Gpu(&'a Sampling, &'a [f32]) }
 
 macro_rules! kernels { ($($n:ident)*) => {
@@ -111,7 +112,7 @@ kernels! {
     d_q8_glu p_q8_glu d_routed_up d_routed_down d_f32_rows p_f32_rows d_route d_gate_mul d_absorb_q p_absorb_q
     d_mla_kv d_attn_swa p_attn_swa d_attn_sparse p_attn_sparse d_indexer_store p_indexer_store d_indexer_pool
     d_pool_norm d_indexer_weights p_indexer_weights d_indexer_score d_indexer_topk d_put4 d_embed d_engram_norm d_engram_kv
-    d_engram_delta d_head_bf16 p_head_bf16 p_kv_store
+    d_engram_delta d_head_bf16 p_head_bf16 p_kv_store d_copy
     s_max s_sum s_gum s_pick t_hist t_pick t_count t_emit d_experts1 d_experts2 p_experts1 p_experts2 d_mix
 }
 
@@ -235,6 +236,8 @@ pub struct Engine {
     heat: Vec<f32>,
     copy: Stream,
     ram_ptr: Vec<Ptr>,
+    /// Every expert also keeps its RAM copy, so promoting one to VRAM needs no copy back.
+    keep_ram: bool,
     gpu_us: f64,
     share: Option<(f32, f32, f32)>,
     /// Hidden states of the last processed pass, for the nextn draft head: [VT][H].
@@ -350,7 +353,6 @@ impl Engine {
         }
         for v in &mut by_class { v.sort_by_key(|&e| (e % EXPERTS, e)); }
         let mut next = vec![0usize; sizes.classes()];
-        let mut direct = vec![0 as Ptr; all];
         let mut slot_expert = vec![-1i32; n_slots];
         let mut vram_slot = vec![-1i32; all];
         let mut placed = 0usize;
@@ -359,12 +361,18 @@ impl Engine {
             if next[c] < by_class[c].len() {
                 let e = by_class[c][next[c]];
                 next[c] += 1;
-                direct[e] = arena + sizes.at(s) as Ptr;
                 slot_expert[s] = e as i32;
                 vram_slot[e] = s as i32;
                 placed += 1;
             }
         }
+        // With room for every expert in RAM, keep the RAM copies of those also cached in VRAM: a swap then copies only the newcomer.
+        let keep_ram = places == all;
+        let direct = if keep_ram { vec![0 as Ptr; all] } else {
+            let mut d = vec![0 as Ptr; all];
+            for s in 0..n_slots { let e = slot_expert[s]; if e >= 0 { d[e as usize] = arena + sizes.at(s) as Ptr; } }
+            d
+        };
         m.load_experts(g, opt.threads.max(1), places, direct, &skip)?;
         let mut ram_ptr = vec![0 as Ptr; all];
         for e in 0..trunk_all {
@@ -372,8 +380,24 @@ impl Engine {
                 if let Ok(dp) = hip::device_ptr(m.store.at(e) as *const u8) { ram_ptr[e] = dp; }
             }
         }
+        if keep_ram && arena_len > 0 {
+            for slot in 0..n_slots {
+                let e = slot_expert[slot];
+                if e >= 0 {
+                    let e = e as usize;
+                    let dst = arena + sizes.at(slot) as Ptr;
+                    if ram_ptr[e] != 0 {
+                        let n = m.size(e).div_ceil(4096) as u32;
+                        s.launch(kern.d_copy, (n, 1), 256, &CopyArgs { dst, src: ram_ptr[e] });
+                    } else {
+                        s.copy_h2d(dst, m.store.at(e), m.size(e));
+                    }
+                }
+            }
+            s.sync();
+        }
         let any_ram = ram_ptr.iter().any(|&p| p != 0);
-        eprintln!("  Hy4 expert arena: {:.2} GiB, {n_slots} slots, {placed} experts in VRAM, {} in locked RAM for the GPU", arena_len as f64 / GIB as f64, ram_ptr.iter().filter(|&&p| p != 0).count());
+        eprintln!("  Hy4 expert arena: {:.2} GiB, {n_slots} slots, {placed} experts in VRAM, {} in locked RAM for the GPU{}", arena_len as f64 / GIB as f64, ram_ptr.iter().filter(|&&p| p != 0).count(), if keep_ram { " (all kept in RAM)" } else { "" });
         let own_vram = own_vram + arena_len;
         let pool = Pool::new(opt.threads.clamp(1, 16));
         if opt.cpu_pace.is_none() { opt.cpu_pace = Some(pace_cpu(&m, &pool)); }
@@ -387,7 +411,7 @@ impl Engine {
                 if !matches!(k, 2 | 6) { continue; }
                 let mut ids = Vec::with_capacity(KX * 4);
                 for e in b * EXPERTS..((b + 1) * EXPERTS).min(trunk_all) {
-                    if ram_ptr[e] != 0 { ids.push(e); if ids.len() == KX * 4 { break; } }
+                    if ram_ptr[e] != 0 && vram_slot[e] < 0 { ids.push(e); if ids.len() == KX * 4 { break; } }
                 }
                 if ids.len() == KX * 4 {
                     for c in ids.chunks_exact(KX) { let mut w = [0usize; KX]; w.copy_from_slice(c); sets.push(w); }
@@ -424,7 +448,7 @@ impl Engine {
         } else { None };
         Ok(Engine {
             m, k, kern, s, opt, pool, ctx, layout, swa, sparse, indexer, turns_sparse, turns_swa, sc,
-            arena, arena_len, n_slots, vram_slot, slot_expert, heat: vec![0.0; all], copy: Stream::new(), ram_ptr, gpu_us, share,
+            arena, arena_len, n_slots, vram_slot, slot_expert, heat: vec![0.0; all], copy: Stream::new(), ram_ptr, keep_ram, gpu_us, share,
             nextn_h, draft_hidden, draft_kv, draft_idx, last_n: 0, near_buf, own_vram,
             lat_host: hip::host_alloc(VT * LATENT * 4, true) as *mut f32, outs: hip::host_alloc(VT * KX * LATENT * 4, true) as *mut f32, route_host: hip::host_alloc(VT * 128, true) as *mut Route,
             cpu_mid: vec![0.0; VT * KX * M],
@@ -595,13 +619,13 @@ impl Engine {
             }
             for j in 0..take { mask |= 1 << cand[j]; }
         }
-        (mask, (cold - take) as u64)
+        (mask, cold as u64)
     }
-    /// At prepare boundaries: swap the coldest VRAM slots for hotter RAM experts of the same class, using the copy stream.
+    /// Swap the coldest VRAM slots for hotter RAM experts of the same class.
     fn rebalance(&mut self) {
         if self.opt.swaps == 0 || self.n_slots == 0 { return; }
-        let cap = self.opt.swaps;
-        self.s.sync();
+        let cap = if self.keep_ram { self.opt.swaps } else { self.opt.swaps.min(16) };
+        if !self.keep_ram { self.s.sync(); }
         let classes = self.m.store.sizes.classes();
         let trunk_all = (model::MOE_COUNT * EXPERTS).min(self.m.all());
         let mut hot: Vec<Vec<(f32, usize)>> = vec![Vec::new(); classes];
@@ -620,6 +644,7 @@ impl Engine {
             c.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         }
         let mut done = 0usize;
+        let mut pending = 0usize;
         for class in 0..classes {
             let mut hi = 0usize;
             let mut ci = 0usize;
@@ -630,18 +655,29 @@ impl Engine {
                 let old = self.slot_expert[s];
                 if old < 0 || self.vram_slot[hot_e] >= 0 || !self.m.store.has(hot_e) { hi += 1; continue; }
                 let old = old as usize;
-                let old_size = self.m.size(old);
                 let hot_size = self.m.size(hot_e);
-                let Some((p_old, dst_old, _)) = self.m.store.take(class as u8) else { break; };
-                let Some(src) = self.m.store.seat(hot_e) else { self.m.store.give_back(class as u8, p_old); hi += 1; continue; };
                 let slot_ptr = self.arena + self.m.store.sizes.at(s) as Ptr;
-                self.copy.copy_d2h(dst_old, slot_ptr, old_size);
-                self.copy.copy_h2d(slot_ptr, src, hot_size);
-                self.copy.sync();
-                self.m.store.put(old, p_old);
-                self.ram_ptr[old] = if self.m.store.is_locked(old) { hip::device_ptr(self.m.store.at(old) as *const u8).unwrap_or(0) } else { 0 };
-                self.m.store.release(hot_e);
-                self.ram_ptr[hot_e] = 0;
+                if self.keep_ram {
+                    // The old expert keeps its RAM copy; copy only the newcomer over the VRAM slot, in the main stream.
+                    if self.ram_ptr[hot_e] != 0 {
+                        self.s.launch(self.kern.d_copy, ((hot_size.div_ceil(4096)) as u32, 1), 256, &CopyArgs { dst: slot_ptr, src: self.ram_ptr[hot_e] });
+                    } else {
+                        self.copy.copy_h2d(slot_ptr, self.m.store.at(hot_e), hot_size);
+                        pending += 1;
+                        if pending >= 32 { self.copy.sync(); pending = 0; }
+                    }
+                } else {
+                    let old_size = self.m.size(old);
+                    let Some((p_old, dst_old, _)) = self.m.store.take(class as u8) else { break; };
+                    let Some(src) = self.m.store.seat(hot_e) else { self.m.store.give_back(class as u8, p_old); hi += 1; continue; };
+                    self.copy.copy_d2h(dst_old, slot_ptr, old_size);
+                    self.copy.copy_h2d(slot_ptr, src, hot_size);
+                    self.copy.sync();
+                    self.m.store.put(old, p_old);
+                    self.ram_ptr[old] = if self.m.store.is_locked(old) { hip::device_ptr(self.m.store.at(old) as *const u8).unwrap_or(0) } else { 0 };
+                    self.m.store.release(hot_e);
+                    self.ram_ptr[hot_e] = 0;
+                }
                 self.slot_expert[s] = hot_e as i32;
                 self.vram_slot[old] = -1;
                 self.vram_slot[hot_e] = s as i32;
@@ -651,6 +687,7 @@ impl Engine {
                 ci += 1;
             }
         }
+        if pending > 0 { self.copy.sync(); }
     }
 
     /// One token through block 42 (nextn/MTP): takes the trunk hidden state of the previous token and the next token,
@@ -1564,6 +1601,7 @@ impl crate::run::Engine for Engine {
         if self.tokens.len() > same { self.go_back(same); }
         let reused = self.tokens.len();
         let splits: Vec<usize> = self.splits.drain(..).collect();
+        let per_chunk = self.keep_ram;
         let mut at = reused;
         while at < want && !self.cancel.load(Relaxed) {
             let next_split = splits.iter().copied().filter(|&s| s > at && s <= want).min();
@@ -1583,8 +1621,9 @@ impl crate::run::Engine for Engine {
                 self.prime_draft(before, 1, ids[at]);
             }
             if splits.contains(&self.tokens.len()) { self.mark(false); }
+            if per_chunk && self.tokens.len() > reused { self.rebalance(); }
         }
-        if self.tokens.len() > reused { self.rebalance(); }
+        if !per_chunk && self.tokens.len() > reused { self.rebalance(); }
         self.mark(false);
         (reused, self.tokens.len() - reused)
     }
