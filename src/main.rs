@@ -315,7 +315,6 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
         slots: a.num("slots", 1usize)?.clamp(1, server::MOST_SLOTS), kv_spill: (kv_spill_gib * (1u64 << 30) as f64) as usize, kv_window: a.num("kv-window", 0usize)?,
     };
     if let Loaded::H(ref m) = m {
-        opt.chunk = opt.chunk.min(128);
         opt.park = 0;
         let reserve = (opt.reserve.max(0.0) * (1u64 << 30) as f64) as usize;
         opt.ctx = opt.ctx.min(hy4::engine::context_limit(hip::mem_info().0, reserve, m.ctx)).max(1);

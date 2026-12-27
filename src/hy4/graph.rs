@@ -30,6 +30,7 @@ const TURNS: bool = false;
 const HINT: usize = 0;
 const SSD_CHUNK: usize = PVT;
 const MAX_PARTS: usize = PARTS;
+fn prompt_c(t: usize, chunk: usize) -> usize { t.min(chunk) }
 const ABATCH: usize = 128;
 const TOPN: usize = 2048;
 const PICKS: usize = 512;
@@ -51,7 +52,7 @@ const XG: (u32, u32) = ((XM / 32) as u32, (LATENT / 64) as u32);
 const LAT_F32: bool = true;
 const MAIL: usize = 8192;
 const ROUTE: usize = 4 + KX * 12;
-const KV_BLOCK: usize = 1;
+const KV_BLOCK: usize = 4096;
 const KV_IDX_BLOCK: usize = 0;
 fn kv_block(kv: Kv) -> Result<usize, String> { if kv == Kv::F16 { Ok(KV_BLOCK) } else { Err(format!("--kv {}: Hy4 keeps its latent KV and indexer caches in f16 only", kv.name())) } }
 fn kv_kv_block(_: Kv) -> usize { 0 }
@@ -67,7 +68,7 @@ kernels! {
     d_table d_token d_copy d_flag d_stamp s_adjust s_max s_gum s_sum s_pick t_hist t_pick t_count t_emit m_sum m_pick
     d_rms_norm d_q8 p_q8 d_rope p_rope d_add d_ihc_pre p_ihc_post d_ihc_head d_sandwich p_sandwich
     d_q8_glu p_q8_glu d_routed_up d_routed_down d_f32_rows p_f32_rows d_gate_mul
-    d_absorb_q p_absorb_q d_mla_kv d_attn_swa p_attn_swa d_attn_sparse p_attn_sparse
+    d_absorb_q p_absorb_q d_mla_kv d_attn_swa p_attn_swa p_attn_swa_long d_attn_sparse p_attn_sparse
     d_indexer_store p_indexer_store d_indexer_pool d_pool_norm d_indexer_weights p_indexer_weights d_indexer_score d_indexer_topk
     d_put4 d_embed d_engram_norm d_engram_kv d_engram_delta d_head_bf16 p_head_bf16 p_kv_store
     d_route_shared d_route_share d_experts_shared1 d_experts_shared2 d_merge_shared
@@ -100,51 +101,62 @@ struct Scratch {
 impl Scratch {
     fn fixed(_: &mut Vram) -> Scratch { Scratch::default() }
     fn sized(self, get: &mut dyn FnMut(usize) -> Ptr, c: usize, ctx: usize) -> Scratch {
-        if ctx == 0 || c != VT { return self; }
-        let max_pool = ctx.div_ceil(KPOOL).max(1) + 1;
-        let n = PVT;
+        let init = ctx != 0;
+        let n = if init { VT } else { c.max(1) };
         let g = |get: &mut dyn FnMut(usize) -> Ptr, words: usize| get(words * 4);
-        let swa = get(SWA_LAYERS * ctx * KV_BYTES);
-        let sparse = get(SPARSE_LAYERS * ctx * KV_BYTES);
-        let indexer = get(SPARSE_LAYERS * ctx * IDX_BYTES);
-        let turns_sparse = get(ROPE_TURNS * 8);
-        let turns_swa = get(ROPE_TURNS * 8);
+        let max_pool = ctx.div_ceil(KPOOL).max(1) + 1;
+        let (swa, sparse, indexer, turns_sparse, turns_swa, pool_cells, pool_mask, pool_pos, pool_raw, pool_norm, swa_work) = if init {
+            let turns_sparse = get(ROPE_TURNS * 8);
+            let turns_swa = get(ROPE_TURNS * 8);
+            let pool_cells = g(get, max_pool * 4);
+            let pool_pos = g(get, max_pool * 3);
+            let pool_mask = g(get, max_pool);
+            let pool_raw = g(get, max_pool * INDEXER_KEY);
+            let pool_norm = g(get, max_pool * INDEXER_KEY);
+            let swa_work = g(get, HEADS_SWA * SWA_RING);
+            (get(SWA_LAYERS * ctx * KV_BYTES), get(SPARSE_LAYERS * ctx * KV_BYTES), get(SPARSE_LAYERS * ctx * IDX_BYTES), turns_sparse, turns_swa, pool_cells, pool_mask, pool_pos, pool_raw, pool_norm, swa_work)
+        } else {
+            (self.swa, self.sparse, self.indexer, self.turns_sparse, self.turns_swa, self.pool_cells, self.pool_mask, self.pool_pos, self.pool_raw, self.pool_norm, self.swa_work)
+        };
+        let maxp = if init { ctx } else { self.ctx }.div_ceil(KPOOL).max(1) + 1;
+        let (hist, meta, cnt, red, vocab, token, list, groups, tasks, route, expert_out) = if init {
+            (get(ABATCH * 2048 * 4), get(ABATCH * 16), get(ABATCH * 1024), get(VT * 2048), get(VT * LOGITS * 4), get(256),
+             get(VT * TOPN * 4), get(1 << 20), get(TASKS * 4 + 4096), get(VT * ROUTE), g(get, VT * KX * LATENT))
+        } else {
+            (self.hist, self.meta, self.cnt, self.red, self.vocab, self.token, self.list, self.groups, self.tasks, self.route, self.expert_out)
+        };
         let latf = g(get, n * LATENT);
-        let max_pool_u = max_pool;
-        let pool_cells = g(get, max_pool_u * 4);
-        let pool_pos = g(get, max_pool_u * 3);
-        let pool_mask = g(get, max_pool_u);
         let s = Scratch {
-            hist: get(ABATCH * 2048 * 4), meta: get(ABATCH * 16), cnt: get(ABATCH * 1024), red: get(VT * 2048), vocab: get(VT * LOGITS * 4), token: get(256),
-            list: get(VT * TOPN * 4), groups: get(1 << 20), tasks: get(TASKS * 4 + 4096), xa: g(get, n * H), lat: latf,
-            ctx, swa, sparse, indexer, turns_sparse, turns_swa,
+            hist, meta, cnt, red, vocab, token, list, groups, tasks, xa: g(get, n * H), lat: latf,
+            ctx: if init { ctx } else { self.ctx }, swa, sparse, indexer, turns_sparse, turns_swa,
             st: g(get, n * 4 * H), cur: g(get, n * H), cur2: g(get, n * H), xn: g(get, n * H),
             mix1: g(get, n * 8), mix2: g(get, n * 8),
             qr_raw: g(get, n * QR), qr: g(get, n * QR), qraw: g(get, n * HEADS_SWA * KEY_MLA), qcur: g(get, n * HEADS_SWA * KEY_LEN), kvraw: g(get, n * KEY_LEN),
             attn_lat: g(get, n * HEADS_SWA * VAL_MLA), gate_logits: g(get, n * HEADS_SWA * VAL_MLA), attn_out: g(get, n * H),
             ffn_mid: g(get, n * DENSE_FFN), ffn_out: g(get, n * H), shared_mid: g(get, n * M),
             latf, lat_out: g(get, n * LATENT), routed_full: g(get, n * H), shared_out: g(get, n * H),
-            route_logits: g(get, n * EXPERTS), route: get(VT * ROUTE), cur_h: g(get, n * H),
+            route_logits: g(get, n * EXPERTS), route, cur_h: g(get, n * H),
             eng_norm: g(get, n * 16 * ENGRAM_ROW), eng_kv: g(get, n * 5 * H), valid: g(get, n * 16), eng_rows: get(n * NEAR_BYTES),
             idx_ik_raw: g(get, n * INDEXER_KEY), idx_ik: g(get, n * INDEXER_KEY), idx_q: g(get, n * INDEXER_HEADS * INDEXER_KEY), idx_w: g(get, n * INDEXER_HEADS),
-            pool_raw: g(get, max_pool * INDEXER_KEY), pool_norm: g(get, max_pool * INDEXER_KEY),
-            pool_cells, pool_mask, pool_pos,
-            tail: g(get, n * 4), scores: g(get, max_pool), selected: g(get, n * TOP_K), kv_chunk: get(n * KEY_LEN * 2), chunk_pos: g(get, n * 3), chunk_start: g(get, n),
-            pic_buf: g(get, n * H), swa_work: g(get, HEADS_SWA * SWA_RING),
-            expert_mid: g(get, n * KX * M), expert_out: g(get, VT * KX * LATENT), part: g(get, n * KX * LATENT),
+            pool_raw, pool_norm, pool_cells, pool_mask, pool_pos,
+            tail: g(get, n * 4), scores: g(get, maxp * n), selected: g(get, n * TOP_K), kv_chunk: get(n * KEY_LEN * 2), chunk_pos: g(get, n * 3), chunk_start: g(get, n),
+            pic_buf: g(get, n * H), swa_work,
+            expert_mid: g(get, n * KX * M), expert_out, part: g(get, n * KX * LATENT),
             ..Scratch::default()
         };
-        let strm = Stream::new();
-        let ts = rope_turns(model::ROPE_BASE);
-        let tw = rope_turns(model::ROPE_BASE_SWA);
-        strm.copy_h2d(turns_sparse, ts.as_ptr() as _, ts.len() * 8);
-        strm.copy_h2d(turns_swa, tw.as_ptr() as _, tw.len() * 8);
-        let cells: Vec<u32> = (0..max_pool).flat_map(|p| { let b = (p * KPOOL) as u32; [b, b + 1, b + 2, b + 3] }).collect();
-        strm.copy_h2d(pool_cells, cells.as_ptr() as _, cells.len() * 4);
-        let pos3 = vec![0i32; max_pool * 3];
-        strm.copy_h2d(pool_pos, pos3.as_ptr() as _, pos3.len() * 4);
-        strm.zero(pool_mask, max_pool);
-        strm.sync();
+        if init {
+            let strm = Stream::new();
+            let ts = rope_turns(model::ROPE_BASE);
+            let tw = rope_turns(model::ROPE_BASE_SWA);
+            strm.copy_h2d(turns_sparse, ts.as_ptr() as _, ts.len() * 8);
+            strm.copy_h2d(turns_swa, tw.as_ptr() as _, tw.len() * 8);
+            let cells: Vec<u32> = (0..max_pool).flat_map(|p| { let b = (p * KPOOL) as u32; [b, b + 1, b + 2, b + 3] }).collect();
+            strm.copy_h2d(pool_cells, cells.as_ptr() as _, cells.len() * 4);
+            let pos3 = vec![0i32; max_pool * 3];
+            strm.copy_h2d(pool_pos, pos3.as_ptr() as _, pos3.len() * 4);
+            strm.zero(pool_mask, max_pool);
+            strm.sync();
+        }
         s
     }
     fn size(self, c: usize) -> usize {
@@ -213,8 +225,8 @@ impl Engine {
 #[repr(C)] #[derive(Clone, Copy)] struct IdxPoolArgs { cache: Ptr, cells: Ptr, ape: Ptr, out: Ptr, n: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PoolNormArgs { x: Ptr, w: Ptr, y: Ptr, n: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct IdxWArgs { w: Ptr, x: Ptr, out: Ptr, scale: f32 }
-#[repr(C)] #[derive(Clone, Copy)] struct IdxScoreArgs { q: Ptr, keys: Ptr, w: Ptr, mask: Ptr, out: Ptr, n: i32 }
-#[repr(C)] #[derive(Clone, Copy)] struct TopkArgs { scores: Ptr, pools: Ptr, tail: Ptr, out: Ptr, n: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct IdxScoreArgs { q: Ptr, keys: Ptr, w: Ptr, mask: Ptr, out: Ptr, n: i32, pos0: i32, t: i32, stride: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct TopkArgs { scores: Ptr, pools: Ptr, tail: Ptr, out: Ptr, n: i32, pos0: i32, t: i32, stride: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct HeadArgs { w: Ptr, x: Ptr, y: Ptr, k: i32, rows: i32, scale: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct EmbedArgs { table: Ptr, y: Ptr, row: u32 }
 #[repr(C)] #[derive(Clone, Copy)] struct F32RowsArgs { w: Ptr, x: Ptr, y: Ptr, k: i32, rows: i32 }
@@ -433,7 +445,7 @@ impl Engine {
     /// `decode`: routed experts go through the shared mailbox service; otherwise through `self.experts()`.
     fn eval_batch(&mut self, toks: &[u32], pos0: usize, decode: bool) {
         let n = toks.len();
-        assert!(n >= 1 && n <= PVT, "Hy4 batch holds 1 to {PVT} tokens");
+        assert!(n >= 1 && n <= 16384, "Hy4 batch holds 1 to 16384 tokens");
         self.sync_pos();
         let own = &self.chats[self.cur].own;
         let pos_hist = own.tpos.borrow().clone();
@@ -507,7 +519,12 @@ impl Engine {
             s.launch(k.d_mla_kv, (n as u32, 1), 256, &MlaKvArgs { raw: sc.kvraw, norm: att.kv_a_norm, out: sc.kv_chunk, turns, pos: sc.chunk_pos, p0: 0, p1: 0, p2: 0, n: n as i32, mrope });
             if !sparse {
                 let base = self.swa_base(b);
-                s.launch(k.p_attn_swa, (HEADS_SWA as u32, 1), 256, &PAttnSwaArgs { q: sc.qcur, ring: base, fresh: sc.kv_chunk, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, work: sc.swa_work, starts: sc.chunk_start, pos0: pos0 as i32, t: n as i32 });
+                let args = PAttnSwaArgs { q: sc.qcur, ring: base, fresh: sc.kv_chunk, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, work: sc.swa_work, starts: sc.chunk_start, pos0: pos0 as i32, t: n as i32 };
+                if starts.iter().enumerate().any(|(i, &s)| pos0 + i + 1 - s as usize > model::SWA) {
+                    s.launch(k.p_attn_swa_long, (HEADS_SWA as u32, 1), 256, &args);
+                } else {
+                    s.launch(k.p_attn_swa, (HEADS_SWA as u32, n as u32), 256, &args);
+                }
                 let total = (n * KEY_LEN) as u32;
                 s.launch(k.p_kv_store, (total.div_ceil(256), 1), 256, &PKvStoreArgs { src: sc.kv_chunk, dst: base, pos0: pos0 as i32, n: n as i32, slots: 0 });
             } else {
@@ -528,17 +545,14 @@ impl Engine {
                     s.launch(k.d_pool_norm, (g.div_ceil(8), 1), 256, &PoolNormArgs { x: sc.pool_raw, w: ix.comp_norm, y: sc.pool_norm, n: max_sel as i32 });
                     s.launch(k.d_rope, (g, 1), 32, &RopeArgs { x: sc.pool_norm, turns, pos: sc.pool_pos, p0: 0, p1: 0, p2: 0, n: max_sel as i32, stride: INDEXER_KEY as i32, off: (INDEXER_KEY - ROT) as i32, mrope });
                 }
-                for i in 0..n {
-                    let sel = ((pos0 + i) / KPOOL) as i32;
-                    if sel > 0 {
-                        let g = sel as u32;
-                        s.launch(k.d_indexer_score, (g.div_ceil(8), 1), 256, &IdxScoreArgs { q: sc.idx_q + (i * INDEXER_HEADS * INDEXER_KEY * 4) as Ptr, keys: sc.pool_norm, w: sc.idx_w + (i * INDEXER_HEADS * 4) as Ptr, mask: sc.pool_mask, out: sc.scores, n: sel });
-                    }
-                    s.launch(k.d_indexer_topk, (1, 1), 256, &TopkArgs { scores: sc.scores, pools: sc.pool_cells, tail: sc.tail + (i * 16) as Ptr, out: sc.selected + (i * TOP_K * 4) as Ptr, n: sel });
+                let max_pool = sc.ctx.div_ceil(KPOOL).max(1) + 1;
+                if max_sel > 0 {
+                    s.launch(k.d_indexer_score, ((max_sel as u32).div_ceil(8), n as u32), 256, &IdxScoreArgs { q: sc.idx_q, keys: sc.pool_norm, w: sc.idx_w, mask: sc.pool_mask, out: sc.scores, n: max_sel as i32, pos0: pos0 as i32, t: n as i32, stride: max_pool as i32 });
                 }
+                s.launch(k.d_indexer_topk, (1, n as u32), 256, &TopkArgs { scores: sc.scores, pools: sc.pool_cells, tail: sc.tail, out: sc.selected, n: max_sel as i32, pos0: pos0 as i32, t: n as i32, stride: max_pool as i32 });
                 let total = (n * KEY_LEN) as u32;
                 s.launch(k.p_kv_store, (total.div_ceil(256), 1), 256, &PKvStoreArgs { src: sc.kv_chunk, dst: sbase, pos0: pos0 as i32, n: n as i32, slots: 0 });
-                s.launch(k.p_attn_sparse, (HEADS_SPARSE as u32, 1), 256, &PAttnSparseArgs { q: sc.qcur, cache: sbase, cells: sc.selected, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, n_cells: TOP_K as i32, t: n as i32 });
+                s.launch(k.p_attn_sparse, (HEADS_SPARSE as u32, n as u32), 256, &PAttnSparseArgs { q: sc.qcur, cache: sbase, cells: sc.selected, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, n_cells: TOP_K as i32, t: n as i32 });
             }
             let vdim = heads * VAL_MLA;
             s.launch(k.p_q8, ((vdim / 8) as u32, 1), 256, &P8Args { w: att.gate.w, s: att.gate.s, x: sc.xn, y: sc.gate_logits, bias: 0, k: H as i32, rows: vdim as i32, t: n as i32, scale: 1.0 });

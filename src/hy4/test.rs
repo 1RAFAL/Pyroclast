@@ -700,8 +700,8 @@ fn runtime() -> Result<(), String> {
 #[repr(C)] #[derive(Clone, Copy)] struct IdxPoolArgs { cache: Ptr, cells: Ptr, ape: Ptr, out: Ptr, n: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PoolNormArgs { x: Ptr, w: Ptr, y: Ptr, n: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct IdxWArgs { w: Ptr, x: Ptr, out: Ptr, scale: f32 }
-#[repr(C)] #[derive(Clone, Copy)] struct IdxScoreArgs { q: Ptr, keys: Ptr, w: Ptr, mask: Ptr, out: Ptr, n: i32 }
-#[repr(C)] #[derive(Clone, Copy)] struct TopkArgs { scores: Ptr, pools: Ptr, tail: Ptr, out: Ptr, n: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct IdxScoreArgs { q: Ptr, keys: Ptr, w: Ptr, mask: Ptr, out: Ptr, n: i32, pos0: i32, t: i32, stride: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct TopkArgs { scores: Ptr, pools: Ptr, tail: Ptr, out: Ptr, n: i32, pos0: i32, t: i32, stride: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct EmbedArgs { table: Ptr, y: Ptr, row: u32 }
 #[repr(C)] #[derive(Clone, Copy)] struct F32RowsArgs { w: Ptr, x: Ptr, y: Ptr, k: i32, rows: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct AddArgs { a: Ptr, b: Ptr, n: i32 }
@@ -1088,7 +1088,7 @@ fn indexer(l: &mut Lab) {
     let pwi = l.up(&weights_i);
     let pmi = l.up(&mask_i);
     let pscore = l.room(np * 4);
-    l.run("d_indexer_score", (np.div_ceil(8), 1), 256, &IdxScoreArgs { q: pqi, keys: pki, w: pwi, mask: pmi, out: pscore, n: np as i32 });
+    l.run("d_indexer_score", (np.div_ceil(8), 1), 256, &IdxScoreArgs { q: pqi, keys: pki, w: pwi, mask: pmi, out: pscore, n: np as i32, pos0: (np * KPOOL) as i32, t: 1, stride: np as i32 });
     let got_score = l.get::<f32>(pscore, np);
     let keys_vec: Vec<Vec<f64>> = (0..np).map(|p| wide(&keys_i[p * INDEXER_KEY..(p + 1) * INDEXER_KEY])).collect();
     let want_score = plain::indexer_score(&wide(&q_i), &keys_vec, &wide(&weights_i), &wide(&mask_i));
@@ -1105,7 +1105,7 @@ fn topk_run(l: &Lab, scores: &[f32], pools: &[u32], tail: [u32; 4]) -> Vec<u32> 
     let pp = if pools.is_empty() { 0 } else { l.up(pools) };
     let pt = l.up(&tail);
     let ppout = l.room(TOP_K * 4);
-    l.run("d_indexer_topk", (1, 1), 256, &TopkArgs { scores: ps, pools: pp, tail: pt, out: ppout, n: scores.len() as i32 });
+    l.run("d_indexer_topk", (1, 1), 256, &TopkArgs { scores: ps, pools: pp, tail: pt, out: ppout, n: scores.len() as i32, pos0: (scores.len() * KPOOL) as i32, t: 1, stride: scores.len() as i32 });
     let out = l.get::<u32>(ppout, TOP_K);
     for p in [ps, pp, pt, ppout] { if p != 0 { hip::free(p); } }
     out
@@ -1215,7 +1215,7 @@ pub fn verify_indexer() -> Result<String, String> {
     let pw = l.up(&w);
     let pm = l.up(&mask);
     let ps = l.room(np * 4);
-    l.run("d_indexer_score", (np.div_ceil(8), 1), 256, &IdxScoreArgs { q: pq, keys: pk, w: pw, mask: pm, out: ps, n: np as i32 });
+    l.run("d_indexer_score", (np.div_ceil(8), 1), 256, &IdxScoreArgs { q: pq, keys: pk, w: pw, mask: pm, out: ps, n: np as i32, pos0: (np * KPOOL) as i32, t: 1, stride: np as i32 });
     let got = l.get::<f32>(ps, np);
     let keys_vec: Vec<Vec<f64>> = (0..np).map(|p| wide(&keys[p * INDEXER_KEY..(p + 1) * INDEXER_KEY])).collect();
     let want = plain::indexer_score(&wide(&q), &keys_vec, &wide(&w), &wide(&mask));

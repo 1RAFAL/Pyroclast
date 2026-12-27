@@ -2326,7 +2326,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
     fn floor(&self) -> Ptr { self.arena + (self.arena_len - (self.others() + self.chats[self.cur].held) * self.kvb) as Ptr }
     /// Makes room for `t` more positions and for the buffers to read them with.
     fn prompt_room(&mut self, t: usize) {
-        let c = t.next_multiple_of(SUB).min(self.opt.chunk);
+        let c = prompt_c(t, self.opt.chunk);
         let (pos, size) = (self.tokens.len() + t, self.small.size(c));
         self.main.sync();
         let blocks = pos.div_ceil(KV_POS).max(1);
