@@ -4,6 +4,7 @@
 // Norms, hyper-connections, Engram, routing, Q8 projections, Q4_K/Q6_K routed experts and the BF16 head are here.
 // Attention and the pooled indexer follow in the same file.
 #include "gemv.h"
+#include "sample.h"
 
 static constexpr int H = 3072, STREAMS = 4, WIDE = STREAMS * H;
 static constexpr int LAT = 1536, XM = 1536;              // routed expert input/output latent and middle width
@@ -1294,7 +1295,7 @@ KERNEL WG(256) void p_indexer_weights(PIdxWArgs a) {
     }
 }
 
-struct PHeadArgs { const u16* w; const f32* x; f32* y; i32 k, rows, T; f32 scale; };
+struct PHeadArgs { const u16* w; const f32* x; f32* y; i32 k, rows, T; f32 scale; i32 stride; };
 KERNEL WG(256) void p_head_bf16(PHeadArgs a) {
     const int l = tid(), wave = l >> 5, lane = l & 31, row = gid() * 8 + wave;
     if (row >= a.rows) return;
@@ -1310,7 +1311,7 @@ KERNEL WG(256) void p_head_bf16(PHeadArgs a) {
 #pragma unroll
         for (int r = 0; r < 4; ++r) if (r < n) {
             const f32 v = lane_sum<32>(acc[r]);
-            if (lane == 0) a.y[(i64)(t0 + r) * a.rows + row] = v * a.scale;
+            if (lane == 0) a.y[(i64)(t0 + r) * a.stride + row] = v * a.scale;
         }
     }
 }

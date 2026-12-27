@@ -46,6 +46,8 @@ const ENGRAM_ROW: usize = model::ENGRAM_ROW;
 const NORM_EPS: f32 = 1e-5;
 const GIB: usize = 1 << 30;
 const VT: usize = graph::VT;
+const LOGITS: usize = 262144; // floats per logits row, as qwen4/graph.rs and kernels/sample.h
+const SAMPLE_ROWS: usize = 8; // most rows the sampling kernels draw in one launch
 
 #[repr(C)] #[derive(Clone, Copy, Default)] struct Route { ids: [u32; 16], wts: [f32; 16] }
 #[repr(C)] #[derive(Clone, Copy)] struct RmsArgs { x: Ptr, w: Ptr, y: Ptr, n: i32, rows: i32, eps: f32 }
@@ -86,10 +88,14 @@ const VT: usize = graph::VT;
 #[repr(C)] #[derive(Clone, Copy)] struct PAttnSparseArgs { q: Ptr, cache: Ptr, cells: Ptr, sinks: Ptr, vw: Ptr, vs: Ptr, out: Ptr, n_cells: i32, t: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PIdxStoreArgs { ik: Ptr, vw: Ptr, vs: Ptr, gw: Ptr, gs: Ptr, out: Ptr, t: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PIdxWArgs { w: Ptr, x: Ptr, out: Ptr, scale: f32, t: i32 }
-#[repr(C)] #[derive(Clone, Copy)] struct PHeadArgs { w: Ptr, x: Ptr, y: Ptr, k: i32, rows: i32, t: i32, scale: f32 }
+#[repr(C)] #[derive(Clone, Copy)] struct PHeadArgs { w: Ptr, x: Ptr, y: Ptr, k: i32, rows: i32, t: i32, scale: f32, stride: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Put4Args { x: Ptr, st: Ptr, t: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct SandwichArgs { x: Ptr, w: Ptr, st: Ptr, post: Ptr, n: i32, t: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PSandwichArgs { x: Ptr, w: Ptr, st: Ptr, mix: Ptr, n: i32, t: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct SampleA { logits: Ptr, red: Ptr, list: Ptr, token: Ptr, out: Ptr, seq: u32, mode: i32, top_k: i32, inv_temp: f32, top_p: f32, min_p: f32, u: [f32; SAMPLE_ROWS] }
+#[repr(C)] #[derive(Clone, Copy)] struct SampleTopArgs { v: Ptr, hist: Ptr, meta: Ptr, cnt: Ptr, out: Ptr, stride: i32, n0: i32, inc: i32, level: i32 }
+#[repr(C)] struct SampleOut { seq: u32, token: u32, overflow: u32, max_logit: f32 }
+#[derive(Clone, Copy)] enum Ask<'a> { No, Host, Gpu(&'a Sampling, &'a [f32]) }
 
 macro_rules! kernels { ($($n:ident)*) => {
     #[derive(Clone, Copy)] struct Kernels { $($n: hip::Kernel,)* }
@@ -101,6 +107,7 @@ kernels! {
     d_mla_kv d_attn_swa p_attn_swa d_attn_sparse p_attn_sparse d_indexer_store p_indexer_store d_indexer_pool
     d_pool_norm d_indexer_weights p_indexer_weights d_indexer_score d_indexer_topk d_put4 d_embed d_engram_norm d_engram_kv
     d_engram_delta d_head_bf16 p_head_bf16 p_kv_store
+    s_max s_sum s_gum s_pick t_hist t_pick t_count t_emit
 }
 
 /// Profiling counters of the host side of a pass, filled only while `profile` runs.
@@ -155,6 +162,7 @@ struct Scratch {
     idx_ik_raw: Ptr, idx_ik: Ptr, idx_q: Ptr, idx_w: Ptr,
     pool_raw: Ptr, pool_norm: Ptr, pool_cells: Ptr, pool_mask: Ptr, pool_pos: Ptr,
     tail: Ptr, scores: Ptr, selected: Ptr, kv_chunk: Ptr, chunk_pos: Ptr, chunk_start: Ptr, pic_buf: Ptr, swa_work: Ptr,
+    red: Ptr, cand: Ptr, tok: Ptr, hist: Ptr, meta: Ptr, cnt: Ptr,
 }
 fn alloc(own: &mut usize, n: usize) -> Ptr { let n = n.max(256); *own += n; hip::malloc(n) }
 impl Scratch {
@@ -169,7 +177,7 @@ impl Scratch {
             attn_lat: f(&mut own, HEADS_SWA * VAL_MLA), gate_logits: f(&mut own, HEADS_SWA * VAL_MLA), attn_out: f(&mut own, H), attn_post: f(&mut own, H),
             ffn_mid: f(&mut own, DENSE_FFN), ffn_out: f(&mut own, H), ffn_post: f(&mut own, H), shared_mid: f(&mut own, M),
             lat_in: f(&mut own, M), lat_out: f(&mut own, M), routed_full: f(&mut own, H), shared_out: f(&mut own, H),
-            route_logits: f(&mut own, EXPERTS), route: alloc(&mut own, 128 * VT), cur_h: f(&mut own, H), normed: f(&mut own, H), logits: f(&mut own, VOCAB),
+            route_logits: f(&mut own, EXPERTS), route: alloc(&mut own, 128 * VT), cur_h: f(&mut own, H), normed: f(&mut own, H), logits: alloc(&mut own, LOGITS * VT * 4),
             eng_norm: f(&mut own, 16 * ENGRAM_ROW), eng_kv: f(&mut own, 5 * H), valid: f(&mut own, 16), eng_rows: alloc(&mut own, graph::NEAR_BYTES * VT),
             idx_ik_raw: f(&mut own, INDEXER_KEY), idx_ik: f(&mut own, INDEXER_KEY), idx_q: f(&mut own, INDEXER_HEADS * INDEXER_KEY), idx_w: f(&mut own, INDEXER_HEADS),
             pool_raw: g(&mut own, max_pool * INDEXER_KEY), pool_norm: g(&mut own, max_pool * INDEXER_KEY),
@@ -177,6 +185,8 @@ impl Scratch {
             tail: alloc(&mut own, 16 * VT), scores: g(&mut own, max_pool), selected: alloc(&mut own, TOP_K * 4 * VT),
             kv_chunk: alloc(&mut own, KEY_LEN * 2 * VT), chunk_pos: alloc(&mut own, VT * 3 * 4),
             chunk_start: alloc(&mut own, VT * 4), pic_buf: f(&mut own, H), swa_work: alloc(&mut own, HEADS_SWA * SWA_RING * 4),
+            red: alloc(&mut own, VT * 512 * 4), cand: alloc(&mut own, VT * 2048 * 4), tok: alloc(&mut own, VT * 4),
+            hist: alloc(&mut own, VT * 2048 * 4), meta: alloc(&mut own, VT * 16), cnt: alloc(&mut own, VT * 1024),
         };
         (s, own)
     }
@@ -187,7 +197,8 @@ impl Drop for Scratch {
                   self.attn_lat, self.gate_logits, self.attn_out, self.attn_post, self.ffn_mid, self.ffn_out, self.ffn_post, self.shared_mid,
                   self.lat_in, self.lat_out, self.routed_full, self.shared_out, self.route_logits, self.route, self.cur_h, self.normed, self.logits,
                   self.eng_norm, self.eng_kv, self.valid, self.eng_rows, self.idx_ik_raw, self.idx_ik, self.idx_q, self.idx_w, self.pool_raw, self.pool_norm,
-                  self.pool_cells, self.pool_mask, self.pool_pos, self.tail, self.scores, self.selected, self.kv_chunk, self.chunk_pos, self.chunk_start, self.pic_buf, self.swa_work] { hip::free(p); }
+                  self.pool_cells, self.pool_mask, self.pool_pos, self.tail, self.scores, self.selected, self.kv_chunk, self.chunk_pos, self.chunk_start, self.pic_buf, self.swa_work,
+                  self.red, self.cand, self.tok, self.hist, self.meta, self.cnt] { hip::free(p); }
     }
 }
 
@@ -218,6 +229,8 @@ pub struct Engine {
     near_buf: usize,
     own_vram: usize,
     lat_host: Vec<f32>,
+    sample_out: *mut u8,
+    draw_seq: std::cell::Cell<u32>,
     outs: Vec<f32>,
     moe_out: Vec<f32>,
     chunk_routes: Vec<Route>,
@@ -244,6 +257,7 @@ pub struct Engine {
     block_secs: [f64; BLOCKS],
     block_count: u64,
 }
+unsafe impl Send for Engine {}
 
 impl Engine {
     pub fn new(mut m: Model, g: &Gguf, mut opt: Options) -> Result<Engine, String> {
@@ -277,6 +291,9 @@ impl Engine {
         let indexer = hip::malloc(graph::indexer_bytes(ctx));
         let layout = CacheLayout::new(swa, sparse, indexer, ctx);
         let (sc, sc_own) = Scratch::new(max_pool);
+        s.zero(sc.hist, VT * 2048 * 4);
+        let vac = vec![f32::NEG_INFINITY; LOGITS - VOCAB];
+        for t in 0..VT { s.copy_h2d(sc.logits + ((t * LOGITS + VOCAB) * 4) as Ptr, vac.as_ptr() as _, vac.len() * 4); }
         let turns_sparse = hip::malloc(graph::ROPE_TURNS * 8);
         let turns_swa = hip::malloc(graph::ROPE_TURNS * 8);
         let ts = graph::rope_turns(model::ROPE_BASE);
@@ -310,6 +327,7 @@ impl Engine {
         Ok(Engine {
             m, k, kern, s, opt, pool, ctx, layout, swa, sparse, indexer, turns_sparse, turns_swa, sc, nextn_h, draft_hidden, draft_kv, draft_idx, last_n: 0, near_buf, own_vram,
             lat_host: vec![0f32; VT * LATENT], outs: vec![0f32; VT * KX * LATENT], moe_out: vec![0f32; VT * LATENT],
+            sample_out: unsafe { let p = hip::host_alloc(VT * 64, true); std::ptr::write_bytes(p, 0, VT * 64); p }, draw_seq: std::cell::Cell::new(0),
             chunk_routes: vec![Route::default(); VT], chunk_groups: vec![], chunk_pairs: vec![], chunk_need: vec![],
             tokens: vec![], marks: vec![], parked: vec![], splits: vec![], passing_n: 0,
             cancel: Arc::new(AtomicBool::new(false)), usual: 0..0, sources_text: vec![], stats: Stats::default(),
@@ -384,6 +402,46 @@ impl Engine {
         self.s.sync();
         hip::free(at);
         Ok(())
+    }
+
+    fn next_seq(&self) -> u32 { let seq = self.draw_seq.get().wrapping_add(1).max(1); self.draw_seq.set(seq); seq }
+    /// Launches the sampling kernels for `n` rows starting at `row0`; the tokens wait in `sample_out` after a sync.
+    fn draw(&self, row0: usize, n: usize, sp: &Sampling, us: &[f32], seq: u32) {
+        let (k, sc, s) = (self.kern, &self.sc, HS(self.s));
+        let mode = draw_mode(sp);
+        for off in (0..n).step_by(SAMPLE_ROWS) {
+            let m = (n - off).min(SAMPLE_ROWS);
+            let r = row0 + off;
+            let mut u = [0f32; SAMPLE_ROWS];
+            for i in 0..m { u[i] = us.get(off + i).copied().unwrap_or(0.0); }
+            let lg = sc.logits + (r * LOGITS * 4) as Ptr;
+            let a = SampleA {
+                logits: lg, red: sc.red + (r * 512 * 4) as Ptr, list: sc.cand + (r * 2048 * 4) as Ptr,
+                token: sc.tok + (r * 4) as Ptr, out: unsafe { self.sample_out.add(r * 64) } as Ptr, seq, mode,
+                top_k: sp.top_k, inv_temp: if sp.temp > 0.0 { 1.0 / sp.temp } else { 1.0 }, top_p: sp.top_p, min_p: sp.min_p, u,
+            };
+            let tn = m as u32;
+            s.launch(k.s_max, (64, tn), 256, &a);
+            if mode == 0 {
+                s.launch(k.s_sum, (64, tn), 256, &a);
+                let mut tp = SampleTopArgs {
+                    v: lg, hist: sc.hist + (r * 2048 * 4) as Ptr, meta: sc.meta + (r * 16) as Ptr, cnt: sc.cnt + (r * 1024) as Ptr,
+                    out: sc.cand + (r * 2048 * 4) as Ptr, stride: LOGITS as i32, n0: LOGITS as i32, inc: 0, level: 0,
+                };
+                let g = ((LOGITS as u32).div_ceil(8192), tn);
+                for level in 0..3 { tp.level = level; s.launch(k.t_hist, g, 256, &tp); s.launch(k.t_pick, (1, tn), 32, &tp); }
+                s.launch(k.t_count, g, 256, &tp);
+                s.launch(k.t_emit, g, 256, &tp);
+            } else if mode == 2 {
+                s.launch(k.s_gum, (64, tn), 256, &a);
+            }
+            s.launch(k.s_pick, (1, tn), 256, &a);
+        }
+    }
+    /// Reads the token drawn for `row` after a sync; None means the nucleus was wider than the 2048 candidates.
+    fn drawn(&self, row: usize, _seq: u32) -> Option<u32> {
+        let o = unsafe { &*(self.sample_out.add(row * 64) as *const SampleOut) };
+        if unsafe { std::ptr::read_volatile(&o.overflow) } != 0 { None } else { Some(unsafe { std::ptr::read_volatile(&o.token) }) }
     }
 
     /// One token through block 42 (nextn/MTP): takes the trunk hidden state of the previous token and the next token,
@@ -548,8 +606,9 @@ impl Engine {
         out
     }
 
-    fn process(&mut self, tok: u32, want_logits: bool) -> Option<Vec<f32>> {
+    fn process(&mut self, tok: u32, want: Ask) -> (Option<Vec<f32>>, Option<u32>) {
         let _hot = Hot::new(&self.pool);
+        let seq = self.next_seq();
         let pos = self.tokens.len();
         if pos >= self.ctx { panic!("Hy4 context is full: {} tokens", self.ctx); }
         let (posv, new_pos) = self.positions_for(&[tok], pos);
@@ -705,6 +764,9 @@ impl Engine {
             if self.profiling { self.block_secs[b] += dt; }
         }
         let mut host_logits = None;
+        let mut drawn_tok = None;
+        let gpu = match want { Ask::Gpu(sp, us) => Some((sp, us)), _ => None };
+        let want_logits = !matches!(want, Ask::No);
         if want_logits || model.nextn.is_some() {
             let hm = &model.head_hc;
             let hptr = if model.nextn.is_some() { nextn_h } else { sc.normed };
@@ -712,11 +774,23 @@ impl Engine {
             s.launch(kern.d_rms_norm, (1, 1), 256, &RmsArgs { x: sc.cur_h, w: model.output_norm, y: hptr, n: H as i32, rows: 1, eps: NORM_EPS });
             if want_logits {
                 s.launch(kern.d_head_bf16, (VOCAB.div_ceil(8) as u32, 1), 256, &HeadArgs { w: model.head.w, x: hptr, y: sc.logits, k: H as i32, rows: VOCAB as i32, scale: 1.0 });
-                s.sync();
-                let mut v = vec![0f32; VOCAB];
-                s.copy_d2h(v.as_mut_ptr() as *mut u8, sc.logits, VOCAB * 4);
-                s.sync();
-                host_logits = Some(v);
+                if let Some((sp, us)) = gpu {
+                    self.draw(0, 1, sp, us, seq);
+                    s.sync();
+                    drawn_tok = self.drawn(0, seq);
+                    if drawn_tok.is_none() {
+                        let mut v = vec![0f32; VOCAB];
+                        s.copy_d2h(v.as_mut_ptr() as *mut u8, sc.logits, VOCAB * 4);
+                        s.sync();
+                        host_logits = Some(v);
+                    }
+                } else {
+                    s.sync();
+                    let mut v = vec![0f32; VOCAB];
+                    s.copy_d2h(v.as_mut_ptr() as *mut u8, sc.logits, VOCAB * 4);
+                    s.sync();
+                    host_logits = Some(v);
+                }
             } else { s.sync(); }
         } else {
             s.sync();
@@ -739,11 +813,12 @@ impl Engine {
         self.times[4] += total;
         self.times[5] += total;
         self.block_count += 1;
-        host_logits
+        (host_logits, drawn_tok)
     }
 
-    fn process_chunk(&mut self, toks: &[u32], want_logits: bool) -> Vec<Vec<f32>> {
+    fn process_chunk(&mut self, toks: &[u32], want: Ask) -> (Vec<Vec<f32>>, Vec<Option<u32>>) {
         let _hot = Hot::new(&self.pool);
+        let seq = self.next_seq();
         let t_len = toks.len();
         assert!((2..=VT).contains(&t_len), "Hy4 prompt chunks hold 2 to {VT} tokens");
         let pos0 = self.tokens.len();
@@ -941,18 +1016,41 @@ impl Engine {
             s.launch(kern.p_sandwich, (t_len as u32, 1), 256, &PSandwichArgs { x: ffn_src, w: blk.post_ffw_norm, st: sc.st, mix: sc.mix2, n: H as i32, t: t_len as i32 });
         }
         let mut host_logits = Vec::new();
+        let mut drawn = Vec::new();
+        let gpu = match want { Ask::Gpu(sp, us) => Some((sp, us)), _ => None };
+        let want_logits = !matches!(want, Ask::No);
         if want_logits || model.nextn.is_some() {
             let hm = &model.head_hc;
             let hptr = if model.nextn.is_some() { nextn_h } else { sc.normed };
             s.launch(kern.d_ihc_head, (t_len as u32, 1), 256, &IhcHeadArgs { h: sc.st, f: hm.func, scale: hm.scale, base: hm.base, y: sc.cur_h, n: H as i32, t: t_len as i32 });
             s.launch(kern.d_rms_norm, (t_len as u32, 1), 256, &RmsArgs { x: sc.cur_h, w: model.output_norm, y: hptr, n: H as i32, rows: t_len as i32, eps: NORM_EPS });
             if want_logits {
-                s.launch(kern.p_head_bf16, (VOCAB.div_ceil(8) as u32, 1), 256, &PHeadArgs { w: model.head.w, x: hptr, y: sc.logits, k: H as i32, rows: VOCAB as i32, t: t_len as i32, scale: 1.0 });
-                s.sync();
-                let mut all = vec![0f32; t_len * VOCAB];
-                s.copy_d2h(all.as_mut_ptr() as *mut u8, sc.logits, t_len * VOCAB * 4);
-                s.sync();
-                host_logits = all.chunks_exact(VOCAB).map(|r| r.to_vec()).collect();
+                s.launch(kern.p_head_bf16, (VOCAB.div_ceil(8) as u32, 1), 256, &PHeadArgs { w: model.head.w, x: hptr, y: sc.logits, k: H as i32, rows: VOCAB as i32, t: t_len as i32, scale: 1.0, stride: LOGITS as i32 });
+                if let Some((sp, us)) = gpu {
+                    self.draw(0, t_len, sp, us, seq);
+                    s.sync();
+                    drawn = (0..t_len).map(|i| self.drawn(i, seq)).collect();
+                    if drawn.iter().any(|d| d.is_none()) {
+                        host_logits = vec![Vec::new(); t_len];
+                        for (i, d) in drawn.iter().enumerate() {
+                            if d.is_none() {
+                                let mut v = vec![0f32; VOCAB];
+                                s.copy_d2h(v.as_mut_ptr() as *mut u8, sc.logits + (i * LOGITS * 4) as Ptr, VOCAB * 4);
+                                host_logits[i] = v;
+                            }
+                        }
+                        s.sync();
+                    }
+                } else {
+                    s.sync();
+                    host_logits = Vec::with_capacity(t_len);
+                    for i in 0..t_len {
+                        let mut v = vec![0f32; VOCAB];
+                        s.copy_d2h(v.as_mut_ptr() as *mut u8, sc.logits + (i * LOGITS * 4) as Ptr, VOCAB * 4);
+                        host_logits.push(v);
+                    }
+                    s.sync();
+                }
             } else { s.sync(); }
         } else {
             s.sync();
@@ -979,7 +1077,7 @@ impl Engine {
         self.times[4] += total;
         self.times[5] += total;
         self.block_count += t_len as u64;
-        host_logits
+        (host_logits, drawn)
     }
 
     fn snapshot(&self, pos: usize) -> Checkpoint {
@@ -1115,6 +1213,34 @@ impl Engine {
         let u = uniform(sp.seed, pos);
         pick(logits, sp, u)
     }
+    /// One token through the decode path; with `gpu`, the sampler draws on the GPU without copying the logits.
+    fn token_of(&mut self, input: u32, sp: &Sampling, rules: &mut Option<&mut Rules>, answer: &[u32], gpu: bool) -> u32 {
+        let pos = self.tokens.len();
+        let (logits, drawn) = if gpu {
+            let u = [uniform(sp.seed, pos)];
+            self.process(input, Ask::Gpu(sp, &u))
+        } else {
+            self.process(input, Ask::Host)
+        };
+        let pos = self.tokens.len() - 1;
+        match drawn {
+            Some(t) => t,
+            None => {
+                let mut lg = logits.expect("logits for sampling");
+                self.sample(&mut lg, sp, input, pos, answer, rules.as_deref_mut())
+            }
+        }
+    }
+    /// A chunk pass that returns either host logits or GPU-drawn tokens for every row.
+    fn tokens_of(&mut self, rows: &[u32], sp: &Sampling, gpu: bool) -> (Vec<Vec<f32>>, Vec<Option<u32>>) {
+        let pos0 = self.tokens.len();
+        if gpu {
+            let us: Vec<f32> = (0..rows.len()).map(|i| uniform(sp.seed, pos0 + i)).collect();
+            self.process_chunk(rows, Ask::Gpu(sp, &us))
+        } else {
+            self.process_chunk(rows, Ask::Host)
+        }
+    }
 }
 
 impl Drop for Engine {
@@ -1125,9 +1251,14 @@ impl Drop for Engine {
         hip::free(self.nextn_h); hip::free(self.draft_hidden);
         if self.draft_kv != 0 { hip::free(self.draft_kv); hip::free(self.draft_idx); }
         hip::host_free(self.near_buf as *mut u8);
+        hip::host_free(self.sample_out);
     }
 }
 
+/// How a token is drawn: 0 among the likeliest, 1 the best one, 2 among all (s_gum).
+/// s_gum covers the full vocabulary when min_p is 0; with min_p > 0, s_pick applies the same nucleus cutoff as host pick.
+fn draw_mode(sp: &Sampling) -> i32 { if sp.temp <= 0.0 { 1 } else if sp.top_p >= 1.0 && sp.top_k <= 0 && sp.min_p <= 0.0 { 2 } else { 0 } }
+fn default_pen(sp: &Sampling) -> bool { sp.penalty.repeat == 1.0 && sp.penalty.frequency == 0.0 && sp.penalty.presence == 0.0 }
 fn uniform(seed: u64, pos: usize) -> f32 {
     let mut x = (seed ^ 0x9E37_79B9_7F4A_7C15).wrapping_add((pos as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
     x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -1196,13 +1327,13 @@ impl crate::run::Engine for Engine {
             if take >= 2 {
                 let chunk = ids[at..at + take].to_vec();
                 let before = self.tokens.len();
-                let _ = self.process_chunk(&chunk, false);
+                let _ = self.process_chunk(&chunk, Ask::No);
                 at += take;
                 self.prime_draft(before, take, ids[at]);
             } else {
                 let tok = ids[at];
                 let before = self.tokens.len();
-                let _ = self.process(tok, false);
+                let _ = self.process(tok, Ask::No);
                 at += 1;
                 self.prime_draft(before, 1, ids[at]);
             }
@@ -1212,15 +1343,13 @@ impl crate::run::Engine for Engine {
         (reused, self.tokens.len() - reused)
     }
     fn generate(&mut self, first: u32, max: usize, sp: &Sampling, mut rules: Option<&mut Rules>, f: &mut dyn FnMut(u32) -> bool) {
+        let gpu = rules.is_none() && default_pen(sp);
         if self.m.nextn.is_none() || self.opt.guess == 0 {
             let mut input = first;
             let mut answer: Vec<u32> = Vec::new();
             for _ in 0..max {
                 if self.tokens.len() >= self.ctx { break; }
-                let logits = self.process(input, true).expect("logits for sampling");
-                let pos = self.tokens.len() - 1;
-                let mut lg = logits;
-                let tok = self.sample(&mut lg, sp, input, pos, &answer, rules.as_deref_mut());
+                let tok = self.token_of(input, sp, &mut rules, &answer, gpu);
                 if let Some(r) = rules.as_deref_mut() { r.take(tok); }
                 if !f(tok) { break; }
                 answer.push(tok);
@@ -1232,10 +1361,7 @@ impl crate::run::Engine for Engine {
         let mut got = 0usize;
         let mut input = first;
         if self.tokens.len() >= self.ctx { return; }
-        let logits = self.process(input, true).expect("logits for sampling");
-        let pos = self.tokens.len() - 1;
-        let mut lg = logits;
-        let tok = self.sample(&mut lg, sp, input, pos, &answer, rules.as_deref_mut());
+        let tok = self.token_of(input, sp, &mut rules, &answer, gpu);
         if let Some(r) = rules.as_deref_mut() { r.take(tok); }
         if !f(tok) { return; }
         answer.push(tok);
@@ -1246,10 +1372,7 @@ impl crate::run::Engine for Engine {
             let cap = (self.ctx - self.tokens.len()).min(VT);
             let max_k = if remaining <= 1 || cap <= 1 { 0 } else { (remaining - 1).min(self.opt.guess).min(VT - 1).min(cap - 1) };
             if max_k == 0 {
-                let logits = self.process(input, true).expect("logits for sampling");
-                let pos = self.tokens.len() - 1;
-                let mut lg = logits;
-                let tok = self.sample(&mut lg, sp, input, pos, &answer, rules.as_deref_mut());
+                let tok = self.token_of(input, sp, &mut rules, &answer, gpu);
                 if let Some(r) = rules.as_deref_mut() { r.take(tok); }
                 if !f(tok) { break; }
                 answer.push(tok);
@@ -1262,13 +1385,15 @@ impl crate::run::Engine for Engine {
             let n = 1 + k;
             let pos0 = self.tokens.len();
             let old_next = self.next_pos;
-            let logits = if n >= 2 {
+            let (logits, drawn) = if n >= 2 {
                 let mut rows = Vec::with_capacity(n);
                 rows.push(input);
                 rows.extend_from_slice(&guesses);
-                self.process_chunk(&rows, true)
+                self.tokens_of(&rows, sp, gpu)
             } else {
-                vec![self.process(input, true).expect("logits for sampling")]
+                let u = [uniform(sp.seed, pos0)];
+                let (l, d) = if gpu { self.process(input, Ask::Gpu(sp, &u)) } else { self.process(input, Ask::Host) };
+                (l.map(|x| vec![x]).unwrap_or_default(), d.map(|x| vec![Some(x)]).unwrap_or_default())
             };
             self.tokens.truncate(pos0);
             let mut accepted = 0usize;
@@ -1278,8 +1403,13 @@ impl crate::run::Engine for Engine {
                 let row_tok = if i == 0 { input } else { guesses[i - 1] };
                 self.tokens.push(row_tok);
                 let pos = self.tokens.len() - 1;
-                let mut lg = logits[i].clone();
-                let tok = self.sample(&mut lg, sp, row_tok, pos, &answer, rules.as_deref_mut());
+                let tok = match drawn.get(i).copied().flatten() {
+                    Some(t) => t,
+                    None => {
+                        let mut lg = logits[i].clone();
+                        self.sample(&mut lg, sp, row_tok, pos, &answer, rules.as_deref_mut())
+                    }
+                };
                 if let Some(r) = rules.as_deref_mut() { r.take(tok); }
                 answer.push(tok);
                 got += 1;
@@ -1312,11 +1442,11 @@ impl crate::run::Engine for Engine {
             let take = (ids.len() - at).min(step);
             if take >= 2 {
                 let chunk = &ids[at..at + take];
-                let out = self.process_chunk(chunk, logits.is_some());
+                let (out, _) = self.process_chunk(chunk, if logits.is_some() { Ask::Host } else { Ask::No });
                 if let Some(f) = logits.as_deref_mut() { for l in &out { f(l); } }
             } else {
                 let tok = ids[at];
-                let l = self.process(tok, logits.is_some());
+                let (l, _) = self.process(tok, if logits.is_some() { Ask::Host } else { Ask::No });
                 if let (Some(f), Some(l)) = (logits.as_deref_mut(), l) { f(&l); }
             }
             at += take;
@@ -1328,9 +1458,9 @@ impl crate::run::Engine for Engine {
         while at < ids.len() {
             let take = (ids.len() - at).min(VT);
             if take >= 2 {
-                let _ = self.process_chunk(&ids[at..at + take], false);
+                let _ = self.process_chunk(&ids[at..at + take], Ask::No);
             } else {
-                let _ = self.process(ids[at], false);
+                let _ = self.process(ids[at], Ask::No);
             }
             at += take;
         }
@@ -1343,11 +1473,11 @@ impl crate::run::Engine for Engine {
             let need = at + take > from;
             if take >= 2 {
                 let chunk = &ids[at..at + take];
-                let out = self.process_chunk(chunk, need);
+                let (out, _) = self.process_chunk(chunk, if need { Ask::Host } else { Ask::No });
                 for (i, l) in out.iter().enumerate() { if at + i >= from { f(l); } }
             } else {
                 let want = at >= from;
-                let l = self.process(ids[at], want);
+                let (l, _) = self.process(ids[at], if want { Ask::Host } else { Ask::No });
                 if let Some(l) = l { if want { f(&l); } }
             }
             at += take;
@@ -1421,18 +1551,49 @@ impl crate::run::Engine for Engine {
     fn verify_sampler(&mut self) -> Result<String, String> {
         let mut x = 1u64;
         let mut rnd = || { x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (x >> 40) as f32 / 16777216.0 };
-        let rows: Vec<f32> = (0..VOCAB).map(|_| { let r = rnd(); 24.0 * r * r * r * r * r * r * r * r - 8.0 * rnd() }).collect();
-        let mut told = Vec::new();
-        for (name, temp, top_p, top_k) in [("nucleus", 0.7, 0.95, 0), ("top 40", 1.0, 0.9, 40), ("greedy", 0.0, 1.0, 0), ("all", 1.0, 1.0, 0)] {
-            let sp = Sampling { temp, top_p, min_p: 0.005, top_k, seed: 1, penalty: Default::default() };
-            let mut a = rows.clone();
-            let tok = pick(&mut a, &sp, uniform(sp.seed, 0));
-            let mut b = rows.clone();
-            let tok2 = pick(&mut b, &sp, uniform(sp.seed, 0));
-            if tok != tok2 || tok as usize >= VOCAB { return Err(format!("{name}: the sampler is not deterministic")); }
-            told.push(format!("{name}: token {tok}"));
+        const NR: usize = 8;
+        let mut flat = vec![f32::NEG_INFINITY; NR * LOGITS];
+        for r in 0..NR {
+            for i in 0..VOCAB {
+                let q = rnd();
+                flat[r * LOGITS + i] = 24.0 * q * q * q * q * q * q * q * q - 8.0 * rnd();
+            }
         }
-        Ok(told.join(", "))
+        let host_rows: Vec<&[f32]> = (0..NR).map(|r| &flat[r * LOGITS..r * LOGITS + VOCAB]).collect();
+        self.s.copy_h2d(self.sc.logits, flat.as_ptr() as _, flat.len() * 4);
+        self.s.sync();
+        let mut told = Vec::new();
+        for (name, temp, top_p, top_k, min_p) in [("nucleus", 0.7, 0.95, 0, 0.005), ("top 40", 1.0, 0.9, 40, 0.005), ("greedy", 0.0, 1.0, 0, 0.005), ("all", 1.0, 1.0, 0, 0.0)] {
+            let sp = Sampling { temp, top_p, min_p, top_k, seed: 1, penalty: Default::default() };
+            let us: Vec<f32> = (0..NR).map(|_| 0.001 + 0.998 * rnd()).collect();
+            let seq = self.next_seq();
+            self.draw(0, NR, &sp, &us, seq);
+            self.s.sync();
+            let batched: Vec<Option<u32>> = (0..NR).map(|r| self.drawn(r, seq)).collect();
+            for r in 0..NR {
+                let seq1 = self.next_seq();
+                self.draw(r, 1, &sp, &us[r..r + 1], seq1);
+                self.s.sync();
+                if self.drawn(r, seq1) != batched[r] { return Err(format!("{name}: a row alone draws another token")); }
+            }
+            if batched.iter().any(|t| t.is_none()) { return Err(format!("{name}: the GPU nucleus overflowed for {} of {NR} rows", batched.iter().filter(|t| t.is_none()).count())); }
+            let gpu: Vec<u32> = batched.iter().map(|t| t.unwrap()).collect();
+            if gpu.iter().any(|&t| t as usize >= VOCAB) { return Err(format!("{name}: a token lies past the vocabulary")); }
+            let host: Vec<u32> = (0..NR).map(|r| pick(host_rows[r], &sp, us[r])).collect();
+            let agree = gpu.iter().zip(&host).filter(|(a, b)| a == b).count();
+            if name == "greedy" && agree != NR { return Err(format!("{name}: GPU drew {gpu:?}, host pick {host:?}")); }
+            if name == "nucleus" && !gpu.iter().zip(&host).all(|(a, b)| a == b) {
+                let bad = gpu.iter().zip(&host).position(|(a, b)| a != b).unwrap();
+                return Err(format!("{name}: row {bad}, GPU drew {} and host pick {} on the same logits", gpu[bad], host[bad]));
+            }
+            if name == "top 40" && !gpu.iter().zip(&host).all(|(a, b)| a == b) {
+                let bad = gpu.iter().zip(&host).position(|(a, b)| a != b).unwrap();
+                return Err(format!("{name}: row {bad}, GPU drew {} and host pick {} on the same logits", gpu[bad], host[bad]));
+            }
+            if name == "all" { told.push(format!("{name}: batch and single rows agree, host pick agrees {agree}/{NR} (Gumbel-max coupling)")); }
+            else { told.push(format!("{name}: GPU equals host pick on {agree}/{NR} rows, batched and single agree")); }
+        }
+        Ok(told.join("; "))
     }
     fn verify_experts(&mut self) -> Result<String, String> {
         if !self.m.store.summed() { return Ok("set PYROCLAST_SUMS to check the experts".into()); }
@@ -1456,7 +1617,7 @@ impl crate::run::Engine for Engine {
         self.profiling = true;
         PROF_ON.store(true, Relaxed);
         let t = Instant::now();
-        let logits = self.process(ids[3], true);
+        let (logits, _) = self.process(ids[3], Ask::Host);
         PROF_ON.store(false, Relaxed);
         self.profiling = false;
         let host = PROF.with(|c| c.get());

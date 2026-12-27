@@ -1292,7 +1292,7 @@ fn prompt_parity(l: &mut Lab) {
     #[repr(C)] #[derive(Clone, Copy)] struct PF32Args { w: Ptr, x: Ptr, y: Ptr, k: i32, rows: i32, t: i32 }
     #[repr(C)] #[derive(Clone, Copy)] struct PIhcPostArgs { st: Ptr, cur: Ptr, mix: Ptr, n: i32, t: i32 }
     #[repr(C)] #[derive(Clone, Copy)] struct PRopeArgs { x: Ptr, turns: Ptr, pos: Ptr, p0: i32, p1: i32, p2: i32, n: i32, stride: i32, off: i32, mrope: i32, t: i32 }
-    #[repr(C)] #[derive(Clone, Copy)] struct PHeadArgs { w: Ptr, x: Ptr, y: Ptr, k: i32, rows: i32, t: i32, scale: f32 }
+    #[repr(C)] #[derive(Clone, Copy)] struct PHeadArgs { w: Ptr, x: Ptr, y: Ptr, k: i32, rows: i32, t: i32, scale: f32, stride: i32 }
     #[repr(C)] #[derive(Clone, Copy)] struct PKvStoreArgs { src: Ptr, dst: Ptr, pos0: i32, n: i32, slots: i32 }
     let mut ok = true;
     let (rows, k) = (16usize, 128usize);
@@ -1347,7 +1347,7 @@ fn prompt_parity(l: &mut Lab) {
             l.run("d_head_bf16", (rows / 8, 1), 256, &HeadArgs { w: phw, x: px + (i * k * 4) as Ptr, y: hd, k: k as i32, rows: rows as i32, scale: 1.0 });
             want.extend(l.get::<f32>(hd, rows));
         }
-        l.run("p_head_bf16", (rows / 8, 1), 256, &PHeadArgs { w: phw, x: px, y: hp, k: k as i32, rows: rows as i32, t: t as i32, scale: 1.0 });
+        l.run("p_head_bf16", (rows / 8, 1), 256, &PHeadArgs { w: phw, x: px, y: hp, k: k as i32, rows: rows as i32, t: t as i32, scale: 1.0, stride: rows as i32 });
         ok &= l.get::<f32>(hp, t * rows) == want;
     }
     let ihc_w = WIDE;

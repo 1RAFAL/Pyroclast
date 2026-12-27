@@ -25,14 +25,14 @@ Legend: `[ ]` = not started, `[~]` = in progress, `[x]` = done. A row is `[x]` o
 | 13  | [x]  | 1     | Add a `p_sandwich` kernel taking the per-token post mix with the same arithmetic as `p_ihc_post`                                           | `kernels/hy4.cpp`                       | Medium   |
 | 14  | [x]  | 1     | Add a `hy4-test` bit-identity assertion for `p_sandwich` against `d_rms_norm` then `p_ihc_post`                                            | `src/hy4/test.rs`                       | Medium   |
 | 15  | [x]  | 1     | Use `p_sandwich` after attention and after FFN in `process_chunk`                                                                          | `src/hy4/engine.rs`                     | Medium   |
-| 16  | [ ]  | 2     | Include `sample.h` in `kernels/hy4.cpp` and add the `s_*` and top-N kernels to the `Kernels` struct                                        | `kernels/hy4.cpp`, `src/hy4/engine.rs`  | High     |
-| 17  | [ ]  | 2     | Allocate sampling scratch (red, candidate list, token, host-mapped `Out`) with the `LOGITS` row stride                                     | `src/hy4/engine.rs`                     | High     |
-| 18  | [ ]  | 2     | Write head logits at row stride `LOGITS` and set rows past `VOCAB` to `-inf` once at start-up                                              | `src/hy4/engine.rs`                     | High     |
-| 19  | [ ]  | 2     | Add Hy4 `draw` and `drawn` using `s_max`, `s_sum`, `s_gum`, `s_pick` and the top-N kernels                                                 | `src/hy4/engine.rs`                     | High     |
-| 20  | [ ]  | 2     | Add a GPU-draw token path to `generate` for answers without rules and without penalties                                                    | `src/hy4/engine.rs`                     | High     |
-| 21  | [ ]  | 2     | Keep the host `pick` path for rules, non-default penalties, `feed`, `prefill_logits` and `logits`                                          | `src/hy4/engine.rs`                     | Medium   |
-| 22  | [ ]  | 2     | Drop the full-logits D2H copy and host sort from the generated-token path when GPU draw is active                                          | `src/hy4/engine.rs`                     | High     |
-| 23  | [ ]  | 2     | Extend `verify_sampler` to compare GPU-drawn tokens with host `pick` on the same logits in four modes                                      | `src/hy4/engine.rs`                     | Medium   |
+| 16  | [x]  | 2     | Include `sample.h` in `kernels/hy4.cpp` and add the `s_*` and top-N kernels to the `Kernels` struct                                        | `kernels/hy4.cpp`, `src/hy4/engine.rs`  | High     |
+| 17  | [x]  | 2     | Allocate sampling scratch (red, candidate list, token, host-mapped `Out`) with the `LOGITS` row stride                                     | `src/hy4/engine.rs`                     | High     |
+| 18  | [x]  | 2     | Write head logits at row stride `LOGITS` and set rows past `VOCAB` to `-inf` once at start-up                                              | `src/hy4/engine.rs`                     | High     |
+| 19  | [x]  | 2     | Add Hy4 `draw` and `drawn` using `s_max`, `s_sum`, `s_gum`, `s_pick` and the top-N kernels                                                 | `src/hy4/engine.rs`                     | High     |
+| 20  | [x]  | 2     | Add a GPU-draw token path to `generate` for answers without rules and without penalties                                                    | `src/hy4/engine.rs`                     | High     |
+| 21  | [x]  | 2     | Keep the host `pick` path for rules, non-default penalties, `feed`, `prefill_logits` and `logits`                                          | `src/hy4/engine.rs`                     | Medium   |
+| 22  | [x]  | 2     | Drop the full-logits D2H copy and host sort from the generated-token path when GPU draw is active                                          | `src/hy4/engine.rs`                     | High     |
+| 23  | [x]  | 2     | Extend `verify_sampler` to compare GPU-drawn tokens with host `pick` on the same logits in four modes                                      | `src/hy4/engine.rs`                     | Medium   |
 | 24  | [ ]  | 3     | Compute the expert arena from `total - reserve - m.vram - own_vram` as the shared engine does                                              | `src/hy4/engine.rs`                     | High     |
 | 25  | [ ]  | 3     | Add a staging buffer and stream in `hy4/model.rs` and pass them to `Store::loaded` for `direct` slots                                      | `src/hy4/model.rs`                      | High     |
 | 26  | [ ]  | 3     | Choose the initial `direct` VRAM expert slots at load, class-aware and hottest first, and pass them to `load_experts`                      | `src/hy4/engine.rs`                     | High     |
@@ -65,7 +65,7 @@ Legend: `[ ]` = not started, `[~]` = in progress, `[x]` = done. A row is `[x]` o
 | ----- | ---- | -------------------------------------------------------------- | ----- |
 | 0     | [x]  | Restore prompt/decode parity                                   | 0     |
 | 1     | [x]  | Host and launch overhead, no numeric change                    | 1-15  |
-| 2     | [ ]  | GPU sampling from `kernels/sample.h`                           | 16-23 |
+| 2     | [x]  | GPU sampling from `kernels/sample.h`                           | 16-23 |
 | 3     | [ ]  | VRAM expert arena and batched GPU routed-expert kernels        | 24-37 |
 | 4     | [ ]  | GPU reads RAM experts over PCIe with a per-token CPU/GPU split | 38-43 |
 | 5     | [ ]  | Amortize expert reads across tokens with a fast nextn draft    | 44-50 |
