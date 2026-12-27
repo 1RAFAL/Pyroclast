@@ -46,6 +46,12 @@ New warm read (4,157–4,347 tok/s) is above BetterBench 2K (4,094) and the pre-
 - `same`: exit 0 (`same-split.txt`). 200/200 identical control and guessed text at each of the six prompt/temperature cases (900 and 5,000 tokens; temperatures 0, 0.7, 1). Mean guessed 132.7 tok/s, control 105.0 tok/s (prompt text differs from the earlier save).
 - `tools/server_test.py`: all 45 checks passed, exit 0, with a server started as `serve --model "$M" --ctx 131072 --reserve 3 --port 8083,8082` (`server-test-ctx131072.txt`; ready after 123.3 s, 4,590 experts in VRAM, 131,072 context). A first run with `--ctx 16384` passed 38 checks and then stopped at the 5,000-line prompt (about 66,400 tokens; the server refused it because the context was 16,384), not because of the split change (`server-test-ctx16384.txt`).
 
+## Fresh checks on upstream 0.6.24 (2026-12-27)
+
+- Clean upstream v0.6.24 (`9b79d5a`), fresh checkout and target directory, binary sha256 `71cc831303b59e18d34695efa35a89a3dee4fe8b8a3c35d3e2b186cb690ca46e`: full NemoChonk `check --ctx 16384 --reserve 3 --at 1,60,1500,2040,2200,3000,5000 --n 12` exit 0; all seven positions pass and the drawing checks match (`upstream-0624-check.txt`).
+- This branch (`836ccb7` plus these docs), fresh checkout and target directory, binary sha256 `4a070137ceaba522e74251f2ec20fedc5bba15d5e108ec640e66cc8109d043ea`: the same full check exit 0; all seven positions pass and the drawing checks match (`branch-0624-check.txt`). The short `--at 1 --n 1` check also exited 0.
+- An earlier run crashed in `verify_sampler` drawing with HIP illegal memory access (exit 134). That binary was built while two checkouts shared one Cargo target directory. Fresh builds of upstream v0.6.24 and of this branch do not crash, so the abort was not pre-existing and not caused by the prefill split.
+
 ## Result
 
 The split now uses the measured CPU times directly. Warm read speed rose from 3,389–3,407 to 4,157–4,347 tok/s, while CPU share fell from 0.94 s to 0.61–0.62 s and waiting for the GPU/PCIe rose to 0.23–0.27 s. Prefill is still slower than the 8K–16K BetterBench reads; the remaining gap is in waiting and GPU/PCIe time, not CPU share alone.
