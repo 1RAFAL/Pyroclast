@@ -3,40 +3,51 @@
 //
 // Down comes first in a slot, then gate, then up, each a whole matrix of N weights as in kq.rs: low bits, scales, the f16 of every 256
 // weights, upper bits. The kernels look up the formats when they run (kernels/any.h). Nothing is rounded.
-use super::experts::{glu, place, H, M, PIECES};
-use super::kq::{self, ext_at, gemm, rows32, sums, Matrix};
-use crate::gguf::{BF16, F16, IQ3_S, IQ4_XS, Q2_0, Q2_K, Q3_K, Q4_0, Q4_K, Q5_0, Q5_K, Q6_K, Q8_0};
+use super::experts::{glu, place_in, H, M, PIECES};
+use super::kq::{self, ext_of, gemm, rows32, sums, Matrix};
+use crate::gguf::{BF16, F16, IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_NL, IQ4_XS, Q2_0, Q2_K, Q3_K, Q4_0, Q4_1, Q4_K, Q5_0, Q5_1, Q5_K, Q6_K, Q8_0};
 
+/// The formats that NemoChonk's kernels of this kind know too (src/nemochonk/any.rs).
 pub const LIST: [u32; 10] = [Q4_K, Q5_K, Q6_K, Q8_0, Q4_0, IQ4_XS, IQ3_S, Q3_K, Q2_K, Q5_0];
+/// All that the Qwen models' know.
+pub const ALL: [u32; 15] = [Q4_K, Q5_K, Q6_K, Q8_0, Q4_0, IQ4_XS, IQ3_S, Q3_K, Q2_K, Q5_0, Q4_1, Q5_1, IQ4_NL, IQ3_XXS, IQ2_S];
 pub const N: usize = M * H;
-/// What a draft head's matrices become if their format is none of LIST: its guesses are all checked.
-pub const ROUGH: u32 = Q5_K;
+/// Formats with nothing per 256 weights: rows may have any number of blocks of 32. Flash-Next's down, 640 columns, can have no other.
+pub const fn short(ty: u32) -> bool { matches!(ty, Q8_0 | Q4_0 | Q5_0 | Q4_1 | Q5_1 | IQ4_NL) }
+const WHOLE: bool = M % 256 == 0;
+/// What a draft head's matrices become if their format is none of ALL: its guesses are all checked.
+pub const ROUGH: u32 = if WHOLE { Q5_K } else { Q5_1 };
 
 /// The format of LIST that a matrix is held in: its own, or one that has the same numbers.
 pub const fn held(ty: u32) -> u32 { if ty == Q2_0 { Q4_0 } else { ty } }
 /// Whether a matrix can be held as it is.
 pub fn fits(ty: u32) -> bool { LIST.contains(&held(ty)) }
+/// The same for ALL.
+pub const fn own(ty: u32) -> u32 { match ty { IQ1_S | IQ1_M | IQ2_XXS | IQ2_XS => IQ2_S, _ => held(ty) } }
+pub fn takes(ty: u32) -> bool { ALL.contains(&own(ty)) }
 /// Bytes of a matrix of n weights. Shared experts may have 16 bits per number too: then it lies as in the file.
 pub const fn size(ty: u32, n: usize) -> usize { if matches!(ty, F16 | BF16) { n * 2 } else { kq::size(ty, n) } }
 
 /// The number of an expert whose gate, up and down have these formats: their numbers in GGUF files, 5 bits each.
-pub fn kind(t: [u32; 3]) -> Option<usize> { t.iter().all(|t| LIST.contains(t)).then(|| (t[0] | t[1] << 5 | t[2] << 10) as usize) }
+pub fn kind(t: [u32; 3]) -> Option<usize> { (t.iter().all(|t| ALL.contains(t)) && (WHOLE || short(t[2]))).then(|| (t[0] | t[1] << 5 | t[2] << 10) as usize) }
 /// Its formats: gate, up, down.
 pub const fn types(kind: usize) -> [u32; 3] { [kind as u32 & 31, kind as u32 >> 5 & 31, kind as u32 >> 10] }
 /// Where one of its matrices begins: 0 gate, 1 up, 2 down.
 pub const fn at(kind: usize, which: usize) -> usize { let t = types(kind); match which { 2 => 0, 0 => kq::size(t[2], N), _ => kq::size(t[2], N) + kq::size(t[0], N) } }
 /// Bytes of an expert.
 pub const fn used(kind: usize) -> usize { at(kind, 1) + kq::size(types(kind)[1], N) }
-pub fn parts_of(e: *mut u8, kind: usize, which: usize) -> [*mut u8; 4] { kq::parts(unsafe { e.add(at(kind, which)) }, N) }
+pub fn parts_of(e: *mut u8, kind: usize, which: usize) -> [*mut u8; 4] { kq::parts_in(types(kind)[which], unsafe { e.add(at(kind, which)) }, N) }
 /// Where the 32 weights from weight `i` of a matrix on go.
-#[inline] pub fn seat(which: usize, i: usize) -> usize { let k = if which < 2 { H } else { M }; place(i / k, i % k / 32, k / 32) }
+#[inline] pub fn seat(which: usize, i: usize) -> usize { let (k, rows) = if which < 2 { (H, M) } else { (M, H) }; place_in(rows, i / k, i % k / 32, k / 32) }
 
-unsafe fn matrix<const TY: u32>(p: *const u8) -> Matrix<TY> { Matrix { m: p, n: N, ext: p.add(ext_at(N)) as _ } }
+unsafe fn matrix<const TY: u32>(p: *const u8) -> Matrix<TY> { Matrix { m: p, n: N, ext: p.add(ext_of(TY, N)) as _ } }
 /// `$f` with the matrix at `$p`, whose format is `$ty` and which has `$kb` blocks of 32 columns.
 macro_rules! with { ($f:ident, $ty:expr, $kb:expr, $p:expr, $($a:expr),*) => { match $ty {
     Q4_K => $f::<Q4_K, { $kb }>(matrix($p), $($a),*), Q5_K => $f::<Q5_K, { $kb }>(matrix($p), $($a),*), Q6_K => $f::<Q6_K, { $kb }>(matrix($p), $($a),*),
     Q8_0 => $f::<Q8_0, { $kb }>(matrix($p), $($a),*), Q4_0 => $f::<Q4_0, { $kb }>(matrix($p), $($a),*), IQ4_XS => $f::<IQ4_XS, { $kb }>(matrix($p), $($a),*),
     IQ3_S => $f::<IQ3_S, { $kb }>(matrix($p), $($a),*), Q3_K => $f::<Q3_K, { $kb }>(matrix($p), $($a),*), Q2_K => $f::<Q2_K, { $kb }>(matrix($p), $($a),*),
+    Q4_1 => $f::<Q4_1, { $kb }>(matrix($p), $($a),*), Q5_1 => $f::<Q5_1, { $kb }>(matrix($p), $($a),*), IQ4_NL => $f::<IQ4_NL, { $kb }>(matrix($p), $($a),*),
+    IQ3_XXS => $f::<IQ3_XXS, { $kb }>(matrix($p), $($a),*), IQ2_S => $f::<IQ2_S, { $kb }>(matrix($p), $($a),*),
     _ => $f::<Q5_0, { $kb }>(matrix($p), $($a),*),
 } } }
 pub unsafe fn layer1(e: *const u8, kind: usize, x: *const f32, r0: usize, r1: usize, mid: *mut f32) {
@@ -67,16 +78,19 @@ pub unsafe fn expert(e: *const u8, kind: usize, x: &[*const f32], out: &[*mut f3
 /// Kinds for tests: every format once as gate, as up and as down; every format as both gate and up; and the pairs that have a loop of
 /// their own (ANY_PAIRS in kernels/any.h). The first ones have none and go through the two matrices one after the other.
 pub fn some() -> Vec<usize> {
-    let n = LIST.len();
+    let (n, last) = (ALL.len(), ALL.into_iter().filter(|&t| WHOLE || short(t)).collect::<Vec<_>>());
     let pairs = [(Q6_K, Q8_0), (Q4_K, Q6_K), (Q5_K, Q8_0), (Q4_K, Q5_K), (IQ4_XS, Q5_K)];
-    (0..n).map(|i| [LIST[i], LIST[(i + 3) % n], LIST[(i + 7) % n]]).chain(LIST.map(|t| [t, t, Q6_K])).chain(pairs.map(|(g, u)| [g, u, Q8_0])).map(|t| kind(t).unwrap()).collect()
+    (0..n).map(|i| [ALL[i], ALL[(i + 3) % n], last[(i + 7) % last.len()]]).chain(ALL.map(|t| [t, t, if WHOLE { Q6_K } else { Q5_1 }])).chain(pairs.map(|(g, u)| [g, u, Q8_0])).map(|t| kind(t).unwrap()).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test] fn kinds() {
-        for a in LIST { for b in LIST { for c in LIST { let k = kind([a, b, c]).unwrap(); assert!(types(k) == [a, b, c] && k < 1 << 16); } } }
+        for a in ALL { for b in ALL { for c in ALL {
+            let Some(k) = kind([a, b, c]) else { assert!(!WHOLE && !short(c)); continue };
+            assert!(types(k) == [a, b, c] && k < 1 << 16 && k >= kq::KINDS.len());
+        } } }
         assert_eq!(kind([Q4_K, Q4_K, crate::gguf::IQ2_XS]), None);
     }
     #[test] fn two_bits_fit_in_four() {
@@ -90,7 +104,6 @@ mod tests {
         }
     }
     #[test] fn experts_of_any_kind() {
-        if super::super::sizes::NEXT { return; } // its experts are 640 wide, no whole number of blocks
         let mut seed = 7u32;
         let mut next = move || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); seed >> 8 };
         for kind in some() {

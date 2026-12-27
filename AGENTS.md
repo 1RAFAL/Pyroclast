@@ -23,6 +23,11 @@ Layout:
 - `src/qwen4/nv.rs` Qwen4 files with NVFP4 experts (made for the Ember engine: experts NVFP4, word table FP8, the rest Q8_0). Their word
   table takes 19.6 GiB of RAM, so with 32 GB most of their experts live in VRAM alone (`src/store.rs`): they are loaded like any others.
   `src/qwen4/kvq.rs` keys and values of the context in 8 or 4 bits (`--kv int8|nvfp4|q4_0`), the same rounding as the kernels, and its tests
+`src/muse/kvq.rs` what the codes of `--kv int8|k6v4|q4_0` stand for in Muse and NemoChonk (`kernels/kvq.h`, `kvless.h`, `musefar.h`, `musespill.h`); `kv-test` checks the kernels against it
+- `src/nemochonk/iq.rs` NemoChonk files with experts in i-quants (GSQ-RCO of ISTA-DASLab, other formats in every layer): the experts on the CPU, with AVX2 on
+  every processor. An expert is its two matrices in the order of `src/muse/mixed.rs`, row after row, in RAM and in VRAM: at most 4% more than in the file, nothing
+  rounded. The large matrices keep the formats of the file too (`Loader::few_mat`); what the file has in 16 bits becomes Q8_0 as ever. The layers' experts differ in
+  size (`Sizes`), and the three largest layers share the class of the draft head's MXFP4 experts, or that class would have too few places when RAM is short
 - `src/qwen4/iq.rs` Qwen4 files with experts in i-quants (GSQ-RCO: IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS or IQ3_S, another in every block; the large
   projections in Q4_K, Q5_K, Q6_K or IQ4_XS, the words bf16, the draft head inside, the word table for the layers 4 bits or bf16). Every expert takes
   the same 3.625 bits per weight, whatever its type was, and nothing is rounded but the draft head's experts. `src/qwen4/grids.rs` their codebooks
@@ -37,13 +42,15 @@ Layout:
 - `src/server.rs` OpenAI-compatible HTTP server (`/v1/chat/completions`, `/health`, `/stats`, `/props`);
   `src/prompt.rs` chat layout and tool calls; `src/tok.rs` tokenizer; `src/json.rs` JSON
 - `src/ui/` the page in the browser (`pyroclast ui`): it loads no model and never touches the card. `mod.rs` serves it and refuses everybody but the
-  page itself; `keeper.rs` the engine as a child process; `watch.rs` what `/health`, `/stats` and `/metrics` say; `hub.rs` the list of tested models, the search on Hugging Face and what belongs to a download; `jobs.rs` the queue of downloads; `fetch.rs` loads files through `curl` and checks them; `chats.rs` keeps the chats, one file each; `models.rs` finds GGUF files, and its
+  page itself; `keeper.rs` the engine as a child process; `watch.rs` what `/health`, `/stats` and `/metrics` say; `hub.rs` the search on Hugging Face, what belongs to a download, and the list of models a first start picks from; `jobs.rs` the queue of downloads; `fetch.rs` loads files through `curl` and checks them; `chats.rs` keeps the chats, one file each; `connect.rs` writes our section of opencode's settings, and must never change anything else in that file; `models.rs` finds GGUF files, and its
   `check` alone decides from the header whether one can run; `sensors.rs` reads the card and the processor, `insight.rs` says what limits the speed,
   `settings.rs` has the options. `page/` is built into the program; nothing is loaded from elsewhere. Without a card: set
   `PYROCLAST_UI_ENGINE` to another program that answers like the engine
 - `src/grammar.rs` answers that must be JSON (schema to byte rules); `src/picture.rs` pictures: opening, cutting up, the picture reader
+- `kernels/formats.h` the formats of files in which every matrix has another one, for `mix.h` (Muse) and `iqn.h` (NemoChonk with i-quants: `nemochonk.cpp` with `-DIQ`, `nemochonki`).
+  `iqn.h` has the same functions for these files as `anyn.h` and `anyx.h` for those with `-DANY`
 - `kernels/nemochonk.cpp`, `kernels/qwen4.cpp` (sharing `gemv.h`, `gemm.h`, `tiles.h`, `sample.h`; compiled five times: 8-bit files, `-DK4`
-  4-bit files, `-DK4 -DK3` 3-bit files, `-DK4 -DKM` files with mixed experts (Qwen4 Unbound), `-DNV4` NVFP4 files, `-DIQ` files with i-quants, `-DK4 -DANY` finetunes and other files in any common formats, see `kernels/any.h`), `kernels/probe.cpp` HIP kernels, compiled by `build.rs` with the ROCm 10.2 in `..\rocm-10.2`
+  4-bit files, `-DK4 -DK3` 3-bit files, `-DK4 -DKM` files with mixed experts (Qwen4 Unbound), `-DNV4` NVFP4 files, `-DIQ` files with i-quants, `-DK4 -DANY -DMORE` finetunes and other files in any common formats, see `kernels/any.h`; with `-DNEXT` Qwen3.8-Flash-Next: `-DK4` for UD-Q4_K_XL, `-DK4 -DANY -DMORE` for all others), `kernels/probe.cpp` HIP kernels, compiled by `build.rs` with the ROCm 10.2 in `..\rocm-10.2`
   (override with `PYROCLAST_ROCM`; without that folder also what `HIP_PATH` or `ROCM_PATH` name) once per chip: RDNA 2 (gfx1030 to 1032), 3 (gfx1100 to 1103), 3.5 (gfx1150 to 1153), 4 (gfx1200, 1201).
   `src/hip.rs` picks the card and its code. What differs on RDNA 4 is behind `RDNA4` in `kernels/prelude.h`,
   what replaces the matrix units on RDNA 2 behind `RDNA2` (`mmuls`)
@@ -61,7 +68,7 @@ Rules of the road:
   asked for, never the default, and said at the start. The kernels must write exactly what `kvq.rs` writes (`kv-test`) and read it as it is
   (`attn-test --kv`, also with `PYROCLAST_ATTN_OUTLIERS=1`).
 - Qwen4 files take the kernels made for their few formats first and `-DANY` only if none fit (`Model::way`, which plans the whole load without a card). `PYROCLAST_ANY=1` sends every
-  Qwen4 file through `-DANY`: `same` and `bench` must then give the same quality and speed. In `any.h` a format is chosen once before a loop, never inside it: that cost 5 to 14%.
+  Qwen4 file through `-DANY`, and Qwen3.8-Flash-Next's: `same` and `bench` must then give the same quality and speed. `-DMORE` are formats that NemoChonk's kernels do not have: theirs must stay the same, instruction for instruction. In `any.h` a format is chosen once before a loop, never inside it: that cost 5 to 14%.
 - NemoChonk has the same pair: `nemochonk.cpp` for MXFP4 experts with Q8_0 matrices, and with `-DANY` (`anyx.h`, `src/nemochonk/any.rs`) for everything else. `PYROCLAST_ANY=1` sends every file there,
   `PYROCLAST_ANY=mix` also turns the MXFP4 experts into other formats without changing a number. Never index an array of registers with a number known only at run time: it goes to scratch memory, six
   times as slow.
@@ -80,6 +87,10 @@ Rules of the road:
   A full-precision reference must cover every format of the file: see `llama-exact.patch` in `2026-12-22-qwen4-3bit`.
   Their readers must give the weights gguf-py gives (`iq::tests::real_files` with `tools/gguf_weights.py`), their kernels what `iq.rs` computes
   (`iq-test`). A kernel must never spread the bits of a codebook entry with a product: its copies overlap and carry (`iq_two`, `iq_three`).
+- NemoChonk with i-quants was tested on one PC (RX 7900 XTX, Ryzen 7 5800X3D, 64 GB of RAM, Windows) with one file, IQ3_S. `iq-test` compares its kernels with f64.
+  A kernel gets group memory for every tile it declares, used or not: with one tile for Q8 and one for the other formats, half as many groups ran side by side and
+  even Q8 took twice as long. In Rust, a `const fn` in a hot loop may stay a call (`const { }` around it prevents that).
+  An i-quant's number in an expert's kind is 32 more than in the file: IQ3_S is also one of the formats of `any.rs`, where it lies in another way.
 - With the INT4 files of Muse Glimmer one check of the server test fails ("context grows while writing"): the model repeats the list instead of counting, and full
   precision prefers that too (`docs/bench-results/2026-12-22-muse-int4`).
 - Only the RX 7900 XTX is tested here, and an RX 6800 XT by its owner. Never claim that another card works, or how fast it is, without a run on that card.

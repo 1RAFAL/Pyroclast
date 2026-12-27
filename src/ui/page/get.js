@@ -1,5 +1,5 @@
 "use strict";
-// "Get models": the list of tested models, the search for others, the downloads, and the steps of a first start. Uses the helpers of ui.js.
+// "Get models": the search, the downloads, and the steps of a first start. Uses the helpers of ui.js.
 let shop = null, jobs = [], asking = 0, found = null, open = null; // open: the model whose files are shown, { at, plan }
 const LEVEL = { good: ["✓", "fits"], slow: ["!", "tight"], no: ["✕", "off"] };
 const fitLine = (level, say) => say ? el("p", "fit " + (LEVEL[level] || ["", ""])[1], `${(LEVEL[level] || [""])[0]} ${say}`.trim()) : null;
@@ -53,7 +53,7 @@ function drawJobs() {
 /// A button that asks once more.
 function sure(text, go) { const b = button(text, "", () => { b.textContent = "Really delete?"; b.onclick = go; setTimeout(() => { b.textContent = text; b.onclick = first; }, 4000); }), first = b.onclick; return b; }
 
-// ---------------------------------------------------------------- the list, and what belongs to a model
+// ---------------------------------------------------------------- what belongs to a model
 /// For whoever wants to get the files without this page.
 function byHand(project) {
   const p = el("p", "dim"), a = hugging(project);
@@ -87,22 +87,16 @@ const boxAt = at => open && open.at === at ? planBox(open.plan) : null;
 const here = o => models.find(m => m.ok && (m.known === o.id || m.name === o.file));
 const coming = o => jobs.find(j => j.now !== "done" && j.title === `${o.title}, ${o.quant}`);
 
+/// The model that a first start suggests.
 function offer(o, at) {
   const have = here(o), load = coming(o);
   const facts = [o.quant, `${o.bits}-bit`, size(o.bytes)].join("  ·  ");
-  const right = el("div", "do", have ? el("span", "dim", "On this PC") : load ? el("span", "dim", "Downloading") : button("Get it", at.startsWith("step") ? "main" : "", () => plan(at, { offer: o.id })));
+  const right = el("div", "do", have ? el("span", "dim", "On this PC") : load ? el("span", "dim", "Downloading") : button("Get it", "main", () => plan(at, { offer: o.id })));
   return el("div", o.fit === "no" && !have ? "item no" : "item", el("div", "", el("h4", "", o.title), el("p", "facts", facts), el("p", "dim", o.about), have ? null : fitLine(o.fit, o.say)), right, boxAt(at));
 }
-function drawShop() {
-  if (!shop) return;
-  $("offers").replaceChildren(...shop.offers.map(o => offer(o, "offer " + o.id)));
-  show($("no-curl"), !shop.curl);
-  // whoever has all of the tested models comes for the others
-  const [first, last] = shop.offers.every(here) ? ["find-panel", "get-panel"] : ["get-panel", "find-panel"];
-  if ($(first).previousElementSibling === $(last)) $(first).after($(last));
-}
+function drawShop() { if (shop) show($("no-curl"), !shop.curl); }
 
-// ---------------------------------------------------------------- finetunes and other files
+// ---------------------------------------------------------------- the search
 function drawFound() {
   if (!found) return;
   if (found.error) { $("found").replaceChildren(el("p", "off", found.error)); return; }
@@ -145,8 +139,8 @@ function drawSteps() {
   const bad = checked && checked.filter(c => c.state === "problem"), o = advice();
   const one = step(1, bad && !bad.length, "Your PC", el("p", "dim", !checked ? "Checking ..." : bad.length ? `${bad.map(c => c.name).join(", ")}: see below what to do.` : "Everything that Pyroclast needs is there."));
   const two = step(2, can.length > 0, "A model", can.length ? el("p", "dim", can.length === 1 ? "One model is on this PC." : `${can.length} models are on this PC.`)
-    : jobs.length ? el("div", "jobs") : o ? el("div", "", el("p", "dim", "This one suits your PC:"), offer(o, "step " + o.id)) : el("p", "off", "None of the tested models fits this PC."),
-    can.length || jobs.length ? null : (() => { const a = el("a", "", "See all models"); a.href = "#get"; return el("p", "", a); })());
+    : jobs.length ? el("div", "jobs") : o ? el("div", "", el("p", "dim", "This one suits your PC:"), offer(o, "step " + o.id)) : el("p", "off", "None of the models that Pyroclast knows fits this PC."),
+    can.length || jobs.length ? null : (() => { const a = el("a", "", "Look for another one"); a.href = "#get"; return el("p", "", a); })());
   const ready = state && state.engine === "ready", m = can.find(m => jobs.some(j => j.model === m.id)) || can[0];
   const three = step(3, ready, "Start it", ready ? el("p", "dim", `${nameNow()} is running.`) : running() ? el("p", "dim", "It is loading.") : m ? el("p", "buttons", button(`Start ${plain(m)}`, "main", e => act(e.target, async () => { await post("/api/start", { id: m.id }); location.hash = "#status"; })), can.length > 1 ? button("Choose another one", "", () => { location.hash = "#models"; }) : null) : el("p", "dim", "As soon as a model is there."));
   $("steps").replaceChildren(one, two, three);

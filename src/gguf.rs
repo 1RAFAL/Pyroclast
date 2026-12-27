@@ -144,7 +144,8 @@ fn open_part(path: &Path, whole: Option<u64>) -> Result<(File, HashMap<String, V
     for _ in 0..nt {
         let name = String::from_utf8_lossy(&r.str()?).into_owned();
         let nd = r.u32()?;
-        let dims = (0..nd).map(|_| r.u64().map(|x| x as usize)).collect::<Result<Vec<_>, _>>()?;
+        let mut dims = (0..nd).map(|_| r.u64().map(|x| x as usize)).collect::<Result<Vec<_>, _>>()?;
+        while dims.len() > 2 && dims.last() == Some(&1) { dims.pop(); } // some programs always write four sizes: [128, 160003584, 1, 1]
         let (ty, off) = (r.u32()?, r.u64()?);
         tensors.push(Tensor { name, ty, dims, file: 0, off });
     }
@@ -168,7 +169,7 @@ fn ple_only(path: &Path) -> bool {
 
 /// The formats of n-gram tables that some kind of model can use.
 pub fn is_table(ty: u32) -> bool { matches!(ty, IQ4_NL | Q8_0 | BF16 | F8) }
-/// Those that Qwen4 35B-A3B can use besides, see qwen4/any.rs.
+/// Those that Qwen4 35B-A3B and Qwen3.8-Flash-Next can use besides, see qwen4/any.rs.
 pub fn is_more_table(ty: u32) -> bool { matches!(ty, Q4_0 | Q4_1 | Q5_0 | Q5_1 | F16) }
 /// Whether a file is called an n-gram table: some makers write engram, others ngram, which is in both.
 pub fn is_table_name(name: &str) -> bool { name.to_lowercase().contains("ngram") }
@@ -383,6 +384,20 @@ mod tests {
         b.resize(base, 0);
         b.extend_from_slice(&data);
         std::fs::write(path, b).unwrap();
+    }
+
+    #[test]
+    fn ones_at_the_end_of_a_size_mean_nothing() {
+        let d = temp_dir("ones");
+        let p = d.join("model.gguf");
+        let t = |name, dims| T { name, ty: F8, dims, data: &[1, 2, 3, 4] };
+        write_gguf(&p, &[], &[t("a", &[2, 2, 1, 1]), t("b", &[4, 1, 1, 1]), t("c", &[1, 2, 2, 1]), t("d", &[4, 1]), t("e", &[4]), t("f", &[2, 2])]);
+        let g = Gguf::open(&p).unwrap();
+        for (name, dims) in [("a", &[2, 2][..]), ("b", &[4, 1]), ("c", &[1, 2, 2]), ("d", &[4, 1]), ("e", &[4]), ("f", &[2, 2])] {
+            let t = g.tensor(name).unwrap();
+            assert_eq!((t.dims.as_slice(), t.count()), (dims, 4), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

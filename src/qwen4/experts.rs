@@ -15,6 +15,10 @@ pub const SLOT: usize = W1 + S1 + W2 + S2;
 /// of 32 weights (and of its scale) for matrix row `q`, block `c` of the `kb` blocks of a row.
 pub const TILE: usize = 256;
 pub fn place(q: usize, c: usize, kb: usize) -> usize { q / TILE * TILE * kb + c / 2 * TILE * 2 + q % TILE * 2 + c % 2 }
+/// The rows of the tile with row `q`, in a matrix of `rows`: the last tile may have fewer.
+#[inline(always)] pub fn tile(rows: usize, q: usize) -> usize { TILE.min(rows - q / TILE * TILE) }
+/// `place` in such a matrix.
+#[inline(always)] pub fn place_in(rows: usize, q: usize, c: usize, kb: usize) -> usize { q / TILE * TILE * kb + c / 2 * tile(rows, q) * 2 + q % TILE * 2 + c % 2 }
 pub fn pair_row(up: usize, r: usize) -> usize { (r >> 5) * 64 + up * 32 + (r & 31) }
 
 /// 32 rows from row `q` on, times x.

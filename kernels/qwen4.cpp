@@ -60,14 +60,14 @@ DEV const u8* shared_scales(const u8* w, i64 rows, i64 k) { return w + rows * k;
 // 4-bit files (build.rs compiles this file twice): down first, then gate and up, in the same tiles but in the K formats: gate and
 // up 4 bits or (kind & 1) 5, down 5 bits or (kind & 2) 6. The shared experts are 8 bits, their scales right behind the weights.
 DEV constexpr u32 kq_size(u32 bits, u32 n) { return n / 2 + n / 16 + n / 64 + n / 8 * (bits - 4); }
-#ifdef NEXT
+#if defined(NEXT) && !defined(ANY)
 // Qwen3.8-Flash-Next: gate and up in 4 bits or (kind & 1) 5, down as Q5_1 or (kind & 2) Q8_0, both without what kq_size counts for
 // 256 weights: 640 is no multiple of it. The layers' experts differ in size: a slot is the number of the page its expert begins on.
 #define Q8_MORE (X2 / 2 + X2 / 16)                           // where Q8_0's upper bits begin
 #define UP_AT(kind) ((kind) & 2 ? Q8_MORE + X2 / 2 : X2 / 2 + X2 / 8 + X2 / 8)
 #define SLOT_BYTES 4096u
 #elif defined(ANY)
-// Files in any other of the common formats (compiled once more, see any.h): down, gate and up are a matrix each, with a format of its own,
+// Files in any other of the common formats (compiled once more for each of the two models, see any.h): down, gate and up are a matrix each, with a format of its own,
 // 5 bits of `kind` each for gate, up and down. The layers' experts differ in size, so slots are pages here too.
 #define SLOT_BYTES 4096u
 #define XN ((i64)XM * H)                                     // weights of each of the three
@@ -397,12 +397,29 @@ template <int T, int NW> DEV void mulk_any(const MulKArgs& a) {
         default: mulk<XR4, T, NW>(a);
     }
 }
+#if defined(NEXT) && defined(ANY)
+// `mulk` goes by 1024 columns a wave; H here is no multiple of that. So every format goes through mulv_any.
+template <int T, int LPR, int NW> DEV void mulk_next(const MulKArgs& a) {
+    const i64 r0 = (i64)gid() * 4;
+    const AnyM m = {a.w, a.fmt >= 64 ? a.fmt - 64 : a.fmt == 4 ? A_Q4K : a.fmt == 5 ? A_Q5K : a.fmt == 6 ? A_Q6K : A_IQ4XS};
+    mulv_any<T, LPR, NW, 4 * LPR / 32, false>(a.x, LPR * 32 * NW, m, m, a.n, r0, [&](auto sum) {
+#pragma unroll
+        for (int j = tid(); j < 4 * T; j += NW * 32) a.y[(i64)(j % T) * a.rows + r0 + j / T] = sum(j / T, j % T);
+    });
+}
+#define MULK(T)                                                                               \
+    KERNEL WG(HG) void d_mulk_2048_t##T(MulKArgs a) { mulk_next<T, HL, HN>(a); }               \
+    KERNEL WG(ON * 32) void d_mulk_4096_t##T(MulKArgs a) { mulk_next<T, 32, ON>(a); }
+#else
+#define MULK(T)                                                                               \
+    KERNEL WG(64) void d_mulk_2048_t##T(MulKArgs a) { mulk_any<T, 2>(a); }                     \
+    KERNEL WG(128) void d_mulk_4096_t##T(MulKArgs a) { mulk_any<T, 4>(a); }
+#endif
 // d_mul_2048, d_mul_4096: for H columns, and for the outputs of both kinds of attention, all heads side by side.
 #define ON (HV * D / 1024)
 static_assert(ON * 1024 == HV * D && HV * D == AH * AD);
 #define MULS(T)                                                                               \
-    KERNEL WG(64) void d_mulk_2048_t##T(MulKArgs a) { mulk_any<T, 2>(a); }                     \
-    KERNEL WG(128) void d_mulk_4096_t##T(MulKArgs a) { mulk_any<T, 4>(a); }                    \
+    MULK(T)                                                                                   \
     KERNEL WG(HG) void d_mul_2048_t##T(MulArgs a) { mul<F16P, T, HN, 4, HL>(a); }              \
     KERNEL WG(ON * 32) void d_mul_4096_t##T(MulArgs a) { mul<F16P, T, ON, 4>(a); }             \
     KERNEL WG(HG) void d_head_t##T(MulArgs a) { mul<Q8, T, HN, 4, HL>(a); }                    \

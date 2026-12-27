@@ -2,9 +2,9 @@
 
 [← Start page](../README.md)
 
-[Which one?](#which-one) · [Folders](#folders) · [NemoChonk](#nemochonk-nano-95b) ([finetunes](#nemochonk-finetunes-and-other-files)) · [Qwen4](#qwen4-35b-a3b) ([finetunes](#qwen4-finetunes-and-other-files)) · [Muse Glimmer](#muse-glimmer-15-30b) · [Qwen3.8-Flash-Next](#qwen38-flash-next) · [DeepSeek](#deepseek-v41-flash) · [Pictures](#pictures)
+[Which one?](#which-one) · [Folders](#folders) · [NemoChonk](#nemochonk-nano-95b) ([finetunes](#nemochonk-finetunes-and-other-files)) · [Qwen4](#qwen4-35b-a3b) ([finetunes](#qwen4-finetunes-and-other-files)) · [Muse Glimmer](#muse-glimmer-15-30b) · [Qwen3.8-Flash-Next](#qwen38-flash-next) ([finetunes](#qwen38-flash-next-finetunes-and-other-files)) · [DeepSeek](#deepseek-v41-flash) · [Pictures](#pictures)
 
-One model runs at a time. Every model needs its own GPU code, so other models do not work. Finetunes do, if they are of [NemoChonk Nano 95B](#nemochonk-finetunes-and-other-files), [Qwen4 35B-A3B](#qwen4-finetunes-and-other-files) or [Muse Glimmer 1.5 30B](#muse-finetunes-and-other-files).
+One model runs at a time. Every model needs its own GPU code, so other models do not work. Finetunes do, if they are of [NemoChonk Nano 95B](#nemochonk-finetunes-and-other-files), [Qwen4 35B-A3B](#qwen4-finetunes-and-other-files), [Muse Glimmer 1.5 30B](#muse-finetunes-and-other-files) or [Qwen3.8-Flash-Next](#qwen38-flash-next-finetunes-and-other-files).
 
 ## Which one?
 
@@ -93,11 +93,43 @@ matrices of an expert may differ too:
 
 Name the file, `--model path/to/model.gguf`. A file that does not fit says which tensor is the reason. A file without a draft head uses the one in `models\NemoChonk-MTP`.
 
-- **Should work:** 39 of 75 files on Hugging Face by their headers. Most of the others have experts in IQ1, IQ2 or IQ3_XXS.
+- **Should work:** 39 of 75 files on Hugging Face by their headers. Most of the others have experts in IQ1, IQ2 or IQ3_XXS. Those need them in every layer, see [below](#nemochonk-in-2-and-3-bits-gsq-rco).
 - **No real finetune was run yet.** Tested was the listed file with its experts turned into five other mixes, layer by layer, without changing a number: it writes the same text.
 - **Files with MXFP4 experts and 8- or 16-bit matrices** use the same GPU code as before.
 
 [Numbers and checks](bench-results/2026-12-26-nemochonk-any-format/README.md)
+
+### NemoChonk in 2 and 3 bits (GSQ-RCO)
+
+[ISTA-DASLab](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF) made files in which every matrix has the format that hurts it least, from 1.75 to 4.5 bits.
+
+```powershell
+$to = "models\NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF"
+hf download ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf --local-dir $to
+hf download ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf --local-dir $to
+hf download ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf --local-dir $to
+pyroclast serve --model $to\NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf
+```
+
+The draft head and the picture reader are found in the model's folder.
+
+| File | Works |
+| --- | --- |
+| IQ3_S (37.2 GiB) | yes, tested on one PC |
+| IQ2_XXS (26.2 GiB) | yes, tested on one PC |
+| IQ3_XXS, IQ2_S, IQ2_XS | should, all their formats are supported, but nobody has tried them |
+
+IQ3_S beside Unsloth's 4-bit file on a PC with an RX 7900 XTX, a Ryzen 7 5800X3D and 64 GB of RAM:
+
+- **8 GiB less RAM for the experts,** and with 24 GB of graphics memory about 6,100 experts on the card instead of 4,200.
+- **As fast at writing** (about 130 tokens per second), 4 to 6% slower at reading.
+- **As exact:** the distance from a full-precision calculation of the file (mean KL divergence) is 0.001 for code and 0.0025 for prose.
+- At temperature 0 it can get stuck in a loop while thinking. The file does that in full precision too; with 0.7 it did not.
+
+IQ2_XXS beside the 4-bit file on a PC with an RX 7900 XTX, a Ryzen 9 9950X3D and 96 GB of RAM: 27 instead of 46 GiB of RAM for the experts, 8,474 instead of about 4,000 experts on the card at the start,
+183 instead of 168 tokens per second in ordinary chats, 8% slower at reading. How much worse its answers are than those of the bigger files was not measured.
+
+[Numbers and checks](bench-results/2026-12-26-nemochonk-iquants/README.md)
 
 ## Qwen4 35B-A3B
 
@@ -175,7 +207,7 @@ are among these. Every layer may have another mix, and the three matrices of an 
 
 | Part | Formats |
 | --- | --- |
-| Experts | Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, Q4_0, Q5_0, IQ3_S, IQ4_XS, Q2_0 |
+| Experts | Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_0, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS |
 | Other matrices | the same; also F16 and BF16, except for a few small ones that must be Q8_0, F16 or BF16 or are turned into 16 bits |
 | Word table for the layers | IQ4_NL, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, F16, BF16; if the file has none, see [below](#a-word-table-from-another-file) |
 
@@ -185,13 +217,14 @@ Name the file, `--model path/to/model.gguf`. A file that does not fit says which
 | --- | --- |
 | **Tested** | one finetune, [OpenUncensored Q4_K_M](https://huggingface.co/bartowski/OpenUncensored_Qwen4-35B-A3B-Uncensored-GGUF) (34.7 GiB, five kinds of experts), on an RX 7900 XTX: it reads and writes as fast as UD-Q4_K_XL, and the text is the same with and without guesses |
 | **Should work** | 101 of 104 files on Hugging Face by their headers, 13 of them with a word table from another file. The formats are tested one by one, these files were not run |
-| **Does not work** | IQ1 and IQ2 experts outside of [files with i-quants](#qwen4-files-with-experts-in-i-quants-gsq-rco), experts in 16 bits |
+| **Does not work** | experts in 16 bits |
 
 - **As fast as the listed files.** Files that had GPU code of their own before still use it. With `PYROCLAST_ANY=1` they take the general one instead: 4-bit Qwen4 then reads as fast,
   and a step of writing takes about 1.5% longer; 8-bit Qwen4 writes within 1%.
 - **Nothing is rounded, with one exception.** In a few files the small matrices that mix a layer's streams have 4 to 6 bits. They are turned into 16 bits, which rounds as the
   reading of prompts does anyway. A draft head may be rounded too: the model checks its guesses.
-- **Quality and memory** are the file's own: more bits are more exact, and leave room for fewer experts on the card.
+- **Quality and memory** are the file's own: more bits are more exact, and leave room for fewer experts on the card. Matrices in IQ1 and IQ2 are the exception: outside of
+  [files with i-quants](#qwen4-files-with-experts-in-i-quants-gsq-rco) they are kept with 4 bits per number, so they take more memory than on the disk. Their numbers stay the same.
 
 [Numbers and checks](bench-results/2026-12-26-qwen4-any-format/README.md)
 
@@ -270,18 +303,37 @@ A picture reader (`mmproj-*.gguf`) beside the file is found by itself. Without o
 
 [Numbers and checks](bench-results/2026-12-22-iquants-on-main/README.md)
 
+## A chat in fewer bits
+
+`--kv int8`, `--kv k6v4` and `--kv q4_0` round the keys and values that NemoChonk and Muse Glimmer keep of a chat ([Qwen4 has its own](#qwen4-files-with-nvfp4-experts)). **This is not exact**, so it is off unless you set it. If your chats fit without it, leave it off. If they do not, `int8` is the one to try first: it stays closest to `f16`.
+
+| `--kv` | Keys, values | NemoChonk: 128K tokens take | Mean KL against `f16` | Same most likely token | Muse: 128K tokens take | Mean KL against `f16` | Same most likely token |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `f16` (default) | 16, 16 bits | 1.25 GiB | 0 | 100% | 1.63 GiB | 0 | 100% |
+| `int8` | 8, 8 bits | 0.78 GiB | 0.0010 | 98.8% | 0.86 GiB | 0.00018 | 99.2% |
+| `k6v4` | 6, 4 bits | 0.59 GiB | 0.0019 | 98.4% | 0.56 GiB | 0.0015 | 99.6% |
+| `q4_0` | 4, 4 bits | 0.53 GiB | 0.0046 | 98.0% | 0.46 GiB | 0.0031 | 98.8% |
+
+- **NemoChonk** puts more experts into the memory that gets free. After 262,144 tokens it wrote 4% (`int8`) and 5% (`k6v4`) faster on an RX 7900 XTX, and read as fast. The keys that choose where to look stay `f16`.
+- **Muse Glimmer** lies in VRAM as a whole, so it saves memory but no time. Only the 13 blocks that see the whole chat are rounded; the other 39 keep a window of 2,048 tokens. On a 24 GB card `f16` already holds a full 262K chat.
+
+Before they are rounded, the numbers of a key or value are turned by a Hadamard matrix, which spreads large ones over all. Measurements: [NemoChonk](bench-results/2026-12-26-nemochonk-kv-bits/README.md), [Muse](bench-results/2026-12-26-muse-kv-bits/README.md)
+
 ## Streamed KV for contexts larger than VRAM
 
-`--kv-spill GIB` moves old KV blocks out of VRAM into page-locked RAM and `--kv-window N` sets how many 4,096-position blocks stay resident. Both default off and are rejected by Muse Glimmer, which keeps its whole context on the card. NemoChonk streams `f16` blocks only; Qwen4 streams every `--kv` format.
+`--kv-spill GIB` moves old KV blocks out of VRAM into page-locked RAM and `--kv-window N` sets how many 4,096-position blocks stay resident. Both default off. All three stream every `--kv` format they have. For Muse Glimmer only the 13 blocks that look at the whole chat are streamed; the other 39 keep their 2,048-token sliding window in VRAM.
 
 | Model and KV | Full block | Finished indexer stack, stays in VRAM | K/V block, window or spill |
 | --- | ---: | ---: | ---: |
 | NemoChonk f16 | 40 MiB | 8 MiB | 32 MiB |
+| NemoChonk int8, k6v4, q4_0 | 25, 19, 17 MiB | 8 MiB | 17, 11, 9 MiB |
+| Muse Glimmer f16 | 52 MiB | 0 | 52 MiB |
+| Muse Glimmer int8, k6v4, q4_0 | 27.6, 17.9, 14.6 MiB | 0 | the same |
 | Qwen4 f16 | 92.5 MiB | 2.5 MiB | 90 MiB |
 | Qwen4 int8 | 53.75 MiB | 2.5 MiB | 51.25 MiB |
 | Qwen4 nvfp4 or q4_0 | 35 MiB | 2.5 MiB | 32.5 MiB |
 
-Spilled K/V bytes stay bit-for-bit the same as resident KV bytes; only `--kv` changes precision, as documented above. During prompt reading, the spilled K/V rows of each attention layer are copied into two VRAM staging buffers ahead of time, double-buffered layer by layer, so attention over spilled history reads at close to resident speed; writing still reads spilled blocks directly over PCIe. The streamed layout has its own kernels; existing kernels still serve non-streamed runs unchanged.
+Spilled K/V bytes stay bit-for-bit the same as resident KV bytes; only `--kv` changes precision, as documented above. During prompt reading, the spilled K/V rows of each attention layer are copied into two VRAM staging buffers ahead of time, double-buffered layer by layer, so attention over spilled history reads at close to resident speed; Muse Glimmer also stages each spilled layer during writing. NemoChonk and Qwen4 writing reads spilled blocks directly over PCIe. On Muse Glimmer INT4 at 262K tokens, writing is 128.2 tok/s with an 8-block window and 199.9 tok/s with the automatic 64-block window, against 197.5 without spill, while reading stays close to resident speed ([measurements](bench-results/2026-12-23-muse-kv-spill/README.md)). The streamed layout has its own kernels; existing kernels still serve non-streamed runs unchanged.
 
 ## Muse Glimmer 1.5 30B
 
@@ -385,9 +437,25 @@ move $to\MTP\*.gguf $to
 - **With 24 GB** of graphics memory, 4,336 of its experts are on the card.
 - **Exactness:** in a text of 4,000 tokens the distance from a full-precision calculation (mean KL divergence, last 500 positions) is 0.003. For Qwen4 35B-A3B it is
   [0.005 to 0.007](QUALITY.md), on other texts.
-- Other sizes from that page do not work.
+- **Other sizes** from that page: see [below](#qwen38-flash-next-finetunes-and-other-files).
 
 Numbers and checks: [0.5.8](bench-results/v0.5.8/README.md) · [0.5.7](bench-results/v0.5.7/README.md)
+
+### Qwen3.8-Flash-Next finetunes and other files
+
+Any finetune of Qwen3.8-Flash-Next can run, such as [Agent-Venus-125BA6B](https://huggingface.co/bartowski/Agent-Venus-125BA6B-GGUF), and any other file of it, in the formats that
+[Qwen4 35B-A3B](#qwen4-finetunes-and-other-files) can have. The second matrix of an expert (`ffn_down`) has rows of 640 numbers, which only Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_0 and IQ4_NL
+can hold; the makers of such files choose one of them by themselves. Name the file, `--model path/to/model.gguf`.
+
+| | |
+| --- | --- |
+| **Tested** | UD-Q4_K_XL through the GPU code for all these formats (`PYROCLAST_ANY=1`), and every format one by one with made-up numbers |
+| **Should work** | by their headers, all Agent-Venus files from bartowski and all files from Unsloth but the 16-bit ones. **None of them was run yet:** [tell us how it goes](https://github.com/AlienTekOrigin/Pyroclast/issues) |
+| **Does not work** | experts in 16 bits |
+
+- **Memory:** files up to about 105 GiB should fit like UD-Q4_K_XL on a PC with 96 GB of RAM. Of larger ones, the rarest experts stay on the SSD, which is slower.
+- **Small files save little RAM here:** matrices in IQ1 and IQ2 are kept with 4 bits per number.
+- **Draft head and picture reader:** those of the original fit. The page downloads them too if the file has none.
 
 ## DeepSeek V4.1 Flash
 

@@ -18,9 +18,9 @@ On this page you get models, start and stop them, change their settings, chat, a
 | **Status** | reading and writing speed, graphs of the last minute, every agent, what limits the speed right now, how busy the PC is and what fills the graphics memory. If a model does not start, it says why |
 | **Chat** | a simple chat with the running model |
 | **Models** | the GGUF files in the folder `models` and in one more that you can name. Each says whether Pyroclast can run it, and if not, why |
-| **Get models** | the tested models, whether they fit your PC, and a search for finetunes on Hugging Face |
+| **Get models** | a search on Hugging Face for the five models and their finetunes. It says whether a file can run and fits your PC |
 | **Settings** | how a model starts: longest chat, graphics memory left for other programs, agents at once and 16 more (fewer for Muse Glimmer), each one explained. [More](#settings) |
-| **Setup** | three steps for a first start (your PC, a model, start it), and a check of the graphics card, driver, HIP library, processor, RAM and room for models. It opens by itself as long as there is no model |
+| **Setup** | three steps for a first start (your PC, a model, start it), and a check of the graphics card, driver, HIP library, processor, RAM and room for models. It opens by itself as long as there is no model. [opencode](#opencode) is connected here too |
 
 ### Chat
 
@@ -31,9 +31,9 @@ and, if the model can see them, pictures. Word, Excel and PDF files cannot be re
 
 ### Get models
 
-<img src="img/page-get.png" width="820" alt="The page Get models: a search for finetunes and the tested models with their size and whether they are on this PC">
+<img src="img/page-get.png" width="820" alt="The page Get models: a search for finetunes of Qwen3.8-Flash-Next, with the files of one project">
 
-- **Finetunes:** before anything large is downloaded, the first megabytes of a file are read, and the same check as at a start says whether it can run. A draft model and a picture reader
+- **Before the download** of anything large, the first megabytes of a file are read, and the same check as at a start says whether it can run. A draft model and a picture reader
   come along if the file has none and there is none on the PC.
 - **Downloads** can be paused, go on after a crash or a restart, and are compared with the checksum on Hugging Face. They need the program `curl`, which is part of Windows 10 and 11.
   Files that ask for a login are not supported.
@@ -75,8 +75,17 @@ On Linux a script starts a model in the background and opens the page:
 
 ## opencode
 
-Add this to `opencode.json` (tested with opencode 2.5.1), then pick the model that is running under
-**Pyroclast (local)** in the model list:
+**The easy way:** on the page, open **Setup** and click **Connect opencode**. Your models then stand in opencode's list under **Pyroclast (local)**. New downloads are added and deleted models removed for as
+long as it is on, whenever the page program runs. Tested with opencode 2.5.1.
+
+- **Start the model on the page first,** then pick it in opencode. Picking one there does not start it.
+- **Chat length:** how long a chat can get depends on your card and settings, so the right number is entered when a model runs for the first time. Until then it says 65,536 tokens, or what you chose for `--ctx`.
+- **Your settings stay yours.** Pyroclast changes only the section `pyroclast` of `opencode.json` (or `opencode.jsonc`), comments and everything else stay. When you connect, it saves a copy beside it,
+  `opencode.json.before-pyroclast`. If the file has a mistake in it, nothing is changed, and the page shows what to add by hand.
+- **Models you have added yourself** for the same address are recognized and left as they are.
+- **Disconnect** takes out what Pyroclast has added, and nothing else.
+
+**By hand:** add this to `opencode.json`, then pick the model that is running under **Pyroclast (local)** in the model list:
 
 ```json
 {
@@ -161,10 +170,10 @@ For `pyroclast serve`, `chat` and the other commands. Most of them are also on t
 | `--bind` | 127.0.0.1 | address to listen on. `0.0.0.0` opens Pyroclast to your network: **every device there can use it, without password or encryption** |
 | `--tailscale` | off | `on`: learn this PC's name from Tailscale at the start, so that `tailscale serve --bg 8083`, which you run yourself, can pass requests on. Everyone your tailnet lets in can then use the model |
 | `--hosts` | none | names under which a proxy on this PC, such as llama-swap, is reached, separated by commas. Not needed for `localhost` and plain addresses, except if a web page served by the proxy is to use Pyroclast |
-| `--kv` | f16 | Qwen4 only. `int8` keeps the context's keys and values in 8 bits instead of 16, `nvfp4` or `q4_0` in 4, so that 1.7 or 2.6 times as many tokens fit on the card. **Not exact:** [answers can differ](MODELS.md#qwen4-files-with-nvfp4-experts) from those without it |
+| `--kv` | f16 | Not for DeepSeek. Keeps the context's keys and values in fewer bits than 16, so that more tokens fit on the card. Qwen4: `int8`, or `nvfp4` or `q4_0` with 4 bits, for 1.7 or 2.6 times as many tokens. NemoChonk and Muse Glimmer: `int8`, `k6v4` (keys in 6 bits, values in 4) or `q4_0`, for 1.6, 2.1 or 2.4 times as many with NemoChonk and 1.9, 2.9 or 3.6 times with Muse. **Not exact:** answers can differ from those without it ([Qwen4](MODELS.md#qwen4-files-with-nvfp4-experts), [NemoChonk and Muse](MODELS.md#a-chat-in-fewer-bits)) |
 | `--model` | nemochonk | `nemochonk`, `qwen4` (8-bit), `qwen4-4bit`, `qwen4-3bit`, `qwen4-unbound`, `flash-next`, `deepseek`, `muse`, `muse-int4`, `muse-3bit`, or a model folder or file |
-| `--kv-spill` | 0 (off) | GiB of page-locked RAM for streaming old KV blocks out of VRAM. Rounded down to whole blocks of the selected `--kv` format: 32 MiB for NemoChonk, and 90, 51.25 or 32.5 MiB for Qwen4 `f16`, `int8` or 4-bit. Prompt reading stages spilled rows ahead in VRAM; writing reads them directly over PCIe; not for Muse |
-| `--kv-window` | automatic, at most 8 | blocks of 4,096 positions kept in VRAM for streamed KV; a power of two. Requires `--kv-spill`; must hold the prompt chunk and at least one open block |
+| `--kv-spill` | 0 (off) | GiB of page-locked RAM for streaming old KV blocks out of VRAM. Rounded down to whole blocks of the selected `--kv` format: 32 MiB for NemoChonk, 52, 27.6, 17.9 or 14.6 MiB for Muse Glimmer `f16`, `int8`, `k6v4` or `q4_0`, and 90, 51.25 or 32.5 MiB for Qwen4 `f16`, `int8` or 4-bit. Prompt reading stages spilled rows ahead in VRAM; Muse also stages them during writing, while NemoChonk and Qwen4 writing reads them directly over PCIe. Muse writing at 262K tokens is slower than without spill with an 8-block window (INT4: 197.5 tok/s off, 128.2 on; the automatic window reaches 199.9; [measurements](bench-results/2026-12-23-muse-kv-spill/README.md)) |
+| `--kv-window` | automatic | blocks of 4,096 positions kept in VRAM for streamed KV; a power of two. Automatic keeps at most 8 blocks for NemoChonk and Qwen4; Muse Glimmer chooses the largest power of two that preserves the most context and fits its two staging buffers. Requires `--kv-spill`; must hold the prompt chunk and at least one open block |
 | `--ple` | off | Qwen4 only: the word table for the layers from a file of its own, instead of the one in the model file. [More](MODELS.md#a-word-table-from-another-file) |
 | `--draft` | found by itself | draft head: a folder for NemoChonk, a file for Qwen4 and Muse, or `off` |
 | `--eyes` | found by itself | picture reader file, or `off` |

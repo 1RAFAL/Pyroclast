@@ -41,6 +41,26 @@ fn touch(m: &Model, e: usize, p: usize, j: usize) {
     use super::kq::{ext_at, sc_at, sup_at, tight_at, up_at, upper, KINDS, N1, N2};
     let kind = m.kinds[e / EXPERTS] as usize;
     let read = |at: usize, n: usize| for i in (at..at + n).step_by(64) { unsafe { std::ptr::read_volatile((p + i) as *const u8) }; };
+    if m.sort == super::kq::Sort::Any {
+        use super::{any, kq};
+        let piece = |which: usize, from: usize, rows: usize| {
+            let (ty, base) = (any::types(kind)[which], any::at(kind, which));
+            let (kb, all) = if which < 2 { (H / 32, XM) } else { (XM / 32, H) };
+            let bits = upper(ty, any::N) * 32 / any::N;
+            for q in (from..from + rows).step_by(32) {
+                for c in (0..kb).step_by(2) {
+                    let at = super::experts::place_in(all, q, c, kb);
+                    read(base + at * 16, 64 * 16);
+                    read(base + sc_at(any::N) + at * 2, 64 * 2);
+                    if kq::adds(ty) { read(base + sup_at(any::N) + at * 2, 64 * 2); }
+                    if bits > 0 { read(base + kq::ext_of(ty, any::N) + at * bits, 64 * bits); }
+                }
+                if !any::short(ty) { read(base + sup_at(any::N) + q * (kb / 8) * 4, 32 * (kb / 8) * 4); }
+            }
+        };
+        if j < maths::PARTS { for which in 0..2 { piece(which, j * (XM / maths::PARTS), XM / maths::PARTS); } } else { piece(2, (j - maths::PARTS) * (H / maths::PIECES), H / maths::PIECES); }
+        return;
+    }
     if j < maths::PARTS {
         let (rows, kb, base) = (2 * XM / maths::PARTS, H / 32, up_at(kind));
         let q = j * rows;
@@ -88,7 +108,7 @@ const KEYS: usize = 2304; // room for their positions and the open block
 const KV_LAYER: usize = KV_POS * 2 * (4 * 256 + 128 + 32); // keys and values as f16: the draft head's always are
 const KV_BLOCK: usize = ATTN * KV_LAYER;
 /// Bytes of a block of 4096 positions of the model's context.
-fn kv_block(kv: Kv) -> Result<usize, String> { Ok(ATTN * KV_POS * kvq::per_position(kv)) }
+fn kv_block(kv: Kv) -> Result<usize, String> { if kv == Kv::K6v4 { return Err("--kv k6v4 is for Muse Glimmer; Qwen4 has int8, nvfp4 and q4_0".into()); } Ok(ATTN * KV_POS * kvq::per_position(kv)) }
 /// Tokens of context that fit into so many bytes of VRAM.
 pub fn context_in(n: usize, kv: Kv) -> Result<usize, String> { Ok(n / kv_block(kv)? * KV_POS) }
 const SHARES: bool = true; // the GPU helps with experts that are not in VRAM
@@ -325,7 +345,7 @@ pub fn table_test(g: &crate::gguf::Gguf) -> Result<(), String> {
 /// Streamed kernel handles, loaded only when the streamed layout is on.
 #[derive(Clone, Copy)] struct SpillKernels { d_prep: [Kernel; 4], p_prep: [Kernel; 4], dot: [Kernel; 4], val: [Kernel; 4], flash: [Kernel; 4], flash_list: [Kernel; 4], exact: [Kernel; 4], sum: [Kernel; 2], p_score: Kernel, d_score: [Kernel; VT], find: [Kernel; 3] }
 #[derive(Clone, Copy)] struct LookSpill { d_prep: Kernel, p_prep: Kernel, dot: Kernel, val: Kernel, flash: Kernel, flash_list: Kernel, flash_sum: Kernel, exact: Kernel, d_score: [Kernel; VT], p_score: Kernel, find: [Kernel; 3] }
-fn kv_ix(kv: Kv) -> usize { match kv { Kv::F16 => 0, Kv::Nvfp4 => 1, Kv::Q4 => 2, Kv::Int8 => 3 } }
+fn kv_ix(kv: Kv) -> usize { match kv { Kv::F16 => 0, Kv::Nvfp4 => 1, Kv::Q4 => 2, Kv::Int8 => 3, Kv::K6v4 => unreachable!("refused by kv_block") } }
 impl SpillKernels {
     fn new(m: &Module) -> SpillKernels {
         let suf = ["", "n", "q", "i"];
@@ -352,7 +372,7 @@ impl Engine {
             Kv::F16 => Look { d_prep: k.d_attn_prep, p_prep: k.p_attn_prep, dot: k.a_dot, val: k.a_val, flash: k.p_flash, flash_list: k.p_flash_list, flash_sum: k.p_flash_sum, exact: k.p_attn_exact, d_score: kt.d_idx_score, p_score: k.p_idx_score, find: [k.p_find, k.p_among, k.p_rest] },
             Kv::Nvfp4 => Look { d_prep: k.d_attn_prep_n, p_prep: k.p_attn_prep_n, dot: k.a_dot_n, val: k.a_val_n, flash: k.p_flash_n, flash_list: k.p_flash_list_n, flash_sum: k.p_flash_sum, exact: k.p_attn_exact_n, d_score: kt.d_idx_score4, p_score: k.p_idx_score4, find: [k.p_find4, k.p_among4, k.p_rest4] },
             Kv::Q4 => Look { d_prep: k.d_attn_prep_q, p_prep: k.p_attn_prep_q, dot: k.a_dot_q, val: k.a_val_q, flash: k.p_flash_q, flash_list: k.p_flash_list_q, flash_sum: k.p_flash_sum, exact: k.p_attn_exact_q, d_score: kt.d_idx_score4, p_score: k.p_idx_score4, find: [k.p_find4, k.p_among4, k.p_rest4] },
-            Kv::Int8 => Look { d_prep: k.d_attn_prep_i, p_prep: k.p_attn_prep_i, dot: k.a_dot_i, val: k.a_val_i, flash: k.p_int8, flash_list: k.p_int8_list, flash_sum: k.p_int8_sum, exact: k.p_attn_exact_i, d_score: kt.d_idx_score8, p_score: k.p_idx_score8, find: [k.p_find8, k.p_among8, k.p_rest8] },
+            Kv::Int8 | Kv::K6v4 => Look { d_prep: k.d_attn_prep_i, p_prep: k.p_attn_prep_i, dot: k.a_dot_i, val: k.a_val_i, flash: k.p_int8, flash_list: k.p_int8_list, flash_sum: k.p_int8_sum, exact: k.p_attn_exact_i, d_score: kt.d_idx_score8, p_score: k.p_idx_score8, find: [k.p_find8, k.p_among8, k.p_rest8] },
         }
     }
 }
@@ -1017,12 +1037,12 @@ pub fn search_test(pos: usize, kind: Kv) -> Result<(), String> {
 /// `pyroclast kq-test`: the kernels for 4-bit and 3-bit files alone, on made-up weights and without the model, compared with f64.
 pub fn kq_test() -> Result<(), String> {
     for &sort in super::kq::Sort::ALL { println!("kernels for {}", match sort { super::kq::Sort::Four => "4-bit files", super::kq::Sort::Three => "3-bit files", super::kq::Sort::Mixed => "files with mixed experts", super::kq::Sort::Next => "Qwen3.8-Flash-Next", super::kq::Sort::Any => unreachable!() }); kq_test_of(sort)?; }
-    if NEXT { Ok(()) } else { any_test() }
+    any_test()
 }
 /// The same for files of any common formats: every format in every place that can have it.
 fn any_test() -> Result<(), String> {
     use super::{any, kq};
-    use crate::gguf::{bf16_to_f32, f16_to_f32, f32_to_f16, BF16, F16, IQ4_NL, Q6_K, Q8_0};
+    use crate::gguf::{bf16_to_f32, f16_to_f32, f32_to_f16, BF16, F16, Q4_1, Q6_K, Q8_0};
     println!("kernels for files of any common formats");
     let module = Module::load(kq::Sort::Any.code())?;
     let s = Stream::new();
@@ -1045,6 +1065,8 @@ fn any_test() -> Result<(), String> {
         for i in 0..n / 256 {
             let mut b: Vec<u8> = (0..kq::bytes(ty)).map(|_| next() as u8).collect();
             for at in kq::halves_at(ty) { b[at..at + 2].copy_from_slice(&f32_to_f16(if ty == Q6_K { 1e-5 } else { 1e-4 } + (next() % 100) as f32 * 1e-6).to_le_bytes()); }
+            // the f16 that is added centres the weights, as in real files: were all of them positive, sums would cancel out by chance
+            if kq::adds(ty) { for at in kq::halves_at(ty).chunks(2) { let half = f16_to_f32(u16::from_le_bytes([b[at[0]], b[at[0] + 1]])) * if ty == Q4_1 { -8.0 } else { -16.0 }; b[at[1]..at[1] + 2].copy_from_slice(&f32_to_f16(half).to_le_bytes()); } }
             v.extend(kq::values(ty, &b));
             unsafe { kq::store(ty, &kq::read(ty, &b), to, i, |j| seat(i * 256 + j * 32)) };
         }
@@ -1061,8 +1083,6 @@ fn any_test() -> Result<(), String> {
     let silu = |g: f64| g / (1.0 + (-g).exp());
     let (ey, part, us, sy, sg, inter, big) = (hip::malloc(VT * KX * XM * 4), hip::malloc(N * KX * H * 4), hip::malloc(N * H * 4), hip::malloc(N * XM * 4), up([1f32, 1.0, 1.0, 1.0, 1.0, 1.0].as_ptr() as _, 24), hip::malloc(N * KX * XM * 2), hip::malloc(VT * LOGITS * 4));
     let gate = up(xf.as_ptr() as _, H * 4);
-    let drw = up(xh.as_ptr() as _, 2 * N * H * 2); // the router: whatever
-    assert!(2 * N >= EXPERTS / 2);
     let router = hip::malloc(EXPERTS * H * 2);
     s.zero(router, EXPERTS * H * 2);
     let kinds = any::some();
@@ -1079,7 +1099,7 @@ fn any_test() -> Result<(), String> {
         let mut sh1 = vec![0u8; first + any::size(ts[1], any::N)];
         let mut sh2 = vec![0u8; any::size(ts[2], any::N)];
         let mut whole = |ty: u32, to: *mut u8| -> Vec<f32> {
-            if ty != F16 && ty != BF16 { return fill(ty, any::N, kq::parts(to, any::N), &|i| i / 32); }
+            if ty != F16 && ty != BF16 { return fill(ty, any::N, kq::parts_in(ty, to, any::N), &|i| i / 32); }
             (0..any::N).map(|i| {
                 let v = f32_to_f16((i * 7919 % 2003) as f32 * 1e-5 - 0.01);
                 let v = if ty == F16 { v } else { (f16_to_f32(v).to_bits() >> 16) as u16 };
@@ -1127,22 +1147,23 @@ fn any_test() -> Result<(), String> {
         for p in [arena, r, g, tasks, dsh1, dsh2] { hip::free(p); }
     }
     println!("matrices");
-    for ty in any::LIST {
-        for (k, th) in [(H, 64), (2 * H, 128)] {
+    for ty in any::ALL {
+        for (k, name, th) in [(H, 2048, HG), (AH * 256, 4096, G_OUT)] { // the kernels are called after Qwen4 35B-A3B's sizes
             const ROWS: usize = 516; // more than whole tiles
             let mut b = vec![0u8; kq::size(ty, ROWS * k)];
-            let v = fill(ty, ROWS * k, kq::parts(b.as_mut_ptr(), ROWS * k), &|i| i / 32);
+            let v = fill(ty, ROWS * k, kq::parts_in(ty, b.as_mut_ptr(), ROWS * k), &|i| i / 32);
             let w = up(b.as_ptr(), b.len());
             let fmt = super::model::Mat { kq: ty, ..Default::default() }.fmt();
             for t in [1, 3, VT] {
-                s.launch(module.get(&format!("d_mulk_{k}_t{t}")), (groups(ROWS, 4), 1), th, &MulK { w, x: dxf, y: big, rows: 600, n: ROWS as i32, fmt });
+                s.launch(module.get(&format!("d_mulk_{name}_t{t}")), (groups(ROWS, 4), 1), th, &MulK { w, x: dxf, y: big, rows: 600, n: ROWS as i32, fmt });
                 let y = floats(big, t * 600);
                 told(&format!("decode, type {ty}, {k} columns, {t} tokens"), &(0..t).flat_map(|t| y[t * 600..t * 600 + ROWS].to_vec()).collect::<Vec<_>>(), &(0..t).flat_map(|t| { let x = of(t, k); (0..ROWS).map(|r| dot(&v, r, &x)).collect::<Vec<_>>() }).collect::<Vec<_>>(), 1e-6);
             }
-            let (g, rows) = hip::tiles(N, ROWS);
-            s.launch(module.get("p_mul_k"), g, 128, &PMulK { w, x: dxh, y: big, t: N as i32, k: k as i32, n: ROWS as i32, stride: 600, fmt, rows: rows as i32 });
-            let y = halves(big, N * 600);
-            told(&format!("prompt, type {ty}, {k} columns"), &(0..N).flat_map(|t| y[t * 600..t * 600 + ROWS].to_vec()).collect::<Vec<_>>(), &(0..N).flat_map(|t| { let x = of(t, k); (0..ROWS).map(|r| dot(&v, r, &x)).collect::<Vec<_>>() }).collect::<Vec<_>>(), 6e-4);
+            let n = N.min(N * 2 * H / k);
+            let (g, rows) = hip::tiles(n, ROWS);
+            s.launch(module.get("p_mul_k"), g, 128, &PMulK { w, x: dxh, y: big, t: n as i32, k: k as i32, n: ROWS as i32, stride: 600, fmt, rows: rows as i32 });
+            let y = halves(big, n * 600);
+            told(&format!("prompt, type {ty}, {k} columns"), &(0..n).flat_map(|t| y[t * 600..t * 600 + ROWS].to_vec()).collect::<Vec<_>>(), &(0..n).flat_map(|t| { let x = of(t, k); (0..ROWS).map(|r| dot(&v, r, &x)).collect::<Vec<_>>() }).collect::<Vec<_>>(), 6e-4);
             hip::free(w);
         }
     }
@@ -1151,7 +1172,7 @@ fn any_test() -> Result<(), String> {
     let (all, table) = (VOCAB * H, hip::malloc(VOCAB * H * 2 + 4096));
     let table = table.next_multiple_of(4096);
     let (dids, st, past) = (up(ids.as_ptr() as _, 32), hip::malloc(8 * WIDE * 4), hip::malloc(64));
-    for ty in any::LIST.into_iter().chain([IQ4_NL, BF16, F16]) {
+    for ty in any::ALL.into_iter().chain([BF16, F16]) {
         let mut want = vec![];
         for &id in &ids {
             let r = id as usize;
@@ -1161,8 +1182,9 @@ fn any_test() -> Result<(), String> {
                 want.extend(v.iter().map(|&h| if ty == F16 { f16_to_f32(h) } else { bf16_to_f32(h) } as f64));
             } else {
                 let mut b = vec![0u8; kq::size(ty, H)];
-                want.extend(fill(ty, H, kq::parts(b.as_mut_ptr(), H), &|i| i / 32).into_iter().map(|v| v as f64));
-                for (from, to, n) in [(0, r * H / 2, H / 2), (kq::sc_at(H), kq::sc_at(all) + r * H / 16, H / 16), (kq::sup_at(H), kq::sup_at(all) + r * H / 64, H / 64), (kq::ext_at(H), kq::ext_at(all) + r * kq::upper(ty, H), kq::upper(ty, H))] {
+                want.extend(fill(ty, H, kq::parts_in(ty, b.as_mut_ptr(), H), &|i| i / 32).into_iter().map(|v| v as f64));
+                let third = H / if kq::adds(ty) { 16 } else { 64 };
+                for (from, to, n) in [(0, r * H / 2, H / 2), (kq::sc_at(H), kq::sc_at(all) + r * H / 16, H / 16), (kq::sup_at(H), kq::sup_at(all) + r * third, third), (kq::ext_of(ty, H), kq::ext_of(ty, all) + r * kq::upper(ty, H), kq::upper(ty, H))] {
                     if n > 0 { s.copy_h2d(table + to as Ptr, b[from..].as_ptr(), n); s.sync(); }
                 }
             }
@@ -1172,7 +1194,6 @@ fn any_test() -> Result<(), String> {
         let y = floats(st, 8 * WIDE);
         for stream in [0, 3] { told(&format!("type {ty}, stream {stream}"), &(0..8).flat_map(|t| y[t * WIDE + stream * H..][..H].to_vec()).collect::<Vec<_>>(), &want, 1e-6); }
     }
-    let _ = drw;
     if fail { return Err("kq-test: FAIL".into()); }
     println!("any formats: PASS");
     Ok(())
@@ -1733,8 +1754,8 @@ fn spill_test_kind(module: &Module, kv: Kv) -> Result<(), String> {
         check(&format!("blk {kv:?} pos {pos} layer {l}"), norm_blk(pos, l), stream_blk(pos, l), ID * 2)?;
         Ok(())
     };
-    let normal_suf = match kv { Kv::F16 => "", Kv::Nvfp4 => "_n", Kv::Q4 => "_q", Kv::Int8 => "_i" };
-    let stream_suf = match kv { Kv::F16 => "", Kv::Nvfp4 => "n", Kv::Q4 => "q", Kv::Int8 => "i" };
+    let normal_suf = match kv { Kv::F16 => "", Kv::Nvfp4 => "_n", Kv::Q4 => "_q", _ => "_i" };
+    let stream_suf = match kv { Kv::F16 => "", Kv::Nvfp4 => "n", Kv::Q4 => "q", _ => "i" };
     let idx_norm = match kv { Kv::F16 => "", Kv::Int8 => "8", _ => "4" };
 
     let xf_host: Vec<f32> = (0..ADIM).map(|_| rnd()).collect();
@@ -1965,7 +1986,7 @@ impl Engine {
         self.main.launch(first, (XG.0, n), th, &x);
         self.main.launch(second, (XG.1, n), th, &x);
     }
-    fn expert_args(&self, layer: usize, b: &Batch) -> ExpertA { let sc = &self.sc; ExpertA { groups: sc.groups + (b.g0 * 16) as Ptr, tasks: sc.tasks + (b.t0 * 4) as Ptr, lat: sc.lat, inter: sc.inter, part: sc.part, kind: if NEXT { super::kq::Sort::Next.number(self.m.kinds[layer] as usize) } else { self.m.kinds[layer] as i32 } } }
+    fn expert_args(&self, layer: usize, b: &Batch) -> ExpertA { let sc = &self.sc; ExpertA { groups: sc.groups + (b.g0 * 16) as Ptr, tasks: sc.tasks + (b.t0 * 4) as Ptr, lat: sc.lat, inter: sc.inter, part: sc.part, kind: if self.m.sort == super::kq::Sort::Next { super::kq::Sort::Next.number(self.m.kinds[layer] as usize) } else { self.m.kinds[layer] as i32 } } }
     /// The projections at the start of a linear attention and of an attention, for `n` tokens.
     /// How the experts of a prompt chunk run: tokens per group, threads per group, the two kernels.
     fn expert_shape(&self, _t: usize) -> (usize, u32, Kernel, Kernel) { (XT.0, XT.1, self.k.p_expert1, self.k.p_expert2) }
@@ -2010,8 +2031,8 @@ impl Engine {
     /// Rows of the result lie `stride` values apart.
     fn gemv_to(&self, m: &Mat, x: Ptr, y: Ptr, t: usize, stride: usize) {
         if m.kq != 0 {
-            assert!(!NEXT);
-            let (k, th) = match m.k { 2048 => (self.kt.d_mulk_2048, 64), 4096 => (self.kt.d_mulk_4096, 128), _ => unreachable!() };
+            assert!(m.k == H || m.k == AH * 256);
+            let (k, th) = if m.k == H { (self.kt.d_mulk_2048, HG) } else { (self.kt.d_mulk_4096, G_OUT) };
             // the draft head takes the first rows of the output head: where the parts of a matrix are depends on all of its rows
             let all = if m.k == H && m.n == SHORT { VOCAB } else { m.n };
             return self.main.launch(k[t - 1], (groups(m.n, 4), 1), th, &MulK { w: m.w, x, y, rows: stride as i32, n: all as i32, fmt: m.fmt() });
@@ -2510,6 +2531,8 @@ impl Engine {
         self.pairs += c;
         (gid, out)
     }
+    /// Only NemoChonk's draft head keeps words of earlier chats.
+    fn forget(&mut self) {}
     /// Before a pass with guesses from the text: the draft head still has to see the pairs of the last pass.
     fn draft_catch_up(&mut self, input: u32) {
         if self.last_n == 0 { return; }
