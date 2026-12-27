@@ -145,7 +145,7 @@ pub struct Model {
     pub head: Head,
     pub output_norm: Ptr,
     pub head_hc: HeadMix,
-    pub nextn: Option<Nextn>,
+    pub draft: Option<Nextn>,
     pub table: Table,
     pub rows: Rows,
     pub store: Store,
@@ -497,11 +497,12 @@ impl Model {
         let classes = Sizes::of(&layer_sizes);
         let vram = l.v.total;
         let rope_sections = g.meta.contains_key(&key("rope.dimension_sections"));
-        Ok(Model { blocks, head, output_norm, head_hc, nextn, table, rows, store: Store::none(), classes, kinds, names: vec![], source: None, later, host: embed_bytes + crate::rows::CACHE, embed_dev, ctx, vram, rope_sections, table_ty })
+        Ok(Model { blocks, head, output_norm, head_hc, draft: nextn, table, rows, store: Store::none(), classes, kinds, names: vec![], source: None, later, host: embed_bytes + crate::rows::CACHE, embed_dev, ctx, vram, rope_sections, table_ty })
     }
 
     pub fn all(&self) -> usize { self.kinds.len() * EXPERTS }
-    pub fn moe_blocks(&self) -> Vec<usize> { (MOE_START..=BLOCKS).collect() }
+    pub fn moe_blocks(&self) -> Vec<usize> { (MOE_START..BLOCKS).collect() }
+    pub fn code(&self) -> &'static [u8] { crate::hip::gpu().hy4() }
     pub fn places(&self) -> Sizes { self.classes.1.clone() }
     pub fn class(&self, id: usize) -> u8 { self.classes.0[id / EXPERTS] }
     pub fn size(&self, id: usize) -> usize {
@@ -511,7 +512,7 @@ impl Model {
     pub fn mark(&self) -> u32 { 0 }
     pub fn cost(&self) -> (f64, f64) { kq::COST }
     pub fn timed(&self) -> Option<(f64, f64)> { Some(kq::TIMED) }
-    pub fn usual() -> Option<Vec<f32>> { None }
+    pub fn usual() -> Option<Vec<f32>> { Some(USAGE.iter().map(|&x| (x as f32 / 255.0).powi(2)).collect()) }
     /// Whether the routed-expert kernels can compute this kind (all trunk kinds; block 42 uses the BF16-to-Q8 path).
     pub fn gpu_kind(kind: u16) -> bool { kind != NEXTN_KIND }
     /// Encoded gate/up and down format bits for the Hy4 expert kernels.
@@ -1315,7 +1316,7 @@ mod tests {
         assert!(Model::check(&g).is_err());
         // unsupported down type
         let mut g = valid();
-        g.tensors.get_mut("blk.1.ffn_down_exps.weight").unwrap().ty = gguf::Q5_K;
+        g.tensors.get_mut("blk.1.ffn_down_exps.weight").unwrap().ty = gguf::Q3_K;
         assert!(Model::check(&g).is_err());
         // missing nextn tensor
         let mut g = valid();

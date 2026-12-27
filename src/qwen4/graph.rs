@@ -141,6 +141,7 @@ const CONV: usize = GCONV * 3 * 4;
 const SSM: usize = HV * 128 * 128 * 4;
 const PAST: usize = GDNS * (CONV + SSM); // where the nine tokens the n-gram convolution looks back on begin
 const STATE: usize = PAST + 9 * WIDE * 4;
+const LAT_F32: bool = false;
 
 #[repr(C)] #[derive(Clone, Copy)] struct Mul { w: Ptr, s: Ptr, x: Ptr, y: Ptr, rows: i32, scale: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct MulK { w: Ptr, x: Ptr, y: Ptr, rows: i32, n: i32, fmt: i32 }

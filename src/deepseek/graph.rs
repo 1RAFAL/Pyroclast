@@ -58,6 +58,7 @@ const LAYERS: usize = BLOCKS + 3; // with the guesser's
 const WINDOW: usize = WRING * HD * 2; // bytes per layer
 const PAIRS: usize = PRING * 2 * HD * 4; // bytes per layer whose keys are made of pairs
 const STATE: usize = LAYERS * WINDOW + 3 * PAIRS;
+const LAT_F32: bool = false;
 /// Prompt tokens that go through a half layer together, and the rings they use meanwhile: with room for them and the window before them.
 const PSUB: usize = 512;
 const TALL: usize = 384; // tokens from which some matrices are multiplied in groups of 256 rows

@@ -231,7 +231,7 @@ impl Parked {
     fn bytes(&self) -> usize { self.kv.len() + self.state.len() * (1 + self.marks.len()) }
 }
 
-const ROWS: usize = 8; // most tokens drawn in one launch; VT or more
+const ROWS: usize = 16; // most tokens drawn in one launch; VT or more
 const PENALIZED: usize = 1 << 16; // most tokens the penalties can cover
 /// What the penalties count. Control tokens are exempt: an answer must be able to end.
 pub(crate) struct Repeats { p: Penalty, usual: std::ops::Range<u32>, text: Vec<u32>, near: HashMap<u32, u32>, said: HashMap<u32, u32> }
@@ -475,7 +475,7 @@ impl Engine {
     }
 }
 /// Bytes of RAM besides the model and parked chats, for chunks of `c` tokens and so many checkpoints.
-pub fn besides(c: usize, marks: usize) -> usize { c * (KX * 17 + XI * 6 + XO * 4) + CPU_TASKS * XO * 4 + marks * STATE + (512 << 20) }
+pub fn besides(c: usize, marks: usize) -> usize { c * (KX * 17 + XI * if LAT_F32 { 8 } else { 6 } + XO * 4) + CPU_TASKS * XO * 4 + marks * STATE + (512 << 20) }
 
 impl Engine {
     /// `load` loads the experts, see `Model::load_experts`.
@@ -611,7 +611,7 @@ impl Engine {
             own, sizes, lent: 0, k, kt, sk, states, small: sc, look: Lookup::default(), pace: PACE, rest: 0, trust: std::array::from_fn(|_| std::array::from_fn(|b| 0.1 + 0.08 * b as f32)), last_h: 0, last_n: 0, last_chunk: false, pairs: 0, main, copy, ferry: Ferry::new(), sc, arena, arena_len, kv_end: arena + arena_len as Ptr, kvb, kvkvb, kv_layer, kv_stage, kv_idxb, stage: 0, win_base: if plan.win > 0 { arena + arena_len as Ptr - (plan.win * kvkvb) as Ptr } else { 0 }, win: plan.win, win_mask: plan.win_mask, first: 0, spill_host, spill_dev, spill_blocks: plan.spill_blocks, spill_src: Relay::new(), spill_dst: Relay::new(), spill_copy: Stream::new(), stage_bufs: [0; 2], stage_ready: [Relay::new(), Relay::new()], stage_free: [Relay::new(), Relay::new()], table, n_slots, state, ring: 0, tokens: vec![], marks: vec![], spare: vec![], parked: vec![], passing: 0, chats: std::iter::once((0, Own::default())).chain(more).zip(shown).map(|((s, o), h)| Chat::new(s, o, kv_top, h)).collect(), cur: 0, ids_at: 0, pays: std::array::from_fn(Pays::new), pause: None, lead: None, splits: vec![], clock: 0, cancel: Arc::new(AtomicBool::new(false)),
             svc, pool: Pool::new(opt.threads), mails: co((MOE + 1) * VT * MAIL) as _, share: None, replies: co(MOE * VT * XO * 4) as _, reply_flags: co(MOE * 64) as _, outs: co(8192) as _,
             step: 0, ev: (0..8).map(|_| Event::new()).collect(), part_done: (0..MAX_PARTS).map(|_| Relay::new()).collect(), belt: vec![], lanes: vec![], leaving: VecDeque::new(), refill: VecDeque::new(), refill_ev: vec![], eager: false, part_ready: (0..MAX_PARTS).map(|_| Relay::new()).collect(), early: vec![], turn: 0, from_ssd: FromSsd { read: vec![0; ALL], ..Default::default() }, coming: vec![], ahead_ready: Relay::new(), ahead_done: Relay::new(), back: Stream::new(), lat_ready: Event::new(), lat_copied: Event::new(),
-            h_ids: co(c.max(64) * 4) as _, h_route: co(c * KX * 4) as _, h_wts: co(c * KX * 4) as _, h_lat: co(c * XI * 2) as _, h_on: co(c * KX) as _, h_cpu: co(c * XO * 4) as _,
+            h_ids: co(c.max(64) * 4) as _, h_route: co(c * KX * 4) as _, h_wts: co(c * KX * 4) as _, h_lat: co(c * XI * if LAT_F32 { 4 } else { 2 }) as _, h_on: co(c * KX) as _, h_cpu: co(c * XO * 4) as _,
             h_groups: co(1 << 20) as _, h_tasks: co(c * KX * 4 + 4096) as _, h_table: co(ALL * 4) as _, flag: co(4096) as _, flag_seq: 0,
             h_adjust: std::ptr::null_mut(), adjust: [0; VT], usual: 0..VOCAB as u32, pictures: vec![], eyes: None, placed: (0, 0, 0),
             cpu_part: vec![0.0; CPU_TASKS * XO], cpu_lat: vec![0.0; c * XI], opt, pcie: 0.0, times: [0.0; 6], near: Near::new(&m, c), m: Arc::new(m),
@@ -1163,7 +1163,7 @@ impl Engine {
     /// Queues one pass over `n` consecutive tokens (1 to `widest`), whose ids are at `ids` (GPU or page-locked memory), from
     /// position `pos` on. The weights are read once for all of them. With `sample`, draws the successor of every token.
     fn pass(&mut self, ids: Ptr, pos: usize, n: usize, sample: Option<(&Sampling, &[f32])>, want_logits: bool) {
-        let (m, s, sc, step) = (self.m.clone(), self.main, &self.sc, self.step);
+        let (m, s, sc, step) = (self.m.clone(), self.main, self.sc, self.step);
         self.svc.target.store(seq_of(self.step + 1, 0), Release); // the GPU may start before all is queued, and then needs answers
         self.graph(ids, pos, n, None);
         let lg = self.logits_at(step, n, 0);
@@ -2255,7 +2255,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
     fn lat_to_ram(&self, t: usize) {
         self.main.record(self.lat_ready);
         self.back.wait_event(self.lat_ready);
-        self.back.copy_d2h(self.h_lat as *mut u8, self.sc.lat, t * XI * 2);
+        self.back.copy_d2h(self.h_lat as *mut u8, self.sc.lat, t * XI * if LAT_F32 { 4 } else { 2 });
         self.back.record(self.lat_copied);
     }
 
@@ -2479,7 +2479,11 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         self.lat_copied.wait();
         self.pool.run(t.div_ceil(64), &|j| unsafe {
             let (a, b) = (j * 64, ((j + 1) * 64).min(t));
-            cpu::half_to_f32((hl as *const u16).add(a * XI), (cl as *mut f32).add(a * XI), (b - a) * XI);
+            if LAT_F32 {
+                std::ptr::copy_nonoverlapping((hl as *const f32).add(a * XI), (cl as *mut f32).add(a * XI), (b - a) * XI);
+            } else {
+                cpu::half_to_f32((hl as *const u16).add(a * XI), (cl as *mut f32).add(a * XI), (b - a) * XI);
+            }
         });
         self.pool.run(cold.len(), &|j| unsafe {
             thread_local! { static TMP: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) }; }

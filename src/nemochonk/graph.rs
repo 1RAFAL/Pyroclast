@@ -80,6 +80,7 @@ fn reads_ahead() -> bool {
 const CONV: usize = 16896 * 3 * 4;
 const SSM: usize = 24 * 64 * 128 * 4;
 const STATE: usize = 32 * (CONV + SSM);
+const LAT_F32: bool = false;
 
 #[repr(C)] #[derive(Clone, Copy)] struct Gemv { w: Ptr, s: Ptr, x: Ptr, y: Ptr, rows: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct FewOwn { w: Ptr, s: Ptr, x: Ptr, y: Ptr, head: Ptr, scales: Ptr, ids: Ptr, rows: i32, all: i32 }

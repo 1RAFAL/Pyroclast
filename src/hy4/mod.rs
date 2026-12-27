@@ -1,14 +1,16 @@
 // Hy4.1 flash (hy_v4_flash): its chat layout and, in time, its weights, graph and picture reader.
 #![allow(dead_code, unused_imports)]
 pub mod chat;
-pub mod engine;
 pub mod eyes;
-pub mod graph;
 pub mod model;
 pub mod plain;
 pub mod sizes;
 pub mod table;
 pub mod test;
+pub mod engine {
+    include!("../engine.rs");
+    include!("graph.rs");
+}
 // Qwen4's expert math compiles once more for Hy4's sizes (H=M=1536, clamped routed GLU).
 #[path = "../qwen4/any.rs"] pub mod any;
 #[path = "../qwen4/avx2.rs"] mod avx2;

@@ -1,5 +1,5 @@
 // `pyroclast hy4-test`: every Hy4 decode kernel alone, on made-up numbers, against plain.rs. No model needed.
-use super::graph::{Near, NearWords, NEAR_BYTES, ROWS_PER_TOKEN, SWA_RING, VT, rope_turns, row_ids};
+use super::engine::{LookNear as Near, NearWords, NEAR_BYTES, ROWS_PER_TOKEN, SWA_RING, VT, rope_turns, row_ids};
 use super::kq;
 use super::model::*;
 use super::plain;
@@ -452,6 +452,12 @@ fn make_expert(l: &mut Lab, kind: usize) -> (Vec<u8>, Vec<Vec<f64>>) {
     (slot, refs)
 }
 
+fn kkind(kind: usize) -> i32 {
+    let bits = |ty: u32| match ty { Q4_K => 4, Q6_K => 6, crate::gguf::Q5_K => 5, crate::gguf::IQ4_XS => 14, _ => panic!("kind {kind}") };
+    let (up, down) = kq::KINDS[kind];
+    (bits(up) << 8) | bits(down)
+}
+
 fn experts(l: &mut Lab) {
     println!("Routed Q4_K/Q6_K experts");
     for kind in [2usize, 6] {
@@ -466,10 +472,10 @@ fn experts(l: &mut Lab) {
         let wanted_mid: Vec<f64> = g.iter().zip(&u).map(|(&a, &b)| plain::silu(a.min(10.0)) * b.clamp(-10.0, 10.0)).collect();
         let want: Vec<f64> = plain::mul(&weights[2], &wanted_mid);
         l.told(&format!("kind {kind}: clamp boundary exercised"), hits > 0, format!("{hits} of {XM} rows outside the clamps"));
-        l.run("d_expert1", (XM / 32, 1), 192, &Expert1Args { w: pw, x: px, mid: pmid, kind: kind as i32 });
+        l.run("d_expert1", (XM / 32, 1), 192, &Expert1Args { w: pw, x: px, mid: pmid, kind: kkind(kind) });
         let got_m = l.get::<f32>(pmid, XM);
         l.near(&format!("d_expert1 (kind {kind}): clamped gate/up"), &got_m, &wanted_mid, 3e-5);
-        l.run("d_expert2", (LAT / 64, 1), 192, &Expert2Args { w: pw, mid: pmid, y: py, kind: kind as i32 });
+        l.run("d_expert2", (LAT / 64, 1), 192, &Expert2Args { w: pw, mid: pmid, y: py, kind: kkind(kind) });
         let got = l.get::<f32>(py, LAT);
         l.near(&format!("d_expert2 (kind {kind}): down projection"), &got, &want, 4e-5);
         for p in [pw, px, pmid, py] { hip::free(p); }
@@ -489,15 +495,15 @@ fn experts_batched(l: &mut Lab) {
         wptr[3] = pw;
         wptr[7] = pw2;
         let (pmid, pout) = (l.room(KX * XM * 4), l.room(KX * LAT * 4));
-        l.run("d_experts1", (XM / 32, KX), 192, &Experts1Args { w: wptr, x: px, mid: pmid, kind: kind as i32 });
+        l.run("d_experts1", (XM / 32, KX), 192, &Experts1Args { w: wptr, x: px, mid: pmid, kind: kkind(kind) });
         let mid = l.get::<f32>(pmid, KX * XM);
-        l.run("d_experts2", (LAT / 64, KX), 192, &Experts2Args { w: wptr, mid: pmid, y: pout, kind: kind as i32 });
+        l.run("d_experts2", (LAT / 64, KX), 192, &Experts2Args { w: wptr, mid: pmid, y: pout, kind: kkind(kind) });
         let out = l.get::<f32>(pout, KX * LAT);
         let (psm, pso) = (l.room(XM * 4), l.room(LAT * 4));
         let mut one = [0 as Ptr; KX];
         one[0] = pw;
-        l.run("d_experts1", (XM / 32, KX), 192, &Experts1Args { w: one, x: px, mid: psm, kind: kind as i32 });
-        l.run("d_experts2", (LAT / 64, KX), 192, &Experts2Args { w: one, mid: psm, y: pso, kind: kind as i32 });
+        l.run("d_experts1", (XM / 32, KX), 192, &Experts1Args { w: one, x: px, mid: psm, kind: kkind(kind) });
+        l.run("d_experts2", (LAT / 64, KX), 192, &Experts2Args { w: one, mid: psm, y: pso, kind: kkind(kind) });
         let one_mid = l.get::<f32>(psm, XM);
         let one_out = l.get::<f32>(pso, LAT);
         l.same_bits(&format!("kind {kind}: d_experts1 equals one slot"), &mid[..XM], &one_mid);
@@ -514,8 +520,8 @@ fn experts_batched(l: &mut Lab) {
         let (mut tarr, mut darr) = ([0i32; VT], [0i32; VT]);
         for (j, (&t, &d)) in toks.iter().zip(&dsts).enumerate() { tarr[j] = t as i32; darr[j] = d as i32; }
         let (pmid2, py) = (l.room(VT * XM * 4), l.room(VT * KX * LAT * 4));
-        l.run("p_experts1", (XM / 32, 1), 192, &PExperts1Args { w: pw, x: px, mid: pmid2, kind: kind as i32, n: toks.len() as i32, toks: tarr });
-        l.run("p_experts2", (LAT / 64, 1), 192, &PExperts2Args { w: pw, mid: pmid2, y: py, kind: kind as i32, n: toks.len() as i32, dst: darr });
+        l.run("p_experts1", (XM / 32, 1), 192, &PExperts1Args { w: pw, x: px, mid: pmid2, kind: kkind(kind), n: toks.len() as i32, toks: tarr });
+        l.run("p_experts2", (LAT / 64, 1), 192, &PExperts2Args { w: pw, mid: pmid2, y: py, kind: kkind(kind), n: toks.len() as i32, dst: darr });
         let poutv = l.get::<f32>(py, VT * KX * LAT);
         for (j, &t) in toks.iter().enumerate() {
             let xv = x[t * LAT..(t + 1) * LAT].to_vec();
@@ -526,8 +532,8 @@ fn experts_batched(l: &mut Lab) {
             l.near(&format!("kind {kind}: p_experts2 token {t} against CPU maths::expert"), got, &wide(&want), 5e-5);
             let (psm2, pso2) = (l.room(XM * 4), l.room(LAT * 4));
             let pxs = px + (t * LAT * 4) as Ptr;
-            l.run("d_experts1", (XM / 32, KX), 192, &Experts1Args { w: one, x: pxs, mid: psm2, kind: kind as i32 });
-            l.run("d_experts2", (LAT / 64, KX), 192, &Experts2Args { w: one, mid: psm2, y: pso2, kind: kind as i32 });
+            l.run("d_experts1", (XM / 32, KX), 192, &Experts1Args { w: one, x: pxs, mid: psm2, kind: kkind(kind) });
+            l.run("d_experts2", (LAT / 64, KX), 192, &Experts2Args { w: one, mid: psm2, y: pso2, kind: kkind(kind) });
             let dec = l.get::<f32>(pso2, LAT);
             l.same_bits(&format!("kind {kind}: p_experts2 token {t} equals decode"), got, &dec);
             for p in [psm2, pso2] { hip::free(p); }
@@ -537,8 +543,8 @@ fn experts_batched(l: &mut Lab) {
         let gtoks = [0i32, 2, 5, 11, 15, 1, 3];
         let gdsts = [1i32, 5, 16, 40, 77, 100, 200];
         let (pg, pt, pd, pgm, pgy) = (l.up(&groups), l.up(&gtoks), l.up(&gdsts), l.room(7 * XM * 4), l.room(VT * KX * LAT * 4));
-        l.run("p_groups1", (XM / 32, 2), 192, &PGroups1Args { groups: pg, toks: pt, x: px, mid: pgm, kind: kind as i32 });
-        l.run("p_groups2", (LAT / 64, 2), 192, &PGroups2Args { groups: pg, dsts: pd, mid: pgm, y: pgy, kind: kind as i32 });
+        l.run("p_groups1", (XM / 32, 2), 192, &PGroups1Args { groups: pg, toks: pt, x: px, mid: pgm, kind: kkind(kind) });
+        l.run("p_groups2", (LAT / 64, 2), 192, &PGroups2Args { groups: pg, dsts: pd, mid: pgm, y: pgy, kind: kkind(kind) });
         let gout = l.get::<f32>(pgy, VT * KX * LAT);
         for (j, &t) in toks.iter().enumerate() { l.same_bits(&format!("kind {kind}: p_groups token {t} equals p_experts"), &gout[dsts[j] * LAT..(dsts[j] + 1) * LAT], &poutv[dsts[j] * LAT..(dsts[j] + 1) * LAT]); }
         let xv = x[LAT..2 * LAT].to_vec();
@@ -1501,7 +1507,7 @@ pub fn run() -> Result<(), String> {
     vision(&mut l);
     prompt_parity(&mut l);
     let r = runtime();
-    let vi = super::engine::verify_indexer()?;
+    let vi = verify_indexer()?;
     println!("  {vi}");
     println!("{} s", t0.elapsed().as_secs());
     if !l.fail { r } else { Err("a kernel does not compute what it should".into()) }

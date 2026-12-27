@@ -607,6 +607,218 @@ KERNEL WG(256) void d_mix(MixExpertArgs a) {
     a.y[(i64)t * LAT + i] = acc;
 }
 
+// ================================================================ shared engine protocol
+// Matches src/engine.rs `Mail`, `Group` and `Route`; the shared service computes cold experts.
+static constexpr i32 XI = LAT;
+static constexpr i32 XO = LAT;
+static constexpr u32 MAIL = 8192;
+static constexpr u32 ROUTE = 4 + KX * 12;
+struct RouteS { u32 n_cold; u32 ids[KX]; f32 wts[KX]; i32 slots[KX]; };
+struct MailH { volatile u32 seq; u32 n_cold; u32 batch; u32 ids[KX]; f32 wts[KX]; i32 slots[KX]; f32 lat[XI]; };
+struct RouteSharedArgs { const f32* logits; const f32* bias; const f32* x; const i32* table; u8* route; u8* mail; u32 seq, batch; };
+KERNEL WG(32) void d_route_shared(RouteSharedArgs a) {
+    LDS u32 selid[KX];
+    LDS f32 selp[KX];
+    const int lane = tid(), t = gid();
+    const f32* logits = a.logits + (i64)t * EXPERTS;
+    f32 p[16], key[16];
+    u32 used = 0;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const int e = lane + j * 32;
+        p[j] = sigmoid(logits[e]);
+        key[j] = p[j] + a.bias[e];
+    }
+    f32 sum = 0;
+#pragma unroll 1
+    for (int k = 0; k < KX; ++k) {
+        f32 bv = -__builtin_inff();
+        u32 bi = 0xFFFFFFFFu;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            if ((used & (1u << j)) == 0) {
+                const u32 id = (u32)(lane + j * 32);
+                const f32 v = key[j];
+                if (v > bv || (v == bv && id < bi)) { bv = v; bi = id; }
+            }
+        }
+        auto merge = [&](f32 ov, u32 oi) { if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; } };
+        merge(as_f32(xmask<1>(as_u32(bv))), xmask<1>(bi));
+        merge(as_f32(xmask<2>(as_u32(bv))), xmask<2>(bi));
+        merge(as_f32(xmask<4>(as_u32(bv))), xmask<4>(bi));
+        merge(as_f32(xmask<8>(as_u32(bv))), xmask<8>(bi));
+        merge(as_f32(swap16(as_u32(bv))), swap16(bi));
+        if (bi == 0xFFFFFFFFu) bi = 0;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) if (bi == (u32)(lane + j * 32)) used |= 1u << j;
+        const f32 ps = sigmoid(logits[bi]);
+        if (lane == 0) { selid[k] = bi; selp[k] = ps; }
+        sum += ps;
+    }
+    barrier();
+    const f32 denom = sum > NORM_CLAMP ? sum : NORM_CLAMP;
+    RouteS* route = (RouteS*)(a.route + (i64)t * ROUTE);
+    MailH* mail = (MailH*)(a.mail + (i64)t * MAIL);
+    u32 cold = 0;
+#pragma unroll
+    for (int k = 0; k < KX; ++k) {
+        const u32 id = selid[k];
+        const i32 slot = a.table[id];
+        if (lane == k) { route->ids[k] = id; route->wts[k] = selp[k] / denom * EXPERT_SCALE; route->slots[k] = slot; }
+        cold += slot < 0;
+    }
+    if (lane == 0) { route->n_cold = cold; mail->n_cold = cold; mail->batch = a.batch; }
+    if (lane < KX) { mail->ids[lane] = selid[lane]; mail->wts[lane] = selp[lane] / denom * EXPERT_SCALE; mail->slots[lane] = a.table[selid[lane]]; }
+    if (cold) {
+        const f32* x = a.x + (i64)t * XI;
+        for (int i = lane; i < XI; i += 32) mail->lat[i] = x[i];
+    }
+    __builtin_amdgcn_fence(__ATOMIC_SEQ_CST, "");
+    barrier();
+    if (lane == 0) host_store(&mail->seq, a.seq);
+}
+struct ExpertsShared1Args { const u8* arena; const u8* route; const f32* x; f32* mid; i32 kind; };
+KERNEL WG(192) void d_experts_shared1(ExpertsShared1Args a) {
+    const int y = gidy(), k = y % KX, t = y / KX, grp = gid(), l = tid();
+    const RouteS* route = (const RouteS*)(a.route + (i64)t * ROUTE);
+    const i32 slot = route->slots[k];
+    if (slot < 0) return;
+    const u8* w = a.arena + (i64)slot * 4096;
+    w += up_offset(a.kind);
+    const f32* x = a.x + (i64)t * LAT;
+    f32* mid = a.mid + (i64)(t * KX + k) * XM;
+    const auto out = [&](auto sum) {
+        if (l < 32) {
+            f32 g = sum(l), u = sum(32 + l);
+            g = g < CLAMP ? g : CLAMP;
+            u = u < -CLAMP ? -CLAMP : (u > CLAMP ? CLAMP : u);
+            mid[grp * 32 + l] = silu(g) * u;
+        }
+    };
+    tile_any<LAT, X1>(w, x, grp * 64, a.kind >> 8, out);
+}
+struct ExpertsShared2Args { const u8* arena; const u8* route; const f32* mid; f32* y; i32 kind; };
+KERNEL WG(192) void d_experts_shared2(ExpertsShared2Args a) {
+    const int y = gidy(), k = y % KX, t = y / KX, grp = gid(), l = tid();
+    const RouteS* route = (const RouteS*)(a.route + (i64)t * ROUTE);
+    const i32 slot = route->slots[k];
+    if (slot < 0) return;
+    const u8* w = a.arena + (i64)slot * 4096;
+    const f32* mid = a.mid + (i64)(t * KX + k) * XM;
+    f32* out = a.y + (i64)(t * KX + k) * LAT;
+    const auto fin = [&](auto sum) { if (l < 64) out[grp * 64 + l] = sum(l); };
+    tile_any<XM, X2>(w, mid, grp * 64, a.kind & 255, fin);
+}
+struct MergeSharedArgs { const u8* route; const f32* gpu; const f32* cpu; const volatile u32* flag; f32* y; u32 seq, batch; };
+KERNEL WG(256) void d_merge_shared(MergeSharedArgs a) {
+    const int i = gid() * 256 + tid(), t = gidy();
+    const RouteS* r = (const RouteS*)(a.route + (i64)t * ROUTE);
+    if (r->n_cold != 0 && a.flag) {
+        if (tid() == 0) while ((i32)(host_load(a.flag) - a.seq) < 0) __builtin_amdgcn_s_sleep(1);
+        barrier();
+    }
+    if (i >= LAT) return;
+    f32 acc = r->n_cold != 0 && a.cpu ? a.cpu[(i64)t * XI + i] : 0.0f;
+    const f32* gp = a.gpu + (i64)t * KX * LAT;
+#pragma unroll
+    for (int k = 0; k < KX; ++k) if (r->slots[k] >= 0) acc += r->wts[k] * gp[(i64)k * LAT + i];
+    a.y[(i64)t * LAT + i] = acc;
+}
+struct PRouteSArgs { const f32* logits; const f32* bias; u32* ids; f32* wts; };
+KERNEL WG(32) void p_route_shared(PRouteSArgs a) {
+    LDS u32 selid[KX];
+    LDS f32 selp[KX];
+    const int lane = tid(), t = gid();
+    const f32* logits = a.logits + (i64)t * EXPERTS;
+    f32 p[16], key[16];
+    u32 used = 0;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const int e = lane + j * 32;
+        p[j] = sigmoid(logits[e]);
+        key[j] = p[j] + a.bias[e];
+    }
+    f32 sum = 0;
+#pragma unroll 1
+    for (int k = 0; k < KX; ++k) {
+        f32 bv = -__builtin_inff();
+        u32 bi = 0xFFFFFFFFu;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            if ((used & (1u << j)) == 0) {
+                const u32 id = (u32)(lane + j * 32);
+                const f32 v = key[j];
+                if (v > bv || (v == bv && id < bi)) { bv = v; bi = id; }
+            }
+        }
+        auto merge = [&](f32 ov, u32 oi) { if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; } };
+        merge(as_f32(xmask<1>(as_u32(bv))), xmask<1>(bi));
+        merge(as_f32(xmask<2>(as_u32(bv))), xmask<2>(bi));
+        merge(as_f32(xmask<4>(as_u32(bv))), xmask<4>(bi));
+        merge(as_f32(xmask<8>(as_u32(bv))), xmask<8>(bi));
+        merge(as_f32(swap16(as_u32(bv))), swap16(bi));
+        if (bi == 0xFFFFFFFFu) bi = 0;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) if (bi == (u32)(lane + j * 32)) used |= 1u << j;
+        const f32 ps = sigmoid(logits[bi]);
+        if (lane == 0) { selid[k] = bi; selp[k] = ps; }
+        sum += ps;
+    }
+    barrier();
+    const f32 denom = sum > NORM_CLAMP ? sum : NORM_CLAMP;
+    if (lane < KX) { a.ids[(i64)t * KX + lane] = selid[lane]; a.wts[(i64)t * KX + lane] = selp[lane] / denom * EXPERT_SCALE; }
+}
+struct SGroup { const u8* expert; u32 off, cnt; };
+struct PGroupsS1Args { const SGroup* groups; const u32* tasks; const f32* x; f32* mid; i32 kind; };
+KERNEL WG(192) void p_groups_s1(PGroupsS1Args a) {
+    const SGroup g = a.groups[gidy()];
+    const int grp = gid(), l = tid();
+    const u8* w = g.expert + up_offset(a.kind);
+    for (u32 j = 0; j < g.cnt; ++j) {
+        const u32 p = g.off + j;
+        const u32 task = a.tasks[p];
+        const int t = task / KX;
+        const f32* x = a.x + (i64)t * LAT;
+        f32* mid = a.mid + (i64)p * XM;
+        const auto out = [&](auto sum) {
+            if (l < 32) {
+                f32 gv = sum(l), uv = sum(32 + l);
+                gv = gv < CLAMP ? gv : CLAMP;
+                uv = uv < -CLAMP ? -CLAMP : (uv > CLAMP ? CLAMP : uv);
+                mid[grp * 32 + l] = silu(gv) * uv;
+            }
+        };
+        tile_any<LAT, X1>(w, x, grp * 64, a.kind >> 8, out);
+    }
+}
+struct PGroupsS2Args { const SGroup* groups; const u32* tasks; const f32* mid; f32* part; i32 kind; };
+KERNEL WG(192) void p_groups_s2(PGroupsS2Args a) {
+    const SGroup g = a.groups[gidy()];
+    const int grp = gid(), l = tid();
+    for (u32 j = 0; j < g.cnt; ++j) {
+        const u32 p = g.off + j;
+        const f32* mid = a.mid + (i64)p * XM;
+        const u32 task = a.tasks[p];
+        f32* y = a.part + (i64)task * LAT;
+        const auto out = [&](auto sum) { if (l < 64) y[grp * 64 + l] = sum(l); };
+        tile_any<XM, X2>(g.expert, mid, grp * 64, a.kind & 255, out);
+    }
+}
+struct PMergeSArgs { const f32* wts; const u8* on; const f32* part; const f32* cpu; f32* y; };
+KERNEL WG(256) void p_merge_shared(PMergeSArgs a) {
+    const int i = gid() * 256 + tid(), t = gidy();
+    if (i >= LAT) return;
+    const f32* w = a.wts + (i64)t * KX;
+    const u8* on = a.on + (i64)t * KX;
+    bool all = true;
+#pragma unroll
+    for (int k = 0; k < KX; ++k) all &= on[k] != 0;
+    f32 acc = a.cpu && !all ? a.cpu[(i64)t * XI + i] : 0.0f;
+#pragma unroll
+    for (int k = 0; k < KX; ++k) if (on[k]) acc += w[k] * a.part[(i64)(t * KX + k) * LAT + i];
+    a.y[(i64)t * LAT + i] = acc;
+}
+
 // ================================================================ BF16 output head
 struct HeadArgs { const u16* w; const f32* x; f32* y; i32 k, rows; f32 scale; };
 DEV f32 dot4_bf16(u32x2 p, f32x4 xv) {
@@ -788,7 +1000,7 @@ KERNEL WG(256) void d_attn_swa(AttnSwaArgs a) {
     const int n = a.pos - a.start + 1;
     f32* logits = a.work + (i64)head * SWA_RING;
     for (int i = wave; i < n; i += 8) {
-        const int slot = (a.start + i) & (SWA_RING - 1);
+        const int slot = a.start + i;
         const f16* key = (const f16*)(a.ring + (i64)slot * KEY_LEN * 2);
         f32 acc = 0;
         for (int k = lane; k < KEY_LEN; k += 32) acc += ql[k] * (f32)key[k];
@@ -811,7 +1023,7 @@ KERNEL WG(256) void d_attn_swa(AttnSwaArgs a) {
         const int d = l + half * 256;
         f32 acc = 0;
         for (int i = 0; i < n; ++i) {
-            const int slot = (a.start + i) & (SWA_RING - 1);
+            const int slot = a.start + i;
             const f16* row = (const f16*)(a.ring + (i64)slot * KEY_LEN * 2);
             acc += logits[i] * invz * (f32)row[d];
         }
@@ -1315,7 +1527,7 @@ KERNEL WG(256) void p_attn_swa(PAttnSwaArgs a) {
         for (int i = wave; i < n; i += 8) {
             const int qp = start + i;
             const f16* key = qp >= a.pos0 ? (const f16*)(a.fresh + (i64)(qp - a.pos0) * KEY_LEN * 2)
-                                          : (const f16*)(a.ring + (i64)((qp & (SWA_RING - 1)) * KEY_LEN * 2));
+                                          : (const f16*)(a.ring + (i64)qp * KEY_LEN * 2);
             f32 acc = 0;
             for (int k = lane; k < KEY_LEN; k += 32) acc += ql[k] * (f32)key[k];
             acc = lane_sum<32>(acc) * KQ_SCALE;
@@ -1339,7 +1551,7 @@ KERNEL WG(256) void p_attn_swa(PAttnSwaArgs a) {
             for (int i = 0; i < n; ++i) {
                 const int qp = start + i;
                 const f16* row = qp >= a.pos0 ? (const f16*)(a.fresh + (i64)(qp - a.pos0) * KEY_LEN * 2)
-                                              : (const f16*)(a.ring + (i64)((qp & (SWA_RING - 1)) * KEY_LEN * 2));
+                                              : (const f16*)(a.ring + (i64)qp * KEY_LEN * 2);
                 acc += logits[i] * invz * (f32)row[d];
             }
             lat[d] = acc;
