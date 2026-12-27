@@ -60,6 +60,8 @@ installed WIC codec.
 
 ## Building and running
 
+To run it in a container instead, without ROCm or Rust on the host, see [Pyroclast in Docker](DOCKER.md).
+
 ```sh
 export PYROCLAST_ROCM=/path/to/rocm        # a ROCm SDK: llvm/bin/clang++ to build, lib/libamdhip64.so* to run
 cargo build --release                      # or: PYROCLAST_CHIPS=gfx1100 cargo build --release
