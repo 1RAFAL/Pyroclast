@@ -3583,7 +3583,8 @@ KERNEL WG(256) void p_attn_v_wmma(PVProjArgs a) {
 #pragma unroll
         for (int q = l; q < NN * (KS / 16); q += NT) {
             const int r = q / (KS / 16), off = (q % (KS / 16)) * 16;
-            const i64 at = (i64)k0 * NN + r * KS + off;
+            // The tiled Q8 layout holds 256-row x 64-column tiles whatever the tile K depth (KS) is.
+            const i64 at = (i64)(k0 / 64) * (NN * 64) + (i64)r * 64 + (k0 % 64) + off;
             const u32x4 v = *(const u32x4*)(w + at);
             const f16 sc = ((const f16*)s)[at >> 5];
             f16x8 lo = {0, 0, 0, 0, 0, 0, 0, 0}, hi = lo;
