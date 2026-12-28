@@ -70,13 +70,13 @@ fn touch(m: &Model, e: usize, p: usize, _: usize) {
 
 kernels! {
     d_table d_token d_copy d_flag d_stamp s_adjust s_max s_gum s_sum s_pick t_hist t_pick t_count t_emit m_sum m_pick
-    d_rms_norm d_q8 p_q8 d_rope p_rope d_add d_ihc_pre d_ihc_post d_ihc_head d_sandwich p_sandwich
-    d_q8_glu p_q8_glu d_routed_up d_routed_down d_f32_rows p_f32_rows d_gate_mul
-    d_absorb_q p_absorb_q d_mla_kv d_attn_swa p_attn_swa p_attn_swa_long d_attn_sparse p_attn_sparse
+    d_rms_norm d_q8 p_q8 p_q8_wmma d_rope p_rope d_add d_ihc_pre d_ihc_post d_ihc_head d_sandwich p_sandwich
+    d_q8_glu p_q8_glu p_q8_glu_up_wmma d_routed_up d_routed_down d_f32_rows p_f32_rows p_f32_rows_wmma d_gate_mul
+    d_absorb_q p_absorb_q p_absorb_q_wmma d_mla_kv d_attn_swa p_attn_swa p_attn_swa_wmma p_attn_swa_long d_attn_sparse p_attn_sparse p_attn_sparse_wmma p_attn_v_wmma
     d_indexer_store p_indexer_store d_indexer_pool d_pool_norm d_indexer_weights p_indexer_weights d_indexer_score d_indexer_topk
     d_put4 d_embed d_engram_norm d_engram_kv d_engram_delta d_head_bf16 p_head_bf16 p_kv_store
     d_route_shared d_route_share d_experts_shared1 d_experts_shared2 d_merge_shared
-    p_route_shared p_groups_s1 p_groups_s2 p_merge_shared
+    p_route_shared p_groups_s1 p_groups_s2 p_groups_s1_wmma p_groups_s1_any_wmma p_groups_s2_wmma p_groups_s2_any_wmma p_merge_shared
     d_embed_any p_any p_any_glu d_head_any p_head_any
     p_absorb_q_any p_attn_swa_any p_attn_swa_long_any p_attn_sparse_any
     d_experts_shared1_any d_experts_shared2_any p_groups_s1_any p_groups_s2_any
@@ -517,6 +517,7 @@ impl Engine {
 #[repr(C)] #[derive(Clone, Copy)] struct AddArgs { a: Ptr, b: Ptr, n: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct P8Args { w: Ptr, s: Ptr, x: Ptr, y: Ptr, bias: Ptr, k: i32, rows: i32, t: i32, scale: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct P8GluArgs { gw: Ptr, gs: Ptr, uw: Ptr, us: Ptr, x: Ptr, mid: Ptr, k: i32, rows: i32, t: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct VProjArgs { lat: Ptr, vw: Ptr, vs: Ptr, out: Ptr, heads: i32, t: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PAnyArgs { w: Ptr, x: Ptr, y: Ptr, bias: Ptr, fmt: u32, k: i32, rows: i32, t: i32, stride: i32, scale: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PAnyGluArgs { gw: Ptr, uw: Ptr, x: Ptr, mid: Ptr, gfmt: u32, ufmt: u32, k: i32, rows: i32, t: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct HeadAnyArgs { w: Ptr, x: Ptr, y: Ptr, fmt: u32, k: i32, rows: i32, scale: f32 }
@@ -909,11 +910,11 @@ impl Engine {
         let tasks = sc.tasks + (b.t0 * 4) as Ptr;
         let kind = model::Model::kernel_kind(m.kinds[layer]);
         if model::Model::is_any_kind(m.kinds[layer]) {
-            self.main.launch(self.k.p_groups_s1_any, (XM.div_ceil(32) as u32, n), 192, &PGroupsS1Args { groups, tasks, x: sc.latf, mid: sc.expert_mid, kind });
-            self.main.launch(self.k.p_groups_s2_any, (LATENT.div_ceil(64) as u32, n), 192, &PGroupsS2Args { groups, tasks, mid: sc.expert_mid, part: sc.part, kind });
+            self.main.launch(self.k.p_groups_s1_any_wmma, (XM.div_ceil(128) as u32, n), 256, &PGroupsS1Args { groups, tasks, x: sc.latf, mid: sc.expert_mid, kind });
+            self.main.launch(self.k.p_groups_s2_any_wmma, (LATENT.div_ceil(256) as u32, n), 256, &PGroupsS2Args { groups, tasks, mid: sc.expert_mid, part: sc.part, kind });
         } else {
-            self.main.launch(self.k.p_groups_s1, (XM.div_ceil(32) as u32, n), 192, &PGroupsS1Args { groups, tasks, x: sc.latf, mid: sc.expert_mid, kind });
-            self.main.launch(self.k.p_groups_s2, (LATENT.div_ceil(64) as u32, n), 192, &PGroupsS2Args { groups, tasks, mid: sc.expert_mid, part: sc.part, kind });
+            self.main.launch(self.k.p_groups_s1_wmma, (XM.div_ceil(128) as u32, n), 256, &PGroupsS1Args { groups, tasks, x: sc.latf, mid: sc.expert_mid, kind });
+            self.main.launch(self.k.p_groups_s2_wmma, (LATENT.div_ceil(256) as u32, n), 256, &PGroupsS2Args { groups, tasks, mid: sc.expert_mid, part: sc.part, kind });
         }
     }
 
@@ -936,7 +937,7 @@ impl Engine {
                 if t == 1 {
                     s.launch(k.d_q8, (rows.div_ceil(8) as u32, 1), 256, &Q8Args { w: m.w, s: m.s, x, y, k: width as i32, rows: rows as i32, scale: 1.0, bias });
                 } else {
-                    s.launch(k.p_q8, (rows.div_ceil(32) as u32, t.div_ceil(8) as u32), 256, &P8Args { w: m.w, s: m.s, x, y, bias, k: width as i32, rows: rows as i32, t: t as i32, scale: 1.0 });
+                    s.launch(k.p_q8_wmma, (t.div_ceil(128) as u32, rows.div_ceil(128) as u32), 128, &P8Args { w: m.w, s: m.s, x, y, bias, k: width as i32, rows: rows as i32, t: t as i32, scale: 1.0 });
                 }
             } else {
                 s.launch(k.p_any, (rows.div_ceil(8) as u32, 1), 256, &PAnyArgs { w: m.w, x, y, bias, fmt: m.fmt, k: width as i32, rows: rows as i32, t: t as i32, stride: rows as i32, scale: 1.0 });
@@ -947,7 +948,9 @@ impl Engine {
                 if t == 1 {
                     s.launch(k.d_q8_glu, (rows.div_ceil(8) as u32, 1), 256, &Q8GluArgs { gw: g.w, gs: g.s, uw: u.w, us: u.s, x, mid, k: width as i32, rows: rows as i32 });
                 } else {
-                    s.launch(k.p_q8_glu, (rows.div_ceil(8) as u32, 1), 256, &P8GluArgs { gw: g.w, gs: g.s, uw: u.w, us: u.s, x, mid, k: width as i32, rows: rows as i32, t: t as i32 });
+                    let g8 = (t.div_ceil(128) as u32, rows.div_ceil(128) as u32);
+                    s.launch(k.p_q8_wmma, g8, 128, &P8Args { w: g.w, s: g.s, x, y: mid, bias: 0, k: width as i32, rows: rows as i32, t: t as i32, scale: 1.0 });
+                    s.launch(k.p_q8_glu_up_wmma, g8, 128, &P8GluArgs { gw: g.w, gs: g.s, uw: u.w, us: u.s, x, mid, k: width as i32, rows: rows as i32, t: t as i32 });
                 }
             } else {
                 s.launch(k.p_any_glu, (rows.div_ceil(8) as u32, 1), 256, &PAnyGluArgs { gw: g.w, uw: u.w, x, mid, gfmt: g.fmt, ufmt: u.fmt, k: width as i32, rows: rows as i32, t: t as i32 });
@@ -1020,7 +1023,11 @@ impl Engine {
             proj(&att.q_b, sc.qr, sc.qraw, 0, QR, qrows, n);
             s.launch(k.p_rope, (heads as u32, n as u32), 32, &PRopeArgs { x: sc.qraw, turns, pos: sc.chunk_pos, p0: 0, p1: 0, p2: 0, n: heads as i32, stride: KEY_MLA as i32, off: NOPE as i32, mrope, t: n as i32 });
             if att.k_b.fmt == 0 {
-                s.launch(k.p_absorb_q, ((heads * (KVR / 8)) as u32, n.div_ceil(4) as u32), 256, &PAbsorbArgs { qraw: sc.qraw, qcur: sc.qcur, kw: att.k_b.w, ks: att.k_b.s, heads: heads as i32, t: n as i32 });
+                if n == 1 {
+                    s.launch(k.p_absorb_q, ((heads * (KVR / 8)) as u32, 1), 256, &PAbsorbArgs { qraw: sc.qraw, qcur: sc.qcur, kw: att.k_b.w, ks: att.k_b.s, heads: heads as i32, t: 1 });
+                } else {
+                    s.launch(k.p_absorb_q_wmma, ((heads * (KVR / 256)) as u32, n.div_ceil(128) as u32), 256, &PAbsorbArgs { qraw: sc.qraw, qcur: sc.qcur, kw: att.k_b.w, ks: att.k_b.s, heads: heads as i32, t: n as i32 });
+                }
             } else {
                 s.launch(k.p_absorb_q_any, ((heads * (KVR / 8)) as u32, n as u32), 256, &PAbsorbAnyArgs { qraw: sc.qraw, qcur: sc.qcur, kw: att.k_b.w, ks: att.k_b.s, heads: heads as i32, t: n as i32, kfmt: att.k_b.fmt });
             }
@@ -1032,7 +1039,11 @@ impl Engine {
                 if att.v_b.fmt == 0 {
                     let args = PAttnSwaArgs { q: sc.qcur, ring: base, fresh: sc.kv_chunk, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, work: sc.swa_work, starts: sc.chunk_start, pos0: pos0 as i32, t: n as i32 };
                     if long { s.launch(k.p_attn_swa_long, (HEADS_SWA as u32, 1), 256, &args); }
-                    else { s.launch(k.p_attn_swa, ((HEADS_SWA / 4) as u32, n as u32), 256, &args); }
+                    else if n == 1 { s.launch(k.p_attn_swa, ((HEADS_SWA / 4) as u32, 1), 256, &args); }
+                    else {
+                        s.launch(k.p_attn_swa_wmma, ((HEADS_SWA / 8) as u32, n as u32), 256, &args);
+                        s.launch(k.p_attn_v_wmma, (HEADS_SWA as u32, n.div_ceil(128) as u32), 256, &VProjArgs { lat: sc.qcur, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, heads: HEADS_SWA as i32, t: n as i32 });
+                    }
                 } else {
                     let args = PAttnSwaAnyArgs { q: sc.qcur, ring: base, fresh: sc.kv_chunk, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, work: sc.swa_work, starts: sc.chunk_start, pos0: pos0 as i32, t: n as i32, vfmt: att.v_b.fmt };
                     if long { s.launch(k.p_attn_swa_long_any, (HEADS_SWA as u32, 1), 256, &args); }
@@ -1080,7 +1091,9 @@ impl Engine {
                     if n == 1 {
                         s.launch(k.d_attn_sparse, (HEADS_SPARSE as u32, 1), 256, &AttnSparseArgs { q: sc.qcur, cache: sbase, cells: sc.selected, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, n_cells: TOP_K as i32 });
                     } else {
-                        s.launch(k.p_attn_sparse, (HEADS_SPARSE as u32, n as u32), 256, &PAttnSparseArgs { q: sc.qcur, cache: sbase, cells: sc.selected, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, n_cells: TOP_K as i32, t: n as i32 });
+                        let args = PAttnSparseArgs { q: sc.qcur, cache: sbase, cells: sc.selected, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, n_cells: TOP_K as i32, t: n as i32 };
+                        s.launch(k.p_attn_sparse_wmma, ((HEADS_SPARSE / 4) as u32, n as u32), 256, &args);
+                        s.launch(k.p_attn_v_wmma, (HEADS_SPARSE as u32, n.div_ceil(128) as u32), 256, &VProjArgs { lat: sc.qcur, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, heads: HEADS_SPARSE as i32, t: n as i32 });
                     }
                 } else {
                     s.launch(k.p_attn_sparse_any, (HEADS_SPARSE as u32, n as u32), 256, &PAttnSparseAnyArgs { q: sc.qcur, cache: sbase, cells: sc.selected, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, n_cells: TOP_K as i32, t: n as i32, vfmt: att.v_b.fmt });
@@ -1106,7 +1119,7 @@ impl Engine {
                     if n == 1 {
                         s.launch(k.d_f32_rows, ((EXPERTS / 8) as u32, 1), 256, &F32RowsArgs { w: moe.router, x: sc.xn, y: sc.route_logits, k: H as i32, rows: EXPERTS as i32 });
                     } else {
-                        s.launch(k.p_f32_rows, (((EXPERTS as usize).div_ceil(32)) as u32, n.div_ceil(16) as u32), 256, &PF32Args { w: moe.router, x: sc.xn, y: sc.route_logits, k: H as i32, rows: EXPERTS as i32, t: n as i32 });
+                        s.launch(k.p_f32_rows_wmma, (n.div_ceil(128) as u32, (EXPERTS as usize).div_ceil(128) as u32), 128, &PF32Args { w: moe.router, x: sc.xn, y: sc.route_logits, k: H as i32, rows: EXPERTS as i32, t: n as i32 });
                     }
                     proj(&moe.routed_down, sc.xn, sc.latf, 0, H, LATENT, n);
                     let mi = b - 1;

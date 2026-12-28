@@ -5,6 +5,9 @@
 // Attention and the pooled indexer follow in the same file.
 #include "gemv.h"
 #include "any.h"
+#define CLAMP 10.0f
+#include "gemm.h"
+#undef CLAMP
 #include "sample.h"
 
 static constexpr int H = 3072, STREAMS = 4, WIDE = STREAMS * H, VOCAB = 120832;
@@ -1076,6 +1079,296 @@ KERNEL WG(32) void p_route_shared(PRouteSArgs a) {
 }
 struct SGroup { const u8* expert; u32 off, cnt; };
 struct PGroupsS1Args { const SGroup* groups; const u32* tasks; const f32* x; f32* mid; i32 kind; };
+struct PGroupsS2Args { const SGroup* groups; const u32* tasks; const f32* mid; f32* part; i32 kind; };
+// Matrix-unit prompt experts for the legacy K/IQ formats. Groups hold up to 128 tokens; 64 tokens share one weight tile.
+template <int F> DEV void groups_s1_wmma_fmt(const PGroupsS1Args& a, const SGroup& g, int grp, Tile<64, 64, 32>& m, f32 (&res)[64][64]) {
+    constexpr int TT = 64, NN = 64, KS = 32, TW = 2, NW = 2, P = 2, Q = 2;
+    const int l = tid(), wave = l >> 5, n = l & 15;
+    const int t0 = (wave % TW) * P * 16, n0 = (wave / TW) * Q * 16;
+    const int NT = TW * NW * 32;
+    const u8* w = g.expert + up_offset(a.kind);
+    AnyRows<false, true> rr{{w, F}, {w, F}, 2 * XM, LAT, grp * 64};
+    for (int chunk = 0; chunk < (int)g.cnt; chunk += TT) {
+        const int rem = (int)g.cnt - chunk < TT ? (int)g.cnt - chunk : TT;
+        Acc<P, Q> c;
+#pragma unroll
+        for (int j = 0; j < P; ++j)
+#pragma unroll
+            for (int i = 0; i < Q; ++i) c.c[j][i] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll 1
+        for (int k0 = 0; k0 < LAT; k0 += KS) {
+#pragma unroll
+            for (int q = l; q < TT * (KS / 8); q += NT) {
+                const int t = q / (KS / 8), off = (q % (KS / 8)) * 8;
+                f16x8 v = {0, 0, 0, 0, 0, 0, 0, 0};
+                if (t < rem) {
+                    const u32 task = a.tasks[g.off + chunk + t];
+                    const f32* xp = a.x + (i64)(task / KX) * LAT + k0 + off;
+                    v = {(f16)xp[0], (f16)xp[1], (f16)xp[2], (f16)xp[3], (f16)xp[4], (f16)xp[5], (f16)xp[6], (f16)xp[7]};
+                }
+                m.x[off / 8][t] = v;
+            }
+#pragma unroll
+            for (int q = l; q < NN * (KS / 32); q += NT) {
+                const int r = q / (KS / 32), off = (q % (KS / 32)) * 32;
+                f16x8 e[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) e[i] = (f16x8){0, 0, 0, 0, 0, 0, 0, 0};
+                rr.template fill<F>(r, k0 + off, e);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) m.w[off / 8 + i][r] = e[i];
+            }
+            barrier();
+            if (t0 < rem) {
+#pragma unroll
+                for (int st = 0; st < KS / 16; ++st) {
+                    Operand fa[P], fb[Q];
+#if RDNA4
+                    const int half = (l >> 4) & 1;
+#pragma unroll
+                    for (int j = 0; j < P; ++j) fa[j] = m.x[st * 2 + half][t0 + j * 16 + n];
+#pragma unroll
+                    for (int i = 0; i < Q; ++i) fb[i] = m.w[st * 2 + half][n0 + i * 16 + n];
+#else
+#pragma unroll
+                    for (int j = 0; j < P; ++j) { fa[j].lo = m.x[st * 2][t0 + j * 16 + n]; fa[j].hi = m.x[st * 2 + 1][t0 + j * 16 + n]; }
+#pragma unroll
+                    for (int i = 0; i < Q; ++i) { fb[i].lo = m.w[st * 2][n0 + i * 16 + n]; fb[i].hi = m.w[st * 2 + 1][n0 + i * 16 + n]; }
+#endif
+#if RDNA2
+#pragma unroll
+                    for (int j = 0; j < P; ++j) mmuls<false, Q>(__builtin_bit_cast(Row16, fa[j]), (const Row16 (&)[Q])fb, c.c[j]);
+#else
+#pragma unroll
+                    for (int j = 0; j < P; ++j)
+#pragma unroll
+                        for (int i = 0; i < Q; ++i) c.c[j][i] = mmul(fa[j], fb[i], c.c[j][i]);
+#endif
+                }
+            }
+            barrier();
+        }
+        gemm_out<TW, P, Q>(c, [&](int t, int r, f32 v) { res[t][r] = v; });
+        barrier();
+        for (int idx = l; idx < rem * 32; idx += 128) {
+            const int t = idx / 32, ot = idx % 32;
+            f32 gv = res[t][ot], uv = res[t][32 + ot];
+            gv = gv < CLAMP ? gv : CLAMP;
+            uv = uv < -CLAMP ? -CLAMP : (uv > CLAMP ? CLAMP : uv);
+            a.mid[(i64)(g.off + chunk + t) * XM + grp * 32 + ot] = silu(gv) * uv;
+        }
+        barrier();
+    }
+}
+
+template <int F> DEV void groups_s2_wmma_fmt(const PGroupsS2Args& a, const SGroup& g, int grp, Tile<64, 64, 32>& m) {
+    constexpr int TT = 64, NN = 64, KS = 32, TW = 2, NW = 2, P = 2, Q = 2;
+    const int l = tid(), wave = l >> 5, n = l & 15;
+    const int t0 = (wave % TW) * P * 16, n0 = (wave / TW) * Q * 16;
+    const int NT = TW * NW * 32;
+    AnyRows<false, true> rr{{g.expert, F}, {g.expert, F}, LAT, XM, grp * 64};
+    for (int chunk = 0; chunk < (int)g.cnt; chunk += TT) {
+        const int rem = (int)g.cnt - chunk < TT ? (int)g.cnt - chunk : TT;
+        Acc<P, Q> c;
+#pragma unroll
+        for (int j = 0; j < P; ++j)
+#pragma unroll
+            for (int i = 0; i < Q; ++i) c.c[j][i] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll 1
+        for (int k0 = 0; k0 < XM; k0 += KS) {
+#pragma unroll
+            for (int q = l; q < TT * (KS / 8); q += NT) {
+                const int t = q / (KS / 8), off = (q % (KS / 8)) * 8;
+                f16x8 v = {0, 0, 0, 0, 0, 0, 0, 0};
+                if (t < rem) {
+                    const f32* xp = a.mid + (i64)(g.off + chunk + t) * XM + k0 + off;
+                    v = {(f16)xp[0], (f16)xp[1], (f16)xp[2], (f16)xp[3], (f16)xp[4], (f16)xp[5], (f16)xp[6], (f16)xp[7]};
+                }
+                m.x[off / 8][t] = v;
+            }
+#pragma unroll
+            for (int q = l; q < NN * (KS / 32); q += NT) {
+                const int r = q / (KS / 32), off = (q % (KS / 32)) * 32;
+                f16x8 e[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) e[i] = (f16x8){0, 0, 0, 0, 0, 0, 0, 0};
+                rr.template fill<F>(r, k0 + off, e);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) m.w[off / 8 + i][r] = e[i];
+            }
+            barrier();
+            if (t0 < rem) {
+#pragma unroll
+                for (int st = 0; st < KS / 16; ++st) {
+                    Operand fa[P], fb[Q];
+#if RDNA4
+                    const int half = (l >> 4) & 1;
+#pragma unroll
+                    for (int j = 0; j < P; ++j) fa[j] = m.x[st * 2 + half][t0 + j * 16 + n];
+#pragma unroll
+                    for (int i = 0; i < Q; ++i) fb[i] = m.w[st * 2 + half][n0 + i * 16 + n];
+#else
+#pragma unroll
+                    for (int j = 0; j < P; ++j) { fa[j].lo = m.x[st * 2][t0 + j * 16 + n]; fa[j].hi = m.x[st * 2 + 1][t0 + j * 16 + n]; }
+#pragma unroll
+                    for (int i = 0; i < Q; ++i) { fb[i].lo = m.w[st * 2][n0 + i * 16 + n]; fb[i].hi = m.w[st * 2 + 1][n0 + i * 16 + n]; }
+#endif
+#if RDNA2
+#pragma unroll
+                    for (int j = 0; j < P; ++j) mmuls<false, Q>(__builtin_bit_cast(Row16, fa[j]), (const Row16 (&)[Q])fb, c.c[j]);
+#else
+#pragma unroll
+                    for (int j = 0; j < P; ++j)
+#pragma unroll
+                        for (int i = 0; i < Q; ++i) c.c[j][i] = mmul(fa[j], fb[i], c.c[j][i]);
+#endif
+                }
+            }
+            barrier();
+        }
+        gemm_out<TW, P, Q>(c, [&](int t, int r, f32 v) {
+            if (t < rem) {
+                const u32 task = a.tasks[g.off + chunk + t];
+                a.part[(i64)task * LAT + grp * 64 + r] = v;
+            }
+        });
+        barrier();
+    }
+}
+
+template <int TW, int NW, int P, int Q, int KS, class RowAt, class XRow>
+DEV void gemm_f32_any(Tile<TW * P * 16, NW * Q * 16, KS>& m, RowAt rows, int K, int cnt, XRow xrow, Acc<P, Q>& c) {
+    constexpr int TT = TW * P * 16, NN = NW * Q * 16, NT = TW * NW * 32;
+    const int l = tid(), wave = l >> 5, n = l & 15;
+    const int t0 = (wave % TW) * P * 16, n0 = (wave / TW) * Q * 16;
+#pragma unroll
+    for (int j = 0; j < P; ++j)
+#pragma unroll
+        for (int i = 0; i < Q; ++i) c.c[j][i] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll 1
+    for (int k0 = 0; k0 < K; k0 += KS) {
+#pragma unroll
+        for (int q = l; q < TT * (KS / 8); q += NT) {
+            const int t = q / (KS / 8), off = (q % (KS / 8)) * 8;
+            f16x8 v = {0, 0, 0, 0, 0, 0, 0, 0};
+            if (t < cnt) {
+                const f32* xp = xrow(t) + k0 + off;
+                v = {(f16)xp[0], (f16)xp[1], (f16)xp[2], (f16)xp[3], (f16)xp[4], (f16)xp[5], (f16)xp[6], (f16)xp[7]};
+            }
+            m.x[off / 8][t] = v;
+        }
+        any_pick<RowAt::wide>(__builtin_amdgcn_readfirstlane(rows.f(l / (KS / 32))), [&](auto F) {
+#pragma unroll
+            for (int q = l; q < NN * (KS / 32); q += NT) {
+                const int r = q / (KS / 32), off = (q % (KS / 32)) * 32;
+                f16x8 e[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) e[i] = (f16x8){0, 0, 0, 0, 0, 0, 0, 0};
+                rows.template fill<decltype(F)::f>(r, k0 + off, e);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) m.w[off / 8 + i][r] = e[i];
+            }
+        });
+        barrier();
+        if (t0 < cnt) {
+#pragma unroll
+            for (int st = 0; st < KS / 16; ++st) {
+                Operand fa[P], fb[Q];
+#if RDNA4
+                const int half = (l >> 4) & 1;
+#pragma unroll
+                for (int j = 0; j < P; ++j) fa[j] = m.x[st * 2 + half][t0 + j * 16 + n];
+#pragma unroll
+                for (int i = 0; i < Q; ++i) fb[i] = m.w[st * 2 + half][n0 + i * 16 + n];
+#else
+#pragma unroll
+                for (int j = 0; j < P; ++j) { fa[j].lo = m.x[st * 2][t0 + j * 16 + n]; fa[j].hi = m.x[st * 2 + 1][t0 + j * 16 + n]; }
+#pragma unroll
+                for (int i = 0; i < Q; ++i) { fb[i].lo = m.w[st * 2][n0 + i * 16 + n]; fb[i].hi = m.w[st * 2 + 1][n0 + i * 16 + n]; }
+#endif
+#if RDNA2
+#pragma unroll
+                for (int j = 0; j < P; ++j) mmuls<false, Q>(__builtin_bit_cast(Row16, fa[j]), (const Row16 (&)[Q])fb, c.c[j]);
+#else
+#pragma unroll
+                for (int j = 0; j < P; ++j)
+#pragma unroll
+                    for (int i = 0; i < Q; ++i) c.c[j][i] = mmul(fa[j], fb[i], c.c[j][i]);
+#endif
+            }
+        }
+        barrier();
+    }
+}
+
+template <int TW, class Store> DEV void pair_out_clamp(const Acc<4, 4>& c, Store store) {
+    const int l = tid(), wave = l >> 5, n = l & 31;
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+#pragma unroll
+        for (int i = 0; i < 2; ++i)
+#pragma unroll
+            for (int q = 0; q < 8; ++q) {
+                f32 g = c.c[j][i][q], u = c.c[j][i + 2][q];
+                g = g < CLAMP ? g : CLAMP;
+                u = u < -CLAMP ? -CLAMP : (u > CLAMP ? CLAMP : u);
+                store(mm_token((wave % TW) * 64 + j * 16, n, q), (wave / TW) * 32 + i * 16 + (n & 15), silu(g) * u);
+            }
+}
+
+KERNEL WG(256) void p_groups_s1_wmma(PGroupsS1Args a) {
+    LDS Tile<128, 256, 64> m;
+    LDS u32 tok[128];
+    const SGroup g = a.groups[gidy()];
+    const int y = gid();
+    if (tid() < 128) tok[tid()] = tid() < (int)g.cnt ? a.tasks[g.off + tid()] / KX : 0;
+    barrier();
+    const u8* w = g.expert + up_offset(a.kind);
+    const int bits = (a.kind >> 8) & 255;
+    const int fmt = bits == 4 ? A_Q4K : bits == 5 ? A_Q5K : bits == 6 ? A_Q6K : A_IQ4XS;
+    AnyRows<false, true> rows{{w, fmt}, {w, fmt}, 2 * XM, LAT, y * 256};
+    Acc<4, 4> c;
+    gemm_f32_any<2, 4, 4, 4, 64>(m, rows, LAT, g.cnt, [&](int t) { return a.x + (i64)tok[t] * LAT; }, c);
+    pair_out_clamp<2>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.mid[(i64)(g.off + t) * XM + y * 128 + r] = v; });
+}
+
+KERNEL WG(256) void p_groups_s1_any_wmma(PGroupsS1Args a) {
+    LDS Tile<128, 256, 64> m;
+    LDS u32 tok[128];
+    const SGroup g = a.groups[gidy()];
+    const int y = gid();
+    if (tid() < 128) tok[tid()] = tid() < (int)g.cnt ? a.tasks[g.off + tid()] / KX : 0;
+    barrier();
+    const AnyM gate = any_gate_m(g.expert, a.kind), up = any_up_m(g.expert, a.kind);
+    AnyRows<true, true> rows{gate, up, XM, LAT, y * 128};
+    Acc<4, 4> c;
+    gemm_f32_any<2, 4, 4, 4, 64>(m, rows, LAT, g.cnt, [&](int t) { return a.x + (i64)tok[t] * LAT; }, c);
+    pair_out_clamp<2>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.mid[(i64)(g.off + t) * XM + y * 128 + r] = v; });
+}
+
+KERNEL WG(256) void p_groups_s2_wmma(PGroupsS2Args a) {
+    LDS Tile<128, 256, 64> m;
+    const SGroup g = a.groups[gidy()];
+    const int y = gid();
+    const int bits = a.kind & 255;
+    const int fmt = bits == 4 ? A_Q4K : bits == 5 ? A_Q5K : bits == 6 ? A_Q6K : A_IQ4XS;
+    AnyRows<false, true> rows{{g.expert, fmt}, {g.expert, fmt}, LAT, XM, y * 256};
+    Acc<4, 4> c;
+    gemm_f32_any<2, 4, 4, 4, 64>(m, rows, XM, g.cnt, [&](int t) { return a.mid + (i64)(g.off + t) * XM; }, c);
+    gemm_out<2, 4, 4>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * LAT + y * 256 + r] = v; });
+}
+
+KERNEL WG(256) void p_groups_s2_any_wmma(PGroupsS2Args a) {
+    LDS Tile<128, 256, 64> m;
+    const SGroup g = a.groups[gidy()];
+    const int y = gid();
+    const AnyM down = any_down_m(g.expert, a.kind);
+    AnyRows<false, true> rows{down, down, LAT, XM, y * 256};
+    Acc<4, 4> c;
+    gemm_f32_any<2, 4, 4, 4, 64>(m, rows, XM, g.cnt, [&](int t) { return a.mid + (i64)(g.off + t) * XM; }, c);
+    gemm_out<2, 4, 4>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * LAT + y * 256 + r] = v; });
+}
+
 KERNEL WG(192) void p_groups_s1(PGroupsS1Args a) {
     const SGroup g = a.groups[gidy()];
     const int grp = gid(), l = tid();
@@ -1145,7 +1438,6 @@ KERNEL WG(192) void p_groups_s1(PGroupsS1Args a) {
         tile_any<LAT, X1>(w, x, grp * 64, a.kind >> 8, out);
     }
 }
-struct PGroupsS2Args { const SGroup* groups; const u32* tasks; const f32* mid; f32* part; i32 kind; };
 KERNEL WG(192) void p_groups_s2(PGroupsS2Args a) {
     const SGroup g = a.groups[gidy()];
     const int grp = gid(), l = tid();
@@ -1998,6 +2290,99 @@ KERNEL WG(256) void p_q8(P8Args a) {
     }
 }
 
+// Prompt Q8 projections on the matrix units. Weights and activations are
+// converted to f16 for the unit; results accumulate in f32 and are written f32.
+KERNEL WG(128) void p_q8_wmma(P8Args a) {
+    constexpr int TW = 2, NW = 2, P = 4, Q = 4, KS = 32;
+    constexpr int TT = TW * P * 16, NN = NW * Q * 16, NT = TW * NW * 32;
+    const int tile_t = gid() * TT, tile_r = gidy() * NN;
+    if (tile_t >= a.T || tile_r >= a.rows) return;
+    LDS Tile<TT, NN, KS> m;
+    Acc<P, Q> c;
+    const int l = tid(), wave = l >> 5, n = l & 15;
+    const int t0 = (wave % TW) * P * 16, n0 = (wave / TW) * Q * 16;
+    const int cnt = a.T - tile_t;
+#pragma unroll
+    for (int j = 0; j < P; ++j)
+#pragma unroll
+        for (int i = 0; i < Q; ++i) c.c[j][i] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll 1
+    for (int k0 = 0; k0 < a.k; k0 += KS) {
+#pragma unroll
+        for (int q = l; q < TT * (KS / 8); q += NT) {
+            const int t = q / (KS / 8), off = (q % (KS / 8)) * 8;
+            f16x8 v = {0, 0, 0, 0, 0, 0, 0, 0};
+            if (t < cnt) {
+                const f32* xp = a.x + (i64)(tile_t + t) * a.k + k0 + off;
+                v = {(f16)xp[0], (f16)xp[1], (f16)xp[2], (f16)xp[3], (f16)xp[4], (f16)xp[5], (f16)xp[6], (f16)xp[7]};
+            }
+            m.x[off / 8][t] = v;
+        }
+#pragma unroll
+        for (int q = l; q < NN * (KS / 16); q += NT) {
+            const int r = q / (KS / 16), off = (q % (KS / 16)) * 16, row = tile_r + r;
+            f16x8 lo = {0, 0, 0, 0, 0, 0, 0, 0}, hi = lo;
+            if (row < a.rows) {
+                const i64 at = (i64)row * a.k + k0 + off;
+                const u32x4 v = *(const u32x4*)(a.w + at);
+                const f16 sc = ((const f16*)a.s)[at >> 5];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const u32 b = v[i] ^ 0x80808080u;
+                    const f16x2 p = i8_pair(b, 0x04010400u) * sc, qq = i8_pair(b, 0x04030402u) * sc;
+                    f16x8& d = i < 2 ? lo : hi;
+                    const int o = (i & 1) * 4;
+                    d[o] = p.x; d[o + 1] = p.y; d[o + 2] = qq.x; d[o + 3] = qq.y;
+                }
+            }
+            m.w[off / 8][r] = lo;
+            m.w[off / 8 + 1][r] = hi;
+        }
+        barrier();
+        if (t0 < cnt) {
+#pragma unroll
+            for (int st = 0; st < KS / 16; ++st) {
+                Operand fa[P], fb[Q];
+#if RDNA4
+                const int half = (l >> 4) & 1;
+#pragma unroll
+                for (int j = 0; j < P; ++j) fa[j] = m.x[st * 2 + half][t0 + j * 16 + n];
+#pragma unroll
+                for (int i = 0; i < Q; ++i) fb[i] = m.w[st * 2 + half][n0 + i * 16 + n];
+#else
+#pragma unroll
+                for (int j = 0; j < P; ++j) {
+                    fa[j].lo = m.x[st * 2][t0 + j * 16 + n];
+                    fa[j].hi = m.x[st * 2 + 1][t0 + j * 16 + n];
+                }
+#pragma unroll
+                for (int i = 0; i < Q; ++i) {
+                    fb[i].lo = m.w[st * 2][n0 + i * 16 + n];
+                    fb[i].hi = m.w[st * 2 + 1][n0 + i * 16 + n];
+                }
+#endif
+#if RDNA2
+#pragma unroll
+                for (int j = 0; j < P; ++j) mmuls<false, Q>(__builtin_bit_cast(Row16, fa[j]), (const Row16 (&)[Q])fb, c.c[j]);
+#else
+#pragma unroll
+                for (int j = 0; j < P; ++j)
+#pragma unroll
+                    for (int i = 0; i < Q; ++i) c.c[j][i] = mmul(fa[j], fb[i], c.c[j][i]);
+#endif
+            }
+        }
+        barrier();
+    }
+    gemm_out<TW, P, Q>(c, [&](int t, int r, f32 v) {
+        const int tg = tile_t + t, rg = tile_r + r;
+        if (tg < a.T && rg < a.rows) {
+            f32 y = v * a.scale;
+            if (a.bias) y += a.bias[rg];
+            a.y[(i64)tg * a.rows + rg] = y;
+        }
+    });
+}
 struct P8GluArgs { const u8* gw; const u8* gs; const u8* uw; const u8* us; const f32* x; f32* mid; i32 k, rows, T; };
 KERNEL WG(256) void p_q8_glu(P8GluArgs a) {
     const int l = tid(), wave = l >> 5, lane = l & 31, row = gid() * 8 + wave;
@@ -2048,6 +2433,92 @@ KERNEL WG(256) void p_q8_glu(P8GluArgs a) {
             if (lane == 0) a.mid[(i64)(t0 + r) * a.rows + row] = silu(gg) * uu;
         }
     }
+}
+
+// The up half of a GLU projection on the matrix units; gate is already in mid from p_q8_wmma.
+KERNEL WG(128) void p_q8_glu_up_wmma(P8GluArgs a) {
+    constexpr int TW = 2, NW = 2, P = 4, Q = 4, KS = 32;
+    constexpr int TT = TW * P * 16, NN = NW * Q * 16, NT = TW * NW * 32;
+    const int tile_t = gid() * TT, tile_r = gidy() * NN;
+    if (tile_t >= a.T || tile_r >= a.rows) return;
+    LDS Tile<TT, NN, KS> m;
+    Acc<P, Q> c;
+    const int l = tid(), wave = l >> 5, n = l & 15;
+    const int t0 = (wave % TW) * P * 16, n0 = (wave / TW) * Q * 16;
+    const int cnt = a.T - tile_t;
+#pragma unroll
+    for (int j = 0; j < P; ++j)
+#pragma unroll
+        for (int i = 0; i < Q; ++i) c.c[j][i] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll 1
+    for (int k0 = 0; k0 < a.k; k0 += KS) {
+#pragma unroll
+        for (int q = l; q < TT * (KS / 8); q += NT) {
+            const int t = q / (KS / 8), off = (q % (KS / 8)) * 8;
+            f16x8 v = {0, 0, 0, 0, 0, 0, 0, 0};
+            if (t < cnt) {
+                const f32* xp = a.x + (i64)(tile_t + t) * a.k + k0 + off;
+                v = {(f16)xp[0], (f16)xp[1], (f16)xp[2], (f16)xp[3], (f16)xp[4], (f16)xp[5], (f16)xp[6], (f16)xp[7]};
+            }
+            m.x[off / 8][t] = v;
+        }
+#pragma unroll
+        for (int q = l; q < NN * (KS / 16); q += NT) {
+            const int r = q / (KS / 16), off = (q % (KS / 16)) * 16, row = tile_r + r;
+            f16x8 lo = {0, 0, 0, 0, 0, 0, 0, 0}, hi = lo;
+            if (row < a.rows) {
+                const i64 at = (i64)row * a.k + k0 + off;
+                const u32x4 v = *(const u32x4*)(a.uw + at);
+                const f16 sc = ((const f16*)a.us)[at >> 5];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const u32 b = v[i] ^ 0x80808080u;
+                    const f16x2 p = i8_pair(b, 0x04010400u) * sc, qq = i8_pair(b, 0x04030402u) * sc;
+                    f16x8& d = i < 2 ? lo : hi;
+                    const int o = (i & 1) * 4;
+                    d[o] = p.x; d[o + 1] = p.y; d[o + 2] = qq.x; d[o + 3] = qq.y;
+                }
+            }
+            m.w[off / 8][r] = lo;
+            m.w[off / 8 + 1][r] = hi;
+        }
+        barrier();
+        if (t0 < cnt) {
+#pragma unroll
+            for (int st = 0; st < KS / 16; ++st) {
+                Operand fa[P], fb[Q];
+#if RDNA4
+                const int half = (l >> 4) & 1;
+#pragma unroll
+                for (int j = 0; j < P; ++j) fa[j] = m.x[st * 2 + half][t0 + j * 16 + n];
+#pragma unroll
+                for (int i = 0; i < Q; ++i) fb[i] = m.w[st * 2 + half][n0 + i * 16 + n];
+#else
+#pragma unroll
+                for (int j = 0; j < P; ++j) { fa[j].lo = m.x[st * 2][t0 + j * 16 + n]; fa[j].hi = m.x[st * 2 + 1][t0 + j * 16 + n]; }
+#pragma unroll
+                for (int i = 0; i < Q; ++i) { fb[i].lo = m.w[st * 2][n0 + i * 16 + n]; fb[i].hi = m.w[st * 2 + 1][n0 + i * 16 + n]; }
+#endif
+#if RDNA2
+#pragma unroll
+                for (int j = 0; j < P; ++j) mmuls<false, Q>(__builtin_bit_cast(Row16, fa[j]), (const Row16 (&)[Q])fb, c.c[j]);
+#else
+#pragma unroll
+                for (int j = 0; j < P; ++j)
+#pragma unroll
+                    for (int i = 0; i < Q; ++i) c.c[j][i] = mmul(fa[j], fb[i], c.c[j][i]);
+#endif
+            }
+        }
+        barrier();
+    }
+    gemm_out<TW, P, Q>(c, [&](int t, int r, f32 v) {
+        const int tg = tile_t + t, rg = tile_r + r;
+        if (tg < a.T && rg < a.rows) {
+            const i64 at = (i64)tg * a.rows + rg;
+            a.mid[at] = silu(a.mid[at]) * v;
+        }
+    });
 }
 
 // ================================================================ format-agnostic dense projections
@@ -2244,6 +2715,78 @@ KERNEL WG(256) void p_f32_rows(PF32Args a) {
         }
 }
 
+KERNEL WG(128) void p_f32_rows_wmma(PF32Args a) {
+    constexpr int TW = 2, NW = 2, P = 4, Q = 4, KS = 32;
+    constexpr int TT = TW * P * 16, NN = NW * Q * 16, NT = TW * NW * 32;
+    const int tile_t = gid() * TT, tile_r = gidy() * NN;
+    if (tile_t >= a.T || tile_r >= a.rows) return;
+    LDS Tile<TT, NN, KS> m;
+    Acc<P, Q> c;
+    const int l = tid(), wave = l >> 5, n = l & 15;
+    const int t0 = (wave % TW) * P * 16, n0 = (wave / TW) * Q * 16;
+    const int cnt = a.T - tile_t;
+#pragma unroll
+    for (int j = 0; j < P; ++j)
+#pragma unroll
+        for (int i = 0; i < Q; ++i) c.c[j][i] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll 1
+    for (int k0 = 0; k0 < a.k; k0 += KS) {
+#pragma unroll
+        for (int q = l; q < TT * (KS / 8); q += NT) {
+            const int t = q / (KS / 8), off = (q % (KS / 8)) * 8;
+            f16x8 v = {0, 0, 0, 0, 0, 0, 0, 0};
+            if (t < cnt) {
+                const f32* xp = a.x + (i64)(tile_t + t) * a.k + k0 + off;
+                v = {(f16)xp[0], (f16)xp[1], (f16)xp[2], (f16)xp[3], (f16)xp[4], (f16)xp[5], (f16)xp[6], (f16)xp[7]};
+            }
+            m.x[off / 8][t] = v;
+        }
+#pragma unroll
+        for (int q = l; q < NN * (KS / 8); q += NT) {
+            const int r = q / (KS / 8), off = (q % (KS / 8)) * 8, row = tile_r + r;
+            f16x8 v = {0, 0, 0, 0, 0, 0, 0, 0};
+            if (row < a.rows) {
+                const f32* wp = a.w + (i64)row * a.k + k0 + off;
+                v = {(f16)wp[0], (f16)wp[1], (f16)wp[2], (f16)wp[3], (f16)wp[4], (f16)wp[5], (f16)wp[6], (f16)wp[7]};
+            }
+            m.w[off / 8][r] = v;
+        }
+        barrier();
+        if (t0 < cnt) {
+#pragma unroll
+            for (int st = 0; st < KS / 16; ++st) {
+                Operand fa[P], fb[Q];
+#if RDNA4
+                const int half = (l >> 4) & 1;
+#pragma unroll
+                for (int j = 0; j < P; ++j) fa[j] = m.x[st * 2 + half][t0 + j * 16 + n];
+#pragma unroll
+                for (int i = 0; i < Q; ++i) fb[i] = m.w[st * 2 + half][n0 + i * 16 + n];
+#else
+#pragma unroll
+                for (int j = 0; j < P; ++j) { fa[j].lo = m.x[st * 2][t0 + j * 16 + n]; fa[j].hi = m.x[st * 2 + 1][t0 + j * 16 + n]; }
+#pragma unroll
+                for (int i = 0; i < Q; ++i) { fb[i].lo = m.w[st * 2][n0 + i * 16 + n]; fb[i].hi = m.w[st * 2 + 1][n0 + i * 16 + n]; }
+#endif
+#if RDNA2
+#pragma unroll
+                for (int j = 0; j < P; ++j) mmuls<false, Q>(__builtin_bit_cast(Row16, fa[j]), (const Row16 (&)[Q])fb, c.c[j]);
+#else
+#pragma unroll
+                for (int j = 0; j < P; ++j)
+#pragma unroll
+                    for (int i = 0; i < Q; ++i) c.c[j][i] = mmul(fa[j], fb[i], c.c[j][i]);
+#endif
+            }
+        }
+        barrier();
+    }
+    gemm_out<TW, P, Q>(c, [&](int t, int r, f32 v) {
+        const int tg = tile_t + t, rg = tile_r + r;
+        if (tg < a.T && rg < a.rows) a.y[(i64)tg * a.rows + rg] = v;
+    });
+}
+
 struct PIhcPostArgs { f32* st; const f32* cur; const f32* mix; i32 n, t; };
 KERNEL WG(256) void p_ihc_post(PIhcPostArgs a) {
     const int l = tid(), t = gid();
@@ -2343,6 +2886,94 @@ KERNEL WG(256) void p_absorb_q(PAbsorbArgs a) {
     }
 }
 
+// Prompt Q8 absorb: per head K_b is a 512 x 192 tiled Q8 matrix; 128 tokens x 256 rows per workgroup.
+KERNEL WG(256) void p_absorb_q_wmma(PAbsorbArgs a) {
+    constexpr int TW = 2, NW = 4, P = 4, Q = 4, KS = 64;
+    constexpr int TT = TW * P * 16, NN = NW * Q * 16, NT = TW * NW * 32;
+    LDS Tile<TT, NN, KS> m;
+    const int l = tid(), wave = l >> 5, n = l & 15;
+    const int rblocks = KVR / NN;
+    const int head = gid() / rblocks, row0 = (gid() % rblocks) * NN;
+    if (head >= a.heads) return;
+    const int t0 = gidy() * TT, cnt = a.T - t0 < TT ? a.T - t0 : TT;
+    if (cnt <= 0) return;
+    const int tloc = (wave % TW) * P * 16, n0 = (wave / TW) * Q * 16;
+    const u8* w = a.kw + (i64)head * KVR * NOPE;
+    const u8* s = a.ks + (i64)head * (KVR * NOPE / 16);
+    Acc<4, 4> c;
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) c.c[j][i] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll 1
+    for (int k0 = 0; k0 < NOPE; k0 += KS) {
+#pragma unroll
+        for (int q = l; q < TT * (KS / 8); q += NT) {
+            const int t = q / (KS / 8), off = (q % (KS / 8)) * 8;
+            f16x8 v = {0, 0, 0, 0, 0, 0, 0, 0};
+            if (t < cnt) {
+                const f32* xp = a.qraw + ((i64)(t0 + t) * a.heads + head) * KEY_MLA + k0 + off;
+                v = {(f16)xp[0], (f16)xp[1], (f16)xp[2], (f16)xp[3], (f16)xp[4], (f16)xp[5], (f16)xp[6], (f16)xp[7]};
+            }
+            m.x[off / 8][t] = v;
+        }
+#pragma unroll
+        for (int q = l; q < NN * (KS / 16); q += NT) {
+            const int r = q / (KS / 16), off = (q % (KS / 16)) * 16;
+            const i64 at = (i64)row0 * NOPE + (i64)k0 * NN + r * KS + off;
+            const u32x4 v = *(const u32x4*)(w + at);
+            const f16 sc = ((const f16*)s)[at >> 5];
+            f16x8 lo = {0, 0, 0, 0, 0, 0, 0, 0}, hi = lo;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const u32 b = v[i] ^ 0x80808080u;
+                const f16x2 p = i8_pair(b, 0x04010400u) * sc, qq = i8_pair(b, 0x04030402u) * sc;
+                f16x8& d = i < 2 ? lo : hi;
+                const int o = (i & 1) * 4;
+                d[o] = p.x; d[o + 1] = p.y; d[o + 2] = qq.x; d[o + 3] = qq.y;
+            }
+            m.w[off / 8][r] = lo;
+            m.w[off / 8 + 1][r] = hi;
+        }
+        barrier();
+        if (tloc < cnt) {
+#pragma unroll
+            for (int st = 0; st < KS / 16; ++st) {
+                Operand fa[P], fb[Q];
+#if RDNA4
+                const int half = (l >> 4) & 1;
+#pragma unroll
+                for (int j = 0; j < P; ++j) fa[j] = m.x[st * 2 + half][tloc + j * 16 + n];
+#pragma unroll
+                for (int i = 0; i < Q; ++i) fb[i] = m.w[st * 2 + half][n0 + i * 16 + n];
+#else
+#pragma unroll
+                for (int j = 0; j < P; ++j) { fa[j].lo = m.x[st * 2][tloc + j * 16 + n]; fa[j].hi = m.x[st * 2 + 1][tloc + j * 16 + n]; }
+#pragma unroll
+                for (int i = 0; i < Q; ++i) { fb[i].lo = m.w[st * 2][n0 + i * 16 + n]; fb[i].hi = m.w[st * 2 + 1][n0 + i * 16 + n]; }
+#endif
+#if RDNA2
+#pragma unroll
+                for (int j = 0; j < P; ++j) mmuls<false, Q>(__builtin_bit_cast(Row16, fa[j]), (const Row16 (&)[Q])fb, c.c[j]);
+#else
+#pragma unroll
+                for (int j = 0; j < P; ++j)
+#pragma unroll
+                    for (int i = 0; i < Q; ++i) c.c[j][i] = mmul(fa[j], fb[i], c.c[j][i]);
+#endif
+            }
+        }
+        barrier();
+    }
+    gemm_out<TW, P, Q>(c, [&](int t, int r, f32 v) {
+        if (t < cnt) a.qcur[((i64)(t0 + t) * a.heads + head) * KEY_LEN + row0 + r] = v;
+    });
+    for (int i = l; i < cnt * ROT; i += NT) {
+        const int t = i / ROT, k = i % ROT;
+        a.qcur[((i64)(t0 + t) * a.heads + head) * KEY_LEN + KVR + k] = a.qraw[((i64)(t0 + t) * a.heads + head) * KEY_MLA + NOPE + k];
+    }
+}
+
 struct PKvStoreArgs { const u8* src; u8* dst; i32 pos0, n, slots; };
 KERNEL WG(256) void p_kv_store(PKvStoreArgs a) {
     const i64 total = (i64)a.n * KEY_LEN, i = (i64)gid() * 256 + tid();
@@ -2353,7 +2984,7 @@ KERNEL WG(256) void p_kv_store(PKvStoreArgs a) {
 }
 
 struct PAttnSwaArgs { const f32* q; const u8* ring; const u8* fresh; const f32* sinks; const u8* vw; const u8* vs; f32* out; f32* work; const i32* starts; i32 pos0, T; };
-KERNEL WG(256) void p_attn_swa(PAttnSwaArgs a) {
+template <bool LAT> DEV void attn_swa_t(PAttnSwaArgs a) {
     LDS f32 ql[4][KEY_LEN];
     LDS f32 logits[4][SWA_WINDOW];
     LDS f32 lat[4][KVR];
@@ -2416,20 +3047,29 @@ KERNEL WG(256) void p_attn_swa(PAttnSwaArgs a) {
             s20 = __builtin_fmaf(w2, r0, s20); s21 = __builtin_fmaf(w2, r1, s21);
             s30 = __builtin_fmaf(w3, r0, s30); s31 = __builtin_fmaf(w3, r1, s31);
         }
-        lat[0][l] = s00; lat[0][l + 256] = s01; lat[1][l] = s10; lat[1][l + 256] = s11;
-        lat[2][l] = s20; lat[2][l + 256] = s21; lat[3][l] = s30; lat[3][l + 256] = s31;
+        if constexpr (LAT) {
+            f32* qout = const_cast<f32*>(a.q) + ((i64)t * HEADS_SWA + head) * KEY_LEN;
+            qout[l] = s00; qout[l + 256] = s01; qout[KEY_LEN + l] = s10; qout[KEY_LEN + l + 256] = s11;
+            qout[2 * KEY_LEN + l] = s20; qout[2 * KEY_LEN + l + 256] = s21; qout[3 * KEY_LEN + l] = s30; qout[3 * KEY_LEN + l + 256] = s31;
+        } else {
+            lat[0][l] = s00; lat[0][l + 256] = s01; lat[1][l] = s10; lat[1][l + 256] = s11;
+            lat[2][l] = s20; lat[2][l + 256] = s21; lat[3][l] = s30; lat[3][l + 256] = s31;
+        }
     }
-    barrier();
+    if constexpr (!LAT) {
+        barrier();
 #pragma unroll 1
-    for (int h = 0; h < 4; ++h) {
-        const u8* vw = a.vw + (i64)(head + h) * VAL_MLA * KVR;
-        const u8* vs = a.vs + (i64)(head + h) * (VAL_MLA * KVR / 16);
-        for (int row = wave; row < VAL_MLA; row += 8) {
-            const f32 v = tiled_q8_row(vw, vs, row, KVR, lat[h], lane);
-            if (lane == 0) a.out[((i64)t * HEADS_SWA + head + h) * VAL_MLA + row] = v;
+        for (int h = 0; h < 4; ++h) {
+            const u8* vw = a.vw + (i64)(head + h) * VAL_MLA * KVR;
+            const u8* vs = a.vs + (i64)(head + h) * (VAL_MLA * KVR / 16);
+            for (int row = wave; row < VAL_MLA; row += 8) {
+                const f32 v = tiled_q8_row(vw, vs, row, KVR, lat[h], lane);
+                if (lane == 0) a.out[((i64)t * HEADS_SWA + head + h) * VAL_MLA + row] = v;
+            }
         }
     }
 }
+KERNEL WG(256) void p_attn_swa(PAttnSwaArgs a) { attn_swa_t<false>(a); }
 
 // SWA for visible windows wider than one block's LDS (picture tokens): one block per head, tokens in order.
 KERNEL WG(256) void p_attn_swa_long(PAttnSwaArgs a) {
@@ -2490,7 +3130,7 @@ KERNEL WG(256) void p_attn_swa_long(PAttnSwaArgs a) {
 }
 
 struct PAttnSparseArgs { const f32* q; const u8* cache; const u32* cells; const f32* sinks; const u8* vw; const u8* vs; f32* out; i32 n_cells, T; };
-KERNEL WG(256) void p_attn_sparse(PAttnSparseArgs a) {
+template <bool LAT> DEV void attn_sparse_t(PAttnSparseArgs a) {
     LDS f32 ql[KEY_LEN];
     LDS f32 logits[TOP_K_CELLS];
     LDS f32 lat[KVR];
@@ -2563,12 +3203,290 @@ KERNEL WG(256) void p_attn_sparse(PAttnSparseArgs a) {
         lat[l + 256] = acc1;
     }
     barrier();
-    const u8* vw = a.vw + (i64)head * VAL_MLA * KVR;
-    const u8* vs = a.vs + (i64)head * (VAL_MLA * KVR / 16);
-    for (int row = wave; row < VAL_MLA; row += 8) {
-        const f32 v = tiled_q8_row(vw, vs, row, KVR, lat, lane);
-        if (lane == 0) a.out[((i64)t * HEADS_SPARSE + head) * VAL_MLA + row] = v;
+    if constexpr (LAT) {
+        f32* qout = const_cast<f32*>(a.q) + ((i64)t * HEADS_SPARSE + head) * KEY_LEN;
+        for (int i = l; i < KVR; i += 256) qout[i] = lat[i];
+    } else {
+        const u8* vw = a.vw + (i64)head * VAL_MLA * KVR;
+        const u8* vs = a.vs + (i64)head * (VAL_MLA * KVR / 16);
+        for (int row = wave; row < VAL_MLA; row += 8) {
+            const f32 v = tiled_q8_row(vw, vs, row, KVR, lat, lane);
+            if (lane == 0) a.out[((i64)t * HEADS_SPARSE + head) * VAL_MLA + row] = v;
+        }
     }
+}
+KERNEL WG(256) void p_attn_sparse(PAttnSparseArgs a) { attn_sparse_t<false>(a); }
+
+// Matrix-unit SWA core: 8 heads per workgroup, 16 keys per wave tile.
+KERNEL WG(256) void p_attn_swa_wmma(PAttnSwaArgs a) {
+    LDS f16 qf[8][KEY_LEN];
+    LDS f32 logits[8][SWA_WINDOW];
+    LDS f32 invz[8];
+    const int l = tid(), lane = l & 31, wave = l >> 5, head = gid() * 8, t = gidy();
+    if (head + 7 >= HEADS_SWA || t >= a.T) return;
+    const i32 pos = a.pos0 + t, start = a.starts[t];
+    const int n = pos - start + 1;
+    if (n > SWA_WINDOW) return;
+    for (int i = l; i < 8 * KEY_LEN; i += 256) {
+        const int h = i / KEY_LEN, k = i % KEY_LEN;
+        qf[h][k] = (f16)a.q[((i64)t * HEADS_SWA + head + h) * KEY_LEN + k];
+    }
+    barrier();
+    const int ntiles = (n + 15) >> 4;
+#pragma unroll 1
+    for (int kt = wave; kt < ntiles; kt += 8) {
+        f32x8 acc = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll 1
+        for (int k = 0; k < KEY_LEN; k += 16) {
+          #if RDNA4
+            const Operand zero = {};
+            const int ar = lane & 15, khalf = (lane >> 4) & 1;
+            Operand fa = ar < 8 ? *(const Operand*)(&qf[ar][k + khalf * 8]) : zero;
+            const int ki = kt * 16 + ar, qp = start + ki;
+            Operand fb = zero;
+            if (ki < n) {
+                const f16* key = qp >= a.pos0 ? (const f16*)(a.fresh + (i64)(qp - a.pos0) * KEY_LEN * 2)
+                                              : (const f16*)(a.ring + (i64)qp * KEY_LEN * 2);
+                fb = *(const Operand*)(key + k + khalf * 8);
+            }
+            acc = mmul(fa, fb, acc);
+          #else
+            const Operand zero = {};
+            const int ar = lane & 15;
+            Operand fa = ar < 8 ? *(const Operand*)(&qf[ar][k]) : zero;
+            const int ki = kt * 16 + ar, qp = start + ki;
+            Operand fb = zero;
+            if (ki < n) {
+                const f16* key = qp >= a.pos0 ? (const f16*)(a.fresh + (i64)(qp - a.pos0) * KEY_LEN * 2)
+                                              : (const f16*)(a.ring + (i64)qp * KEY_LEN * 2);
+                fb = *(const Operand*)(key + k);
+            }
+            acc = mmul(fa, fb, acc);
+          #endif
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          #if RDNA4
+            const int hh = 8 * (lane >> 4) + i;
+          #else
+            const int hh = 2 * i + (lane >> 4);
+          #endif
+            const int ki = kt * 16 + (lane & 15);
+            if (hh < 8 && ki < n) logits[hh][ki] = acc[i] * KQ_SCALE;
+        }
+    }
+    barrier();
+    {
+        const int h = wave;
+        f32* lg = logits[h];
+        f32 mx = -__builtin_inff();
+        for (int i = lane; i < n; i += 32) { const f32 v = lg[i]; if (v > mx) mx = v; }
+        mx = warp_max(mx);
+        const f32 sk = a.sinks[head + h];
+        if (sk > mx) mx = sk;
+        f32 ss = 0;
+        for (int i = lane; i < n; i += 32) { const f32 w = __ocml_exp_f32(lg[i] - mx); lg[i] = w; ss += w; }
+        ss = lane_sum<32>(ss) + __ocml_exp_f32(sk - mx);
+        if (lane == 0) invz[h] = ss > 0.0f ? 1.0f / ss : 0.0f;
+    }
+    barrier();
+    {
+        f32 s0[8] = {}, s1[8] = {};
+        for (int i = 0; i < n; ++i) {
+            const int qp = start + i;
+            const f16* row = qp >= a.pos0 ? (const f16*)(a.fresh + (i64)(qp - a.pos0) * KEY_LEN * 2)
+                                          : (const f16*)(a.ring + (i64)qp * KEY_LEN * 2);
+            const f32 r0 = (f32)row[l], r1 = (f32)row[l + 256];
+#pragma unroll
+            for (int h = 0; h < 8; ++h) {
+                const f32 w = logits[h][i] * invz[h];
+                s0[h] = __builtin_fmaf(w, r0, s0[h]); s1[h] = __builtin_fmaf(w, r1, s1[h]);
+            }
+        }
+        f32* qout = const_cast<f32*>(a.q) + ((i64)t * HEADS_SWA + head) * KEY_LEN;
+#pragma unroll
+        for (int h = 0; h < 8; ++h) { qout[h * KEY_LEN + l] = s0[h]; qout[h * KEY_LEN + l + 256] = s1[h]; }
+    }
+}
+
+// Matrix-unit sparse attention core: 4 heads per workgroup, 16 selected cells per wave tile.
+KERNEL WG(256) void p_attn_sparse_wmma(PAttnSparseArgs a) {
+    LDS f16 qf[4][KEY_LEN];
+    LDS f32 logits[4][TOP_K_CELLS];
+    LDS f32 invz[4];
+    const int l = tid(), lane = l & 31, wave = l >> 5, head = gid() * 4, t = gidy();
+    if (head + 3 >= HEADS_SPARSE || t >= a.T) return;
+    const int nc = a.n_cells;
+    const u32* cells = a.cells + (i64)t * nc;
+    for (int i = l; i < 4 * KEY_LEN; i += 256) {
+        const int h = i / KEY_LEN, k = i % KEY_LEN;
+        qf[h][k] = (f16)a.q[((i64)t * HEADS_SPARSE + head + h) * KEY_LEN + k];
+    }
+    barrier();
+    const int ntiles = (nc + 15) >> 4;
+#pragma unroll 1
+    for (int kt = wave; kt < ntiles; kt += 8) {
+        f32x8 acc = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll 1
+        for (int k = 0; k < KEY_LEN; k += 16) {
+          #if RDNA4
+            const Operand zero = {};
+            const int ar = lane & 15, khalf = (lane >> 4) & 1;
+            Operand fa = ar < 4 ? *(const Operand*)(&qf[ar][k + khalf * 8]) : zero;
+            const int ci = kt * 16 + ar;
+            Operand fb = zero;
+            if (ci < nc) {
+                const u32 cell = cells[ci];
+                if (cell != 0xFFFFFFFFu) {
+                    const f16* key = (const f16*)(a.cache + (i64)cell * KEY_LEN * 2);
+                    fb = *(const Operand*)(key + k + khalf * 8);
+                }
+            }
+            acc = mmul(fa, fb, acc);
+          #else
+            const Operand zero = {};
+            const int ar = lane & 15;
+            Operand fa = ar < 4 ? *(const Operand*)(&qf[ar][k]) : zero;
+            const int ci = kt * 16 + ar;
+            Operand fb = zero;
+            if (ci < nc) {
+                const u32 cell = cells[ci];
+                if (cell != 0xFFFFFFFFu) {
+                    const f16* key = (const f16*)(a.cache + (i64)cell * KEY_LEN * 2);
+                    fb = *(const Operand*)(key + k);
+                }
+            }
+            acc = mmul(fa, fb, acc);
+          #endif
+        }
+        const int ci = kt * 16 + (lane & 15);
+        if (ci < nc) {
+            const bool live = cells[ci] != 0xFFFFFFFFu;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+              #if RDNA4
+                const int hh = 8 * (lane >> 4) + i;
+              #else
+                const int hh = 2 * i + (lane >> 4);
+              #endif
+                if (hh < 4) logits[hh][ci] = live ? acc[i] * KQ_SCALE : -__builtin_inff();
+            }
+        }
+    }
+    barrier();
+    if (wave < 4) {
+        const int h = wave;
+        f32* lg = logits[h];
+        f32 mx = -__builtin_inff();
+        for (int c = lane; c < nc; c += 32) { const f32 v = lg[c]; if (v > mx) mx = v; }
+        mx = warp_max(mx);
+        const f32 sk = a.sinks[head + h];
+        if (sk > mx) mx = sk;
+        f32 ss = 0;
+        for (int c = lane; c < nc; c += 32) { const f32 w = __ocml_exp_f32(lg[c] - mx); lg[c] = w; ss += w; }
+        ss = lane_sum<32>(ss) + __ocml_exp_f32(sk - mx);
+        if (lane == 0) invz[h] = ss > 0.0f ? 1.0f / ss : 0.0f;
+    }
+    barrier();
+    f32 s00 = 0, s01 = 0, s10 = 0, s11 = 0, s20 = 0, s21 = 0, s30 = 0, s31 = 0;
+    for (int c = 0; c < nc; ++c) {
+        const u32 cell = cells[c];
+        if (cell == 0xFFFFFFFFu) continue;
+        const f16* row = (const f16*)(a.cache + (i64)cell * KEY_LEN * 2);
+        const f32 r0 = (f32)row[l], r1 = (f32)row[l + 256];
+        const f32 w0 = logits[0][c] * invz[0], w1 = logits[1][c] * invz[1];
+        const f32 w2 = logits[2][c] * invz[2], w3 = logits[3][c] * invz[3];
+        s00 = __builtin_fmaf(w0, r0, s00); s01 = __builtin_fmaf(w0, r1, s01);
+        s10 = __builtin_fmaf(w1, r0, s10); s11 = __builtin_fmaf(w1, r1, s11);
+        s20 = __builtin_fmaf(w2, r0, s20); s21 = __builtin_fmaf(w2, r1, s21);
+        s30 = __builtin_fmaf(w3, r0, s30); s31 = __builtin_fmaf(w3, r1, s31);
+    }
+    f32* qout = const_cast<f32*>(a.q) + ((i64)t * HEADS_SPARSE + head) * KEY_LEN;
+    qout[l] = s00; qout[l + 256] = s01; qout[KEY_LEN + l] = s10; qout[KEY_LEN + l + 256] = s11;
+    qout[2 * KEY_LEN + l] = s20; qout[2 * KEY_LEN + l + 256] = s21; qout[3 * KEY_LEN + l] = s30; qout[3 * KEY_LEN + l + 256] = s31;
+}
+
+struct PVProjArgs { const f32* lat; const u8* vw; const u8* vs; f32* out; i32 heads, T; };
+KERNEL WG(256) void p_attn_v_wmma(PVProjArgs a) {
+    constexpr int TW = 2, NW = 4, P = 4, Q = 4, KS = 64;
+    constexpr int TT = TW * P * 16, NN = NW * Q * 16, NT = TW * NW * 32;
+    LDS Tile<TT, NN, KS> m;
+    const int l = tid(), wave = l >> 5, n = l & 15;
+    const int head = gid(), t0 = gidy() * TT;
+    if (head >= a.heads) return;
+    const int cnt = a.T - t0 < TT ? a.T - t0 : TT;
+    if (cnt <= 0) return;
+    const int tloc = (wave % TW) * P * 16, n0 = (wave / TW) * Q * 16;
+    const u8* w = a.vw + (i64)head * VAL_MLA * KVR;
+    const u8* s = a.vs + (i64)head * (VAL_MLA * KVR / 16);
+    Acc<4, 4> c;
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) c.c[j][i] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll 1
+    for (int k0 = 0; k0 < KVR; k0 += KS) {
+#pragma unroll
+        for (int q = l; q < TT * (KS / 8); q += NT) {
+            const int t = q / (KS / 8), off = (q % (KS / 8)) * 8;
+            f16x8 v = {0, 0, 0, 0, 0, 0, 0, 0};
+            if (t < cnt) {
+                const f32* xp = a.lat + ((i64)(t0 + t) * a.heads + head) * KEY_LEN + k0 + off;
+                v = {(f16)xp[0], (f16)xp[1], (f16)xp[2], (f16)xp[3], (f16)xp[4], (f16)xp[5], (f16)xp[6], (f16)xp[7]};
+            }
+            m.x[off / 8][t] = v;
+        }
+#pragma unroll
+        for (int q = l; q < NN * (KS / 16); q += NT) {
+            const int r = q / (KS / 16), off = (q % (KS / 16)) * 16;
+            const i64 at = (i64)k0 * NN + r * KS + off;
+            const u32x4 v = *(const u32x4*)(w + at);
+            const f16 sc = ((const f16*)s)[at >> 5];
+            f16x8 lo = {0, 0, 0, 0, 0, 0, 0, 0}, hi = lo;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const u32 b = v[i] ^ 0x80808080u;
+                const f16x2 p = i8_pair(b, 0x04010400u) * sc, qq = i8_pair(b, 0x04030402u) * sc;
+                f16x8& d = i < 2 ? lo : hi;
+                const int o = (i & 1) * 4;
+                d[o] = p.x; d[o + 1] = p.y; d[o + 2] = qq.x; d[o + 3] = qq.y;
+            }
+            m.w[off / 8][r] = lo;
+            m.w[off / 8 + 1][r] = hi;
+        }
+        barrier();
+        if (tloc < cnt) {
+#pragma unroll
+            for (int st = 0; st < KS / 16; ++st) {
+                Operand fa[P], fb[Q];
+#if RDNA4
+                const int half = (l >> 4) & 1;
+#pragma unroll
+                for (int j = 0; j < P; ++j) fa[j] = m.x[st * 2 + half][tloc + j * 16 + n];
+#pragma unroll
+                for (int i = 0; i < Q; ++i) fb[i] = m.w[st * 2 + half][n0 + i * 16 + n];
+#else
+#pragma unroll
+                for (int j = 0; j < P; ++j) { fa[j].lo = m.x[st * 2][tloc + j * 16 + n]; fa[j].hi = m.x[st * 2 + 1][tloc + j * 16 + n]; }
+#pragma unroll
+                for (int i = 0; i < Q; ++i) { fb[i].lo = m.w[st * 2][n0 + i * 16 + n]; fb[i].hi = m.w[st * 2 + 1][n0 + i * 16 + n]; }
+#endif
+#if RDNA2
+#pragma unroll
+                for (int j = 0; j < P; ++j) mmuls<false, Q>(__builtin_bit_cast(Row16, fa[j]), (const Row16 (&)[Q])fb, c.c[j]);
+#else
+#pragma unroll
+                for (int j = 0; j < P; ++j)
+#pragma unroll
+                    for (int i = 0; i < Q; ++i) c.c[j][i] = mmul(fa[j], fb[i], c.c[j][i]);
+#endif
+            }
+        }
+        barrier();
+    }
+    gemm_out<TW, P, Q>(c, [&](int t, int r, f32 v) {
+        if (t < cnt) a.out[((i64)(t0 + t) * a.heads + head) * VAL_MLA + r] = v;
+    });
 }
 
 // Format-agnostic attention kernels: used only when the tiled k_b/v_b is raw BF16/F16 instead of the Q8_0 layout.

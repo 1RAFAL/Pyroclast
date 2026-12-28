@@ -588,6 +588,20 @@ fn experts_batched(l: &mut Lab) {
         l.run("p_groups2", (LAT / 64, 2), 192, &PGroups2Args { groups: pg, dsts: pd, mid: pgm, y: pgy, kind: kkind(kind) });
         let gout = l.get::<f32>(pgy, VT * KX * LAT);
         for (j, &t) in toks.iter().enumerate() { l.same_bits(&format!("kind {kind}: p_groups token {t} equals p_experts"), &gout[dsts[j] * LAT..(dsts[j] + 1) * LAT], &poutv[dsts[j] * LAT..(dsts[j] + 1) * LAT]); }
+        let (pgm3, pgy3) = (l.room(7 * XM * 4), l.room(VT * KX * LAT * 4));
+        let gtasks: Vec<i32> = gtoks.iter().map(|&t| t * KX as i32).collect();
+        let pat = l.up(&gtasks);
+        l.run("p_groups_s1_wmma", (XM.div_ceil(128), 2), 256, &PGroups1Args { groups: pg, toks: pat, x: px, mid: pgm3, kind: kkind(kind) });
+        l.run("p_groups_s2_wmma", (LAT.div_ceil(256), 2), 256, &PGroups2Args { groups: pg, dsts: pat, mid: pgm3, y: pgy3, kind: kkind(kind) });
+        let gw = l.get::<f32>(pgy3, VT * KX * LAT);
+        for (j, &d) in gdsts.iter().enumerate() {
+            const S: usize = LAT;
+            let want: Vec<f64> = wide(&gout[d as usize * S..(d as usize + 1) * S]);
+            let at = (gtasks[j] as usize) * S;
+            l.near(&format!("kind {kind}: p_groups wmma token {}", gtoks[j]), &gw[at..at + S], &want, 2e-2);
+        }
+        hip::free(pat);
+        for p in [pgm3, pgy3] { hip::free(p); }
         let xv = x[LAT..2 * LAT].to_vec();
         let mut want = vec![0f32; LAT];
         let mut tmp = Vec::new();
@@ -1495,6 +1509,24 @@ fn prompt_parity(l: &mut Lab) {
         l.run("p_q8", (rows.div_ceil(32), t.div_ceil(8)), 256, &P8Args { w: pw1, s: ps1, x: px, y: pp, bias: 0, k: k as i32, rows: rows as i32, t: t as i32, scale: 1.25 });
         ok &= l.get::<f32>(pp, t * rows) == want;
     }
+    // Matrix-unit Q8 projection: f16 operands, f32 sums, bounds and bias.
+    let (wr, wk, wt) = (130usize, 256usize, 131usize);
+    let sw = q8_make(l, wr, wk);
+    let (pww, psw) = q8_upload(l, &sw, wr, wk);
+    let xw: Vec<f32> = (0..wt * wk).map(|_| l.num()).collect();
+    let pw = l.up(&xw);
+    let pyw = l.room(wt * wr * 4);
+    let bias: Vec<f32> = (0..wr).map(|_| l.num() * 0.1).collect();
+    let pb = l.up(&bias);
+    l.run("p_q8_wmma", (wt.div_ceil(128), wr.div_ceil(128)), 128, &P8Args { w: pww, s: psw, x: pw, y: pyw, bias: pb, k: wk as i32, rows: wr as i32, t: wt as i32, scale: 1.25 });
+    let gotw = l.get::<f32>(pyw, wt * wr);
+    let mut wantw = vec![0f64; wt * wr];
+    for t in 0..wt {
+        let row = q8_times(&sw, wr, wk, &wide(&xw[t * wk..(t + 1) * wk]));
+        for r in 0..wr { wantw[t * wr + r] = row[r] * 1.25 + bias[r] as f64; }
+    }
+    l.near("p_q8_wmma: f16 operands, f32 sums, bounds and bias", &gotw, &wantw, 5e-3);
+    for p in [pww, pw, pyw, pb] { hip::free(p); }
     let gd = l.room(rows * 4);
     let gp = l.room(VT * rows * 4);
     for t in [1usize, 2, 5, 16] {
