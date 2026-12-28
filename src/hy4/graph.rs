@@ -1186,12 +1186,18 @@ impl Engine {
         order.truncate(KX);
         let sum: f32 = order.iter().map(|&e| p[e]).sum();
         let denom = sum.max(NORM_CLAMP as f32);
+        // The 16 experts run on the pool, one job each; the merge keeps the expert order.
         let mut lat_out = vec![0f32; LATENT];
-        let mut tmp = Vec::new();
-        for &e in &order {
-            let w = p[e] / denom * EXPERT_SCALE as f32;
-            let mut y = vec![0f32; LATENT];
-            unsafe { maths::expert(m.weights(MOE * EXPERTS + e), &[lat_in.as_ptr()], &[y.as_mut_ptr()], &mut tmp); }
+        let mut ys = vec![0f32; KX * LATENT];
+        let wts: Vec<f32> = order.iter().map(|&e| p[e] / denom * EXPERT_SCALE as f32).collect();
+        let (inp, outp) = (lat_in.as_ptr() as usize, ys.as_mut_ptr() as usize);
+        self.pool.run(KX, &|j| unsafe {
+            thread_local! { static TMP: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) }; }
+            TMP.with(|tmp| maths::expert(m.weights(MOE * EXPERTS + order[j]), &[inp as *const f32], &[(outp as *mut f32).add(j * LATENT)], &mut tmp.borrow_mut()));
+        });
+        for j in 0..KX {
+            let w = wts[j];
+            let y = &ys[j * LATENT..(j + 1) * LATENT];
             for i in 0..LATENT { lat_out[i] += w * y[i]; }
         }
         s.copy_h2d(sc.dl_attn_lat, lat_out.as_ptr() as _, LATENT * 4);
