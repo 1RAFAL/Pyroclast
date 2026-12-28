@@ -7,19 +7,13 @@ The image is built on AMD's `rocm/dev-ubuntu-24.04:10.2.0-full`: a download of a
 ## Start
 
 1. Put the model in a folder, for example `~/models`. See [MODELS.md](MODELS.md).
-2. Write a file `.env` beside `compose.yaml`:
+2. Copy the example settings and change them to fit your PC:
 
    ```sh
-   VIDEO_GID=44            # getent group video
-   RENDER_GID=993          # getent group render
-   MODELS=/home/you/models
-   MODEL=NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf
-   DRAFT=/models/mtp       # folder with the draft model, or leave out
-   CTX=131072
-   RAM=42                  # GiB of RAM for the model
-   MEM_LIMIT=54g           # hard limit of the container
-   CHIPS=gfx1100           # optional: build the GPU code for your card only
+   cp .env.example .env
    ```
+
+   Each setting is explained in the file.
 
 3. Build and start:
 
