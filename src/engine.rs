@@ -478,6 +478,10 @@ impl Engine {
         for (n, us) in sum { println!("  {n:44} {:8.1} ms {:5.1} %", us / 1000.0, us / all * 100.0); }
     }
 }
+/// Whether a prompt chunk of `c` tokens is allowed when some experts stay on the SSD:
+/// explicit `--chunk` overrides the default `SSD_CHUNK` cap (VRAM buffers and `HELD` still bound it).
+fn allow_ssd_chunk(c: usize, chunk_asked: bool) -> bool { chunk_asked || c <= SSD_CHUNK }
+
 /// Bytes of RAM besides the model and parked chats, for chunks of `c` tokens and so many checkpoints.
 pub fn besides(c: usize, marks: usize) -> usize { c * (KX * 17 + XI * 6 + XO * 4) + CPU_TASKS * XO * 4 + marks * STATE + (512 << 20) }
 
@@ -542,7 +546,7 @@ impl Engine {
                 let cuts = |least: usize| std::iter::successors(Some(opt.chunk), |c| Some(c / 2)).take_while(move |&c| c >= least);
                 let fits = |wishes: &[(usize, usize)]| wishes[..if opt.ssd == Some(true) { 1 } else { wishes.len() }].iter().find_map(|&(ctx, least)| cuts(least).find(|&c| alone_at(c) <= slots(c, ctx)));
                 // otherwise the rarest experts stay on the SSD
-                let ssd = |wishes: &[(usize, usize)]| if opt.ssd == Some(false) { None } else { wishes.iter().find_map(|&(ctx, least)| cuts(least).filter(|&c| c <= SSD_CHUNK).find_map(|c| {
+                let ssd = |wishes: &[(usize, usize)]| if opt.ssd == Some(false) { None } else { wishes.iter().find_map(|&(ctx, least)| cuts(least).filter(|&c| allow_ssd_chunk(c, opt.chunk_asked)).find_map(|c| {
                     let (vram, places) = (slots(c, ctx), sizes.whole(fit(c)));
                     let held = vram + places.saturating_sub(sizes.spare());
                     (places > sizes.spare() + EXPERTS && held as f64 >= HELD * m.all() as f64).then_some((c, vram, held.min(m.all())))
@@ -3188,6 +3192,12 @@ mod tests {
         assert!(b.kv[idxb..2 * idxb].iter().all(|&x| x == 1));
         assert!(b.kv[2 * idxb..2 * idxb + kvkvb].iter().all(|&x| x == 11));
         assert!(b.kv[2 * idxb + kvkvb..].iter().all(|&x| x == 12));
+    }
+    #[test] fn explicit_chunk_overrides_ssd_cap() {
+        assert!(allow_ssd_chunk(SSD_CHUNK, false));
+        assert!(!allow_ssd_chunk(SSD_CHUNK * 2, false));
+        assert!(allow_ssd_chunk(16384, true));
+        assert!(allow_ssd_chunk(32768, true));
     }
     #[test] fn parked_branch_keeps_the_last_full_blocks() {
         let (kvb, kvkvb, idxb) = (100usize, 0usize, 0usize);
