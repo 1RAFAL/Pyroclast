@@ -317,6 +317,8 @@ Answers carry OpenAI's `usage` and llama.cpp's `timings`.
 
 **Prompt progress.** With `"stream": true` and `"return_progress": true`, `/v1/chat/completions` says how far the prompt is, the way
 [llama.cpp does](https://github.com/ggml-org/llama.cpp/commit/d7302849d26676f2a9f4b8f70c2e7e70c1b5da69): chunks with a `prompt_progress` of `total` (tokens
-of the prompt), `cache` (known from before), `processed` (known by now, `cache` included) and `time_ms` (since the request came). `processed` only
-rises, at most ten times a second, and ends at `total`. `/stats` has the same for the prompt that is being read: `"prompt": [known, all, known from
+of the prompt), `cache` (known from before), `processed` (the engine's confirmed token position, `cache` included) and `time_ms` (since the request came). `processed` only
+rises, at most ten times a second, and ends at `total`. It is reported at confirmed chunk boundaries, not estimated from layer counts. The layer-based
+chunk estimate is reverted: with a 2048-token chunk and 32 layers, layer 16 would otherwise claim 1024 tokens processed even though that layer processes
+the whole chunk. Clients can apply their own smoothing or rate heuristics if needed. `/stats` has the same for the prompt that is being read: `"prompt": [known, all, known from
 before, milliseconds of reading]`, or `null`.
