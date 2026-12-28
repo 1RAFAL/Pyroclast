@@ -1,9 +1,9 @@
 <p align="center">
-  <img src="docs/img/hero.svg" width="880" alt="Pyroclast: large AI models on one Radeon graphics card. Measured on an RX 7900 XTX. NemoChonk Nano 95B: writes 205 and reads up to 5,397 tokens per second, first token after 163 ms; Qwen4 35B-A3B: writes 298 and reads up to 7,126 tokens per second, first token after 136 ms; Muse Glimmer 1.5 30B: writes 165 and reads up to 1,603 tokens per second, first token after 162 ms; Qwen3.8-Flash-Next: writes 90 and reads up to 3,260 tokens per second, first token after 496 ms; DeepSeek V4.1 Flash: writes 48 and reads up to 2,176 tokens per second, first token after 854 ms">
+  <img src="docs/img/hero.svg" width="880" alt="Pyroclast: large AI models on one Radeon graphics card. Measured on an RX 7900 XTX. NemoChonk Nano 95B: writes 225 and reads up to 5,495 tokens per second, first token after 163 ms; Qwen4 35B-A3B: writes 306 and reads up to 7,779 tokens per second, first token after 105 ms; Muse Glimmer 1.5 30B: writes 177 and reads up to 1,682 tokens per second, first token after 134 ms; Qwen3.8-Flash-Next: writes 90 and reads up to 3,260 tokens per second, first token after 496 ms; DeepSeek V4.1 Flash: writes 48 and reads up to 2,176 tokens per second, first token after 854 ms">
 </p>
 
 <p align="center">
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.6.23-257de0" alt="Version 0.6.23"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.6.3-257de0" alt="Version 0.6.3"></a>
   <a href="docs/HARDWARE.md"><img src="https://img.shields.io/badge/GPU-RDNA%203%20%7C%20RDNA%202%20and%204%20(experimental)-ED1C24?logo=amd" alt="GPU: Radeon RDNA 3; RDNA 2 and 4 experimental"></a>
   <a href="docs/HARDWARE.md#ram-and-system"><img src="https://img.shields.io/badge/OS-Windows%2011%20%7C%20Linux-0078D4" alt="Windows 11 and Linux"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-noncommercial-lightgrey" alt="License: noncommercial"></a>
@@ -30,12 +30,6 @@ except that what you write stays on your computer.
   <sub>Version 0.6.1 with 4-bit Qwen4 and four agents at once on an RX 7900 XTX. <a href="docs/USAGE.md#page-in-the-browser">More about the page</a></sub>
 </p>
 
-**New in 0.6.23:** a new chat page that can [look things up on the internet](docs/USAGE.md#looking-things-up-on-the-internet) if you let it, a bar for long prompts, [deleting models](docs/USAGE.md#delete-a-model) and [filters for Get models](docs/USAGE.md#get-models). [Changelog](CHANGELOG.md#0623---2026-12-27)
-
-**New in 0.6.22:** [finetunes of Qwen3.8-Flash-Next](docs/MODELS.md#qwen38-flash-next-finetunes-and-other-files), and one search for all models. [Changelog](CHANGELOG.md#0622---2026-12-27)
-
-**New in 0.6.2:** a fix for very long NemoChonk chats, [longer chats in the same memory](docs/MODELS.md#a-chat-in-fewer-bits) for NemoChonk and Muse, and [NemoChonk in 2 and 3 bits](docs/MODELS.md#nemochonk-in-2-and-3-bits-gsq-rco). [What else changed](CHANGELOG.md#062---2026-12-26)
-
 > [!NOTE]
 > **Testers wanted:** the page on Linux, where it has not been tried yet; [NemoChonk and 8-bit Qwen4 with 32 GB of RAM](docs/bench-results/2026-12-23-experts-on-ssd/README.md) and an SSD, and
 > [4-bit Qwen4 with 32 GB](docs/bench-results/2026-12-22-table-on-ssd/README.md) and a 12 or 16 GB card, both only measured by limiting a bigger PC ([tell us how it goes](https://github.com/AlienTekOrigin/Pyroclast/issues/29));
@@ -58,10 +52,10 @@ The longest chat is what fitted on a card with 24 GB, with the smallest file of 
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/models-dark.svg">
-  <img src="docs/img/models-light.svg" width="880" alt="Pyroclast against another engine. NemoChonk Nano 95B against Valinor: writes 205 instead of 154 tokens per second, reads 5,001 instead of 2,588. Qwen4 35B-A3B, 4-bit against Avalon: writes 298 instead of 157 tokens per second, reads 6,631 instead of 3,987. Qwen4 35B-A3B, 8-bit against Avalon: writes 203 instead of 122 tokens per second, reads 6,095 instead of 4,068. Qwen4 35B-A3B, 3-bit against Avalon: writes 305 instead of 169 tokens per second, reads 6,691 instead of 5,321. Muse Glimmer 1.5 30B, 4-bit against Avalon: writes 165 instead of 84 tokens per second, reads 1,572 instead of 1,090. Muse Glimmer 1.5 30B, 3-bit against Avalon: writes 240 instead of 107 tokens per second, reads 1,502 instead of 1,074. Qwen3.8-Flash-Next, 4-bit against Avalon: writes 90 instead of 69 tokens per second, reads 2,716 instead of 2,022. DeepSeek V4.1 Flash, 2-bit, not compared: writes 48 tokens per second, reads 1,549.">
+  <img src="docs/img/models-light.svg" width="880" alt="Pyroclast against another engine. NemoChonk Nano 95B against Valinor: writes 225 instead of 154 tokens per second, reads 5,175 instead of 2,588. Qwen4 35B-A3B, 4-bit against Avalon: writes 306 instead of 157 tokens per second, reads 7,287 instead of 3,987. Qwen4 35B-A3B, 8-bit against Avalon: writes 211 instead of 122 tokens per second, reads 6,550 instead of 4,068. Qwen4 35B-A3B, 3-bit against Avalon: writes 324 instead of 169 tokens per second, reads 7,309 instead of 5,321. Muse Glimmer 1.5 30B, 4-bit against Avalon: writes 177 instead of 84 tokens per second, reads 1,650 instead of 1,090. Muse Glimmer 1.5 30B, 3-bit against Avalon: writes 241 instead of 107 tokens per second, reads 1,548 instead of 1,074. Qwen3.8-Flash-Next, 4-bit against Avalon: writes 90 instead of 69 tokens per second, reads 2,716 instead of 2,022. DeepSeek V4.1 Flash, 2-bit, not compared: writes 48 tokens per second, reads 1,549.">
 </picture>
 
-Reading speed depends on the length of the prompt, and the lead shrinks with longer ones: with Qwen4 in 8 bits, the two engines are about equal at 32K tokens.
+Reading speed depends on the length of the prompt, and the lead shrinks with longer ones: with Qwen3.8-Flash-Next, the two engines are about equal at 32K tokens.
 Pyroclast itself no longer slows down with long prompts of Qwen4: [130,000 tokens are read as fast as 32,000](docs/bench-results/2026-12-22-long-prompts/README.md).
 One quick run each, so small differences mean nothing. Avalon cannot run DeepSeek V4.1 Flash, so there is no comparison for it.
 
@@ -69,11 +63,13 @@ One quick run each, so small differences mean nothing. Avalon cannot run DeepSee
 
 **[All numbers](docs/BENCHMARKS.md)** · [NemoChonk](docs/benchmarks/nemochonk.md) · [Qwen4](docs/benchmarks/qwen4.md) · [Muse Glimmer](docs/benchmarks/muse.md) · [Qwen3.8-Flash-Next](docs/benchmarks/flash-next.md) · [DeepSeek](docs/benchmarks/deepseek.md) · [from version to version](docs/benchmarks/versions.md)
 
+**On other PCs:** [speeds measured by users](docs/benchmarks/community.md), by model and graphics card, from the RX 6800M in a laptop to the RX 7900 XTX.
+
 ## Will it run on my PC?
 
 | | Graphics card | Processor | System |
 | --- | --- | --- | --- |
-| ✅ **Tested**, some with [certain models only](docs/HARDWARE.md#graphics-cards) | RX 7900 XTX, RX 7900 XT, RX 7800 XT, RX 9070 XT, RX 9060 XT, RX 6800 XT | Ryzen 9 9950X3D and 5950X, Ryzen 7 5700X, 5800X3D and 7700 | Windows 11, Windows 10 (one report), Linux (the page not yet) |
+| ✅ **Tested**, some with [certain models only](docs/HARDWARE.md#graphics-cards) | RX 7900 XTX, RX 7900 XT, RX 7800 XT, RX 9070 XT, RX 9060 XT, RX 6950 XT, RX 6800 XT, RX 6800M | Ryzen 9 9950X3D and 5950X, Ryzen 7 5700X, 5800X3D and 7700 | Windows 11, Windows 10 (one report), Linux (the page not yet) |
 | 🟡 **Should work** | other RX 7000 and Radeon PRO W7000 | any other with AVX2 | |
 | 🧪 **Experimental** | other RX 6000 from the RX 6600 up, other RX 9000, graphics inside Ryzen processors | | |
 | ❌ **No** | RX 6500 XT, RX 6400, RX 5000 and older, NVIDIA, Intel | without AVX2, ARM | macOS |
@@ -93,6 +89,8 @@ git clone https://github.com/AlienTekOrigin/Pyroclast
 cd Pyroclast
 cargo build --release
 ```
+
+That builds for the graphics card in your PC. After changing the card, or to run the program on another PC, build again with `$env:PYROCLAST_CHIPS="all"`, which takes much longer. [More build options](docs/DEVELOPMENT.md)
 
 **3. Double-click `open-pyroclast.bat`.** The page opens in your browser and leads through the rest: it checks your PC, shows which models fit, downloads the one you
 choose and starts it. Close programs that use a lot of graphics memory first.

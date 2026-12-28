@@ -123,7 +123,7 @@ fn kv_kv_block(kv: Kv) -> usize { ATTN * kv_kv_layer(kv) }
 /// Bytes of keys and values of one layer in one block, without the raw indexer keys that staging does not carry.
 fn kv_stage_layer(kv: Kv) -> usize { KV_POS * (kvq::per_position(kv) - 64 - 256) }
 const VT: usize = 6; // most tokens in one decode pass: one real token and the guesses; more would not fit into the registers
-const DRAFTS: usize = 3; // guesses in a row from the draft head
+const DRAFTS: usize = 5; // guesses in a row from the draft head, as long as they are likely enough (`bar`); passes of four, on small cards, have room for 3
 const SEEN: usize = 2048; // pairs the draft head attends to; kernels know this number too
 const SHORT: usize = 32768; // the draft head only proposes the most common tokens: the first rows of the output head
 /// Tokens and milliseconds per pass, without and with guesses, until some have been timed; and the longest that one counts.
@@ -401,6 +401,8 @@ fn old_gdn() -> bool {
     static P: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *P.get_or_init(|| std::env::var("PYROCLAST_PROMPT_GDN").is_ok_and(|v| v == "fp32") && { eprintln!("linear attention of prompts: FP32 kernels"); true })
 }
+/// Threads in a group of p_flash and its like: FL_W in kernels/qwen4.cpp.
+fn flash_group(kv: Kv) -> u32 { if kv == Kv::F16 { 64 } else { 128 } }
 pub fn attn_test(pos: usize, t: usize, chosen: bool, kind: Kv) -> Result<(), String> {
     use crate::gguf::{f16_to_f32, f32_to_f16};
     const AD: usize = 256;
@@ -464,7 +466,7 @@ pub fn attn_test(pos: usize, t: usize, chosen: bool, kind: Kv) -> Result<(), Str
     let a = AttnA { x: dx, kv: block + kvb as Ptr, q: dq, iq: 0, nq: 0, nk: 0, niq: 0, nik: 0, rot: 0, y: dy, score: 0, blocks: 0, list: if chosen { dl } else { 0 }, dots, part, placed: 0, shift: 0, place: 0,
         layer: 0, pos: pos as i32, t: t as i32, chunk: 64, stride: 1, eps: 0.0 };
     let most = keys.iter().map(|l| l.len()).max().unwrap();
-    let flash = || { s.launch(k[0], (N_FLASH, t as u32), 128, &a); s.launch(k[5], (NA, t as u32), 256, &a); };
+    let flash = || { s.launch(k[0], (N_FLASH, t as u32), flash_group(kind), &a); s.launch(k[5], (NA, t as u32), 256, &a); };
     let old = || {
         let b = AttnA { y: dy2, dots: dots2, part: part2, ..a };
         s.launch(k[1], (groups(most, 64), t as u32), 32, &b);
@@ -485,7 +487,7 @@ pub fn attn_test(pos: usize, t: usize, chosen: bool, kind: Kv) -> Result<(), Str
     // kernels' chunks of weights x values
     let chunks = KEYS / 64;
     let (mut ml, mut parts, mut old_parts) = (vec![0f32; t * FA_SPLIT as usize * AH * 2], vec![0f32; t * FA_SPLIT as usize * AH * AD], vec![0f32; t * chunks * AH * AD]);
-    s.launch(k[0], (N_FLASH, t as u32), 128, &a);
+    s.launch(k[0], (N_FLASH, t as u32), flash_group(kind), &a);
     s.copy_d2h(ml.as_mut_ptr() as _, dots, ml.len() * 4);
     s.copy_d2h(parts.as_mut_ptr() as _, part, parts.len() * 4);
     { let b = AttnA { y: dy2, dots: dots2, part: part2, ..a }; s.launch(k[1], (groups(most, 64), t as u32), 32, &b); s.launch(k[2], (NA, t as u32), 256, &b); s.launch(k[3], (groups(most, 64), t as u32), 32, &b); }
@@ -588,7 +590,9 @@ pub fn chats_test() -> Result<(), String> {
             let to: [Ptr; VT] = std::array::from_fn(|t| b[0] + (t * state) as Ptr);
             let g = GdnA { x: df, conv: df, a: db, dt: df, norm: df, out: b[1], st: [0; RING], c: 0, s: CONV as u64, ring: 0, t: n as i32, eps: 1e-6 };
             let a = AttnA { x: df, kv: 0, q: b[4], iq: b[5], nq: df, nk: df, niq: df, nik: df, rot: drot, y: b[2], score: b[6], blocks: b[7], list: 0, dots: b[8], part: b[9], layer: 3, pos: 0, t: n as i32, chunk: 32, stride: (END / 4) as i32, eps: 1e-6, placed: 0, shift: 0, place: 0 };
-            let turned = |c: usize| (c * 5 % 3) as i32; // as after pictures
+            // The indexer turns a finished block at its first position (pos - 3).
+            // A simulated picture shift in the first block would turn before position zero.
+            let turned = |c: usize| if chats[c].1 < 4 { 0 } else { (c * 5 % 3) as i32 };
             if together == 1 {
                 let c = ChatsA { first: std::array::from_fn(|i| first.get(i).copied().unwrap_or(n) as i32), chats: chats.len() as i32, from: std::array::from_fn(|i| from.get(i).copied().unwrap_or(0)), to };
                 s.launch(k("c_gdn"), (NV * chats.len() as u32, 1), 256, &GdnChats { g, c });
@@ -1867,8 +1871,8 @@ fn spill_test_kind(module: &Module, kv: Kv) -> Result<(), String> {
     };
     s.zero(fd0, fd_len); s.zero(fd1, fd_len);
     s.zero(fp0, fp_len); s.zero(fp1, fp_len);
-    s.launch(k(&flash_n), ((2 * FLASH_SPLIT) as u32, at as u32), 128, &fan);
-    s.launch(k(&flash_s), ((2 * FLASH_SPLIT) as u32, at as u32), 128, &fas);
+    s.launch(k(&flash_n), ((2 * FLASH_SPLIT) as u32, at as u32), flash_group(kv), &fan);
+    s.launch(k(&flash_s), ((2 * FLASH_SPLIT) as u32, at as u32), flash_group(kv), &fas);
     s.sync();
     check(&format!("flash_list dots {kv:?}"), fd0, fd1, fd_len)?;
     check(&format!("flash_list part {kv:?}"), fp0, fp1, fp_len)?;
@@ -1878,8 +1882,8 @@ fn spill_test_kind(module: &Module, kv: Kv) -> Result<(), String> {
     an2.y = y0; as2.y = y1;
     s.zero(fd0, fd_len); s.zero(fd1, fd_len);
     s.zero(fp0, fp_len); s.zero(fp1, fp_len);
-    s.launch(k(&flash_plain_n), ((2 * FLASH_SPLIT) as u32, at as u32), 128, &an2);
-    s.launch(k(&flash_plain_s), ((2 * FLASH_SPLIT) as u32, at as u32), 128, &as2);
+    s.launch(k(&flash_plain_n), ((2 * FLASH_SPLIT) as u32, at as u32), flash_group(kv), &an2);
+    s.launch(k(&flash_plain_s), ((2 * FLASH_SPLIT) as u32, at as u32), flash_group(kv), &as2);
     s.sync();
     check(&format!("flash dots {kv:?}"), fd0, fd1, fd_len)?;
     check(&format!("flash part {kv:?}"), fp0, fp1, fp_len)?;
@@ -2123,10 +2127,10 @@ impl Engine {
         let (lk, s, c) = (self.look(), self.main, t.t as u32);
         if let Some(sl) = self.sk.map(|sk| sk.look(self.opt.kv)) {
             let ts = self.spill_args(*t);
-            s.launch(if t.list != 0 { sl.flash_list } else { sl.flash }, (N_FLASH, c), 128, &ts);
+            s.launch(if t.list != 0 { sl.flash_list } else { sl.flash }, (N_FLASH, c), flash_group(self.opt.kv), &ts);
             s.launch(sl.flash_sum, (NA, c), 256, t);
         } else {
-            s.launch(if t.list != 0 { lk.flash_list } else { lk.flash }, (N_FLASH, c), 128, t);
+            s.launch(if t.list != 0 { lk.flash_list } else { lk.flash }, (N_FLASH, c), flash_group(self.opt.kv), t);
             s.launch(lk.flash_sum, (NA, c), 256, t);
         }
     }

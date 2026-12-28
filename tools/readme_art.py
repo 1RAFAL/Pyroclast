@@ -6,7 +6,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 RESULTS = ROOT / "docs/bench-results"
-VERSIONS = sorted((d for d in RESULTS.iterdir() if re.fullmatch(r"v\d+\.\d+\.\d+", d.name)), key=lambda d: [int(x) for x in d.name[1:].split(".")])
+# oldest first, in the order of the changelog and not of the numbers: 0.6.3 came after 0.6.25
+ORDER = re.findall(r"^## (\d+\.\d+\.\d+)", (ROOT / "CHANGELOG.md").read_text(encoding="utf8"), re.M)[::-1]
+VERSIONS = sorted((d for d in RESULTS.iterdir() if d.name[1:] in ORDER), key=lambda d: ORDER.index(d.name[1:]))
 QWEN, QWEN3, MUSE, NEXT, MUSE3 = (RESULTS / d for d in ("2026-12-21-betterbench-qwen4-4bit-8bit", "2026-12-22-qwen4-3bit", "2026-12-22-betterbench-muse", "2026-12-24-flash-next-avalon", "2026-12-25-muse-3bit-avalon"))
 VALINOR = RESULTS / "2026-12-25-nemochonk-valinor"
 # name: as short as possible; image and page: docs/img/IMAGE-*.svg, docs/benchmarks/PAGE.md; writing, reading: the other engine's setups, name and saved
@@ -35,8 +37,9 @@ SOLO = {"deepseek": dict(name="DeepSeek V4.1 Flash", title="DeepSeek V4.1 Flash,
 NEW = max((v for v in VERSIONS if (v / "nemochonk-reading.json").exists()), key=VERSIONS.index)  # the newest that ran with the older models; one that only adds models has no such runs
 number = lambda d: d.name[1:]
 CODING = RESULTS / "2026-12-23-copies"  # MODEL-VERSION.json: six requests of a coding tool (coding.py), for versions that change how fast code is written
-AGAINST = {"0.5.5": "0.5.3", "0.5.12": "0.5.5"}  # the version the newest one is compared with, if not the measured one before it
+AGAINST = {"0.5.5": "0.5.3", "0.5.12": "0.5.5", "0.6.3": "0.6.25"}  # the version the newest one is compared with, if not the measured one before it
 STANDS_IN = {"0.5.3": "0.5.2"}  # versions without a BetterBench run, and the version as fast as them whose run is shown instead; chart and tables say so
+SEVERAL = {"0.6.3": ", the middle one of three for NemoChonk"}  # what the chart says about runs that were repeated
 OUT = ROOT / "docs/img"
 FONT = "font-family=\"'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif\""
 TASKS = {"json": "JSON", "file_edit": "File edit", "math": "Math", "code": "Code", "summarization": "Summary", "prose": "Prose", "reasoning": "Reasoning", "chat": "Chat"}
@@ -239,10 +242,10 @@ def progress(new, cells):
         else:
             for i, m in enumerate(NAMES): b.stat(x + i % 3 * (cw + 14), 100 + i // 3 * 116, cw, 102, f"{NAMES[m]}: reading", change(gain(m), 1), "First token after {:.0f} ms, before {:.0f} ms".format(*first(m)), False)
         names = [f"Version {number(new)}", f"Version {told}" + (f" (run of {number(old)})" if lent else "")]
-        y = 218 + down + b.panel(x, 218 + down, w, "Reading", "Prompt tokens per second, by length of the prompt \u00b7 BetterBench, median of 8 prompts \u00b7 higher is better", names, read, top(read, 1000), 1000, 158, 84, versions=len(depths))
-        y += 16 + b.panel(x, y + 16, w, "Writing", "Tokens per second \u00b7 BetterBench, weighted average of 8 tasks, 5 passes each \u00b7 higher is better", names, write, top(write, 50), 50, 158, 84, versions=len(write))
+        y = 218 + down + b.panel(x, 218 + down, w, "Reading", "Prompt tokens per second, by length of the prompt \u00b7 BetterBench, median of 8 prompts \u00b7 higher is better", names, read, top(read, 1000), 1000, 178, 84, versions=len(depths))
+        y += 16 + b.panel(x, y + 16, w, "Writing", "Tokens per second \u00b7 BetterBench, weighted average of 8 tasks, 5 passes each \u00b7 higher is better", names, write, top(write, 50), 50, 178, 84, versions=len(write))
         if lent: b.text(x + 4, y + 26, f"BetterBench was not run with {told}. The run of {number(old)}, which is as fast, is shown for it.", 12.5, True)
-        b.foot(x + 4, y + (45 if lent else 26), 0, True, "One quick run per version. The texts written differ from run to run, so a few percent mean nothing.")
+        b.foot(x + 4, y + (45 if lent else 26), 0, True, f"One quick run per version{SEVERAL.get(number(new), '')}. The texts written differ from run to run, so a few percent mean nothing.")
         b.save(f"versions-{mode}", y + (81 if lent else 62), label)
     return label
 

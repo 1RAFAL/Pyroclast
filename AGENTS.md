@@ -19,7 +19,7 @@ Layout:
 - Tokens per pass: `VT` in each `graph.rs`. Qwen4 has 6, on cards under `ROOMY` 4 (`FEW_STATES`): two more recurrent states take 130 MB, which halved the chunk of a 12 GB card.
   With 7 or 8 its kernels spill registers, and a pass costs more per token than with 6. Tests must not assume that `VT` divides anything
 - `src/muse/` Muse Glimmer: a dense model that lies in VRAM as a whole, so it has an engine of its own (`engine.rs`), its draft model
-  (`draft.rs`), chat layout (`chat.rs`) and picture reader (`eyes.rs`). Kernels: `kernels/muse.cpp`, `kernels/museeyes.h`
+  (`draft.rs`), chat layout (`chat.rs`), several chats at once (`chats.rs`) and picture reader (`eyes.rs`). Kernels: `kernels/muse.cpp`, `kernels/museeyes.h`
 - `src/qwen4/nv.rs` Qwen4 files with NVFP4 experts (made for the Ember engine: experts NVFP4, word table FP8, the rest Q8_0). Their word
   table takes 19.6 GiB of RAM, so with 32 GB most of their experts live in VRAM alone (`src/store.rs`): they are loaded like any others.
   `src/qwen4/kvq.rs` keys and values of the context in 8 or 4 bits (`--kv int8|nvfp4|q4_0`), the same rounding as the kernels, and its tests
@@ -54,6 +54,7 @@ Layout:
   (override with `PYROCLAST_ROCM`; without that folder also what `HIP_PATH` or `ROCM_PATH` name) once per chip: RDNA 2 (gfx1030 to 1032), 3 (gfx1100 to 1103), 3.5 (gfx1150 to 1153), 4 (gfx1200, 1201).
   `src/hip.rs` picks the card and its code. What differs on RDNA 4 is behind `RDNA4` in `kernels/prelude.h`,
   what replaces the matrix units on RDNA 2 behind `RDNA2` (`mmuls`)
+- `PYROCLAST_KERNELS` (like `PYROCLAST_CHIPS`) builds only the named kernel variants; the others are embedded empty and `Module::load` refuses them with a message naming the included ones.
 - `tools/server_test.py` checks a running server from outside; `tools/bench.py` the standard benchmark
 
 Rules of the road:
@@ -73,8 +74,9 @@ Rules of the road:
   `PYROCLAST_ANY=mix` also turns the MXFP4 experts into other formats without changing a number. Never index an array of registers with a number known only at run time: it goes to scratch memory, six
   times as slow.
 - `Model::fits` (NemoChonk) and `Model::formats` (Qwen4) answer from the header alone whether a file can run. The page in the browser asks them; keep them free of reads and of the card.
-- `COST` in the `experts.rs` files (how long the processor takes for an expert of a prompt) holds for the Ryzen 9 9950X3D. `time_cpu` in `engine.rs` times
-  the processor at the start and scales it, by `TIMED`, what the same function finds on that PC. After a change to the CPU kernels measure `TIMED` again:
+- `COST` in the `experts.rs` files (how long the processor takes for an expert of a prompt) holds for the Ryzen 9 9950X3D. Without `--prefill-cpu-cost*`,
+  `time_cpu` in `engine.rs` times the processor at the start and the CPU/PCIe split uses those times directly, except on a processor about as fast as that one, which keeps `COST`. `TIMED` is the baseline for the printed
+  pace (and for GPU RAM sharing); fixed costs (`--prefill-cpu-cost*`) use `COST` with pace (1, 1). After a change to the CPU kernels measure `TIMED` again:
   `PYROCLAST_PACE=1` prints it.
 - New kinds of files or of KV must leave the code of the others alone: compare the disassembly of all their kernels before and after
   (the f16 `a_val` and `p_attn_exact` are kept apart from their 4-bit twins for this reason, and int8 has kernels of its own:
@@ -151,6 +153,9 @@ Rules of the road:
   headers that are included twice (`gdp.h`, `attend.h`, `gdn.h`, `lookup.h`), so that the latter stay what they are. `chats-test` compares both, bit for bit;
   `same --slots 4` compares whole texts (Flash-Next needs `PYROCLAST_SHARE=0` for that: who calculates an expert depends on how many are missing).
   `tools/server_test.py --only-slots` with `serve --slots 4 --card 12` covers cancelling, queueing, pictures and chats that outgrow the card
+- Muse has slots of its own (`src/muse/chats.rs`, kernels `j_*` in `kernels/musejoint.h`): blocks with a window have a ring per slot, the others share one memory in which
+  every chat has a stretch that grows and moves. After a stretch gets another beginning, `tell` must run, or `m_move` moves the keys of another chat. `same --slots 4 --ctx 16384`
+  makes them move. Compare texts only between chats that were read the same way: going on from a checkpoint cuts the prompt elsewhere, which rounds differently
 - Before calling a change done: `cargo test --release`, `python tools/server_test.py` against a
   running server, and `tools\run.ps1 "same --at 5000" 150` with the server stopped.
 

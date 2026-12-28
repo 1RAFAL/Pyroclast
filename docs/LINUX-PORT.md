@@ -139,6 +139,17 @@ grep AnonHugePages /proc/"$pid"/smaps_rollup
 
 Remove the environment line and restart the service to restore the default.
 
+## Slow starts on a PC that has been on for long
+
+[One owner](https://github.com/AlienTekOrigin/Pyroclast/issues/100) of an RX 7800 XT with 62 GB of RAM saw the same model load in 18 to 20 seconds after a restart and in 117 to 314 after hours
+of use: the system had hardly any large free blocks of RAM left to page-lock. Asking Linux to put the free RAM together before the start brought it down to 85:
+
+```
+echo 1 | sudo tee /proc/sys/vm/compact_memory
+```
+
+Measured with 0.5.10. Pyroclast does not do this itself, because it needs administrator rights.
+
 ## Notes
 
 - On this host the GPU is power-capped at its stock 303 W; prefill and decode rates vary with card clock state.

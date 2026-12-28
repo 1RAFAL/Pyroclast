@@ -2,6 +2,52 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
+## 0.6.3 - 2026-12-28
+
+Same quality: nothing here uses fewer bits, leaves something out or approximates more than before.
+
+**Faster**
+- **Qwen4** reads 4 to 11% and writes 4 to 8% faster. It now guesses up to five words in a row instead of three, and so does Qwen3.8-Flash-Next.
+- **NemoChonk** writes 2% faster, and more on cards with 12 to 20 GB. It reads 1 to 4% faster.
+- **Muse Glimmer** writes 2 to 7% faster, by [fritanga](https://github.com/fritanga) (#116), and reads up to 4% faster. Two of the ideas for reading, to fetch the next numbers early and to show
+  the draft model a prompt all at once, and a part of the code are [fritanga](https://github.com/fritanga)'s too (#107).
+
+**Much shorter builds**
+- `cargo build --release` finds the graphics card in your PC and builds for that one only, no longer for all 13 chips. Nothing has to be set. After changing the card, or for a program that others are to run, `PYROCLAST_CHIPS=all`
+  builds for every card; a program without code for your card says so and names the setting.
+- The program itself is compiled in parts side by side. On a Ryzen 9 9950X3D a first build now takes under two minutes; the engine measured as fast as before with NemoChonk, Flash-Next and DeepSeek, which calculate on the processor too.
+- `PYROCLAST_KERNELS=muse` builds the GPU code of one model only. By [PzaThief](https://github.com/PzaThief) (#111).
+
+**Fixed**
+- **Experts on the SSD:** while a long prompt was read, Pyroclast could wait for an expert that nobody had asked the drive for, and ended after a minute. It asks again now.
+  By [ciskje](https://github.com/ciskje) (#118, #101).
+- **Muse Glimmer:** calls of tools under a longer name, such as `functions.exec` for `exec`, reach the tool. By [petzlux](https://github.com/petzlux) (#113).
+
+## 0.6.25 - 2026-12-28
+
+**New**
+- **Long chats can outlast a restart:** with **Chats kept on the SSD** in the settings (`--keep-chats`) they are saved while nothing else is to do and come back by themselves. Off at first.
+  Programs can also save and restore a chat by request, as with llama.cpp and Strata (`--slot-save-path`). [More](docs/USAGE.md#chats-that-outlast-a-restart). (#89)
+- **Several agents:** choose who comes first **while a long prompt is read** (`--turns`): the prompt, as before, equal shares, or the answers. [Numbers](docs/USAGE.md#several-agents-at-once). (#99)
+- Streamed answers send a sign of life after 15 seconds of silence, so that a proxy does not cut them off. By [tuukka-miettinen](https://github.com/tuukka-miettinen) (#95).
+
+**Better**
+- **NemoChonk** splits the work of reading a prompt between processor and graphics card by the times it measured, which helps with slower processors. By [NickyADuck](https://github.com/NickyADuck) (#109).
+- **Muse Glimmer:** its draft model runs faster. By [fritanga](https://github.com/fritanga) (#108).
+- Long numbers in logs, and large files in tool results, are prepared faster. By [tuukka-miettinen](https://github.com/tuukka-miettinen) (#96, #97).
+
+**Fixed**
+- **Experts or the word table on the SSD:** a drive that refuses reads for a moment no longer ends Pyroclast. It tries again, for up to a minute while a prompt is read. In the middle of writing an answer it still has only about a second. (#101)
+- **Error 719 at the start, or a PC that restarts then:** the next start locks less RAM, by itself. (#48)
+- A path to a model file that does not exist is reported, instead of another file from that folder being opened. By [tuukka-miettinen](https://github.com/tuukka-miettinen) (#94).
+- `chats-test` no longer asks for impossible positions. By [tuukka-miettinen](https://github.com/tuukka-miettinen) (#93).
+
+## 0.6.24 - 2026-12-27
+
+**New**
+- **Several agents at once with Muse Glimmer,** with `--slots` or **Agents at once** in the settings: eight agents get [about 2.4 times as much in total](docs/bench-results/2026-12-27-muse-several-chats/README.md) as one, and each gets
+  the text it would get alone. It works with chat memory in fewer bits (`--kv`) too, but not with `--kv-spill`.
+
 ## 0.6.23 - 2026-12-27
 
 **New**

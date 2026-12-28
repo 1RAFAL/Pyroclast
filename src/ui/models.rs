@@ -67,12 +67,7 @@ fn files(dir: &Path, deep: usize, out: &mut Vec<(PathBuf, u64)>) {
 /// "Name-00002-of-00003.gguf" as (Name, 2, 3); a file in one piece as (Name, 1, 1).
 pub fn part(file: &str) -> (&str, usize, usize) {
     let stem = file.get(..file.len().saturating_sub(5)).unwrap_or(file); // without .gguf
-    let split = || {
-        let (rest, of) = stem.rsplit_once("-of-")?;
-        let (name, n) = rest.rsplit_once('-')?;
-        (n.len() == 5 && of.len() == 5).then_some((name, n.parse().ok()?, of.parse().ok()?))
-    };
-    split().unwrap_or((stem, 1, 1))
+    gguf::split_part(stem).unwrap_or((stem, 1, 1))
 }
 
 /// A file name as (model, quantization, bits): "Qwen4-35B-A3B-UD-Q8_K_XL" is Qwen4-35B-A3B in UD-Q8_K_XL, 8 bits.

@@ -9,7 +9,7 @@ const fn o(name: &'static str, label: &'static str, who: &'static str, values: &
 /// Who moves graphics memory to RAM when the card is full.
 const MOVER: &str = if cfg!(windows) { "Windows" } else { "the driver" };
 
-pub const OPTIONS: [Opt; 21] = [
+pub const OPTIONS: [Opt; 23] = [
     o("ctx", "Longest chat", "nqm", &[("", "automatic"), ("16384", "16K tokens"), ("32768", "32K tokens"), ("65536", "64K tokens"), ("98304", "96K tokens"), ("131072", "128K tokens"), ("196608", "192K tokens"), ("262144", "256K tokens"), ("393216", "384K tokens"), ("524288", "512K tokens"), ("786432", "768K tokens"), ("1048576", "1024K tokens")],
         "How long one chat can get. Shorter leaves more room on the card for experts. Your chat program has a limit of its own: it must not be higher than this one."),
     o("kv-spill", "Old chat parts in RAM", "nqm", &[("", "off"), ("1", "1 GiB"), ("2", "2 GiB"), ("4", "4 GiB"), ("6", "6 GiB"), ("8", "8 GiB"), ("12", "12 GiB"), ("16", "16 GiB")],
@@ -32,15 +32,19 @@ pub const OPTIONS: [Opt; 21] = [
         "Qwen4 has a large word table, 11 to 20 GiB. On the SSD it takes no RAM, and the answers are the same. Automatic uses the SSD only if RAM is short."),
     o("ssd", "Rarest experts", "nq", &[("", "automatic"), ("on", "also for longer chats"), ("off", "never on the SSD")],
         "If the experts do not fit into graphics memory and RAM together, the rarest can stay on the SSD, with the same answers. Automatic does that only if the model would not start otherwise. Prompts are then read much slower."),
-    o("slots", "Agents at once", "nq", &[("", "one"), ("2", "2"), ("3", "3"), ("4", "4"), ("6", "6"), ("8", "8")],
+    o("slots", "Agents at once", "nqm", &[("", "one"), ("2", "2"), ("3", "3"), ("4", "4"), ("6", "6"), ("8", "8")],
         "How many answers are written at the same time, for programs that run several agents. Each writes slower, all together faster. They share the chat memory; one alone is as fast as ever. Not together with old chat parts in RAM."),
+    o("turns", "While a long prompt is read", "nqm", &[("", "the prompt goes first"), ("even", "equal shares"), ("writing", "answers go first")],
+        "Only with several agents. If one brings a long prompt, the others write on in between, but slower. Equal shares let them write faster, answers first faster still, and the prompt then takes longer."),
     o("park", "Other chats kept ready", "nqm", &[("", "automatic (8 GiB)"), ("0", "none"), ("2", "2 GiB"), ("4", "4 GiB"), ("16", "16 GiB"), ("32", "32 GiB")],
         "RAM for chats you left for another one, so that they need not be read again when you come back."),
+    o("keep-chats", "Chats kept on the SSD", "nqm", &[("", "off"), ("8", "up to 8 GiB"), ("16", "up to 16 GiB"), ("32", "up to 32 GiB"), ("64", "up to 64 GiB"), ("128", "up to 128 GiB")],
+        "Long chats need not be read again after a restart. Pyroclast saves them while it has nothing else to do, in its folder saved-chats, and the oldest go first. The files hold what was said: delete the folder to be rid of them."),
     o("eyes", "Pictures", "nqm", &[("", "on"), ("off", "off")],
         "Whether the model can look at pictures. Its picture reader is only loaded when the first one comes, so switching it off gains little."),
     o("draft", "Draft model", "nqm", &[("", "on"), ("off", "off")],
         "The small model or head that does the guessing takes graphics memory. Without it more room is left for the model and the chat, but it writes much more slowly."),
-    o("guess", "Words guessed ahead", "nqm", &[("", "automatic (3)"), ("0", "off"), ("1", "1"), ("2", "2")],
+    o("guess", "Words guessed ahead", "nqm", &[("", "automatic"), ("0", "off"), ("1", "1"), ("2", "2"), ("3", "3")],
         "Pyroclast guesses the next words and checks them together. The text stays the same, only the speed changes. Automatic is nearly always fastest."),
     o("swaps", "Experts swapped at once", "nq", &[("", "automatic"), ("0", "none"), ("4", "4"), ("8", "8"), ("16", "16"), ("24", "24"), ("32", "32")],
         "How many experts change places between RAM and the card at a time while Pyroclast writes. More follows a new topic sooner, but keeps the card busier."),
@@ -153,7 +157,8 @@ mod tests {
         let ask = |s: &str, who| check(&J::parse(s).unwrap(), who, &old, &PC);
         assert_eq!(ask(r#"{"ctx":"70000","reserve":"","guess":"0"}"#, 'q').unwrap(), [("ctx".to_string(), "70000".to_string()), ("guess".into(), "0".into()), ("later".into(), "1".into())]);
         for bad in [r#"{"bind":"0.0.0.0"}"#, r#"{"ctx":"70001"}"#, r#"{"threads":"16"}"#, r#"{"card":"16"}"#, r#"{"ram":"64"}"#, r#"{"ctx":5}"#, r#"[1]"#] { assert!(ask(bad, 'q').is_err(), "{bad}"); }
-        assert!(ask(r#"{"slots":"2"}"#, 'm').is_err()); // not for Muse
+        assert!(ask(r#"{"swaps":"4"}"#, 'm').is_err()); // not for Muse
+        assert!(ask(r#"{"slots":"2"}"#, 'm').is_ok());
         assert!(!options(&PC).contains("[\"64\",\"64 GiB\"]") && options(&PC).contains("[\"32\",\"32 GiB\"]"));
     }
     #[test] fn keeps_the_other_models() {

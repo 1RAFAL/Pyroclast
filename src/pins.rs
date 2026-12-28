@@ -1,0 +1,117 @@
+// How much page-locked RAM this PC's graphics driver copes with.
+//
+// On some PCs the driver gives up while a model starts if much RAM is page-locked (issue 48): HIP reports error 719, or the whole PC restarts.
+// Nothing tells beforehand. So a start that locks much leaves a note beside the program, and takes it back when the model is ready. If the
+// driver gave up, or the PC has restarted since, the next start locks a quarter less, and that stays so. A start that was only closed
+// changes nothing. PYROCLAST_LOCK, a number of GiB, comes before all this.
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const GIB: f64 = (1u64 << 30) as f64;
+/// Starts that lock less than this are no suspects.
+const MUCH: usize = 8 << 30;
+/// Bytes that this program has page-locked for the model.
+pub static LOCKED: AtomicUsize = AtomicUsize::new(0);
+/// A start that locks much is under way.
+static STARTING: AtomicBool = AtomicBool::new(false);
+/// This PC gets less than it could have.
+pub static LESS: AtomicBool = AtomicBool::new(false);
+
+/// `most`: GiB that this PC gets at most. `trying`: GiB of a start that has not ended, and when it began, in seconds since 1970.
+#[derive(Default, Clone, PartialEq, Debug)]
+struct Note { most: Option<f64>, trying: Option<(f64, u64)> }
+impl Note {
+    fn parse(t: &str) -> Note {
+        let mut n = Note::default();
+        for l in t.lines() {
+            let w: Vec<&str> = l.split_whitespace().collect();
+            match w[..] { ["most", g] => n.most = g.parse().ok().filter(|g: &f64| *g >= 0.0), ["trying", g, at] => n.trying = g.parse().ok().zip(at.parse().ok()), _ => {} }
+        }
+        n
+    }
+    fn text(&self) -> String {
+        let mut t = String::new();
+        if let Some(g) = self.most { t += &format!("most {g:.2}\n"); }
+        if let Some((g, at)) = self.trying { t += &format!("trying {g:.2} {at}\n"); }
+        t
+    }
+    /// A start with `g` GiB failed.
+    fn failed(&mut self, g: f64) { self.most = Some(self.most.map_or(f64::INFINITY, |m| m).min(g * 0.75)); self.trying = None; }
+    /// What an unfinished start means, if the PC was switched on at `booted`.
+    fn learn(&mut self, booted: u64) { if let Some((g, at)) = self.trying.take() { if at < booted { self.failed(g); } } }
+}
+
+fn file() -> Option<PathBuf> { Some(std::env::current_exe().ok()?.with_file_name("page-lock.txt")) }
+fn read() -> Note { file().and_then(|f| std::fs::read_to_string(f).ok()).map_or(Note::default(), |t| Note::parse(&t)) }
+/// Reaches the drive before it returns: the PC may go down right after. Without a place to write there is no help, but no harm either.
+fn write(n: &Note) {
+    let Some(f) = file() else { return };
+    if *n == Note::default() { let _ = std::fs::remove_file(f); return; }
+    use std::io::Write;
+    let _ = std::fs::File::create(f).and_then(|mut f| { f.write_all(n.text().as_bytes())?; f.sync_all() });
+}
+fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) }
+
+/// How many of `parts` pieces of `each` bytes to page-lock.
+pub fn allow(parts: usize, each: usize) -> usize {
+    let had = LOCKED.load(Relaxed);
+    if had + parts * each < MUCH { return parts; }
+    let old = read();
+    let mut n = old.clone();
+    n.learn(now().saturating_sub(crate::win::uptime().unwrap_or(0)));
+    let parts = match n.most {
+        Some(g) if g * GIB < (had + parts * each) as f64 => {
+            LESS.store(true, Relaxed);
+            eprintln!("  page-locking at most {g:.1} GiB of RAM: with more, an earlier start failed on this PC. To try it all again, delete {}", file().map_or(String::new(), |f| f.display().to_string()));
+            parts.min(((g * GIB) as usize).saturating_sub(had) / each)
+        }
+        _ => parts,
+    };
+    let all = had + parts * each;
+    if all >= MUCH { n.trying = Some((all as f64 / GIB, now())); STARTING.store(true, SeqCst); }
+    if n != old { write(&n); }
+    parts
+}
+/// For tests: the driver "gives up" once more than so many GiB are locked.
+pub fn pretend() {
+    if std::env::var("PYROCLAST_LOCK_FAILS").ok().and_then(|v| v.parse::<f64>().ok()).is_some_and(|g| LOCKED.load(Relaxed) as f64 > g * GIB) { crate::hip::pretend(719); }
+}
+/// The driver has given up. If that was at a start with much locked RAM: GiB it had, and GiB the next start gets.
+pub fn gave_up() -> Option<(f64, f64)> {
+    if !STARTING.swap(false, SeqCst) { return None; }
+    let mut n = read();
+    let had = LOCKED.load(Relaxed) as f64 / GIB;
+    n.failed(had);
+    write(&n);
+    n.most.map(|m| (had, m))
+}
+/// The model is ready.
+pub fn ready() { if STARTING.swap(false, SeqCst) { let mut n = read(); n.trying = None; write(&n); } }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn a_failed_start_makes_the_next_one_smaller() {
+        let mut n = Note::default();
+        n.failed(29.0);
+        assert_eq!(n, Note { most: Some(21.75), trying: None });
+        n.failed(21.75);
+        assert_eq!(n.most, Some(21.75 * 0.75));
+        n.failed(40.0); // never more again
+        assert_eq!(n.most, Some(21.75 * 0.75));
+    }
+    #[test] fn only_a_restart_of_the_pc_counts() {
+        let begun = Note { most: Some(30.0), trying: Some((28.0, 1000)) };
+        let mut closed = begun.clone();
+        closed.learn(900);
+        assert_eq!(closed, Note { most: Some(30.0), trying: None });
+        let mut crashed = begun;
+        crashed.learn(1100);
+        assert_eq!(crashed, Note { most: Some(21.0), trying: None });
+    }
+    #[test] fn notes_are_read_as_written() {
+        for n in [Note::default(), Note { most: Some(21.75), trying: None }, Note { most: None, trying: Some((29.25, 1_798_000_000)) }, Note { most: Some(0.0), trying: Some((8.0, 5)) }] { assert_eq!(Note::parse(&n.text()), n); }
+        assert_eq!(Note::parse("most x\nmost\ntrying 5\n\u{0}\nmost -3"), Note::default());
+    }
+}
