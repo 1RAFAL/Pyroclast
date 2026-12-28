@@ -1492,7 +1492,7 @@ fn prompt_parity(l: &mut Lab) {
             l.run("d_q8", (rows / 8, 1), 256, &Q8Args { w: pw1, s: ps1, x: px + (i * k * 4) as Ptr, y: pd, k: k as i32, rows: rows as i32, scale: 1.25, bias: 0 });
             want.extend(l.get::<f32>(pd, rows));
         }
-        l.run("p_q8", (rows / 16, 1), 256, &P8Args { w: pw1, s: ps1, x: px, y: pp, bias: 0, k: k as i32, rows: rows as i32, t: t as i32, scale: 1.25 });
+        l.run("p_q8", (rows.div_ceil(32), t.div_ceil(8)), 256, &P8Args { w: pw1, s: ps1, x: px, y: pp, bias: 0, k: k as i32, rows: rows as i32, t: t as i32, scale: 1.25 });
         ok &= l.get::<f32>(pp, t * rows) == want;
     }
     let gd = l.room(rows * 4);
@@ -1516,7 +1516,7 @@ fn prompt_parity(l: &mut Lab) {
             l.run("d_f32_rows", (rows / 8, 1), 256, &F32RowsArgs { w: pfw, x: px + (i * k * 4) as Ptr, y: fd, k: k as i32, rows: rows as i32 });
             want.extend(l.get::<f32>(fd, rows));
         }
-        l.run("p_f32_rows", (rows / 8, 1), 256, &PF32Args { w: pfw, x: px, y: fp, k: k as i32, rows: rows as i32, t: t as i32 });
+        l.run("p_f32_rows", (rows.div_ceil(32), t.div_ceil(16)), 256, &PF32Args { w: pfw, x: px, y: fp, k: k as i32, rows: rows as i32, t: t as i32 });
         ok &= l.get::<f32>(fp, t * rows) == want;
     }
     let hw: Vec<u16> = (0..rows * k).map(|_| 0x3C00u16 ^ (l.next() as u16 & 0x03FF)).collect();

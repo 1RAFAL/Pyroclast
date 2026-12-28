@@ -37,6 +37,12 @@ template <int BITS> DEV u32 kq_codes(u32 low, u32 e0, u32 e1, int i, bool second
     if constexpr (BITS == 6) q |= (e1 >> (second ? 4 + i : i) & 0x01010101u) << 5;
     return q;
 }
+DEV f32 kq_dot4(f32 d, u32 q, f32x4 y) {
+    d = __builtin_fmaf((f32)(q & 255), y.x, d);
+    d = __builtin_fmaf((f32)(q >> 8 & 255), y.y, d);
+    d = __builtin_fmaf((f32)(q >> 16 & 255), y.z, d);
+    return __builtin_fmaf((f32)(q >> 24), y.w, d);
+}
 // weight = a * q - c, for the first and for the second 16 of a block.
 struct KScale { f32 a0, a1, c0, c1; };
 template <int BITS, class Two> DEV KScale kq_scale(u32 sc, Two d) {
