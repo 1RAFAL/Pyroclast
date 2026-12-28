@@ -294,23 +294,33 @@ impl MuseCall {
     fn reset(&mut self) { *self = MuseCall::new(std::mem::take(&mut self.to)); }
 }
 
+/// A Tekken call whose JSON arguments are being written directly.
+struct TekkenCall {
+    name: String,
+    thought: Option<String>, // text before the name, held until the first fragment
+    pending: String, // raw arguments not handed out yet
+    started: bool, // the first fragment has gone out
+}
+
 #[derive(PartialEq, Clone, Copy, Debug)]
 enum Mode { Text, Think, Name, Id, Args, /// a tool call of Qwen4, from tag to tag
     Tags }
 
 /// Takes the model's tokens one by one and cuts them into pieces.
 pub struct Answer { mode: Mode, bytes: Vec<u8>, held: String, name: String, args: String, stops: Vec<String>, one_call: bool, tools: Vec<String>, pub calls: usize, /// for Qwen4's and Muse's answers: what the tools take
-    qwen: Option<Vec<(String, J)>>, /// Muse: whether thoughts and text have been handed out
-    muse: Option<(bool, bool)>, /// the Muse call being written, if any
-    muse_call: Option<MuseCall>, /// an answer of DeepSeek
-    deep: bool, /// nothing but white space since the thoughts or the last call
-    fresh: bool, /// the model ended the answer itself
+    qwen: Option<Vec<(String, J)>>, /// for Qwen4's and Muse's answers: what the tools take
+    muse: Option<(bool, bool)>, /// Muse: whether thoughts and text have been handed out
+    muse_call: Option<MuseCall>, /// the Muse call being written, if any
+    tekken_call: Option<TekkenCall>, /// the Tekken call being written, if any
+    deep: bool, /// an answer of DeepSeek
+    fresh: bool, /// nothing but white space since the thoughts or the last call
+    /// the model ended the answer itself
     pub ended: bool }
 
 impl Answer {
     pub fn new(start: &Start, stops: Vec<String>, one_call: bool, tools: Vec<String>) -> Answer {
         let (mode, name) = match start { Start::Text => (Mode::Text, String::new()), Start::ToolName => (Mode::Name, String::new()), Start::ToolArgs(n) => (Mode::Args, n.clone()) };
-        Answer { mode, bytes: vec![], held: String::new(), name, args: String::new(), stops, one_call, tools, calls: 0, qwen: None, muse: None, muse_call: None, deep: false, fresh: false, ended: false }
+        Answer { mode, bytes: vec![], held: String::new(), name, args: String::new(), stops, one_call, tools, calls: 0, qwen: None, muse: None, muse_call: None, tekken_call: None, deep: false, fresh: false, ended: false }
     }
     /// An answer of Qwen4. `think`: it begins in the middle of a thought.
     pub fn qwen(start: &Start, stops: Vec<String>, one_call: bool, tools: Vec<String>, schemas: Vec<(String, J)>, think: bool) -> Answer {
@@ -413,7 +423,7 @@ impl Answer {
                 self.mode = Mode::Name;
             }
             tok::CALL_ID if self.mode == Mode::Name => self.mode = Mode::Id,
-            tok::ARGS if matches!(self.mode, Mode::Name | Mode::Id) => self.mode = Mode::Args,
+            tok::ARGS if matches!(self.mode, Mode::Name | Mode::Id) => { self.mode = Mode::Args; self.open_tekken(); }
             _ => {}
         }
         true
@@ -426,6 +436,10 @@ impl Answer {
             Mode::Name => self.name.push_str(s),
             Mode::Args | Mode::Tags => {
                 self.args.push_str(s);
+                if self.tekken_answer() && self.mode == Mode::Args {
+                    self.open_tekken();
+                    if self.tekken_call.is_some() { self.tekken_feed(s, out); }
+                }
                 if self.muse.is_some() && self.mode == Mode::Tags { self.muse_feed(s, out); }
                 else if self.deep && s.contains('>') && crate::deepseek::chat::over(&self.args, self.one_call) { self.end_call(out, true); self.fresh = true; return !self.one_call; }
             }
@@ -596,6 +610,71 @@ impl Answer {
         }
         if let Some(c) = &mut self.muse_call { c.reset(); }
     }
+    /// Whether this is the plain Tekken answer parser, rather than another family's tagged parser.
+    fn tekken_answer(&self) -> bool { self.qwen.is_none() && self.muse.is_none() && !self.deep }
+    /// The name is complete at ARGS. Keep any thought before it until a fragment is actually sent.
+    fn open_tekken(&mut self) {
+        if !self.tekken_answer() || self.mode != Mode::Args || self.tekken_call.is_some() { return; }
+        let raw = std::mem::take(&mut self.name);
+        let name = raw.trim();
+        if name.is_empty() { return; }
+        let (thought, name) = self.tool_name(name);
+        self.tekken_call = Some(TekkenCall { name: name.into(), thought, pending: String::new(), started: false });
+    }
+    /// Hand out everything except the last non-whitespace character. That character may be the
+    /// outer closing brace; holding it lets the last fragment close the call without duplicating it.
+    fn tekken_feed(&mut self, s: &str, out: &mut Vec<Piece>) {
+        let Some(c) = &mut self.tekken_call else { return };
+        c.pending.push_str(s);
+        let leading = if c.started { 0 } else { c.pending.len() - c.pending.trim_start().len() };
+        let content = &c.pending[leading..];
+        // Non-object arguments keep the old whole-call fallback.
+        if !c.started && !content.starts_with('{') { return; }
+        let core = content.trim_end();
+        if core.is_empty() { return; }
+        let last = core.len() - core.chars().last().unwrap().len_utf8();
+        if last == 0 { return; }
+        let args = content[..last].to_string();
+        let rest = content[last..].to_string();
+        let name = if c.started { None } else { Some(c.name.clone()) };
+        if !c.started { if let Some(thought) = c.thought.take() { out.push(Piece::Think(thought)); } }
+        out.push(Piece::CallDelta { name, args, end: false });
+        c.started = true;
+        c.pending = rest;
+    }
+    /// Finish a call whose first fragment may already have been sent. An incomplete call with no
+    /// fragments is still dropped, as it was before streaming; a started one is closed here.
+    fn end_tekken(&mut self, out: &mut Vec<Piece>, whole: bool) {
+        let raw_valid = J::parse(&self.args).is_ok();
+        let trimmed_valid = J::parse(self.args.trim()).is_ok();
+        let started = self.tekken_call.as_ref().is_some_and(|c| c.started);
+        if !whole && !raw_valid && !started {
+            self.tekken_call = None;
+            self.mode = Mode::Text;
+            self.args.clear();
+            self.name.clear();
+            return;
+        }
+        self.tekken_feed("", out);
+        let Some(c) = self.tekken_call.take() else { return };
+        self.mode = Mode::Text;
+        let raw = std::mem::take(&mut self.args);
+        if c.started {
+            let tail = c.pending.trim_end().to_string();
+            // With `whole`, the old parser did not validate and emitted the trimmed raw text.
+            // On a cut-off answer, add the missing outer close after fragments have gone out.
+            let args = if whole || trimmed_valid { tail } else if tail.is_empty() { "}".into() } else { tail + "}" };
+            self.calls += 1;
+            out.push(Piece::CallDelta { name: None, args, end: true });
+        } else if let Some(thought) = c.thought { out.push(Piece::Think(thought)); }
+        if !c.started && raw.trim().is_empty() {
+            self.calls += 1;
+            out.push(Piece::CallDelta { name: Some(c.name), args: "{".into(), end: false });
+            out.push(Piece::CallDelta { name: None, args: "}".into(), end: true });
+        } else if !c.started {
+            self.push_call(&c.name, &raw, out);
+        }
+    }
     fn let_go(&mut self, out: &mut Vec<Piece>) { if !self.held.is_empty() { out.push(Piece::Text(std::mem::take(&mut self.held))); } }
     /// Ends a run of ordinary text before a control token.
     fn rest(&mut self, out: &mut Vec<Piece>) -> bool {
@@ -605,6 +684,10 @@ impl Answer {
     }
     /// Hands out the tool call being written. `whole`: the model ended it itself.
     fn end_call(&mut self, out: &mut Vec<Piece>, whole: bool) {
+        if self.tekken_answer() && self.mode == Mode::Args {
+            self.open_tekken();
+            if self.tekken_call.is_some() { self.end_tekken(out, whole); return; }
+        }
         if self.mode == Mode::Tags {
             self.mode = Mode::Text;
             let raw = std::mem::take(&mut self.args);
@@ -644,21 +727,28 @@ impl Answer {
         }
         match name.find('{') { Some(i) if !had_args => self.call(name[..i].trim(), &name[i..], out), _ => self.call(name, &args, out) }
     }
+    /// Split thought text before a tool name, as `call` did before fragments were introduced.
+    fn tool_name<'a>(&self, name: &'a str) -> (Option<String>, &'a str) {
+        if self.tools.iter().any(|t| t == name) { return (None, name); }
+        // Made to call a tool at once, the model may think aloud first, right where the name belongs: "I'll look it up.get_weather"
+        let word = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
+        let found = self.tools.iter().filter(|t| name.strip_suffix(t.as_str()).is_some_and(|b| !b.ends_with(word))).max_by_key(|t| t.len());
+        if let Some(t) = found {
+            let (thought, n) = name.split_at(name.len() - t.len());
+            return (if thought.trim().is_empty() { None } else { Some(thought.trim().into()) }, n);
+        }
+        (None, name)
+    }
+    fn push_call(&mut self, name: &str, args: &str, out: &mut Vec<Piece>) {
+        let args = args.trim();
+        self.calls += 1;
+        out.push(Piece::Call { name: name.into(), args: if args.is_empty() { "{}".into() } else { args.into() } });
+    }
     fn call(&mut self, name: &str, args: &str, out: &mut Vec<Piece>) {
         if name.is_empty() { return; }
-        // Made to call a tool at once, the model may think aloud first, right where the name belongs: "I'll look it up.get_weather"
-        let mut name = name;
-        if !self.tools.iter().any(|t| t == name) {
-            let word = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
-            let found = self.tools.iter().filter(|t| name.strip_suffix(t.as_str()).is_some_and(|b| !b.ends_with(word))).max_by_key(|t| t.len());
-            if let Some(t) = found {
-                let (thought, n) = name.split_at(name.len() - t.len());
-                if !thought.trim().is_empty() { out.push(Piece::Think(thought.trim().into())); }
-                name = n;
-            }
-        }
-        self.calls += 1;
-        out.push(Piece::Call { name: name.into(), args: if args.trim().is_empty() { "{}".into() } else { args.trim().into() } });
+        let (thought, name) = self.tool_name(name);
+        if let Some(thought) = thought { out.push(Piece::Think(thought)); }
+        self.push_call(name, args, out);
     }
     /// The answer stopped without an end token (length limit or cancelled).
     pub fn finish(&mut self, out: &mut Vec<Piece>) { self.rest(out); self.end_call(out, false); }
@@ -673,12 +763,34 @@ mod tests {
         (out, true)
     }
     const T: u32 = 5000;
+    /// Join fragments for assertions about the old whole-call result.
+    fn joined(p: Vec<Piece>) -> Vec<Piece> {
+        let mut out = vec![];
+        let mut pending: Option<(String, String)> = None;
+        for piece in p {
+            match piece {
+                Piece::CallDelta { name, args, end } => {
+                    if let Some(name) = name {
+                        if let Some((n, a)) = pending.take() { out.push(Piece::Call { name: n, args: a }); }
+                        pending = Some((name, args));
+                    } else if let Some((_, a)) = &mut pending { a.push_str(&args); }
+                    if end { if let Some((n, a)) = pending.take() { out.push(Piece::Call { name: n, args: a }); } }
+                }
+                p => {
+                    if let Some((n, a)) = pending.take() { out.push(Piece::Call { name: n, args: a }); }
+                    out.push(p);
+                }
+            }
+        }
+        if let Some((n, a)) = pending { out.push(Piece::Call { name: n, args: a }); }
+        out
+    }
     #[test] fn calls_and_thoughts() {
         let mut a = Answer::new(&Start::Text, vec![], false, vec![]);
         let (p, go) = run(&mut a, &[(tok::THINK, b""), (T, b"hm"), (tok::THINK_END, b""), (T, b"Ok."), (tok::CALLS, b""), (T, b"re"), (T, b"ad"), (tok::ARGS, b""), (T, b"{\"a\":"), (T, b" 1}"),
             (tok::CALLS, b""), (T, b"ls"), (tok::ARGS, b""), (tok::EOS, b"")]);
         assert!(!go);
-        assert_eq!(p, vec![Piece::Think("hm".into()), Piece::Text("Ok.".into()), Piece::Call { name: "read".into(), args: "{\"a\": 1}".into() }, Piece::Call { name: "ls".into(), args: "{}".into() }]);
+        assert_eq!(joined(p), vec![Piece::Think("hm".into()), Piece::Text("Ok.".into()), Piece::Call { name: "read".into(), args: "{\"a\": 1}".into() }, Piece::Call { name: "ls".into(), args: "{}".into() }]);
         assert_eq!(a.calls, 2);
     }
     #[test] fn qwen_answers() {
@@ -784,11 +896,49 @@ mod tests {
         let s: String = p.iter().map(|x| if let Piece::Text(t) = x { t.as_str() } else { "" }).collect();
         assert_eq!(s, "one ENd two ");
     }
-    #[test] fn cut_off_call_is_dropped() {
+    #[test] fn tekken_streams_json_arguments() {
+        let mut a = Answer::new(&Start::ToolArgs("f".into()), vec![], false, vec!["f".into()]);
+        let raw = r#"  {"text": "a·b }", "n": [1, 2]}  "#;
+        let mut p = vec![];
+        for chunk in raw.as_bytes().chunks(3) { assert!(a.token(T, chunk, false, &mut p)); }
+        assert!(!a.token(tok::EOS, b"", true, &mut p));
+        assert!(p.len() > 2);
+        match p.first() {
+            Some(Piece::CallDelta { name: Some(n), args, .. }) => assert!(n == "f" && args.starts_with('{')),
+            p => panic!("first piece is not a named call fragment: {p:?}"),
+        }
+        match p.last() {
+            Some(Piece::CallDelta { name: None, args, end: true }) => assert_eq!(args, "}"),
+            p => panic!("last piece does not close the call: {p:?}"),
+        }
+        let (mut name, mut args) = (String::new(), String::new());
+        for piece in &p {
+            if let Piece::CallDelta { name: n, args: a, .. } = piece {
+                if let Some(n) = n { name = n.clone(); }
+                args += a;
+            }
+        }
+        assert_eq!((name, args), ("f".into(), raw.trim().into()));
+        assert_eq!(a.calls, 1);
+        // A forced call with no argument tokens still produces an empty object.
+        let mut a = Answer::new(&Start::ToolArgs("f".into()), vec![], false, vec!["f".into()]);
+        let (p, go) = run(&mut a, &[(tok::EOS, b"")]);
+        assert!(!go);
+        assert_eq!(joined(p), vec![Piece::Call { name: "f".into(), args: "{}".into() }]);
+    }
+    #[test] fn cut_off_call_without_fragments_is_dropped() {
         let mut a = Answer::new(&Start::ToolArgs("w".into()), vec![], false, vec![]);
-        let (mut p, _) = run(&mut a, &[(T, b"{\"x\": \"unfin")]);
+        let (mut p, _) = run(&mut a, &[(T, b"{")]);
         a.finish(&mut p);
         assert!(p.is_empty() && a.calls == 0);
+    }
+    #[test] fn cut_off_streamed_call_is_closed() {
+        let mut a = Answer::new(&Start::ToolArgs("w".into()), vec![], false, vec![]);
+        let (mut p, _) = run(&mut a, &[(T, b"{\"x\": \"unfin")]);
+        assert!(p.iter().any(|x| matches!(x, Piece::CallDelta { .. })));
+        a.finish(&mut p);
+        assert!(p.last().is_some_and(|x| matches!(x, Piece::CallDelta { end: true, .. })));
+        assert_eq!(a.calls, 1);
     }
     #[test] fn older_call_form() {
         let mut a = Answer::new(&Start::ToolName, vec![], false, vec![]);
@@ -799,7 +949,7 @@ mod tests {
         let mut a = Answer::new(&Start::ToolName, vec![], false, vec!["weather".into(), "get_weather".into()]);
         let (p, _) = run(&mut a, &[(T, b"I'll call.get_weather"), (tok::ARGS, b""), (T, b"{}"), (tok::CALLS, b""), (T, b"my_weather"), (tok::ARGS, b""), (tok::EOS, b"")]);
         let call = |n: &str| Piece::Call { name: n.into(), args: "{}".into() };
-        assert_eq!(p, vec![Piece::Think("I'll call.".into()), call("get_weather"), call("my_weather")]);
+        assert_eq!(joined(p), vec![Piece::Think("I'll call.".into()), call("get_weather"), call("my_weather")]);
     }
     #[test] fn same_meaning() {
         let m = |s: &str| meaning_of(&J::parse(s).unwrap()).unwrap();
