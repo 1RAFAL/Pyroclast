@@ -6,7 +6,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 RESULTS = ROOT / "docs/bench-results"
-VERSIONS = sorted((d for d in RESULTS.iterdir() if re.fullmatch(r"v\d+\.\d+\.\d+", d.name)), key=lambda d: [int(x) for x in d.name[1:].split(".")])
+# oldest first, in the order of the changelog and not of the numbers: 0.6.3 came after 0.6.25
+ORDER = re.findall(r"^## (\d+\.\d+\.\d+)", (ROOT / "CHANGELOG.md").read_text(encoding="utf8"), re.M)[::-1]
+VERSIONS = sorted((d for d in RESULTS.iterdir() if d.name[1:] in ORDER), key=lambda d: ORDER.index(d.name[1:]))
 QWEN, QWEN3, MUSE, NEXT, MUSE3 = (RESULTS / d for d in ("2026-12-21-betterbench-qwen4-4bit-8bit", "2026-12-22-qwen4-3bit", "2026-12-22-betterbench-muse", "2026-12-24-flash-next-avalon", "2026-12-25-muse-3bit-avalon"))
 VALINOR = RESULTS / "2026-12-25-nemochonk-valinor"
 # name: as short as possible; image and page: docs/img/IMAGE-*.svg, docs/benchmarks/PAGE.md; writing, reading: the other engine's setups, name and saved
@@ -35,7 +37,7 @@ SOLO = {"deepseek": dict(name="DeepSeek V4.1 Flash", title="DeepSeek V4.1 Flash,
 NEW = max((v for v in VERSIONS if (v / "nemochonk-reading.json").exists()), key=VERSIONS.index)  # the newest that ran with the older models; one that only adds models has no such runs
 number = lambda d: d.name[1:]
 CODING = RESULTS / "2026-12-23-copies"  # MODEL-VERSION.json: six requests of a coding tool (coding.py), for versions that change how fast code is written
-AGAINST = {"0.5.5": "0.5.3", "0.5.12": "0.5.5"}  # the version the newest one is compared with, if not the measured one before it
+AGAINST = {"0.5.5": "0.5.3", "0.5.12": "0.5.5", "0.6.3": "0.6.25"}  # the version the newest one is compared with, if not the measured one before it
 STANDS_IN = {"0.5.3": "0.5.2"}  # versions without a BetterBench run, and the version as fast as them whose run is shown instead; chart and tables say so
 OUT = ROOT / "docs/img"
 FONT = "font-family=\"'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif\""
