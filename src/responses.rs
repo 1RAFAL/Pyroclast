@@ -217,10 +217,12 @@ impl Writer {
     /// The end: the last events when streaming, otherwise the whole response. `finish` is the chat finish reason.
     pub fn finish(&mut self, finish: &str, prompt: usize, cached: usize, written: usize, thought: usize) -> String {
         let cut = finish == "length";
-        let mut o = self.close_call(if cut { "incomplete" } else { "completed" });
+        let incomplete = cut || self.call.is_some();
+        if !self.stream && self.call.is_some() { self.call = None; } // a whole response drops an unfinished call
+        let mut o = self.close_call(if incomplete { "incomplete" } else { "completed" });
         o += &self.close(if cut { "incomplete" } else { "completed" });
         let usage = format!(",\"usage\":{{\"input_tokens\":{prompt},\"input_tokens_details\":{{\"cached_tokens\":{cached}}},\"output_tokens\":{written},\"output_tokens_details\":{{\"reasoning_tokens\":{thought}}},\"total_tokens\":{}}}", prompt + written);
-        let status = if cut { "incomplete" } else { "completed" };
+        let status = if incomplete { "incomplete" } else { "completed" };
         let r = self.response(status, "").replace(",\"usage\":null", &usage).replace("\"incomplete_details\":null", if cut { "\"incomplete_details\":{\"reason\":\"max_output_tokens\"}" } else { "\"incomplete_details\":null" });
         if !self.stream { return r; }
         o += &self.event(status, &format!("\"response\":{r}"));
@@ -326,6 +328,19 @@ mod tests {
         for p in [Piece::CallDelta { name: Some("f".into()), args: "{".into(), end: false }, Piece::CallDelta { name: None, args: "}".into(), end: true }] { assert!(w.piece(p).is_empty()); }
         let r = J::parse(&w.finish("tool_calls", 3, 0, 5, 0)).unwrap();
         assert_eq!(r.get("output").unwrap().arr()[0].get("arguments").unwrap().str(), Some("{}"));
+    }
+    #[test] fn cut_off_call_is_not_completed() {
+        let mut w = Writer::new(false, "k", 7, "nemo");
+        assert!(w.piece(Piece::CallDelta { name: Some("f".into()), args: "{".into(), end: false }).is_empty());
+        let r = J::parse(&w.finish("length", 3, 0, 5, 0)).unwrap();
+        assert!(r.get("output").unwrap().arr().is_empty());
+        let mut w = Writer::new(true, "k", 7, "nemo");
+        let mut o = w.start() + &w.piece(Piece::CallDelta { name: Some("f".into()), args: "{".into(), end: false });
+        o += &w.finish("length", 3, 0, 5, 0);
+        let e = events(&o);
+        let item = e.last().unwrap().get("response").unwrap().get("output").unwrap().arr()[0].clone();
+        assert_eq!(item.get("status").unwrap().str(), Some("incomplete"));
+        assert_eq!(item.get("arguments").unwrap().str(), Some("{"));
     }
     #[test] fn whole_and_cut_off() {
         let mut w = Writer::new(false, "k", 7, "nemo");

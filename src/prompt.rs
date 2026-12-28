@@ -267,8 +267,10 @@ pub fn qwen_chat(tk: &Tokenizer, system: Option<&str>, effort: &str, text: &str,
 // ---------------------------------------------------------------- answers
 #[derive(Debug, PartialEq, Clone)]
 pub enum Piece { Think(String), Text(String), Call { name: String, args: String }, /// A tool call being written, in JSON fragments: the first carries the name and
-    /// opens the arguments, the last has `end` and closes them; joined, the
-    /// fragments are exactly the `args` of the `Call` they replace.
+    /// opens the arguments. For a complete call with unique parameter names,
+    /// joined fragments are exactly the `args` of the `Call` they replace.
+    /// Duplicate names stay in occurrence order; a cut-off call can have
+    /// fragments without an `end` fragment.
     CallDelta { name: Option<String>, args: String, end: bool } }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -586,10 +588,13 @@ impl Answer {
         }
     }
     /// What is held back when the call is over, handed out as the last fragments.
-    fn muse_flush(&mut self, out: &mut Vec<Piece>) {
+    /// `whole`: the model ended it itself. A cut-off call is left open: its
+    /// already-sent fragments are not a completed call.
+    fn muse_flush(&mut self, out: &mut Vec<Piece>, whole: bool) {
         let Some(c) = &mut self.muse_call else { return };
         let (stage, started, streaming, pending) = (c.stage, c.started, c.streaming, c.need_open.is_some());
         let (buf, value, kinds) = (std::mem::take(&mut c.buf), std::mem::take(&mut c.value), c.kinds.clone());
+        if !whole && (stage != MuseStage::BeforeInvoke || started || pending) { c.reset(); return; }
         if !started && !pending && stage != MuseStage::Value { c.reset(); return; }
         self.muse_open(out);
         match stage {
@@ -642,13 +647,16 @@ impl Answer {
         c.started = true;
         c.pending = rest;
     }
-    /// Finish a call whose first fragment may already have been sent. An incomplete call with no
-    /// fragments is still dropped, as it was before streaming; a started one is closed here.
+    /// Finish a call whose first fragment may already have been sent. An invalid
+    /// cut-off call is left open; a valid one is closed here.
     fn end_tekken(&mut self, out: &mut Vec<Piece>, whole: bool) {
         let raw_valid = J::parse(&self.args).is_ok();
         let trimmed_valid = J::parse(self.args.trim()).is_ok();
-        let started = self.tekken_call.as_ref().is_some_and(|c| c.started);
-        if !whole && !raw_valid && !started {
+        let valid = raw_valid || trimmed_valid;
+        if !whole && !valid {
+            // Do not send a successful end fragment for a cut-off call. Any
+            // deltas already sent remain open in the consumer, whose terminal
+            // status marks the call incomplete.
             self.tekken_call = None;
             self.mode = Mode::Text;
             self.args.clear();
@@ -661,9 +669,9 @@ impl Answer {
         let raw = std::mem::take(&mut self.args);
         if c.started {
             let tail = c.pending.trim_end().to_string();
-            // With `whole`, the old parser did not validate and emitted the trimmed raw text.
-            // On a cut-off answer, add the missing outer close after fragments have gone out.
-            let args = if whole || trimmed_valid { tail } else if tail.is_empty() { "}".into() } else { tail + "}" };
+            // The raw text is valid, or the model ended itself; the held tail
+            // is the final fragment. A cut-off invalid call returned above.
+            let args = tail;
             self.calls += 1;
             out.push(Piece::CallDelta { name: None, args, end: true });
         } else if let Some(thought) = c.thought { out.push(Piece::Think(thought)); }
@@ -693,9 +701,9 @@ impl Answer {
             let raw = std::mem::take(&mut self.args);
             if self.muse.is_some() {
                 // the call went out as fragments while it was written; only
-                // what was held back is left. A call cut short completes
-                // from what there is, rather than being dropped.
-                self.muse_flush(out);
+                // what was held back is left. A call ended by the model is
+                // completed from there; a cut-off call is left open.
+                self.muse_flush(out, whole);
                 let _ = raw;
                 return;
             }
@@ -883,6 +891,33 @@ mod tests {
         for d in &p { if let Piece::CallDelta { name: n, args: a, .. } = d { if let Some(n) = n { name = n.clone(); } args += a; } }
         assert_eq!((name, args), ("write".into(), "{\"n\": 7}".into()));
     }
+    #[test] fn cut_off_muse_stream_stays_open() {
+        use tok::muse::*;
+        let schemas = vec![("f".to_string(), J::parse(r#"{"properties":{"path":{"type":"string"}}}"#).unwrap())];
+        let mut a = Answer::muse(&Start::ToolArgs("f".into()), vec![], false, vec!["f".into()], schemas, true);
+        let mut p = vec![];
+        for chunk in b"<atem:parameter name=\"path\">unfin".chunks(3) { assert!(a.token(T, chunk, false, &mut p)); }
+        assert!(p.iter().any(|x| matches!(x, Piece::CallDelta { .. })));
+        a.finish(&mut p);
+        assert!(!p.iter().any(|x| matches!(x, Piece::CallDelta { end: true, .. })));
+        assert_eq!(a.calls, 0);
+    }
+    #[test] fn muse_duplicate_parameters_keep_stream_order() {
+        use tok::muse::*;
+        let schemas = vec![("f".to_string(), J::parse(r#"{"properties":{"n":{"type":"integer"}}}"#).unwrap())];
+        let raw = "<atem:invoke name=\"f\">\n<atem:parameter name=\"n\">1</atem:parameter>\n<atem:parameter name=\"n\">2</atem:parameter>\n</atem:invoke>";
+        let mut a = Answer::muse(&Start::Text, vec![], false, vec!["f".into()], schemas.clone(), false);
+        let mut p = vec![];
+        assert!(a.token(T, b" to=f", false, &mut p));
+        assert!(a.token(MESSAGE, b"", true, &mut p));
+        for chunk in raw.as_bytes().chunks(4) { assert!(a.token(T, chunk, false, &mut p)); }
+        assert!(a.token(END_OF_MESSAGE, b"", true, &mut p));
+        let (mut name, mut args) = (String::new(), String::new());
+        for d in &p { if let Piece::CallDelta { name: n, args: a, .. } = d { if let Some(n) = n { name = n.clone(); } args += a; } }
+        assert_eq!((name, args), ("f".into(), "{\"n\": 1, \"n\": 2}".into()));
+        assert_eq!(crate::muse::chat::calls(raw, "f", &schemas, true)[0].1, "{\"n\": 2}");
+        assert_eq!(a.calls, 1);
+    }
     #[test] fn split_characters() {
         let mut a = Answer::new(&Start::Text, vec![], false, vec![]);
         let e = "é€😀".as_bytes();
@@ -932,13 +967,13 @@ mod tests {
         a.finish(&mut p);
         assert!(p.is_empty() && a.calls == 0);
     }
-    #[test] fn cut_off_streamed_call_is_closed() {
+    #[test] fn cut_off_streamed_call_stays_open() {
         let mut a = Answer::new(&Start::ToolArgs("w".into()), vec![], false, vec![]);
         let (mut p, _) = run(&mut a, &[(T, b"{\"x\": \"unfin")]);
         assert!(p.iter().any(|x| matches!(x, Piece::CallDelta { .. })));
         a.finish(&mut p);
-        assert!(p.last().is_some_and(|x| matches!(x, Piece::CallDelta { end: true, .. })));
-        assert_eq!(a.calls, 1);
+        assert!(!p.iter().any(|x| matches!(x, Piece::CallDelta { end: true, .. })));
+        assert_eq!(a.calls, 0);
     }
     #[test] fn older_call_form() {
         let mut a = Answer::new(&Start::ToolName, vec![], false, vec![]);

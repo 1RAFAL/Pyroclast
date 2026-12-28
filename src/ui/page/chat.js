@@ -245,10 +245,11 @@ const web = async (path, body, signal) => {
 };
 /// Does what the model asks for. A call: {id, name, args} from the model, `what` for the reader, `text` for the model, `links`, `came` or `bad`.
 async function lookUp(c, list, signal) {
-  let a = {};
-  try { a = JSON.parse(c.args) || {}; } catch (e) { /* then something is missing, which is said below */ }
+  let a = {}, valid = true;
+  try { a = JSON.parse(c.args) || {}; } catch (e) { valid = false; }
   const words = String(a.query || "").trim(), url = String(a.url || "").trim(), part = Math.max(1, parseInt(a.part, 10) || 1);
   c.what = c.name === "web_search" ? words : url.replace(/^https?:\/\/(www\.)?/i, "").replace(/\/$/, "") + (part > 1 ? `, part ${part}` : "");
+  if (!valid) { c.bad = "Invalid or incomplete tool arguments."; c.text = `Error: ${c.bad}`; return; }
   try {
     if (c.over) { c.came = "enough for one answer"; c.text = "Error: no more lookups for this answer. Answer with what you have."; return; }
     if (c.name === "web_search") {
@@ -577,7 +578,7 @@ async function answer() {
     const r = await fetch("/api/chat", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal: stop.signal });
     if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.error && (j.error.message || j.error) || `The model did not answer (${r.status}).`); }
     const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
-    let rest = "", ended = false;
+    let rest = "", ended = false, finish = null;
     for (;;) {
       const { value, done } = await reader.read();
       if (done) break;
@@ -590,6 +591,7 @@ async function answer() {
         const j = JSON.parse(d);
         if (j.error) throw new Error(j.error.message || j.error);
         const p = j.prompt_progress, c = j.choices && j.choices[0];
+        if (c && c.finish_reason) finish = c.finish_reason;
         if (p) a.reads = [p.processed, p.total, p.cache, p.time_ms / 1000];
         if (c && c.delta) {
           if (c.delta.reasoning_content) { began = began || performance.now(); a.reasoning_content += c.delta.reasoning_content; }
@@ -607,6 +609,8 @@ async function answer() {
     }
     thought();
     if (!ended) throw new Error("The answer ended early. The Status page says whether the model is still running.");
+    // A length-limited answer can leave the last call with partial arguments.
+    if (finish === "length") return [];
     return calls.filter(c => c && c.name);
   };
   try {

@@ -949,7 +949,7 @@ fn whole(s: &mut TcpStream, rq: &Request, ev: &Receiver<Event>, id: &str, made: 
             },
             Some(Event::Progress(_)) => {},
             Some(Event::Failed(x)) => { reply(s, Some(rq), 500, &fail("engine_error", &x))?; return Ok(Some(rq.keep)); }
-            Some(Event::Done(r)) => { if let Some((n, a)) = pending.take() { calls.push(call_json(None, id, calls.len(), &n, &a)); }
+            Some(Event::Done(r)) => { if r.finish != "length" { if let Some((n, a)) = pending.take() { calls.push(call_json(None, id, calls.len(), &n, &a)); } }
                 let mut m = format!("{{\"role\":\"assistant\",\"content\":{}", if text.is_empty() && !calls.is_empty() { "null".into() } else { q(&text) });
                 if !think.is_empty() { m += &format!(",\"reasoning_content\":{}", q(&think)); }
                 if !calls.is_empty() { m += &format!(",\"tool_calls\":[{}]", calls.join(",")); }
@@ -1085,6 +1085,33 @@ mod tests {
         assert_eq!(sh.prompt(), "null");
     }
 
+    #[test] fn whole_response_drops_an_unfinished_call() {
+        use super::{whole, Request};
+        use crate::json::J;
+        use crate::prompt::Piece;
+        use std::io::Read;
+        use std::net::{TcpListener, TcpStream};
+        use std::thread;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (tx, rx) = channel();
+        let request = Request { method: "POST".into(), path: "/v1/chat/completions".into(), query: String::new(), origin: None, host: "localhost".into(), keep: false, body: vec![] };
+        let handle = thread::spawn(move || {
+            let (mut server, _) = listener.accept().unwrap();
+            whole(&mut server, &request, &rx, "id", 1, "m").unwrap();
+        });
+        let mut client = TcpStream::connect(address).unwrap();
+        let _ = tx.send(Event::Piece(Piece::CallDelta { name: Some("f".into()), args: "{".into(), end: false }));
+        let _ = tx.send(Event::Done(Report { finish: "length", prompt: 1, cached: 0, written: 2, thought: 0, drafted: 0, accepted: 0, read_ms: 0.0, write_ms: 0.0 }));
+        drop(tx);
+        let mut bytes = vec![];
+        client.read_to_end(&mut bytes).unwrap();
+        handle.join().unwrap();
+        let response = String::from_utf8(bytes).unwrap();
+        let body = response.split("\r\n\r\n").nth(1).unwrap();
+        let j = J::parse(body).unwrap();
+        assert!(j.get("choices").unwrap().arr()[0].get("message").unwrap().get("tool_calls").is_none());
+    }
     #[test]
     fn progress_callback_accumulates_processing_time() {
         let (tx, rx) = channel();
