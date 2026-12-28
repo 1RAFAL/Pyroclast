@@ -74,6 +74,32 @@ cargo build --release                      # or: PYROCLAST_CHIPS=gfx1100 cargo b
 `PYROCLAST_ROCM` may be omitted when a `rocm` folder sits beside the repository, the SDK is in `/opt/rocm`, or `HIP_PATH` or `ROCM_PATH` names its folder. Models are
 found in `../models/` as on Windows (see the README), and the same command-line options apply.
 
+## Installing from AUR (for Arch Linux)
+
+Pyroclast is packaged for Arch Linux and published in the [AUR](https://aur.archlinux.org/packages/pyroclast) as `pyroclast` (by [ponleou](https://github.com/ponleou)). With an AUR helper:
+
+```sh
+yay -S pyroclast # or paru, or any other AUR helpers
+```
+
+The package installs it to `/opt/pyroclast/` rather than using source checkout from the repository. Because the installed location is root-owned, all relative directories and files accessed during runtime are patched to `~/.pyroclast`. This includes (not limited to):
+
+| File | Source checkout | AUR package |
+| --- | --- | --- |
+| Model files | `models/` | `~/.pyroclast/models/` |
+| Settings file | `<repo>/settings.json` | `~/.pyroclast/settings.json` |
+| Logs (`start.log`, `engine.log`, `server.log`, `speeds.json`) | `<repo>/logs/` | `~/.pyroclast/logs/` |
+| Saved chats on disk (`--keep-chats`) | `<repo>/saved-chats/` | `~/.pyroclast/saved-chats/` |
+| Benchmark results (from `bench.py`) | `<repo>/docs/bench-results/` | `~/.pyroclast/docs/bench-results/` |
+
+The package installs:
+
+- `pyroclast`, which runs `<repo>/pyroclast.sh`
+- `pyroclast-engine`, which runs `<repo>/run.sh` or the Cargo release binary (`<repo>/target/release/pyroclast`)
+- non-dev tools from `<repo>/tools/` (`bench.py` and `server_test.py`) are stored in `/opt/pyroclast/tools/` 
+
+If a run fails with a permission error, or by trying to read/write under `/opt`, it is probably a packaging problem. Please report it on the [AUR](https://aur.archlinux.org/packages/pyroclast) rather than in this repository.
+
 ## Checks on the Ryzen 9 5950X
 
 With the version that was merged (`34538c2`, ROCm 10.2), [reported by tanc](https://github.com/AlienTekOrigin/Pyroclast/pull/4):
