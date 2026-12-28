@@ -267,14 +267,14 @@ template <class Which, class Out> DEV void mix_pmul(const FormatArgs& a, int t0,
     }
     out(acc);
 }
-KERNEL WG(128) void p_mix(FormatArgs a) {
+KERNEL WG(128) W8 void p_mix(FormatArgs a) {
     const int t0 = (a.parts > 1 ? gidy() : gid()) * 128, r0 = (a.parts > 1 ? gid() : gidy()) * 128;   // see `launch_mul`
     mix_pmul(a, t0, [&](int wave, int& row) { int i = 0; row = r0; while (i < 2 && row >= a.m[i].rows) row -= a.m[i++].rows; row += wave * 32; return a.m[i]; }, [&](const Acc<4, 4>& c) {
         gemm_out<2, 4, 4>(c, [&](int t, int r, f32 v) { if (t0 + t < a.T && r0 + r < a.limit) a.y[(i64)(t0 + t) * a.stride + r0 + r] = v * a.scale; });
     });
 }
 // A tile has 32 rows of gate, 32 of up, and so on.
-KERNEL WG(128) void p_mix_ffn(FormatArgs a) {
+KERNEL WG(128) W8 void p_mix_ffn(FormatArgs a) {
     const int t0 = (a.parts > 1 ? gidy() : gid()) * 128, r0 = (a.parts > 1 ? gid() : gidy()) * 64;
     mix_pmul(a, t0, [&](int wave, int& row) { row = r0 + (wave >> 1) * 32; return a.m[wave & 1]; }, [&](const Acc<4, 4>& c) {
         const int l = tid(), wave = l >> 5, n = l & 31, at = r0 + (wave >> 1) * 32 + (n & 15);

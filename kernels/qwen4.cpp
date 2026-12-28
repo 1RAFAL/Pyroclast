@@ -1578,10 +1578,10 @@ template <int FMT> DEV void pmul(const PMulArgs& a) {
         if (t0 + t < a.T && r0 + r < a.N) a.y[(i64)(t0 + t) * a.stride + r0 + r] = (f16)(v * a.scale);
     });
 }
-KERNEL WG(128) void p_mul_q8(PMulArgs a) { pmul<Q8>(a); }
+KERNEL WG(128) W8 void p_mul_q8(PMulArgs a) { pmul<Q8>(a); }
 // The same for a matrix in a K format or IQ4_XS, see d_mulk.
 struct PMulKArgs { const u8* w; const f16* x; f16* y; i32 T, K, N, stride, fmt, rows; }; // rows: see GemmArgs
-KERNEL WG(128) void p_mul_k(PMulKArgs a) {
+KERNEL WG(128) W8 void p_mul_k(PMulKArgs a) {
     LDS Tile<128, 128, 32> m;
     const int t0 = (a.rows ? gidy() : gid()) * 128, r0 = (a.rows ? gid() : gidy()) * 128;
     Acc<4, 4> c;
@@ -1638,7 +1638,7 @@ KERNEL WG(LOW) void p_low2(PLowArgs a) {
         for (int e = 0; e < d; ++e) v[e] += v[e + d];
     a.y[(i64)t * LOW + r] = (f16)silu(v[0] * 0.25f);
 }
-KERNEL WG(128) void p_mul(PMulArgs a) { pmul<F16P>(a); }
+KERNEL WG(128) W8 void p_mul(PMulArgs a) { pmul<F16P>(a); }
 
 // The second half of a mixer. A wave holds the four streams of the same 16 values.
 struct PMixArgs { const u8* w; const f16* lo; const f16* xn; f16* y; i32 T; f32 scale; const u8* s; };
@@ -1660,10 +1660,10 @@ template <int FMT> DEV void pmix(const PMixArgs& a) {
             a.y[t * H + h] = (f16)(v * 0.25f);
         }
 }
-KERNEL WG(128) void p_mix(PMixArgs a) { pmix<F16P>(a); }
-KERNEL WG(128) void p_mix_q8(PMixArgs a) { pmix<Q8>(a); }
+KERNEL WG(128) W8 void p_mix(PMixArgs a) { pmix<F16P>(a); }
+KERNEL WG(128) W8 void p_mix_q8(PMixArgs a) { pmix<Q8>(a); }
 struct PRouterArgs { const u8* w; const f16* x; f32* y; i32 T; f32 scale; };
-KERNEL WG(128) void p_router(PRouterArgs a) {
+KERNEL WG(128) W8 void p_router(PRouterArgs a) {
     LDS Tile<128, 128, 32> m;
     const int t0 = gidy() * 128, r0 = gid() * 128;
     Acc<4, 4> c;
@@ -1701,7 +1701,7 @@ template <int TW, class Store> DEV void pair_out2(const Acc<4, 4>& c, f32 fg, f3
 }
 // The shared expert's first half: y [T][512].
 struct PSharedArgs { const u8* w; const f16* x; f16* y; i32 T; f32 scale; };
-KERNEL WG(128) void p_shared1(PSharedArgs a) {
+KERNEL WG(128) W8 void p_shared1(PSharedArgs a) {
     LDS Tile<128, 128, 32> m;
     const int t0 = gidy() * 128, g = gid();
     Acc<4, 4> c;
