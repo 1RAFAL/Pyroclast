@@ -1723,7 +1723,7 @@ DEV Group group_of(const ExpertArgs& a, u32& id) { Group g = a.groups[gidy()]; i
 #else
 struct ExpertArgs { const Group* groups; const u32* tasks; const f16* x; f16* inter; f32* part; i32 kind; };
 #endif
-#define FEW_ROWS true                       // most groups are not full: see gemm.h
+#define FEW_ROWS (!RDNA2)                   // most groups are not full: see gemm.h. On RDNA 2 it would take hundreds of registers too many
 KERNEL WG(256) void p_expert1(ExpertArgs a) {
     LDS Tile<128, 256, 64> m;
 #ifdef KM
