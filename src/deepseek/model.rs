@@ -507,9 +507,9 @@ impl Model {
     fn kinds(&self) -> Vec<Kind> { self.blocks.iter().map(|b| b.kind).collect() }
     /// Loads the experts into `places` places in RAM; the ones with an address in `direct` end up there, in VRAM, and only there.
     /// Those in `skip` stay on the SSD.
-    pub fn load_experts(&mut self, g: &Gguf, threads: usize, places: usize, direct: Vec<Ptr>, skip: &[bool]) -> Result<(), String> {
+    pub fn load_experts(&mut self, g: &Gguf, threads: usize, (sizes, places): (crate::store::Sizes, usize), direct: Vec<Ptr>, skip: &[bool]) -> Result<(), String> {
         let (t, all) = (std::time::Instant::now(), direct.len());
-        let (sizes, class) = (self.places(), (0..all).map(|e| self.class(e)).collect());
+        let class = (0..all).map(|e| self.class(e)).collect();
         let group = sizes.group() * if places < all { 1 } else { 8 };
         self.store = Store::sized(sizes, class, places, group, 3, direct, skip.contains(&true))?;
         mem::told(self.store.sizes.at(self.store.locked), self.store.places - self.store.locked, t);
@@ -518,8 +518,12 @@ impl Model {
             self.source = Some(g.twin()?);
             self.store.pieces = PIECES;
             self.names = (0..BLOCKS * 3).map(|i| exps(i / 3, i % 3)).collect();
+        }
+        // in small portions if RAM is short, and only what does not stay on the SSD
+        if places < all {
+            let n = if self.store.on_ssd { 1 } else { self.store.sizes.at_once(threads) };
             jobs = jobs.into_iter().flat_map(|j| match j {
-                Job::Experts { b, which, e0, e1 } => (e0..e1).filter(|e| !skip[b * EXPERTS + e]).map(|e| Job::Experts { b, which, e0: e, e1: e + 1 }).collect(),
+                Job::Experts { b, which, e0, e1 } => (e0..e1).step_by(n).filter(|e| !skip[b * EXPERTS + e]).map(|e| Job::Experts { b, which, e0: e, e1: (e + n).min(e1) }).collect(),
                 j => vec![j],
             }).collect();
         }

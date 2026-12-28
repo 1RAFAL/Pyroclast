@@ -775,9 +775,9 @@ impl Model {
     }
     /// Loads the experts into `places` places in RAM; the ones with an address in `direct` end up there, in VRAM, and only there.
     /// Those in `skip` stay on the SSD.
-    pub fn load_experts(&mut self, g: &Gguf, draft: Option<&Gguf>, threads: usize, places: usize, direct: Vec<Ptr>, skip: &[bool]) -> Result<(), String> {
+    pub fn load_experts(&mut self, g: &Gguf, draft: Option<&Gguf>, threads: usize, (sizes, places): (Sizes, usize), direct: Vec<Ptr>, skip: &[bool]) -> Result<(), String> {
         let (t, all) = (std::time::Instant::now(), direct.len());
-        let (sizes, class) = (self.places(), if self.paged() { (0..all).map(|e| self.class(e)).collect() } else { vec![] });
+        let class = if self.paged() { (0..all).map(|e| self.class(e)).collect() } else { vec![] };
         let group = if self.paged() { sizes.group() * if places < all { 1 } else { 8 } } else if places < all { 64 } else { EXPERTS };
         self.store = Store::sized(sizes, class, places, group, 3, direct, skip.contains(&true))?;
         mem::told(self.store.sizes.at(self.store.locked), self.store.places - self.store.locked, t);
@@ -789,8 +789,12 @@ impl Model {
             self.source = Some(g.twin()?);
             self.names = vec![String::new(); MOE * 3];
             for j in &main { if let Job::Experts { name, b, which, .. } = j { self.names[b * 3 + which] = name.clone(); } }
+        }
+        // in small portions if RAM is short, and only what does not stay on the SSD
+        if places < all {
+            let n = if self.store.on_ssd { 1 } else { self.store.sizes.at_once(threads) };
             main = main.into_iter().flat_map(|j| match j {
-                Job::Experts { name, b, e0, e1, which } => (e0..e1).filter(|e| !skip[b * EXPERTS + e]).map(|e| Job::Experts { name: name.clone(), b, e0: e, e1: e + 1, which }).collect(),
+                Job::Experts { name, b, e0, e1, which } => (e0..e1).step_by(n).filter(|e| !skip[b * EXPERTS + e]).map(|e| Job::Experts { name: name.clone(), b, e0: e, e1: (e + n).min(e1), which }).collect(),
                 j => vec![j],
             }).collect();
         }

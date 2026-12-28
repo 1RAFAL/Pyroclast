@@ -483,7 +483,7 @@ pub fn besides(c: usize, marks: usize) -> usize { c * (KX * 17 + XI * 6 + XO * 4
 
 impl Engine {
     /// `load` loads the experts, see `Model::load_experts`.
-    pub fn new(mut m: Model, mut opt: Options, load: &dyn Fn(&mut Model, usize, Vec<Ptr>, &[bool]) -> Result<(), String>) -> Result<Engine, String> {
+    pub fn new(mut m: Model, mut opt: Options, load: &dyn Fn(&mut Model, (Sizes, usize), Vec<Ptr>, &[bool]) -> Result<(), String>) -> Result<Engine, String> {
         if hip::gpu().rdna4() || hip::gpu().rdna2() { crate::probe::matrix_units()?; } // rather no answer than a wrong one
         let module = Module::load(m.code())?;
         let (k, kt) = (Kernels::new(&module), Batched::new(&module));
@@ -532,20 +532,26 @@ impl Engine {
         let kv_ram = opt.kv_spill;
         let kv_vram = |blocks: usize| if plan.win > 0 { plan.win * kvkvb + blocks * kv_idxb + 2 * blocks.saturating_sub(plan.win) * kv_stage } else { blocks * kvb };
         let (mut alone, mut held, mut places) = (0, m.all(), 0); // experts in VRAM only; those that have a place in VRAM or RAM
+        let mut seats = m.places(); // how those in RAM follow each other
         if let Some(ram) = opt.ram {
             let rest = |c: usize, marks: usize, park: usize| besides(c, marks) + park + kv_ram;
             if ram < rest(opt.chunk, opt.checkpoints, 0) + m.places().at(m.all()) {
                 (opt.checkpoints, opt.park) = (opt.checkpoints.min(8), opt.park.min(1 << 30));
                 let slots = |c: usize, ctx: usize| sizes.fit(arena_len.saturating_sub(buffers(c) + kv_vram(ctx.min(opt.ctx).div_ceil(KV_POS)))).saturating_sub(LOOSE).min(MOE * EXPERTS);
-                let fit = |c: usize| m.places().fit(ram.saturating_sub(rest(c, opt.checkpoints, opt.park)));
-                let alone_at = |c: usize| m.places().alone(m.all(), ram.saturating_sub(rest(c, opt.checkpoints, opt.park)));
+                let room = |c: usize| ram.saturating_sub(rest(c, opt.checkpoints, opt.park));
+                // the draft head's experts are all in RAM: neither in VRAM alone nor on the SSD
+                let draft = (m.all() > MOE * EXPERTS && sizes.classes() > 1).then(|| m.class(MOE * EXPERTS));
+                let seats_at = |c: usize| match draft { Some(d) => m.places().enough_for(d, EXPERTS, m.all(), room(c)), None => m.places() };
+                let fit = |c: usize| { let s = seats_at(c); s.whole(s.fit(room(c)).min(m.all())) };
+                let enough = |c: usize| draft.is_none_or(|d| seats_at(c).holds(d, EXPERTS, fit(c)));
+                let alone_at = |c: usize| m.places().alone(&seats_at(c), m.all(), room(c));
                 let cuts = |least: usize| std::iter::successors(Some(opt.chunk), |c| Some(c / 2)).take_while(move |&c| c >= least);
-                let fits = |wishes: &[(usize, usize)]| wishes[..if opt.ssd == Some(true) { 1 } else { wishes.len() }].iter().find_map(|&(ctx, least)| cuts(least).find(|&c| alone_at(c) <= slots(c, ctx)));
+                let fits = |wishes: &[(usize, usize)]| wishes[..if opt.ssd == Some(true) { 1 } else { wishes.len() }].iter().find_map(|&(ctx, least)| cuts(least).find(|&c| alone_at(c) <= slots(c, ctx) && (enough(c) || alone_at(c) == 0)));
                 // otherwise the rarest experts stay on the SSD
                 let ssd = |wishes: &[(usize, usize)]| if opt.ssd == Some(false) { None } else { wishes.iter().find_map(|&(ctx, least)| cuts(least).filter(|&c| c <= SSD_CHUNK).find_map(|c| {
-                    let (vram, places) = (slots(c, ctx), sizes.whole(fit(c)));
+                    let (vram, places) = (slots(c, ctx), fit(c));
                     let held = vram + places.saturating_sub(sizes.spare());
-                    (places > sizes.spare() + EXPERTS && held as f64 >= HELD * m.all() as f64).then_some((c, vram, held.min(m.all())))
+                    (places > sizes.spare() + EXPERTS && enough(c) && held as f64 >= HELD * m.all() as f64).then_some((c, vram, held.min(m.all())))
                 })) };
                 let found = |wishes: &[(usize, usize)]| fits(wishes).map(|c| (c, alone_at(c), m.all())).or_else(|| ssd(wishes));
                 // A longer chat that someone asked for comes first, even if more experts go to the SSD for it.
@@ -555,7 +561,8 @@ impl Engine {
                     let more = alone_at(SUB).saturating_sub(slots(SUB, 8192)) * size;
                     return Err(format!("not enough RAM: {:.1} GiB is free, and with the VRAM this graphics card has left {:.1} more is needed.\nClose other programs, or use a smaller model file.", ram as f64 / g, more as f64 / g + 0.1));
                 };
-                (opt.chunk, alone, held, places) = (c, n, h, sizes.whole(fit(c).min(m.all())));
+                (alone, held, places, seats) = (n, h, fit(c), seats_at(c));
+                opt.chunk = c;
             } else { opt.park = opt.park.min(ram - rest(opt.chunk, opt.checkpoints, 0) - m.places().at(m.all())); } // chats set aside take only what is left
         }
         let c = opt.chunk;
@@ -593,14 +600,15 @@ impl Engine {
             first.extend(mine.iter().copied().zip(at.iter().copied()));
             if held == m.all() { continue; }
             // never the draft head's
-            let hold = at.len() + m.places().count(class, places) - sizes.spare_of() - if m.all() > MOE * EXPERTS && class == m.class(MOE * EXPERTS) { EXPERTS } else { 0 };
+            let hold = (at.len() + seats.count(class, places)).saturating_sub(sizes.spare_of() + if m.all() > MOE * EXPERTS && class == m.class(MOE * EXPERTS) { EXPERTS } else { 0 });
             for &e in mine.iter().skip(hold) { skip[e] = true; }
         }
         held = m.all() - skip.iter().filter(|&&s| s).count();
         for &(e, s) in &first { direct[e] = arena + sizes.at(s) as Ptr; }
-        load(&mut m, places, direct, &skip)?;
+        let taken = seats.at(places);
+        load(&mut m, (seats, places), direct, &skip)?;
         if held < m.all() { eprintln!("  the {} rarest of {} experts stay on the SSD", m.all() - held, m.all()); }
-        if alone > 0 { eprintln!("  RAM is short: {alone} experts stay in VRAM only, {} others take {:.1} GiB of RAM", held - alone, m.places().at(places) as f64 / g); }
+        if alone > 0 { eprintln!("  RAM is short: {alone} experts stay in VRAM only, {} others take {:.1} GiB of RAM", held - alone, taken as f64 / g); }
         let mut cache = Cache { table: vec![-1; ALL], slots: vec![-1; n_slots], heat: vec![0.0; ALL], prior, last: vec![0; ALL], pass: 1, stage: vec![vec![]; PARTS], staged: vec![vec![-1; STAGE]; PARTS], ahead: vec![], lone: lone.clone() };
         for &(e, s) in &first { cache.slots[s] = e as i32; cache.table[e] = s as i32; }
         for i in 0..PARTS * STAGE { cache.slots[i] = -2; cache.stage[i / STAGE].push(i as u32); }
@@ -1147,7 +1155,7 @@ impl Engine {
                 ram += 1;
             }
             if s < 0 && !has { if m.store.on_ssd { ssd += 1; continue; } return Err(format!("expert {e} is nowhere")); }
-            if !m.store.on_ssd && s >= 0 && !has != g.0.lone.contains(&(s as usize)) { return Err(format!("expert {e} in slot {s}: a copy in RAM is {has}")); }
+            if !m.store.on_ssd && s >= 0 && !has && !g.0.lone.contains(&(s as usize)) { return Err(format!("expert {e} in slot {s}: a copy in RAM is {has}")); }
             both += (s >= 0 && has) as usize;
         }
         hip::host_free(bin);
