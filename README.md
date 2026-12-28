@@ -63,13 +63,13 @@ One quick run each, so small differences mean nothing. Avalon cannot run DeepSee
 
 **[All numbers](docs/BENCHMARKS.md)** · [NemoChonk](docs/benchmarks/nemochonk.md) · [Qwen4](docs/benchmarks/qwen4.md) · [Muse Glimmer](docs/benchmarks/muse.md) · [Qwen3.8-Flash-Next](docs/benchmarks/flash-next.md) · [DeepSeek](docs/benchmarks/deepseek.md) · [from version to version](docs/benchmarks/versions.md)
 
-**On other PCs:** [speeds measured by users](docs/benchmarks/community.md), by model and graphics card, from the RX 6800 XT to the RX 7900 XTX.
+**On other PCs:** [speeds measured by users](docs/benchmarks/community.md), by model and graphics card, from the RX 6800M in a laptop to the RX 7900 XTX.
 
 ## Will it run on my PC?
 
 | | Graphics card | Processor | System |
 | --- | --- | --- | --- |
-| ✅ **Tested**, some with [certain models only](docs/HARDWARE.md#graphics-cards) | RX 7900 XTX, RX 7900 XT, RX 7800 XT, RX 9070 XT, RX 9060 XT, RX 6800 XT | Ryzen 9 9950X3D and 5950X, Ryzen 7 5700X, 5800X3D and 7700 | Windows 11, Windows 10 (one report), Linux (the page not yet) |
+| ✅ **Tested**, some with [certain models only](docs/HARDWARE.md#graphics-cards) | RX 7900 XTX, RX 7900 XT, RX 7800 XT, RX 9070 XT, RX 9060 XT, RX 6950 XT, RX 6800 XT, RX 6800M | Ryzen 9 9950X3D and 5950X, Ryzen 7 5700X, 5800X3D and 7700 | Windows 11, Windows 10 (one report), Linux (the page not yet) |
 | 🟡 **Should work** | other RX 7000 and Radeon PRO W7000 | any other with AVX2 | |
 | 🧪 **Experimental** | other RX 6000 from the RX 6600 up, other RX 9000, graphics inside Ryzen processors | | |
 | ❌ **No** | RX 6500 XT, RX 6400, RX 5000 and older, NVIDIA, Intel | without AVX2, ARM | macOS |
