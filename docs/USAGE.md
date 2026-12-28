@@ -184,10 +184,13 @@ For `pyroclast serve`, `chat` and the other commands. Most of them are also on t
 | `--prefill-cpu-cost` | measured | how expensive the processor's part of reading a prompt is taken to be. Higher: the graphics card fetches more of the missing experts instead. Without this option Pyroclast [times the processor at the start](bench-results/2026-12-22-processor-timing/README.md), which is usually best. A number switches that off: 1 stands for a Ryzen 9 9950X3D. Not for Muse; Qwen4 files with NVFP4 experts always count as 1 |
 | `--prefill-cpu-cost-1k` | off | the same per 1,024 new tokens, at most `--prefill-cpu-cost`: with 64 and 4 it is 4 up to 1K tokens, 16 at 4K and 64 from 16K on |
 | `--slots` | 1 | answers written at the same time, up to 16, for [several agents](#several-agents-at-once). Not together with `--kv-spill` |
+| `--turns` | reading | with `--slots`: who comes first while a long prompt is read. `reading`: the prompt; `even`: the others write for as long as the prompt is read; `writing`: they write for twice as long. [Numbers](#several-agents-at-once) |
 | `--threads` | the processor's cores, at most 16 | processor threads for the experts |
 | `--simd` | the best there is | `avx2` or `avx512`: instructions for the experts on the processor |
 | `--card` | all there is | use no more graphics memory than a card with this many GiB has |
 | `--park` | 8 | GiB of RAM for keeping other chats ready (0 = off) |
+| `--keep-chats` | 0 (off) | GiB on the SSD for long chats, so that they need not be read again after a restart. [More](#chats-that-outlast-a-restart) |
+| `--slot-save-path` | off | a folder for chats that a program saves and restores by request. [More](#chats-that-outlast-a-restart) |
 | `--ram` | what is free | GiB of RAM Pyroclast may use. If the experts do not fit, some are kept in graphics memory only, and the rarest on the SSD |
 | `--ssd` | auto | whether the experts that are needed least may stay on the SSD (NemoChonk and Qwen4). `auto`: only if the model would not start otherwise. `on`: also if the longest chat would be under 65,536 tokens otherwise. `off`: never. The answers are as good either way, but prompts are read slower. [More](HARDWARE.md#nemochonk-and-8-bit-qwen4-with-32-gb-of-ram) |
 | `--table` | auto | Qwen4 only: where its word table for the layers is (4-bit file 10.7 GiB, 8-bit 20.3). `ram`, or `disk`: it stays on the SSD, and only the rows that are needed get read. The answers are the same. `auto` takes the SSD if RAM is so short that Pyroclast would not start or the longest chat would be under 65,536 tokens. [More](HARDWARE.md#qwen4-with-32-gb-of-ram) |
@@ -217,7 +220,8 @@ model allows, the start says where the graphics memory went. An example from an 
 Below 1 there is little to gain, and Windows may move parts of the model to RAM, which makes everything very slow.
 
 **`HIP ... failed: unspecified launch failure (719)` at the start?** [One PC](https://github.com/AlienTekOrigin/Pyroclast/issues/48) with an RX 9070 XT and 64 GB of RAM did not cope with so much page-locked
-RAM. Set the environment variable `PYROCLAST_LOCK` to the most GiB to lock, or to 0: `$env:PYROCLAST_LOCK = "0"`.
+RAM. Just start the model again: since 0.6.25 Pyroclast notes such a start, also if the whole PC went down, and locks a quarter less from the next one on, until it works. The note is `page-lock.txt` beside the
+program; delete it to try everything again. To choose yourself, set the environment variable `PYROCLAST_LOCK` to the most GiB to lock, or to 0: `$env:PYROCLAST_LOCK = "0"`.
 On [a PC with graphics inside the processor](https://github.com/AlienTekOrigin/Pyroclast/issues/48) it went away once HIP saw only the card: `$env:HIP_VISIBLE_DEVICES = "1"`. The error message says which number yours has.
 
 `pyroclast help` lists all commands, such as `chat` for a single question without a server.
@@ -239,19 +243,54 @@ questions on different topics:
 | 8 | 269 | 390 | | 273 |
 
 - **The text does not change.** Every agent gets what it would get alone.
-- **Long prompts** are read in portions, so the others go on writing meanwhile. Instructions that all agents share are read once.
+- **Long prompts** are read in portions, so the others go on writing meanwhile, but slower. Instructions that all agents share are read once. **While a long prompt is read** in the settings, or `--turns`, says who comes first.
+  With NemoChonk, one agent writing and another bringing a prompt of 143,588 tokens:
+
+  | `--turns` | The writer meanwhile | The prompt is read in |
+  | --- | ---: | ---: |
+  | `reading` (default) | 35 tok/s | 57 s |
+  | `even` | 59 tok/s | 78 s |
+  | `writing` | about 85 tok/s | about 2 minutes |
+
+  Alone, the writer gets 157 tok/s, and a prompt of 125,329 tokens takes 27 s. [Measurements](bench-results/2026-12-28-turns-and-saved-chats/README.md).
 - **Memory** for chats is shared. If the chats outgrow the graphics card, a new one waits, or one steps aside in the middle of its answer and goes on later.
 - **More than six** take turns, six in each pass. With Muse Glimmer all of them share every pass.
 - DeepSeek takes turns too, and so do Qwen4, NemoChonk and Flash-Next with chat memory in fewer bits (`--kv`): that is no faster, but nobody waits for a long answer to end.
 
 `/stats` and the page show what each agent does. Measurements: [most models](bench-results/2026-12-26-several-chats/README.md), [Muse Glimmer](bench-results/2026-12-27-muse-several-chats/README.md).
 
+## Chats that outlast a restart
+
+Pyroclast remembers what it has read of a chat only while it runs. After a restart a long chat has to be read again, which can take a minute. Two ways around that:
+
+- **By itself:** choose **Chats kept on the SSD** in the settings, or start with `--keep-chats 32` for up to 32 GiB. Once Pyroclast has had nothing to do for ten seconds, it writes chats of more than 8,192 tokens to the
+  folder `saved-chats`, and later those that have grown by an eighth. If a request goes on with one of them, it comes back, whichever program asks. When the room is used up, the chats that were not used for longest go.
+- **By request,** as with llama.cpp and Strata: start with `--slot-save-path FOLDER`, then
+
+  ```
+  curl -X POST "http://127.0.0.1:8083/slots/0?action=save"    -H "Content-Type: application/json" -d "{\"filename\":\"chat1.bin\"}"
+  curl -X POST "http://127.0.0.1:8083/slots/0?action=restore" -H "Content-Type: application/json" -d "{\"filename\":\"chat1.bin\"}"
+  ```
+
+  After a restore the next request sends the whole chat as always, and only what is new is read. The errors are 400, 404 (no such file), 501 (started without the option) and 507 (the drive is nearly full).
+
+Good to know:
+
+- **The chat comes back bit for bit,** and `pyroclast check` tests that. An answer can still be worded differently than without the restart, as it can after a visit to another chat: other experts are on the graphics card then, and card and processor round differently. Muse Glimmer has no experts, so there the words stay the same.
+- **Private things:** the files hold what was said, and nothing protects them but your account. Delete the folder to be rid of them; deleting a chat on the page does not do that.
+- **How fast:** a chat of 40,000 tokens was back in 0.1 to 0.4 seconds; reading it took 7 to 29. [Measurements](bench-results/2026-12-28-turns-and-saved-chats/README.md).
+- **They only fit** the same model file, version of Pyroclast and `--kv`, `--kv-spill` and `--draft`. Others are not used, and the chat is read as usual.
+- **The room:** a chat of 41,000 tokens took 0.5 GiB with NemoChonk, one of 44,000 took 1.2 GiB with 4-bit Qwen4, and one of 40,000 took 0.9 GiB with Muse Glimmer INT4. Pyroclast keeps 4 GiB of the drive free. A chat must also fit into the RAM for other chats (`--park`, 8 GiB).
+
 ## API
 
 `POST /v1/chat/completions` and `POST /v1/responses`, streaming or not. The Responses API is stateless: send the full conversation in `input`;
 `previous_response_id` and `conversation` are not supported. Also `/v1/models`, `/v1/models/{id}`, `/v1/context`, `/health`, `/stats`, `/status` (busy or not, sizes of the last request), `/metrics` (counters
-for Prometheus, named as in llama.cpp) and `/props`. While the model loads, `/health` answers with
+for Prometheus, named as in llama.cpp), `/props` and [`/slots`](#chats-that-outlast-a-restart). While the model loads, `/health` answers with
 code 503 and `"status":"loading"`; chat requests wait until it is ready.
+
+During a long wait both streaming endpoints send an SSE comment every 15 seconds of silence.
+Clients reading the stream line by line should ignore lines starting with `:`. These comments carry no tokens.
 
 | Setting | Notes |
 | --- | --- |

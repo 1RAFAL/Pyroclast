@@ -9,3 +9,5 @@ ui.json
 connect.json
 downloads.json
 /chats/
+/saved-chats/
+page-lock.txt

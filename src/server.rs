@@ -3,6 +3,7 @@
 use crate::run::{Engine, Pen, Penalty, ProgressCallback, Sampling, Told};
 use crate::grammar::{Rules, Words};
 use crate::json::{q, J};
+use crate::keep::{Ask, Keeper};
 use crate::picture::{Album, Kind, Picture};
 use crate::prompt::{self, Answer, Piece};
 use crate::tok::{Family, Tokenizer};
@@ -69,12 +70,14 @@ pub struct Shared {
     name: String,
     album: Album,
     words: OnceLock<Arc<Words>>,
+    asks: Mutex<Vec<Ask>>, // chats to save to files or to bring back from there
+    files: AtomicBool,     // whether that is possible (--slot-save-path)
     https_host: Option<String>, // automatically discovered Tailscale Serve name
     hosts: Vec<String>, // names besides this PC's own that requests may carry
 }
 impl Shared {
     fn new(name: String, kind: usize, hosts: Vec<String>, https_host: Option<String>) -> Shared {
-        Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), reading: AtomicUsize::new(0), slots: AtomicUsize::new(1), lanes: Default::default(), front: AtomicUsize::new(0), tokens: AtomicU64::new(0), pp_tokens: AtomicU64::new(0), pp_us: AtomicU64::new(0), tg_tokens: AtomicU64::new(0), tg_us: AtomicU64::new(0), cached: AtomicU64::new(0), last_prompt: AtomicU64::new(0), last_gen: AtomicU64::new(0), last: Mutex::new("null".into()), read: Mutex::default(), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind), name, album: Album::default(), words: OnceLock::new(), hosts, https_host }
+        Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), reading: AtomicUsize::new(0), slots: AtomicUsize::new(1), lanes: Default::default(), front: AtomicUsize::new(0), tokens: AtomicU64::new(0), pp_tokens: AtomicU64::new(0), pp_us: AtomicU64::new(0), tg_tokens: AtomicU64::new(0), tg_us: AtomicU64::new(0), cached: AtomicU64::new(0), last_prompt: AtomicU64::new(0), last_gen: AtomicU64::new(0), last: Mutex::new("null".into()), read: Mutex::default(), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind), name, album: Album::default(), words: OnceLock::new(), asks: Mutex::default(), files: AtomicBool::new(false), hosts, https_host }
     }
     /// The slots as JSON; none with one slot, where the other numbers say it all.
     fn agents(&self) -> String {
@@ -136,6 +139,17 @@ impl Report {
     }
 }
 
+/// What the server does besides answering. `turns`: how prompts and answers share the time with --slots. `keeper`: chats on the SSD.
+pub struct Extras { pub turns: Turns, pub keeper: Option<Keeper>, pub files: bool }
+/// While a prompt is read in portions, the others write on in between (--turns). Today's way favours the prompt.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Turns { Reading, Even, Writing }
+impl Turns {
+    pub fn parse(s: &str) -> Result<Turns, String> { match s { "reading" => Ok(Turns::Reading), "even" => Ok(Turns::Even), "writing" => Ok(Turns::Writing), _ => Err(format!("--turns: '{s}' is none of reading, even, writing")) } }
+    /// How long the answers go on after a portion that took `ms`.
+    fn writes(self, ms: f64) -> Duration { WRITING.max(Duration::from_secs_f64(ms / 1e3 * match self { Turns::Reading => 0.0, Turns::Even => 1.0, Turns::Writing => 2.0 })) }
+}
+
 /// Counts one up for as long as it lives.
 struct Count<'a>(&'a AtomicUsize);
 impl<'a> Count<'a> { fn new(c: &'a AtomicUsize) -> Count<'a> { c.fetch_add(1, SeqCst); Count(c) } }
@@ -165,7 +179,8 @@ impl Server {
     }
 
     /// Answers requests until the program is stopped.
-    pub fn run(self, mut e: Box<dyn Engine>, tk: Tokenizer, eyes: Option<std::path::PathBuf>) {
+    pub fn run(self, mut e: Box<dyn Engine>, tk: Tokenizer, eyes: Option<std::path::PathBuf>, mut x: Extras) {
+        self.shared.files.store(x.files, SeqCst);
         self.shared.sees.store(eyes.is_some(), SeqCst);
         self.shared.kind.store(kind(tk.family), SeqCst);
         let tk = Arc::new(tk);
@@ -173,9 +188,9 @@ impl Server {
         self.shared.all_experts.store(e.all_experts(), SeqCst);
         self.shared.slots.store(e.slots(), SeqCst);
         let _ = self.shared.ready.set((tk.clone(), e.max_ctx()));
-        if e.slots() > 1 { return self.run_many(e, tk, eyes); }
+        if e.slots() > 1 { return self.run_many(e, tk, eyes, x); }
         let mut sources = crate::source::Sources::default();
-        for mut job in self.jobs {
+        while let Some(mut job) = self.wait(&mut *e, &mut x.keeper) {
             if job.cancel.load(SeqCst) { continue; }
             e.set_cancel(job.cancel.clone());
             let t = Instant::now();
@@ -183,6 +198,7 @@ impl Server {
             e.set_pictures(std::mem::take(&mut job.pictures));
             e.split_at(job.base);
             e.passing(job.passing(&tk));
+            if let Some(k) = &mut x.keeper { k.before(&mut *e, &job.ids); }
             let swapped = e.switch_to(&job.ids);
             // what the answer may copy is made ready meanwhile, so that it does not hold up the first word
             self.shared.takes(0, job.ids.len());
@@ -211,9 +227,32 @@ impl Server {
         }
     }
 
+    /// The next request. Until it comes, long chats go to the SSD if that is wanted, once the engine has been left alone for a while.
+    fn wait(&self, e: &mut dyn Engine, keeper: &mut Option<Keeper>) -> Option<Job> {
+        let Some(k) = keeper else { return self.jobs.recv().ok() };
+        let (since, mut more) = (Instant::now(), true);
+        loop {
+            self.files(e, k, &[]);
+            match self.jobs.recv_timeout(Duration::from_millis(100)) { Ok(j) => return Some(j), Err(RecvTimeoutError::Timeout) => {} Err(_) => return None }
+            if !more || since.elapsed() < crate::keep::IDLE { continue; }
+            let mut come = None;
+            more = k.idle(e, &mut || { if come.is_none() { come = self.jobs.try_recv().ok(); } come.is_some() || !self.shared.asks.lock().unwrap().is_empty() });
+            if come.is_some() { return come; }
+        }
+    }
+    /// Saves and restores what requests have asked for, but not in slots that are at work.
+    fn files(&self, e: &mut dyn Engine, k: &Keeper, busy: &[usize]) {
+        loop {
+            let a = { let mut all = self.shared.asks.lock().unwrap(); let Some(i) = all.iter().position(|a| !busy.contains(&a.slot)) else { return }; all.remove(i) };
+            let r = k.answer(e, &a);
+            println!("{} {} {}: {}", clock(), if a.save { "save" } else { "restore" }, a.name, match &r { Ok(_) => "done", Err(x) => &x.1 });
+            let _ = a.to.send(r);
+        }
+    }
+
     /// The same for an engine with several slots. Prompts are read one at a time and in portions, so that the answers that are being
     /// written go on in between; those get their tokens in shared passes. What there is no slot or no room for waits in line.
-    fn run_many(self, mut e: Box<dyn Engine>, tk: Arc<Tokenizer>, eyes: Option<std::path::PathBuf>) {
+    fn run_many(self, mut e: Box<dyn Engine>, tk: Arc<Tokenizer>, eyes: Option<std::path::PathBuf>, mut x: Extras) {
         /// A prompt that is being read.
         struct Prompt { job: Job, slot: usize, rules: Option<Rules>, cached: Option<usize>, swapped: bool, since: Instant, serial: u64, read_ms: f64 }
         struct Talking<'a> { talk: Talk, slot: usize, rules: Option<Rules>, serial: u64, _d: Count<'a> }
@@ -226,7 +265,9 @@ impl Server {
         loop {
             // new requests
             if waiting.is_empty() && reading.is_empty() && talks.is_empty() {
-                match self.jobs.recv() { Ok(j) => waiting.push_back((j, Instant::now())), Err(_) => return }
+                match self.wait(&mut *e, &mut x.keeper) { Some(j) => waiting.push_back((j, Instant::now())), None => return }
+            } else if let Some(k) = &x.keeper {
+                self.files(&mut *e, k, &reading.iter().map(|p| p.slot).chain(talks.iter().map(|t| t.slot)).collect::<Vec<_>>());
             }
             pause.store(false, SeqCst);
             while let Ok(j) = self.jobs.try_recv() { waiting.push_back((j, Instant::now())); }
@@ -244,6 +285,7 @@ impl Server {
                 busy.sort();
                 let busy: Vec<usize> = busy.into_iter().map(|b| b.1).collect();
                 if !job.pictures.is_empty() { if let Err(x) = e.open_eyes(eyes.as_deref(), &job.pictures) { println!("{} {x}", clock()); let _ = job.to.send(Event::Failed(x)); waiting.pop_front(); continue; } }
+                if let Some(k) = &mut x.keeper { k.before(&mut *e, &job.ids); }
                 let Some((slot, swapped)) = e.seat(&job.ids, &job.pictures, &busy) else { break };
                 let (mut job, since) = waiting.pop_front().unwrap();
                 e.set_cancel(job.cancel.clone());
@@ -266,6 +308,7 @@ impl Server {
             for t in talks.iter().filter(|t| go.contains(&t.slot)) { sh.lanes[t.slot].doing.store(WRITES, SeqCst); }
             for p in reading.iter().filter(|p| go.contains(&p.slot)) { sh.lanes[p.slot].doing.store(READS, SeqCst); }
             // a portion of the newest prompt
+            let mut portion = 0.0;
             if let Some(p) = reading.last_mut().filter(|p| go.contains(&p.slot)) {
                 e.select(p.slot);
                 let (t, had) = (Instant::now(), e.tokens().len());
@@ -278,6 +321,7 @@ impl Server {
                 sh.lanes[p.slot].read.store(now, SeqCst);
                 let read_ms = t.elapsed().as_secs_f64() * 1000.0;
                 p.read_ms += read_ms;
+                portion = read_ms;
                 sh.did_read(if done { p.job.ids.len() } else { now }.saturating_sub(from), read_ms);
                 if done && !p.job.cancel.load(SeqCst) {
                     if p.job.return_progress { send_progress(&p.job.to, p.job.ids.len(), p.since, p.cached.unwrap_or(cached), p.job.ids.len()); }
@@ -294,7 +338,7 @@ impl Server {
             }
 
             // the answers
-            let until = (!reading.is_empty()).then(|| Instant::now() + WRITING);
+            let until = (!reading.is_empty()).then(|| Instant::now() + x.turns.writes(portion));
             let come = std::cell::RefCell::new(vec![]);
             let mut write: Vec<&mut Talking> = talks.iter_mut().filter(|t| go.contains(&t.slot)).collect();
             if !write.is_empty() {
@@ -333,7 +377,7 @@ impl Server {
 /// Tokens of a prompt read at once while answers are being written, and while none is.
 const PORTION: usize = 2048;
 const ALONE: usize = 16384;
-/// How long the answers go on between two portions of a prompt.
+/// How long the answers go on between two portions of a prompt, at least (see Turns).
 const WRITING: Duration = Duration::from_millis(250);
 
 impl Job {
@@ -400,7 +444,8 @@ fn now() -> f64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d
 fn clock() -> String { let s = now() as u64; format!("{:02}:{:02}:{:02}Z", s / 3600 % 24, s / 60 % 60, s % 60) }
 
 // ---------------------------------------------------------------- HTTP
-pub struct Request { pub method: String, pub path: String, pub origin: Option<String>, pub host: String, pub keep: bool, pub body: Vec<u8> }
+pub struct Request { pub method: String, pub path: String, /// what follows the question mark
+    pub query: String, pub origin: Option<String>, pub host: String, pub keep: bool, pub body: Vec<u8> }
 
 fn line(r: &mut impl BufRead, left: &mut usize) -> std::io::Result<String> {
     let mut b = vec![];
@@ -414,8 +459,9 @@ pub fn read_request(r: &mut BufReader<TcpStream>) -> std::io::Result<Result<Requ
     let mut left = 64 << 10;
     let first = line(r, &mut left)?;
     let mut w = first.split(' ');
-    let (method, path) = (w.next().unwrap_or("").to_string(), w.next().unwrap_or("").split('?').next().unwrap_or("").to_string());
-    let mut q = Request { method, path, origin: None, host: String::new(), keep: !first.ends_with("HTTP/1.0"), body: vec![] };
+    let (method, at) = (w.next().unwrap_or("").to_string(), w.next().unwrap_or(""));
+    let (path, query) = at.split_once('?').map_or((at.to_string(), String::new()), |x| (x.0.into(), x.1.into()));
+    let mut q = Request { method, path, query, origin: None, host: String::new(), keep: !first.ends_with("HTTP/1.0"), body: vec![] };
     let (mut len, mut go_on) = (0usize, false);
     loop {
         let l = line(r, &mut left)?;
@@ -462,7 +508,7 @@ fn welcome(host: &str, origin: Option<&str>, hosts: &[String], https_host: Optio
     };
     Err(format!("only programs on this PC may use this server; if '{who}' is a proxy of yours, start Pyroclast with --hosts {who}"))
 }
-pub fn reason(code: u16) -> &'static str { match code { 200 => "OK", 204 => "No Content", 400 => "Bad Request", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 411 => "Length Required", 413 => "Content Too Large", 503 => "Service Unavailable", _ => "Error" } }
+pub fn reason(code: u16) -> &'static str { match code { 200 => "OK", 204 => "No Content", 400 => "Bad Request", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 411 => "Length Required", 413 => "Content Too Large", 501 => "Not Implemented", 507 => "Insufficient Storage", 503 => "Service Unavailable", _ => "Error" } }
 fn cors(q: Option<&Request>) -> String {
     q.and_then(|q| q.origin.as_ref()).map_or(String::new(), |o| format!("Access-Control-Allow-Origin: {o}\r\nVary: Origin\r\nAccess-Control-Allow-Headers: content-type, authorization\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n"))
 }
@@ -536,11 +582,26 @@ fn serve(mut s: TcpStream, sh: &Shared, jobs: &Sender<Job>) -> std::io::Result<(
             }
             ("POST", "/chat/completions") => match chat(&mut s, &rq, sh, jobs, false)? { true => {} false => return Ok(()) },
             ("POST", "/responses") => match chat(&mut s, &rq, sh, jobs, true)? { true => {} false => return Ok(()) },
+            ("POST", p) if p.starts_with("/slots/") => match slot(&rq, &p[7..], sh) { Ok(b) => reply(&mut s, Some(&rq), 200, &b)?, Err((code, why)) => reply(&mut s, Some(&rq), code, &fail("invalid_request_error", &why))? },
             (_, "/health" | "/stats" | "/status" | "/metrics" | "/models" | "/context" | "/props" | "/chat/completions" | "/responses") => reply(&mut s, Some(&rq), 405, &fail("invalid_request_error", "wrong method"))?,
             _ => reply(&mut s, Some(&rq), 404, &fail("not_found", "not found"))?,
         }
         if !rq.keep { return Ok(()); }
     }
+}
+
+/// POST /slots/0?action=save or restore, with {"filename":"chat1.bin"}: the engine's thread does it when the slot is free.
+fn slot(rq: &Request, id: &str, sh: &Shared) -> crate::keep::Answer {
+    let bad = |x: &str| (400, x.to_string());
+    if sh.ready.get().is_none() { return Err((503, "the model is still being loaded".into())); }
+    if !sh.files.load(SeqCst) { return Err((501, "start Pyroclast with --slot-save-path DIR for this".into())); }
+    let slot = id.parse().map_err(|_| bad("the slot is a number, as in /slots/0"))?;
+    let save = match rq.query.split('&').find_map(|x| x.strip_prefix("action=")) { Some("save") => true, Some("restore") => false, _ => return Err(bad("action is save or restore")) };
+    let b = std::str::from_utf8(&rq.body).ok().and_then(|t| J::parse(t).ok()).ok_or_else(|| bad("the body is no JSON"))?;
+    let name = b.get("filename").and_then(|n| n.str()).filter(|n| crate::keep::plain(n)).ok_or_else(|| bad("'filename' must be a plain file name, without a folder"))?.to_string();
+    let (to, back) = channel();
+    sh.asks.lock().unwrap().push(Ask { slot, save, name, to });
+    back.recv_timeout(Duration::from_secs(900)).unwrap_or_else(|_| Err((503, "the slot was at work for too long".into())))
 }
 
 fn number(b: &J, key: &str, d: f64, min: f64, max: f64) -> Result<f64, String> {
@@ -650,11 +711,30 @@ fn chat(s: &mut TcpStream, rq: &Request, sh: &Shared, jobs: &Sender<Job>, respon
     r.map(|k| k.unwrap_or(false))
 }
 
+// Queues, long prompts and buffered tool calls can leave an event stream silent.
+// An SSE comment keeps the connection alive without sending an event to the client.
+const KEEPALIVE: Duration = Duration::from_secs(15);
+fn write_sse(s: &mut impl Write, sent: &mut Option<Instant>, bytes: &[u8], now: Instant) -> std::io::Result<()> {
+    let Some(last) = sent else { return Ok(()) }; // a single JSON reply
+    if !bytes.is_empty() {
+        s.write_all(bytes)?;
+    } else if now.duration_since(*last) >= KEEPALIVE {
+        s.write_all(b": keepalive\n\n")?;
+    } else { return Ok(()); }
+    *last = now;
+    Ok(())
+}
+
 /// The next event, or None if the client went away or the engine died.
-fn next(s: &TcpStream, ev: &Receiver<Event>, seen: &mut Instant) -> Option<Event> {
+fn next(s: &mut TcpStream, ev: &Receiver<Event>, seen: &mut Instant, sent: &mut Option<Instant>) -> std::io::Result<Option<Event>> {
+    let poll = Duration::from_millis(250);
     loop {
-        if seen.elapsed() > Duration::from_millis(250) { *seen = Instant::now(); if gone(s) { return None; } }
-        match ev.recv_timeout(Duration::from_millis(250)) { Ok(e) => return Some(e), Err(RecvTimeoutError::Timeout) => {} Err(_) => return None }
+        if seen.elapsed() >= poll { *seen = Instant::now(); if gone(s) { return Ok(None); } }
+        match ev.recv_timeout(poll) {
+            Ok(e) => return Ok(Some(e)),
+            Err(RecvTimeoutError::Timeout) => write_sse(s, sent, b"", Instant::now())?,
+            Err(RecvTimeoutError::Disconnected) => return Ok(None),
+        }
     }
 }
 fn call_json(index: Option<usize>, id: &str, n: usize, name: &str, args: &str) -> String {
@@ -676,10 +756,11 @@ fn streamed(s: &mut TcpStream, rq: &Request, b: &J, ev: &Receiver<Event>, id: &s
     let head = format!("{{\"id\":\"{id}\",\"object\":\"chat.completion.chunk\",\"created\":{made},\"model\":{}", q(model));
     let chunk = |delta: &str, finish: &str, more: &str| format!("data: {head},\"choices\":[{{\"index\":0,\"delta\":{delta},\"finish_reason\":{finish}}}]{more}}}\n\n");
     s.write_all(chunk("{\"role\":\"assistant\",\"content\":\"\"}", "null", "").as_bytes())?;
+    let mut sent = Some(Instant::now());
     let (mut seen, mut n) = (Instant::now(), 0);
     let mut last_processed = None;
     loop {
-        let Some(mut e) = next(s, ev, &mut seen) else { return Ok(None) };
+        let Some(mut e) = next(s, ev, &mut seen, &mut sent)? else { return Ok(None) };
         // everything that is already there goes out in one write
         let mut o = String::new();
         loop {
@@ -705,16 +786,17 @@ fn streamed(s: &mut TcpStream, rq: &Request, b: &J, ev: &Receiver<Event>, id: &s
             }
             match ev.try_recv() { Ok(x) => e = x, Err(_) => break }
         }
-        s.write_all(o.as_bytes())?;
+        write_sse(s, &mut sent, o.as_bytes(), Instant::now())?;
     }
 }
 
 /// The answer to a Responses API request, streamed or whole.
 fn answer(s: &mut TcpStream, rq: &Request, ev: &Receiver<Event>, w: &mut crate::responses::Writer) -> std::io::Result<Option<bool>> {
     if w.stream { s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n{}Connection: close\r\n\r\n{}", cors(Some(rq)), w.start()).as_bytes())?; }
+    let mut sent = w.stream.then(Instant::now);
     let mut seen = Instant::now();
     loop {
-        let Some(mut e) = next(s, ev, &mut seen) else { return Ok(None) };
+        let Some(mut e) = next(s, ev, &mut seen, &mut sent)? else { return Ok(None) };
         let mut o = String::new();
         loop {
             match e {
@@ -731,7 +813,7 @@ fn answer(s: &mut TcpStream, rq: &Request, ev: &Receiver<Event>, w: &mut crate::
             }
             match ev.try_recv() { Ok(x) => e = x, Err(_) => break }
         }
-        if !o.is_empty() { s.write_all(o.as_bytes())?; }
+        write_sse(s, &mut sent, o.as_bytes(), Instant::now())?;
     }
 }
 
@@ -739,7 +821,7 @@ fn whole(s: &mut TcpStream, rq: &Request, ev: &Receiver<Event>, id: &str, made: 
     let (mut think, mut text, mut calls) = (String::new(), String::new(), vec![]);
     let mut seen = Instant::now();
     loop {
-        match next(s, ev, &mut seen) {
+        match next(s, ev, &mut seen, &mut None)? {
             None => return Ok(None),
             Some(Event::Piece(Piece::Think(t))) => think += &t,
             Some(Event::Piece(Piece::Text(t))) => text += &t,
@@ -762,6 +844,42 @@ mod tests {
     use super::{progress_advances, progress_callback, progress_chunk, welcome, Event, Progress, Report, Shared};
     use std::sync::{mpsc::channel, Arc};
     use std::time::Instant;
+
+
+    #[test]
+    fn turns_share_the_time() {
+        use super::{Duration, Turns, WRITING};
+        assert_eq!(Turns::Reading.writes(600.0), WRITING);
+        assert_eq!((Turns::Even.writes(600.0), Turns::Writing.writes(600.0)), (Duration::from_millis(600), Duration::from_millis(1200)));
+        assert_eq!(Turns::Writing.writes(0.0), WRITING);
+        assert!(Turns::parse("even") == Ok(Turns::Even) && Turns::parse("both").is_err());
+    }
+
+    #[test]
+    fn idle_stream_comments_restart_after_each_write() {
+        use super::{write_sse, Instant, KEEPALIVE};
+        let start = Instant::now();
+        let mut sent = Some(start);
+        let mut out = vec![];
+        let mut write = |bytes: &[u8], at| write_sse(&mut out, &mut sent, bytes, start + at).unwrap();
+        write(b"", KEEPALIVE / 2);
+        write(b"", KEEPALIVE);
+        write(b"", KEEPALIVE * 2);
+        write(b"data: {}\n\n", KEEPALIVE * 2 + KEEPALIVE / 2);
+        write(b"", KEEPALIVE * 3);
+        assert_eq!(out, b": keepalive\n\n: keepalive\n\ndata: {}\n\n");
+    }
+
+    #[test]
+    fn no_comments_for_json_and_failed_writes_do_not_reset_the_timer() {
+        use super::{write_sse, Instant, KEEPALIVE};
+        let start = Instant::now();
+        let mut full: &mut [u8] = &mut [];
+        write_sse(&mut full, &mut None, b"", start + KEEPALIVE).unwrap();
+        let mut sent = Some(start);
+        assert!(write_sse(&mut full, &mut sent, b"", start + KEEPALIVE).is_err());
+        assert_eq!(sent, Some(start));
+    }
 
     #[test]
     fn timings_carries_draft_tokens() {

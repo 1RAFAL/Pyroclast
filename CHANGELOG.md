@@ -2,6 +2,25 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
+## 0.6.25 - 2026-12-28
+
+**New**
+- **Long chats can outlast a restart:** with **Chats kept on the SSD** in the settings (`--keep-chats`) they are saved while nothing else is to do and come back by themselves. Off at first.
+  Programs can also save and restore a chat by request, as with llama.cpp and Strata (`--slot-save-path`). [More](docs/USAGE.md#chats-that-outlast-a-restart). (#89)
+- **Several agents:** choose who comes first **while a long prompt is read** (`--turns`): the prompt, as before, equal shares, or the answers. [Numbers](docs/USAGE.md#several-agents-at-once). (#99)
+- Streamed answers send a sign of life after 15 seconds of silence, so that a proxy does not cut them off. By [tuukka-miettinen](https://github.com/tuukka-miettinen) (#95).
+
+**Better**
+- **NemoChonk** splits the work of reading a prompt between processor and graphics card by the times it measured, which helps with slower processors. By [NickyADuck](https://github.com/NickyADuck) (#109).
+- **Muse Glimmer:** its draft model runs faster. By [fritanga](https://github.com/fritanga) (#108).
+- Long numbers in logs, and large files in tool results, are prepared faster. By [tuukka-miettinen](https://github.com/tuukka-miettinen) (#96, #97).
+
+**Fixed**
+- **Experts or the word table on the SSD:** a drive that refuses reads for a moment no longer ends Pyroclast. It tries again, for up to a minute while a prompt is read. In the middle of writing an answer it still has only about a second. (#101)
+- **Error 719 at the start, or a PC that restarts then:** the next start locks less RAM, by itself. (#48)
+- A path to a model file that does not exist is reported, instead of another file from that folder being opened. By [tuukka-miettinen](https://github.com/tuukka-miettinen) (#94).
+- `chats-test` no longer asks for impossible positions. By [tuukka-miettinen](https://github.com/tuukka-miettinen) (#93).
+
 ## 0.6.24 - 2026-12-27
 
 **New**

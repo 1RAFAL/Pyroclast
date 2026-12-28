@@ -1,7 +1,7 @@
 // Hy4.1 flash on the GPU: its kernels, buffers, attention, indexer, Engram and expert launches.
 // Part of the shared engine (src/engine.rs); see mod.rs.
 use super::draft;
-use super::model::{self, Ffn, Head, Model};
+use super::model::{self, Ffn, Model, OutHead};
 use super::table::Table as EngramTable;
 use crate::gguf;
 use crate::mem::Vram;
@@ -601,7 +601,7 @@ impl Engine {
         own.next_pos.set(next);
     }
 
-    fn gemv(&self, m: &Head, x: Ptr, y: Ptr, t: usize) {
+    fn gemv(&self, m: &OutHead, x: Ptr, y: Ptr, t: usize) {
         if m.fmt == 0 {
             if t == 1 {
                 self.main.launch(self.k.d_head_bf16, (m.n.div_ceil(8) as u32, 1), 256, &HeadArgs { w: m.w, x, y, k: m.k as i32, rows: m.n as i32, scale: 1.0 });

@@ -103,7 +103,7 @@ impl TiledQ8 {
 
 /// The output head: `fmt` 0 is BF16 as it lies in the file; otherwise the exchange format of `Mat`.
 #[derive(Clone, Copy, Default)]
-pub struct Head { pub w: Ptr, pub k: usize, pub n: usize, pub fmt: u32 }
+pub struct OutHead { pub w: Ptr, pub k: usize, pub n: usize, pub fmt: u32 }
 /// Hyper-connection mixers for one half layer: fn [4H][8], base [8], scale [2].
 #[derive(Clone, Copy, Default)]
 pub struct Half { pub func: Ptr, pub base: Ptr, pub scale: Ptr }
@@ -146,7 +146,7 @@ pub struct Block {
 }
 pub struct Model {
     pub blocks: Vec<Block>,
-    pub head: Head,
+    pub head: OutHead,
     pub output_norm: Ptr,
     pub head_hc: HeadMix,
     pub draft: Option<super::draft::Drafter>,
@@ -724,32 +724,32 @@ impl Loader<'_> {
         for head in 0..heads { self.jobs.push(Job::TiledBf16 { name: name.into(), head, to: m }); }
         Ok(m)
     }
-    fn bf16(&mut self, name: &'static str, k: usize, n: usize) -> Result<Head, String> {
+    fn bf16(&mut self, name: &'static str, k: usize, n: usize) -> Result<OutHead, String> {
         let t = self.g.tensor(name)?;
         if t.dims.as_slice() != [k, n] { return Err(format!("{name}: expected [{k}, {n}], found {:?}", t.dims)); }
         if t.ty == gguf::BF16 {
             let w = self.v.get(n * k * 2);
             let step = (STAGE / (2 * k)).max(1);
             for from in (0..n).step_by(step) { self.jobs.push(Job::Head { name, from, rows: step.min(n - from), to: w, k }); }
-            return Ok(Head { w, k, n, fmt: 0 });
+            return Ok(OutHead { w, k, n, fmt: 0 });
         }
         if !mat_ok(t.ty) { return Err(format!("{name}: output head type {} is not supported", t.ty)); }
         if matches!(t.ty, gguf::F16) {
             let w = self.v.get(n * k * 2);
             let step = (STAGE / (2 * k)).max(1);
             for from in (0..n).step_by(step) { self.jobs.push(Job::Rows { name: name.into(), from, rows: step.min(n - from), to: w, n, ty: gguf::F16 }); }
-            return Ok(Head { w, k, n, fmt: gguf::F16 });
+            return Ok(OutHead { w, k, n, fmt: gguf::F16 });
         }
         let ty = any::own(t.ty);
         if k % 256 != 0 || n * k % 256 != 0 { return Err(format!("{name}: type {ty} needs dimensions that are multiples of 256 (found {k} x {n})")); }
         let w = self.v.get(any::size(ty, n * k));
         let step = ((STAGE / (2 * k + k / 8 + 64).max(1)).max(1)).min(n);
         for from in (0..n).step_by(step) { self.jobs.push(Job::Rows { name: name.into(), from, rows: step.min(n - from), to: w, n, ty }); }
-        Ok(Head { w, k, n, fmt: ty })
+        Ok(OutHead { w, k, n, fmt: ty })
     }
 }
 
-struct Plan { blocks: Vec<Block>, head: Head, output_norm: Ptr, head_hc: HeadMix, kinds: Vec<u16>, nextn: Option<super::draft::Nextn>, expert_any: bool }
+struct Plan { blocks: Vec<Block>, head: OutHead, output_norm: Ptr, head_hc: HeadMix, kinds: Vec<u16>, nextn: Option<super::draft::Nextn>, expert_any: bool }
 
 fn plan(l: &mut Loader, with_nextn: bool) -> Result<Plan, String> {
     let mut blocks = Vec::with_capacity(BLOCKS);

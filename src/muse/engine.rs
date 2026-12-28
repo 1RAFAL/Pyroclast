@@ -47,7 +47,7 @@ const LEAST: f32 = 0.02; // chance that a guess and all before it are right
 const FLAT: f32 = 0.7; // the draft model is surer than it is right: its scores are taken this much flatter
 const DSLOT: usize = DKEYS * 2;
 const DHELD: usize = (WINDOW + 32) * 2 * DSLOT * TAPS.len();
-const SPLIT: usize = 8; // DSPLIT in kernels/dflash.h
+const SPLIT: usize = 12; // DSPLIT in kernels/dflash.h
 
 // Streamed full-context KV: 4096-position blocks, a power-of-two window in VRAM, older blocks in page-locked RAM.
 const KV_POS: usize = 4096;
@@ -70,9 +70,9 @@ fn full_index(layer: usize) -> usize { layer / 4 }
 #[repr(C)] #[derive(Clone, Copy)] struct Move { kept: Ptr, way: u64, pos: i32, n: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Attn { y: Ptr, wq: Ptr, wk: Ptr, turns: Ptr, k: Ptr, v: Ptr, q: Ptr, part: Ptr, dots: Ptr, x: Ptr, sx: Ptr, pos: i32, window: i32, ring: i32, t: i32, tree: Tree }
 #[repr(C)] #[derive(Clone, Copy)] struct AttnS { a: Attn, old: Ptr, first_pos: u32, pad: u32 }
-#[repr(C)] #[derive(Clone, Copy)] struct Conv { x: Ptr, dyns: Ptr, base: Ptr, o: Ptr }
-#[repr(C)] #[derive(Clone, Copy)] struct Mix { y: Ptr, dyns: Ptr, base: Ptr, h: Ptr, wx: Ptr, x: Ptr, parts: i32 }
-#[repr(C)] #[derive(Clone, Copy)] struct Look { y: Ptr, wq: Ptr, wk: Ptr, turns: Ptr, k: Ptr, v: Ptr, q: Ptr, part: Ptr, dots: Ptr, x: Ptr, pos: i32, from: i32, ring: i32, stride: i32, heads: i32, tree: i32, depth: [u8; WIDEST] }
+#[repr(C)] #[derive(Clone, Copy)] struct Conv { x: Ptr, dyns: Ptr, base: Ptr, o: Ptr, sx: Ptr }
+#[repr(C)] #[derive(Clone, Copy)] struct Mix { y: Ptr, dyns: Ptr, base: Ptr, h: Ptr, wx: Ptr, x: Ptr, sx: Ptr, parts: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct Look { y: Ptr, wq: Ptr, wk: Ptr, turns: Ptr, k: Ptr, v: Ptr, q: Ptr, part: Ptr, dots: Ptr, x: Ptr, sx: Ptr, pos: i32, from: i32, ring: i32, stride: i32, heads: i32, tree: i32, depth: [u8; WIDEST] }
 #[repr(C)] #[derive(Clone, Copy)] struct Pick { logits: Ptr, seg: Ptr, cand: Ptr, unary: Ptr, gate: Ptr, prev: Ptr, next: Ptr, ids: Ptr, host_ids: Ptr, host_scores: Ptr }
 #[repr(C)] #[derive(Clone, Copy)] struct Flag { flag: Ptr, v: u32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Top { v: Ptr, hist: Ptr, meta: Ptr, cnt: Ptr, out: Ptr, stride: i32, n0: i32, inc: i32, level: i32 }
@@ -697,8 +697,8 @@ impl Engine {
     /// y = W x, both of up to 16 tokens; returns in how many parts y is.
     fn draft_mul(&self, m: &Mat, x: Ptr, sx: Ptr, y: Ptr, n: usize, scale: f32) -> i32 {
         use crate::gguf::{Q4_0, Q4_K};
-        let wide = m.k > H;
         let parts = if m.k == MIDDLE { DOWN_PARTS } else { 1 };
+        let wide = m.k > H || (m.ty == Q4_K && (m.k / 32) % (16 * parts) == 0);
         assert_eq!(m.k / 32 % (if wide { 16 } else { 4 } * parts), 0, "columns would be left out");
         let sx = if m.ty == Q4_K && sx == 0 { self.sums(x, m.k, n); self.sc.sx } else { sx };
         let (k, lanes) = match (m.ty, wide) { (Q4_K, true) => (self.k.f_mul_wide_k4, 512), (Q4_K, false) => (self.k.f_mul_k4, 128), (Q4_0, true) => (self.k.f_mul_wide, 512), (_, false) => (self.k.f_mul, 128), _ => (self.k.f_mul_wide, 512) };
@@ -707,21 +707,21 @@ impl Engine {
     }
     /// A BF16 matrix of the draft model: y = W x, up to 16 tokens.
     fn draft_bf16(&self, m: &Bf16Mat, x: Ptr, y: Ptr, n: usize) {
-        self.main.launch(self.k.f_mul_bf16, (groups(m.rows, 16), 1), 128, &Bf16Mul { w: m.w, x, y, t: n as i32, k: m.k as i32, n: m.rows as i32, stride: m.rows as i32, scale: 1.0 });
+        self.main.launch(self.k.f_mul_bf16, (groups(m.rows, 16), 1), 512, &Bf16Mul { w: m.w, x, y, t: n as i32, k: m.k as i32, n: m.rows as i32, stride: m.rows as i32, scale: 1.0 });
     }
     /// A convolution projection or the selector gate of the draft model, in whichever format its file has.
-    fn draft_weight(&self, w: &Weight, x: Ptr, y: Ptr, n: usize) {
-        match w { Weight::Mat(m) => { self.draft_mul(m, x, 0, y, n, 1.0); }, Weight::Bf16(m) => self.draft_bf16(m, x, y, n) }
+    fn draft_weight(&self, w: &Weight, x: Ptr, sx: Ptr, y: Ptr, n: usize) {
+        match w { Weight::Mat(m) => { self.draft_mul(m, x, sx, y, n, 1.0); }, Weight::Bf16(m) => self.draft_bf16(m, x, y, n) }
     }
     /// Gate and up of the draft model together; Q4_K needs the sums of its input and leaves the sums of its output for `down`.
-    fn draft_ffn(&self, pair: &Mat, x: Ptr, y: Ptr) {
+    fn draft_ffn(&self, pair: &Mat, x: Ptr, sx: Ptr, y: Ptr) {
         let q4 = pair.ty == crate::gguf::Q4_K;
-        let sx = if q4 { self.sums(x, H, BLOCK); self.sc.sx } else { 0 };
+        let sx = if q4 && sx == 0 { self.sums(x, H, BLOCK); self.sc.sx } else if q4 { sx } else { 0 };
         self.main.launch(if q4 { self.k.f_ffn_k4 } else { self.k.f_ffn }, (groups(pair.n, 64), 1), 512, &Mul { w: pair.w, s: pair.s, x, sx, y, sy: if q4 { self.sc.sums } else { 0 }, t: BLOCK as i32, k: H as i32, n: pair.n as i32, stride: MIDDLE as i32, scale: 1.0, parts: 1 });
     }
     fn look_args(&self, f: &Flash, layer: usize, pos: usize, from: usize) -> Look {
         let (l, sc) = (&f.d.layers[layer], &self.sc);
-        Look { y: sc.y, wq: l.q_norm, wk: l.k_norm, turns: sc.turns, k: f.kv[layer].0, v: f.kv[layer].1, q: sc.q, part: sc.part, dots: sc.dots, x: sc.att, pos: pos as i32, from: from as i32, ring: self.ring as i32, stride: QKV as i32, heads: HEADS as i32, tree: 0, depth: [0; WIDEST] }
+        Look { y: sc.y, wq: l.q_norm, wk: l.k_norm, turns: sc.turns, k: f.kv[layer].0, v: f.kv[layer].1, q: sc.q, part: sc.part, dots: sc.dots, x: sc.att, sx: 0, pos: pos as i32, from: from as i32, ring: self.ring as i32, stride: QKV as i32, heads: HEADS as i32, tree: 0, depth: [0; WIDEST] }
     }
     /// Shows it `n` tokens of the pass just queued, from the pass's token `first` on, which has position `pos`.
     fn remember(&mut self, first: usize, pos: usize, n: usize) {
@@ -755,23 +755,37 @@ impl Engine {
         let (f, s, sc, k, n) = (self.flash.as_ref().unwrap(), &self.main, &self.sc, &self.k, BLOCK as u32);
         // more room of the same buffers: the mixed input, and the factors
         let (x2, dyns) = (sc.x + (2 * BLOCK * H * 2) as Ptr, sc.y + (4 << 20));
+        let is_q4k = |w: &Weight| matches!(w, Weight::Mat(m) if m.ty == crate::gguf::Q4_K);
+        let init_sx = if is_q4k(&f.d.layers[0].conv) { sc.sx } else { 0 };
         self.embed(p(f.ids), sc.h, 1, BLOCK);
-        s.launch(k.m_turn, (n, 1), 256, &Turn { y: 0, wy: 0, h: sc.h, wx: f.d.layers[0].norm, x: sc.x, sx: 0, tap: 0, parts: 1 });
+        s.launch(k.m_turn, (n, 1), 256, &Turn { y: 0, wy: 0, h: sc.h, wx: f.d.layers[0].norm, x: sc.x, sx: init_sx, tap: 0, parts: 1 });
         for (i, l) in f.d.layers.iter().enumerate() {
-            self.draft_weight(&l.conv, sc.x, dyns, BLOCK);
-            s.launch(k.f_conv, (n, 1), 256, &Conv { x: sc.x, dyns, base: l.base, o: x2 });
-            self.draft_mul(&l.qkv, x2, 0, sc.y, BLOCK, 1.0);
-            let a = self.look_args(f, i, pos, from);
+            let conv_sx = if is_q4k(&l.conv) { sc.sx } else { 0 };
+            let ffn_conv_sx = if is_q4k(&l.ffn_conv) { sc.sx } else { 0 };
+            let qkv_sx = if l.qkv.ty == crate::gguf::Q4_K { sc.sx } else { 0 };
+            let out_sx = if l.out.ty == crate::gguf::Q4_K { sc.sx } else { 0 };
+            let pair_sx = if l.pair.ty == crate::gguf::Q4_K { sc.sx } else { 0 };
+            let end_sx = if let Some(next) = f.d.layers.get(i + 1) {
+                if is_q4k(&next.conv) { sc.sx } else { 0 }
+            } else if (self.m.head.ty == crate::gguf::Q4_K && !self.m.head.mix) || is_q4k(&f.d.gate) {
+                sc.sx
+            } else {
+                0
+            };
+            self.draft_weight(&l.conv, sc.x, conv_sx, dyns, BLOCK);
+            s.launch(k.f_conv, (n, 1), 256, &Conv { x: sc.x, dyns, base: l.base, o: x2, sx: qkv_sx });
+            self.draft_mul(&l.qkv, x2, qkv_sx, sc.y, BLOCK, 1.0);
+            let a = Look { sx: out_sx, ..self.look_args(f, i, pos, from) };
             s.launch(k.f_prep, ((HEADS + DKEYS / HD) as u32, n), 128, &a);
             s.launch(k.f_attn, ((DKEYS / HD * SPLIT) as u32, 1), 128, &a);
             s.launch(k.f_join, (HEADS as u32, n), 128, &a);
-            let parts = self.draft_mul(&l.out, sc.att, 0, sc.y, BLOCK, 1.0);
-            s.launch(k.f_turn, (n, 1), 256, &Mix { y: sc.y, dyns, base: l.base, h: sc.h, wx: l.ffn_norm, x: sc.x, parts });
-            self.draft_weight(&l.ffn_conv, sc.x, dyns, BLOCK);
-            s.launch(k.f_conv, (n, 1), 256, &Conv { x: sc.x, dyns, base: l.ffn_base, o: x2 });
-            self.draft_ffn(&l.pair, x2, sc.mid);
+            let parts = self.draft_mul(&l.out, sc.att, out_sx, sc.y, BLOCK, 1.0);
+            s.launch(k.f_turn, (n, 1), 256, &Mix { y: sc.y, dyns, base: l.base, h: sc.h, wx: l.ffn_norm, x: sc.x, sx: ffn_conv_sx, parts });
+            self.draft_weight(&l.ffn_conv, sc.x, ffn_conv_sx, dyns, BLOCK);
+            s.launch(k.f_conv, (n, 1), 256, &Conv { x: sc.x, dyns, base: l.ffn_base, o: x2, sx: pair_sx });
+            self.draft_ffn(&l.pair, x2, pair_sx, sc.mid);
             let parts = self.draft_mul(&l.down, sc.mid, if l.pair.ty == crate::gguf::Q4_K { sc.sums } else { 0 }, sc.y, BLOCK, MIDDLE_SCALE);
-            s.launch(k.f_turn, (n, 1), 256, &Mix { y: sc.y, dyns, base: l.ffn_base, h: sc.h, wx: f.d.layers.get(i + 1).map_or(f.d.norm, |l| l.norm), x: sc.x, parts });
+            s.launch(k.f_turn, (n, 1), 256, &Mix { y: sc.y, dyns, base: l.ffn_base, h: sc.h, wx: f.d.layers.get(i + 1).map_or(f.d.norm, |l| l.norm), x: sc.x, sx: end_sx, parts });
             if i == 0 { s.hand_over(self.ev[2]); } // the GPU may begin
         }
         // without the model's scale and bend: with them, half as many guesses came true
@@ -779,12 +793,11 @@ impl Engine {
         if h.mix {
             self.mix(&[*h], sc.x, sc.logits, LOGITS, BLOCK, 1.0, false, false);
         } else if h.ty == crate::gguf::Q4_K {
-            self.sums(sc.x, H, BLOCK);
             s.launch(k.f_head_k4, (groups(h.n, 128), 1), 256, &Mul { w: h.w, s: h.s, x: sc.x, sx: sc.sx, y: sc.logits, sy: 0, t: BLOCK as i32, k: H as i32, n: h.n as i32, stride: VOCAB as i32, scale: 1.0, parts: 1 });
         } else {
             s.launch(k.f_head, (groups(h.n, 128), 1), 256, &Mul { w: h.w, s: h.s, x: sc.x, sx: 0, y: sc.logits, sy: 0, t: BLOCK as i32, k: H as i32, n: h.n as i32, stride: VOCAB as i32, scale: 1.0, parts: 1 });
         }
-        self.draft_weight(&f.d.gate, sc.x, sc.y, BLOCK);
+        self.draft_weight(&f.d.gate, sc.x, if is_q4k(&f.d.gate) { sc.sx } else { 0 }, sc.y, BLOCK);
         let a = Pick { logits: sc.logits, seg: f.pad, cand: f.pad + (1 << 17), unary: f.pad + (1 << 17) + 4096, gate: sc.y, prev: f.d.prev, next: f.d.next, ids: p(f.ids), host_ids: p(f.best), host_scores: p(f.scores) };
         s.launch(k.f_top, (groups(VOCAB, 8192), n - 1), 256, &a);
         s.launch(k.f_pick, (n - 1, 1), 256, &a);
@@ -938,14 +951,15 @@ impl Engine {
             told.push(format!("{name} {ms:.2}"));
         };
         let each = |g: &dyn Fn(usize, &super::draft::Layer)| for (i, l) in f.d.layers.iter().enumerate() { g(i, l); };
-        time("token", &|| { self.embed(p(f.ids), sc.h, 1, BLOCK); s.launch(k.m_turn, (n, 1), 256, &Turn { y: 0, wy: 0, h: sc.h, wx: f.d.layers[0].norm, x: sc.x, sx: 0, tap: 0, parts: 1 }); });
-        time("factors", &|| each(&|_, l| { self.draft_weight(&l.conv, sc.x, dyns, BLOCK); self.draft_weight(&l.ffn_conv, sc.x, dyns, BLOCK); }));
-        time("convolution", &|| each(&|_, l| for b in [l.base, l.ffn_base] { s.launch(k.f_conv, (n, 1), 256, &Conv { x: sc.x, dyns, base: b, o: x2 }); }));
-        time("QKV", &|| each(&|_, l| { self.draft_mul(&l.qkv, x2, 0, sc.y, BLOCK, 1.0); }));
-        time("attention", &|| each(&|i, _| { let a = self.look_args(f, i, pos, pos.saturating_sub(WINDOW - BLOCK).next_multiple_of(16)); s.launch(k.f_prep, ((HEADS + DKEYS / HD) as u32, n), 128, &a); s.launch(k.f_attn, ((DKEYS / HD * SPLIT) as u32, 1), 128, &a); s.launch(k.f_join, (HEADS as u32, n), 128, &a); }));
-        time("out", &|| each(&|_, l| { self.draft_mul(&l.out, sc.att, 0, sc.y, BLOCK, 1.0); }));
-        time("between", &|| each(&|_, l| for _ in 0..2 { s.launch(k.f_turn, (n, 1), 256, &Mix { y: sc.y, dyns, base: l.base, h: sc.h, wx: l.ffn_norm, x: sc.x, parts: 3 }); }));
-        time("gate and up", &|| each(&|_, l| self.draft_ffn(&l.pair, x2, sc.mid)));
+        let is_q4k = |w: &Weight| matches!(w, Weight::Mat(m) if m.ty == crate::gguf::Q4_K);
+        time("token", &|| { self.embed(p(f.ids), sc.h, 1, BLOCK); s.launch(k.m_turn, (n, 1), 256, &Turn { y: 0, wy: 0, h: sc.h, wx: f.d.layers[0].norm, x: sc.x, sx: if is_q4k(&f.d.layers[0].conv) { sc.sx } else { 0 }, tap: 0, parts: 1 }); });
+        time("factors", &|| each(&|_, l| { self.draft_weight(&l.conv, sc.x, if is_q4k(&l.conv) { sc.sx } else { 0 }, dyns, BLOCK); self.draft_weight(&l.ffn_conv, sc.x, if is_q4k(&l.ffn_conv) { sc.sx } else { 0 }, dyns, BLOCK); }));
+        time("convolution", &|| each(&|_, l| for (b, sx) in [(l.base, if l.qkv.ty == crate::gguf::Q4_K { sc.sx } else { 0 }), (l.ffn_base, if l.pair.ty == crate::gguf::Q4_K { sc.sx } else { 0 })] { s.launch(k.f_conv, (n, 1), 256, &Conv { x: sc.x, dyns, base: b, o: x2, sx }); }));
+        time("QKV", &|| each(&|_, l| { self.draft_mul(&l.qkv, x2, if l.qkv.ty == crate::gguf::Q4_K { sc.sx } else { 0 }, sc.y, BLOCK, 1.0); }));
+        time("attention", &|| each(&|i, l| { let a = Look { sx: if l.out.ty == crate::gguf::Q4_K { sc.sx } else { 0 }, ..self.look_args(f, i, pos, pos.saturating_sub(WINDOW - BLOCK).next_multiple_of(16)) }; s.launch(k.f_prep, ((HEADS + DKEYS / HD) as u32, n), 128, &a); s.launch(k.f_attn, ((DKEYS / HD * SPLIT) as u32, 1), 128, &a); s.launch(k.f_join, (HEADS as u32, n), 128, &a); }));
+        time("out", &|| each(&|_, l| { self.draft_mul(&l.out, sc.att, if l.out.ty == crate::gguf::Q4_K { sc.sx } else { 0 }, sc.y, BLOCK, 1.0); }));
+        time("between", &|| each(&|_, l| for _ in 0..2 { s.launch(k.f_turn, (n, 1), 256, &Mix { y: sc.y, dyns, base: l.base, h: sc.h, wx: l.ffn_norm, x: sc.x, sx: if is_q4k(&l.ffn_conv) { sc.sx } else { 0 }, parts: 3 }); }));
+        time("gate and up", &|| each(&|_, l| self.draft_ffn(&l.pair, x2, if l.pair.ty == crate::gguf::Q4_K { sc.sx } else { 0 }, sc.mid)));
         time("down", &|| each(&|_, l| { self.draft_mul(&l.down, sc.mid, if l.pair.ty == crate::gguf::Q4_K { sc.sums } else { 0 }, sc.y, BLOCK, MIDDLE_SCALE); }));
         println!("draft model: {all:.2} ms before the head = {} ms", told.join(", "));
     }
@@ -1374,6 +1388,11 @@ impl crate::run::Engine for Engine {
     fn verify_experts(&mut self) -> Result<String, String> { Ok("no experts in this model".into()) }
     fn profile(&mut self) { println!("not available for this model"); }
     fn timeline(&mut self) { Engine::timeline(self) }
+    fn shape(&self) -> String { format!("kv {} {} of {FULL_LAYERS} held {}{}", self.opt.kv.name(), self.form.both(), self.held_bytes(), if self.flash.is_some() { " with a draft model" } else { "" }) }
+    fn known(&self) -> Vec<&[u32]> { self.known_chats() }
+    fn knows(&self, ids: &[u32]) -> usize { self.knows_of(ids) }
+    fn hand_out(&mut self, i: usize, out: &mut dyn FnMut(crate::run::Part) -> bool) -> Result<bool, String> { self.hand_out_chat(i, out) }
+    fn take_in(&mut self, h: crate::run::Head, read: &mut dyn FnMut(&mut [u8]) -> Result<(), String>) -> Result<(), String> { self.take_in_chat(h, read) }
     fn slots(&self) -> usize { self.chats.len() }
     fn set_pause(&mut self, p: Arc<AtomicBool>) { self.pause = Some(p); }
     fn seat(&mut self, ids: &[u32], _: &[(usize, Arc<Picture>)], busy: &[usize]) -> Option<(usize, bool)> { self.seat_chat(ids, busy) }

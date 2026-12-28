@@ -5,7 +5,7 @@
 // the others in their entries; `select` changes over, which only swaps pointers. A pass reads the weights once for the tokens of all chats,
 // and what a chat gets is what it would get alone.
 use super::*;
-use crate::run::{Pen, Told};
+use crate::run::{Head, Part as Piece, Pen, Told};
 
 /// Stretches of the shared memory begin and end at multiples of this.
 const STEP: usize = 1024;
@@ -298,6 +298,81 @@ impl Engine {
         let Some(c) = self.chats.iter_mut().filter(|c| c.marks.len() > 2).max_by_key(|c| c.marks.len()) else { return };
         let m = c.marks.remove(0);
         self.spare.push(m.buf);
+    }
+
+    // ------------------------------------------------------------ chats for the SSD, see run.rs and keep.rs
+    pub(super) fn known_chats(&self) -> Vec<&[u32]> { (0..self.chats.len()).map(|i| self.chat(i).0).chain(self.parked.iter().map(|p| &p.tokens[..])).collect() }
+    pub(super) fn knows_of(&self, ids: &[u32]) -> usize {
+        let slots = (0..self.chats.len()).filter(|&i| !self.chat(i).0.is_empty()).map(|i| self.keeps(i, ids));
+        let newest = |p: &Parked| { let same = p.tokens.iter().zip(ids).take_while(|(a, b)| a == b).count().min(ids.len().saturating_sub(1)); p.marks.iter().map(|m| m.pos).filter(|&p| p <= same).max().unwrap_or(0) };
+        slots.chain(self.parked.iter().map(newest)).max().unwrap_or(0)
+    }
+    /// Hands out the keys, or the values, of the first `room` positions of a block that sees everything.
+    fn column(&self, layer: usize, values: bool, room: usize, out: &mut dyn FnMut(Piece) -> bool) -> bool {
+        const PIECE: usize = 32 << 20;
+        let (k, v) = (KV_POS * self.form.k, KV_POS * self.form.v);
+        let (at, size, skip) = if values { (self.kv[layer].1, self.form.v, k) } else { (self.kv[layer].0, self.form.k, 0) };
+        let card = |from: Ptr, n: usize, out: &mut dyn FnMut(Piece) -> bool| (0..n).step_by(PIECE).all(|i| {
+            let mut b = vec![0u8; PIECE.min(n - i)];
+            self.main.copy_d2h(b.as_mut_ptr(), from + i as Ptr, b.len());
+            self.main.sync();
+            out(Piece::Bytes(&b))
+        });
+        if self.win == 0 { return card(at, room * size, out); }
+        (0..room.div_ceil(KV_POS)).all(|b| {
+            let n = (room - b * KV_POS).min(KV_POS) * size;
+            if b >= self.first { return card(at + ((b & self.win_mask as usize) * KV_POS * size) as Ptr, n, out); }
+            let host = unsafe { std::slice::from_raw_parts(self.spill_host.add(full_index(layer) * self.spill_per_layer + b * (k + v) + skip), n) };
+            out(Piece::Bytes(host))
+        })
+    }
+    pub(super) fn hand_out_chat(&mut self, i: usize, out: &mut dyn FnMut(Piece) -> bool) -> Result<bool, String> {
+        let (slots, each) = (self.chats.len(), self.held_bytes());
+        let bytes = |p: *mut u8, n: usize| unsafe { std::slice::from_raw_parts(p, n) };
+        if i >= slots {
+            let p = &self.parked[i - slots];
+            let h = Head { tokens: p.tokens.clone(), marks: p.marks.iter().map(|m| (m.pos, m.base, m.seen)).collect(), bytes: self.weight(p) };
+            return Ok(out(Piece::Head(&h)) && bytes(p.kv, p.size).chunks(32 << 20).all(|c| out(Piece::Bytes(c))) && p.marks.iter().all(|m| out(Piece::Bytes(bytes(m.buf, each)))));
+        }
+        Engine::select(self, i);
+        self.mark(false); // its end
+        let len = self.tokens.len();
+        if len == 0 || self.marks.last().is_none_or(|m| m.pos != len) { return Err("this chat cannot be kept now".into()); }
+        self.main.sync();
+        if self.win > 0 { self.spill_copy.sync(); }
+        let last = self.marks.len().saturating_sub(3);
+        let keep: Vec<&Checkpoint> = self.marks.iter().enumerate().filter(|(i, m)| m.base || *i >= last).map(|x| x.1).collect();
+        let room = len.next_multiple_of(16);
+        let h = Head { tokens: self.tokens.clone(), marks: keep.iter().map(|m| (m.pos, m.base, m.seen)).collect(), bytes: room * self.form.both() * FULL_LAYERS + keep.len() * each };
+        Ok(out(Piece::Head(&h)) && (0..LAYERS).filter(|&l| full(l)).all(|l| [false, true].into_iter().all(|v| self.column(l, v, room, out))) && keep.iter().all(|m| out(Piece::Bytes(bytes(m.buf, each)))))
+    }
+    pub(super) fn take_in_chat(&mut self, h: Head, read: &mut dyn FnMut(&mut [u8]) -> Result<(), String>) -> Result<(), String> {
+        let (len, each) = (h.tokens.len(), self.held_bytes());
+        let size = len.next_multiple_of(16) * self.form.both() * FULL_LAYERS;
+        if len == 0 || h.bytes != size + h.marks.len() * each || h.marks.last().is_none_or(|m| m.0 != len) || h.marks.iter().any(|m| m.0 == 0 || m.2 > m.0) || h.marks.windows(2).any(|w| w[0].0 >= w[1].0) { return Err("the file does not fit this model".into()); }
+        if len >= self.ctx { return Err(format!("the chat has {len} tokens, and {} is the longest possible now", self.ctx)); }
+        if h.bytes > self.opt.park { return Err(format!("the chat takes {:.1} GiB, and --park allows {:.1} GiB of RAM for chats", h.bytes as f64 / (1u64 << 30) as f64, self.opt.park as f64 / (1u64 << 30) as f64)); }
+        while self.parked.iter().map(|p| self.weight(p)).sum::<usize>() + h.bytes > self.opt.park {
+            let i = (0..self.parked.len()).min_by_key(|&i| self.parked[i].used).unwrap();
+            let p = self.parked.remove(i);
+            self.forget(p);
+        }
+        let mut p = Parked { tokens: h.tokens, kv: hip::try_host_alloc(size, false)?, size, marks: vec![], used: 0 };
+        let mut all = || -> Result<(), String> {
+            read(unsafe { std::slice::from_raw_parts_mut(p.kv, size) })?;
+            for m in &h.marks {
+                let buf = hip::try_host_alloc(each, false)?;
+                p.marks.push(Checkpoint { pos: m.0, buf, base: m.1, seen: m.2 });
+                read(unsafe { std::slice::from_raw_parts_mut(buf, each) })?;
+            }
+            Ok(())
+        };
+        if let Err(e) = all() { self.forget(p); return Err(e); }
+        while let Some(i) = self.parked.iter().position(|x| p.tokens.starts_with(&x.tokens)) { let x = self.parked.remove(i); self.forget(x); }
+        self.clock += 1;
+        p.used = self.clock;
+        self.parked.push(p);
+        Ok(())
     }
 
     // ------------------------------------------------------------ writing

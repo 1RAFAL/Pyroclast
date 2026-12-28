@@ -1,5 +1,7 @@
 // Memory for weights: VRAM in big blocks, RAM in one piece, page-locked as far as Windows allows it.
 use crate::hip::{self, Ptr};
+use crate::pins;
+use std::sync::atomic::Ordering::Relaxed;
 
 /// Bump allocator over 64 MiB VRAM blocks.
 pub struct Vram { cur: Ptr, left: usize, pub total: usize, /// only counts: nothing is taken, and what `get` returns is no address
@@ -35,7 +37,9 @@ pub const ENGINE_PINS: usize = 1 << 30; // more than the loader's and the engine
 /// prompt never needs.
 pub fn gpu_host(n: usize) -> Result<(*mut u8, Ptr), String> {
     let p = big_host(n)?;
-    Ok((p, hip::host_register(p, n).map_err(|e| format!("page-locking RAM: {e}"))?))
+    let at = hip::host_register(p, n).map_err(|e| format!("page-locking RAM: {e}"))?;
+    pins::LOCKED.fetch_add(n, Relaxed);
+    Ok((p, at))
 }
 /// Whether gigabytes of experts are page-locked: the first suspect if the driver gives up.
 pub static MUCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -43,7 +47,7 @@ pub static MUCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 pub fn told(n: usize, left: usize, t: std::time::Instant) {
     if n >= 4 << 30 { MUCH.store(true, std::sync::atomic::Ordering::Relaxed); }
     eprintln!("  page-locked {:.1} GiB of RAM in {:.1} s{}", n as f64 / (1u64 << 30) as f64, t.elapsed().as_secs_f32(),
-        if left > 0 { format!("; Windows allows no more, {left} experts take a detour") } else { String::new() });
+        if left > 0 { format!("; {}, {left} experts take a detour", if pins::LESS.load(Relaxed) { "this PC gets no more" } else { "Windows allows no more" }) } else { String::new() });
 }
 /// RAM in whole pages, to be page-locked.
 pub fn big_host(n: usize) -> Result<*mut u8, String> {
@@ -82,9 +86,11 @@ pub fn lock(p: *mut u8, parts: usize, each: usize, spare: usize) -> usize {
     let Ok(hold) = big_host(spare) else { return 0 };
     let held = hip::host_register(hold, spare).is_ok();
     // PYROCLAST_LOCK: GiB at most, for PCs whose driver does not cope with more, and to try what a PC with less RAM does
-    let parts = std::env::var("PYROCLAST_LOCK").ok().and_then(|v| v.parse::<f64>().ok()).map_or(parts, |g| parts.min((g * (1u64 << 30) as f64) as usize / each));
+    let parts = match std::env::var("PYROCLAST_LOCK").ok().and_then(|v| v.parse::<f64>().ok()) { Some(g) => parts.min((g * (1u64 << 30) as f64) as usize / each), None => pins::allow(parts, each) };
     let n = if held { (0..parts).take_while(|i| hip::host_register(unsafe { p.add(i * each) }, each).is_ok()).count() } else { 0 };
     if held { hip::host_unregister(hold); }
     free_host(hold, spare);
+    pins::LOCKED.fetch_add(n * each, Relaxed);
+    pins::pretend();
     n
 }

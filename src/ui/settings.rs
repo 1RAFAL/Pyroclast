@@ -9,7 +9,7 @@ const fn o(name: &'static str, label: &'static str, who: &'static str, values: &
 /// Who moves graphics memory to RAM when the card is full.
 const MOVER: &str = if cfg!(windows) { "Windows" } else { "the driver" };
 
-pub const OPTIONS: [Opt; 21] = [
+pub const OPTIONS: [Opt; 23] = [
     o("ctx", "Longest chat", "nqm", &[("", "automatic"), ("16384", "16K tokens"), ("32768", "32K tokens"), ("65536", "64K tokens"), ("98304", "96K tokens"), ("131072", "128K tokens"), ("196608", "192K tokens"), ("262144", "256K tokens"), ("393216", "384K tokens"), ("524288", "512K tokens"), ("786432", "768K tokens"), ("1048576", "1024K tokens")],
         "How long one chat can get. Shorter leaves more room on the card for experts. Your chat program has a limit of its own: it must not be higher than this one."),
     o("kv-spill", "Old chat parts in RAM", "nqm", &[("", "off"), ("1", "1 GiB"), ("2", "2 GiB"), ("4", "4 GiB"), ("6", "6 GiB"), ("8", "8 GiB"), ("12", "12 GiB"), ("16", "16 GiB")],
@@ -34,8 +34,12 @@ pub const OPTIONS: [Opt; 21] = [
         "If the experts do not fit into graphics memory and RAM together, the rarest can stay on the SSD, with the same answers. Automatic does that only if the model would not start otherwise. Prompts are then read much slower."),
     o("slots", "Agents at once", "nqm", &[("", "one"), ("2", "2"), ("3", "3"), ("4", "4"), ("6", "6"), ("8", "8")],
         "How many answers are written at the same time, for programs that run several agents. Each writes slower, all together faster. They share the chat memory; one alone is as fast as ever. Not together with old chat parts in RAM."),
+    o("turns", "While a long prompt is read", "nqm", &[("", "the prompt goes first"), ("even", "equal shares"), ("writing", "answers go first")],
+        "Only with several agents. If one brings a long prompt, the others write on in between, but slower. Equal shares let them write faster, answers first faster still, and the prompt then takes longer."),
     o("park", "Other chats kept ready", "nqm", &[("", "automatic (8 GiB)"), ("0", "none"), ("2", "2 GiB"), ("4", "4 GiB"), ("16", "16 GiB"), ("32", "32 GiB")],
         "RAM for chats you left for another one, so that they need not be read again when you come back."),
+    o("keep-chats", "Chats kept on the SSD", "nqm", &[("", "off"), ("8", "up to 8 GiB"), ("16", "up to 16 GiB"), ("32", "up to 32 GiB"), ("64", "up to 64 GiB"), ("128", "up to 128 GiB")],
+        "Long chats need not be read again after a restart. Pyroclast saves them while it has nothing else to do, in its folder saved-chats, and the oldest go first. The files hold what was said: delete the folder to be rid of them."),
     o("eyes", "Pictures", "nqm", &[("", "on"), ("off", "off")],
         "Whether the model can look at pictures. Its picture reader is only loaded when the first one comes, so switching it off gains little."),
     o("draft", "Draft model", "nqm", &[("", "on"), ("off", "off")],
