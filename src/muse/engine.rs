@@ -80,8 +80,10 @@ fn full_index(layer: usize) -> usize { layer / 4 }
 #[repr(C)] #[derive(Clone, Copy)] struct Adjust { logits: Ptr, list: Ptr, n: [i32; DRAWN], rep: f32 }
 #[repr(C, align(64))] struct Out { seq: AtomicU32, token: u32, overflow: u32, max_logit: f32 }
 
+static STAMPS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+static STAMPED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(vec![]);
 macro_rules! kernels { ($($n:ident)*) => { struct Kernels { $($n: Kernel,)* } impl Kernels { fn new(m: &Module) -> Kernels { Kernels { $($n: m.get(stringify!($n)),)* } } } } }
-kernels! { d_mul_q8 d_mul_k4 d_mul_k6 d_head d_head_k4 d_ffn1 p_mul_q8 p_mul_k4 p_mul_k6 p_ffn1 p_mul_q8_tall p_mul_k4_tall p_mul_k6_tall p_ffn1_tall d_mix d_mix_ffn d_mix8 d_mix8_ffn p_mix p_mix_ffn m_embed_bf16 m_embed_mix p_turn p_attn p_attn_s p_sum m_embed m_embed_k4 m_sums m_turn a_prep a_flash a_flash_s a_sum a_long a_long_sum m_move t_hist t_pick t_count t_emit s_adjust s_max s_gum s_sum s_pick f_mul f_mul_wide f_ffn f_mul_k4 f_mul_wide_k4 f_ffn_k4 f_head f_head_k4 f_mul_bf16 f_conv f_turn f_prep f_attn f_join f_top f_pick f_score f_score_bf16 d_flag v_put }
+kernels! { d_stamp d_mul_q8 d_mul_k4 d_mul_k6 d_head d_head_k4 d_ffn1 p_mul_q8 p_mul_k4 p_mul_k6 p_mul_z4 p_ffn1 p_mul_q8_tall p_mul_k4_tall p_mul_k6_tall p_ffn1_tall d_mix d_mix_ffn d_mix8 d_mix8_ffn p_mix p_mix_ffn m_embed_bf16 m_embed_mix p_turn p_attn p_attn_s p_sum m_embed m_embed_k4 m_sums m_turn a_prep a_flash a_flash_s a_sum a_long a_long_sum m_move t_hist t_pick t_count t_emit s_adjust s_max s_gum s_sum s_pick f_mul f_mul_wide f_ffn f_mul_k4 f_mul_wide_k4 f_ffn_k4 f_head f_head_k4 f_mul_bf16 f_conv f_turn f_prep f_attn f_join f_top f_pick f_score f_score_bf16 d_flag v_put }
 
 /// The kernels for keys and values with fewer bits, in the blocks that see everything.
 struct Less { prep: Kernel, long: Kernel, long_sum: Kernel, prompt: Kernel, prompt_sum: Kernel, flash_s: Kernel, sum: Kernel, prompt_s: Kernel, moves: Kernel }
@@ -368,6 +370,30 @@ impl Engine {
         Ok(e)
     }
 
+    /// Measuring only: with PYROCLAST_STAMPS set, the GPU writes its clock after every step of a prompt. `what`: the step that ends here.
+    fn stamp(&self, what: &'static str) {
+        let Some(h) = *STAMPS.get_or_init(|| std::env::var("PYROCLAST_STAMPS").ok().map(|_| hip::host_alloc(1 << 20, true) as usize)) else { return };
+        #[repr(C)] #[derive(Clone, Copy)] struct A { out: Ptr }
+        let mut l = STAMPED.lock().unwrap();
+        if l.len() >= 1 << 17 { return; }
+        self.main.launch(self.k.d_stamp, (1, 1), 1, &A { out: p((h + l.len() * 8) as *mut u8) });
+        l.push(what);
+    }
+    /// With the queue empty: how long the GPU spent in each kind of step.
+    fn report_stamps(&self, t: usize) {
+        let Some(Some(h)) = STAMPS.get().copied() else { return };
+        let l = std::mem::take(&mut *STAMPED.lock().unwrap());
+        let v = unsafe { std::slice::from_raw_parts(h as *const u64, l.len()) };
+        let mut sum: Vec<(&str, f64)> = vec![];
+        for i in 1..l.len() {
+            let us = (v[i] as f64 - v[i - 1] as f64) / 100.0;
+            match sum.iter_mut().find(|x| x.0 == l[i]) { Some(x) => x.1 += us, None => sum.push((l[i], us)) }
+        }
+        let all: f64 = sum.iter().map(|x| x.1).sum();
+        println!("{t} tokens: GPU {:.1} ms from first to last stamp", all / 1000.0);
+        sum.sort_by(|a, b| b.1.total_cmp(&a.1));
+        for (n, us) in sum { println!("  {n:32} {:8.1} ms {:5.1} %", us / 1000.0, us / all * 100.0); }
+    }
     // ------------------------------------------------------------ the graph
     /// Block sums of `n` f16 rows of `k` values, for the K4T decode kernels.
     fn sums(&self, x: Ptr, k: usize, n: usize) { self.main.launch(self.k.m_sums, (n as u32, 1), 256, &Sums { x, sx: self.sc.sx, k: k as i32 }); }
@@ -377,8 +403,9 @@ impl Engine {
         let k = match self.m.table_ty { crate::gguf::Q4_K => self.k.m_embed_k4, crate::gguf::BF16 => self.k.m_embed_bf16, _ => self.k.m_embed };
         self.main.launch(k, (n as u32, 1), 256, &Embed { table: self.m.table, ids, h, plain });
     }
-    /// Tall groups for a prompt's products? Only on the chip they were measured on (RX 7900). For mixed formats they are 9% slower.
-    fn tall(&self, n: usize) -> bool { n >= TALL && hip::gpu().chip == "gfx1100" && !hip::gpu().rdna4() && !hip::gpu().rdna2() }
+    /// Tall groups for a prompt's products? On chips with room for as many registers as the one they were measured on (RX 7900 XTX).
+    /// For mixed formats they are 9% slower.
+    fn tall(&self, n: usize) -> bool { n >= TALL && !hip::gpu().rdna2() && matches!(hip::gpu().chip.as_str(), "gfx1100" | "gfx1101" | "gfx1151" | "gfx1200" | "gfx1201") }
     /// y = W x for `n` tokens; `sx`: the sums of x, for formats that need them.
     #[allow(clippy::too_many_arguments)]
     fn mul(&self, m: &Mat, x: Ptr, sx: Ptr, y: Ptr, n: usize, scale: f32, prompt: bool) {
@@ -452,16 +479,20 @@ impl Engine {
         let (m, s, k, sc) = (&self.m, &self.main, &self.k, &self.sc);
         let t = n as u32;
         let turn = |y: Ptr, wy: Ptr, wx: Ptr, sums: bool, parts: usize, tap: Ptr| s.launch(if prompt { k.p_turn } else { k.m_turn }, (t, 1), if prompt { 224 } else { 256 }, &Turn { y, wy, h: sc.h, wx, x: sc.x, sx: if sums && !prompt { sc.sx } else { 0 }, tap, parts: if prompt { 1 } else { parts as i32 } });
+        macro_rules! mark { ($what:expr) => { if prompt { self.stamp($what) } } }
+        mark!("before");
         self.embed(ids, sc.h, 0, n);
         if chats.is_none() { self.place_pictures(pos, n); }
         if self.win > 0 && self.first > 0 && self.stage_bufs[0] != 0 && self.stage_prefetched != self.first { self.prefetch_layer(3, parity); }
         self.stage_prefetched = NO_PREFETCH;
         turn(0, 0, m.blocks[0].norm, m.blocks[0].mats.sums(), 1, 0);
+        mark!("embed");
         for (i, b) in m.blocks.iter().enumerate() {
             // Queued work reaches the GPU only when it is handed over: the first blocks go at once.
             if !prompt && matches!(i, 1 | 6 | 20) { s.hand_over(self.ev[3]); }
             // a_sum and m_turn already leave the block sums of sc.att and sc.x, so Q4_K matmuls take them from there
             self.mul_qkgv(b, !prompt, n, prompt);
+            mark!("1 queries, keys, values");
             let mut old = 0;
             if full(i) && self.win > 0 {
                 let fi = full_index(i);
@@ -482,16 +513,23 @@ impl Engine {
             let a = Attn { y: sc.y, wq: b.q_norm, wk: b.k_norm, turns: if full(i) { 0 } else { sc.turns }, k: self.kv[i].0, v: self.kv[i].1, q: sc.q, part: sc.part, dots: sc.dots, x: sc.att, sx: if prompt || b.mats.mixed() { 0 } else { sc.sx }, pos: pos as i32, window: window as i32, ring: ring as i32, t: n as i32, tree: self.tree };
             if let Some(parts) = chats { self.look_all(&a, i, n, parts); } else {
                 s.launch(self.prep(i), ((HEADS + KEYH) as u32, t), 128, &a);
+                mark!("2 prepare attention");
                 if blind && i + 1 == LAYERS { return; }
                 self.look(&a, i, n, prompt, old);
+                mark!(if full(i) { "3 attention, all" } else { "3 attention, window" });
             }
             self.mul_out(b, !prompt, n, prompt);
+            mark!("4 attention output");
             turn(sc.y, b.post, b.ffn_norm, !b.mats.mixed(), 1, 0);
+            mark!("7 norms");
             self.mul_pair(b, n, prompt);
+            mark!("5 feed-forward, up");
             self.mul_down(b, n, prompt);
+            mark!("6 feed-forward, down");
             let tap = match (&self.flash, TAPS.iter().position(|&l| l == i + 1)) { (Some(f), Some(at)) => f.taps + (at * H * 2) as Ptr, _ => 0 };
             let next_sums = if i + 1 < LAYERS { m.blocks[i + 1].mats.sums() } else { m.head.ty == Q4_K && !m.head.mix };
             turn(sc.y, b.ffn_post, if i + 1 < LAYERS { m.blocks[i + 1].norm } else { m.norm }, next_sums, DOWN_PARTS, tap);
+            mark!("7 norms");
         }
     }
     /// Puts what the picture reader saw where the embeddings of the pictures' tokens would be, in a pass from `pos` on.
@@ -723,6 +761,11 @@ impl Engine {
         let (l, sc) = (&f.d.layers[layer], &self.sc);
         Look { y: sc.y, wq: l.q_norm, wk: l.k_norm, turns: sc.turns, k: f.kv[layer].0, v: f.kv[layer].1, q: sc.q, part: sc.part, dots: sc.dots, x: sc.att, sx: 0, pos: pos as i32, from: from as i32, ring: self.ring as i32, stride: QKV as i32, heads: HEADS as i32, tree: 0, depth: [0; WIDEST] }
     }
+    /// The kernel for many tokens at once, if there is one for the draft model's matrix.
+    fn prompt_kernel(&self, m: &Mat) -> Option<Kernel> {
+        if m.mix { return None; }
+        match m.ty { crate::gguf::Q4_0 => Some(self.k.p_mul_z4), crate::gguf::Q4_K => Some(self.k.p_mul_k4), _ => None }
+    }
     /// Shows it `n` tokens of the pass just queued, from the pass's token `first` on, which has position `pos`.
     fn remember(&mut self, first: usize, pos: usize, n: usize) {
         if n == 0 { return; }
@@ -732,6 +775,20 @@ impl Engine {
         f.top = f.top.max(pos + n);
         let (f, s, sc) = (self.flash.as_ref().unwrap(), &self.main, &self.sc);
         let kv_q4 = f.d.layers[0].kv.ty == crate::gguf::Q4_K;
+        // of a prompt all at once, through the kernels for prompts
+        if let (true, Some(fc), Some(kv)) = (n > WIDEST && f.d.layers.iter().all(|l| l.kv.ty == f.d.layers[0].kv.ty), self.prompt_kernel(&f.d.fc), self.prompt_kernel(&f.d.layers[0].kv)) {
+            let mul = |k: Kernel, m: &Mat, x: Ptr| {
+                let (g, rows) = hip::tiles(n, m.n);
+                s.launch(k, g, 128, &Mul { w: m.w, s: m.s, x, sx: 0, y: sc.y, sy: 0, t: n as i32, k: m.k as i32, n: m.n as i32, stride: m.rows as i32, scale: 1.0, parts: 1 + rows as i32 });
+            };
+            mul(fc, &f.d.fc, f.taps + (first * TAPS.len() * H * 2) as Ptr);
+            s.launch(self.k.m_turn, (n as u32, 1), 256, &Turn { y: 0, wy: 0, h: sc.y, wx: f.d.seen_norm, x: sc.x, sx: 0, tap: 0, parts: 1 });
+            for (i, l) in f.d.layers.iter().enumerate() {
+                mul(kv, &l.kv, sc.x);
+                s.launch(self.k.f_prep, ((DKEYS / HD) as u32, n as u32), 128, &Look { stride: 2 * DKEYS as i32, heads: 0, ..self.look_args(f, i, pos, 0) });
+            }
+            return;
+        }
         for at in (0..n).step_by(WIDEST) {
             let t = (n - at).min(WIDEST);
             self.draft_mul(&f.d.fc, f.taps + ((first + at) * TAPS.len() * H * 2) as Ptr, 0, sc.y, t, 1.0);
@@ -1348,6 +1405,7 @@ impl Engine {
             else if logits.is_none() && rest >= 64 && (rest < self.opt.chunk + 64 || (now + t) / 8192 > now / 8192) { self.mark(rest < self.opt.chunk + 64 && ids.len() + self.after >= 4096); } // the end of a long document is worth keeping
         }
         self.main.sync();
+        self.report_stamps(ids.len());
         if self.win > 0 { self.spill_copy.sync(); }
         self.times[5] += t0.elapsed().as_secs_f64();
     }

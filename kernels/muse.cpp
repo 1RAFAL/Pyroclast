@@ -175,12 +175,16 @@ KERNEL WG(512) void d_ffn1(MulArgs a) { ffn<K4T>(a); }
 // four waves share the operands. As `gemm`, but for the way to the weights: 5 to 10% faster, with the same results to the last bit.
 // Or 256 rows and eight waves (ROWS), the kernels named _tall: the inputs are fetched for twice as many rows, which leaves the card more of its
 // power for the products. For long prompts, as short ones make too few such groups.
-// Tried without gain: 256 tokens a group, smaller groups, 64 columns at a time, fetching the next step's operands while this one multiplies.
+// The next step's numbers are fetched into registers while this one multiplies: 2% faster. The products then run at 46 to 50 T multiply-adds/s;
+// a loop of nothing but products of such numbers reaches 60 on an RX 7900 XTX, held back by its power limit.
+// Tried without gain: 256 tokens or 512 rows a group, smaller groups, 64 columns at a time, inputs laid out in tiles, whole numbers as weights
+// with the scales applied to the sums.
 struct Coded { u32x4 a, b; KScale k; f16 sc; u32 e0, e1; };
 template <int FMT> DEV Coded coded(const u8* w, const u8* s, const KParts& p, int K, int row, int col) {
     const i64 b = (i64)(row >> 7) * (K >> 5) * 128 + (i64)(col >> 5) * 128 + (row & 127);
     Coded c;
     if constexpr (FMT == Q8T) { c.a = ((const u32x4*)w)[b * 2]; c.b = ((const u32x4*)w)[b * 2 + 1]; c.sc = ((const f16*)s)[b]; }
+    else if constexpr (FMT == Z4T) { const f32 k = (f32)((const f16*)s)[b]; c.a = ((const u32x4*)w)[b]; c.k = {k, k, 8.0f * k, 8.0f * k}; c.e0 = c.e1 = 0; }
     else {
         constexpr int BITS = FMT == K4T ? 4 : 6;
         c.a = ((const u32x4*)p.low)[b];
@@ -201,7 +205,7 @@ template <int FMT> DEV void decoded(const Coded& c, f16x8 (&e)[4]) {
             d[o] = p.x; d[o + 1] = p.y; d[o + 2] = q.x; d[o + 3] = q.y;
         }
     } else {
-        constexpr int BITS = FMT == K4T ? 4 : 6;
+        constexpr int BITS = BITS_OF<FMT>;
         const f32 c0 = -(c.k.c0 + 1024.0f * c.k.a0), c1 = -(c.k.c1 + 1024.0f * c.k.a1);
 #pragma unroll
         for (int i = 0; i < 4; ++i)
@@ -227,38 +231,57 @@ template <int FMT, int ROWS, class Out> DEV void pmul(const MulArgs& a, Out out)
     for (int j = 0; j < 4; ++j)
 #pragma unroll
         for (int i = 0; i < 4; ++i) acc.c[j][i] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
+    f16x8 v[512 / ROWS]; Coded c;                          // a lane fetches 8 columns of a few tokens and 32 of one row
+    auto inputs = [&](int k0) __attribute__((always_inline)) {
+#pragma unroll
+        for (int i = 0; i < 512 / ROWS; ++i) {
+            const int q = l + i * ROWS, t = q >> 2, off = (q & 3) * 8;
+            v[i] = (f16x8){0, 0, 0, 0, 0, 0, 0, 0};
+            if (t < cnt) v[i] = *(const f16x8*)(a.x + (i64)(t0 + t) * K + k0 + off);
+        }
+    };
+    auto weights = [&](int k0) __attribute__((always_inline)) { c = coded<FMT>(a.w, a.s, parts, K, r0 + l, k0); };
+    inputs(0);
+    weights(0);
 #pragma unroll 1
     for (int k0 = 0; k0 < K; k0 += 32) {
 #pragma unroll
-        for (int i = 0; i < 512 / ROWS; ++i) {             // a lane fetches 8 columns of a few tokens and 32 of one row
-            const int q = l + i * ROWS, t = q >> 2, off = (q & 3) * 8;
-            f16x8 v = {0, 0, 0, 0, 0, 0, 0, 0};
-            if (t < cnt) v = *(const f16x8*)(a.x + (i64)(t0 + t) * K + k0 + off);
-            m.x[q & 3][t] = v;
-        }
+        for (int i = 0; i < 512 / ROWS; ++i) { const int q = l + i * ROWS; m.x[q & 3][q >> 2] = v[i]; }
         f16x8 e[4];
-        decoded<FMT>(coded<FMT>(a.w, a.s, parts, K, r0 + l, k0), e);
+        decoded<FMT>(c, e);
 #pragma unroll
         for (int j = 0; j < 4; ++j) m.w[j][l] = e[j];
         barrier();
+        // the next step's numbers are on their way while this one multiplies
+        if (k0 + 32 < K) { inputs(k0 + 32); weights(k0 + 32); }
         if (tw < cnt)
 #pragma unroll
         for (int st = 0; st < 2; ++st) {
-            Operand fa[4], fb[4];
+            Operand fb[4];
 #if RDNA4
             const int half = (l >> 4) & 1;                 // a lane needs only its 8 of the 16 columns
-#pragma unroll
-            for (int j = 0; j < 4; ++j) { fa[j] = m.x[st * 2 + half][tw + j * 16 + n]; fb[j] = m.w[st * 2 + half][rw + j * 16 + n]; }
-#else
-#pragma unroll
-            for (int j = 0; j < 4; ++j) { fa[j].lo = m.x[st * 2][tw + j * 16 + n]; fa[j].hi = m.x[st * 2 + 1][tw + j * 16 + n]; }
-#pragma unroll
-            for (int j = 0; j < 4; ++j) { fb[j].lo = m.w[st * 2][rw + j * 16 + n]; fb[j].hi = m.w[st * 2 + 1][rw + j * 16 + n]; }
 #endif
 #pragma unroll
-            for (int j = 0; j < 4; ++j)
+            for (int j = 0; j < 4; ++j) {
+                const int at = rw + j * 16 + n;
+#if RDNA4
+                fb[j] = m.w[st * 2 + half][at];
+#else
+                fb[j].lo = m.w[st * 2][at]; fb[j].hi = m.w[st * 2 + 1][at];
+#endif
+            }
 #pragma unroll
-                for (int i = 0; i < 4; ++i) acc.c[j][i] = mmul(fa[j], fb[i], acc.c[j][i]);
+            for (int j = 0; j < 4; ++j) {                  // the inputs one after the other: fewer registers
+                const int at = tw + j * 16 + n;
+                Operand fa;
+#if RDNA4
+                fa = m.x[st * 2 + half][at];
+#else
+                fa.lo = m.x[st * 2][at]; fa.hi = m.x[st * 2 + 1][at];
+#endif
+#pragma unroll
+                for (int i = 0; i < 4; ++i) acc.c[j][i] = mmul(fa, fb[i], acc.c[j][i]);
+            }
         }
         barrier();
     }
@@ -272,6 +295,7 @@ template <int FMT, int ROWS> DEV void pmul_plain(const MulArgs& a) {
 KERNEL WG(128) void p_mul_q8(MulArgs a) { pmul_plain<Q8T, 128>(a); }
 KERNEL WG(128) void p_mul_k4(MulArgs a) { pmul_plain<K4T, 128>(a); }
 KERNEL WG(128) void p_mul_k6(MulArgs a) { pmul_plain<K6T, 128>(a); }
+KERNEL WG(128) void p_mul_z4(MulArgs a) { pmul_plain<Z4T, 128>(a); }        // the draft model's intake
 KERNEL WG(256) void p_mul_q8_tall(MulArgs a) { pmul_plain<Q8T, 256>(a); }
 KERNEL WG(256) void p_mul_k4_tall(MulArgs a) { pmul_plain<K4T, 256>(a); }
 KERNEL WG(256) void p_mul_k6_tall(MulArgs a) { pmul_plain<K6T, 256>(a); }
