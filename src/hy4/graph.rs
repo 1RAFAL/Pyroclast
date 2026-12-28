@@ -195,16 +195,34 @@ impl Scratch {
         at
     }
 }
-/// Host buffer for Engram row fetches, owned by the shared engine's `near` field.
-struct Near { buf: *mut u8, slots: usize, now: RefCell<Vec<u32>> }
+/// Rows of the Engram table for the next pass or chunk, fetched while the GPU works on the current one.
+const NEAR: usize = 32; // passes whose rows may be queued at once
+struct Asked { pos: usize, n: usize, job: std::thread::JoinHandle<Arc<Fetched>> }
+struct Near {
+    ring: usize,                         // page-locked: rows of the last NEAR token passes
+    big: [usize; 2],                     // page-locked: rows of two prompt chunks, in turns
+    asked: [Option<Asked>; 2],           // what is on its way into them
+    turn: usize,
+    soon: Vec<(NearWords, Arc<Fetched>)>, // token triples whose rows are cached or on their way
+    now: RefCell<Vec<u32>>,              // the token ids of the next pass
+    next: Vec<u32>,                      // the tokens after the chunk that comes
+    was: Vec<u32>,                       // the tokens the chunk rows on their way are for
+}
 unsafe impl Send for Near {}
 impl Near {
     fn new(_: &Model, chunk: usize) -> Near {
         let slots = chunk.max(VT);
-        Near { buf: hip::host_alloc(slots * NEAR_BYTES, true), slots, now: RefCell::new(vec![]) }
+        let (ring, b0, b1) = (hip::host_alloc(NEAR * VT * NEAR_BYTES, true) as usize, hip::host_alloc(slots * NEAR_BYTES, true) as usize, hip::host_alloc(slots * NEAR_BYTES, true) as usize);
+        Near { ring, big: [b0, b1], asked: [None, None], turn: 0, soon: Vec::new(), now: RefCell::new(vec![]), next: Vec::new(), was: Vec::new() }
     }
 }
-impl Drop for Near { fn drop(&mut self) { hip::host_free(self.buf); } }
+impl Drop for Near {
+    fn drop(&mut self) {
+        hip::host_free(self.ring as *mut u8);
+        hip::host_free(self.big[0] as *mut u8);
+        hip::host_free(self.big[1] as *mut u8);
+    }
+}
 
 /// Per-chat Hy4 position state. The context caches themselves are position-indexed in Scratch.
 #[derive(Default)]
@@ -216,10 +234,81 @@ impl Engine {
     fn shares(&self) -> bool { false }
     fn step_by_step(&self) -> bool { true }
     fn for_draft(&self) -> Ptr { self.sc.xa }
-    fn soon(&mut self, _: &[u32]) {}
-    fn now_too(&mut self, _: &[u32]) {}
-    fn near_over(&mut self) {}
-    fn near_next(&mut self, _: &[u32], _: Option<usize>) {}
+    /// These tokens probably follow: their rows are fetched already.
+    fn soon(&mut self, more: &[u32]) {
+        if more.is_empty() { return; }
+        let w = self.near_words(more, (self.tokens.len() + more.len() - 1) as isize);
+        let _ = self.ask_token(w);
+    }
+    fn ask_token(&mut self, w: NearWords) -> Arc<Fetched> {
+        if let Some(x) = self.near.soon.iter().find(|x| x.0 == w) { return x.1.clone(); }
+        let (ids, _) = row_ids(&self.m.table, w);
+        let b = self.m.rows.fetch(&ids, None);
+        self.near.soon.push((w, b.clone()));
+        b
+    }
+    fn now_too(&mut self, ids: &[u32]) {
+        for i in 0..ids.len() {
+            let w = self.near_words(ids, (self.tokens.len() + i) as isize);
+            self.near.now.borrow_mut().push(ids[i]);
+            let _ = self.ask_token(w);
+        }
+    }
+    fn near_over(&mut self) { let n = self.near.soon.len(); if n > 24 { self.near.soon.drain(..n - 12); } }
+    fn near_next(&mut self, ids: &[u32], _: Option<usize>) { self.near.next = ids[..ids.len().min(self.opt.chunk)].to_vec(); }
+    /// The token at position `i`, from the committed tokens or the given future tokens.
+    fn near_word(&self, more: &[u32], i: isize) -> Option<u32> {
+        if i < 0 { return None; }
+        let i = i as usize;
+        if i < self.tokens.len() { Some(self.tokens[i]) } else { more.get(i - self.tokens.len()).copied() }
+    }
+    /// The current token and the two before it at position `i`.
+    fn near_words(&self, more: &[u32], i: isize) -> NearWords { [self.near_word(more, i), self.near_word(more, i - 1), self.near_word(more, i - 2)] }
+    /// Begins to fetch the rows for `more[skip..]`, into the next chunk buffer.
+    fn near_ask(&mut self, more: &[u32], skip: usize) {
+        let n = more.len().saturating_sub(skip);
+        if n == 0 { return; }
+        self.near.turn ^= 1;
+        let i = self.near.turn;
+        if let Some(a) = self.near.asked[i].take() { let b = a.job.join().expect("row fetch thread panicked"); b.wait(); }
+        let pos = self.tokens.len() + skip;
+        let mut nears = Vec::with_capacity(n);
+        for j in 0..n { nears.push(self.near_words(more, (pos + j) as isize)); }
+        let (m, to) = (self.m.clone(), self.near.big[i]);
+        let job = std::thread::spawn(move || {
+            let mut rows = Vec::with_capacity(n * ROWS_PER_TOKEN);
+            for w in nears { let (ids, _) = row_ids(&m.table, w); rows.extend_from_slice(&ids); }
+            m.rows.fetch(&rows, Some(to as *mut u8))
+        });
+        self.near.asked[i] = Some(Asked { pos, n, job });
+    }
+    /// Before a prompt chunk: its rows are on their way, unless they are already.
+    fn near_chunk(&mut self, ids: &[u32]) {
+        let i = self.near.turn;
+        if self.near.asked[i].as_ref().is_some_and(|a| a.pos == self.tokens.len() && a.n >= ids.len()) && self.near.was.starts_with(ids) { return; }
+        self.near_ask(ids, 0);
+    }
+    /// Waits for the rows of the prompt chunk `ids`, and asks for those of the next one.
+    fn near_ready(&mut self, ids: &[u32], next: Vec<u32>) -> Ptr {
+        let i = self.near.turn;
+        if let Some(a) = self.near.asked[i].take() { let b = a.job.join().expect("row fetch thread panicked"); b.wait(); }
+        let at = self.near.big[i] as Ptr;
+        if !next.is_empty() { let all = [ids, &next[..]].concat(); self.near_ask(&all, ids.len()); }
+        self.near.was = next;
+        at
+    }
+    /// Waits for the rows of a token pass and puts them in its ring slot.
+    fn near_pass(&self, nears: &[NearWords], n: usize) -> Ptr {
+        assert!(n <= VT);
+        let to = self.near.ring + (self.step as usize % NEAR) * VT * NEAR_BYTES;
+        for i in 0..n {
+            let b = &self.near.soon.iter().find(|x| x.0 == nears[i]).expect("rows asked for in now").1;
+            let own = b.own();
+            assert_eq!(own.len(), NEAR_BYTES);
+            unsafe { std::ptr::copy_nonoverlapping(own.as_ptr(), (to + i * NEAR_BYTES) as *mut u8, NEAR_BYTES) };
+        }
+        to as Ptr
+    }
     fn complete(&self) -> bool { true }
     fn tokens_after(&self, t: usize) -> usize { t }
     fn prompt_pairs(&mut self, ids: &[u32], at: usize, t: usize) {
@@ -255,8 +344,8 @@ impl Engine {
     }
     fn profile_decode(&mut self) { println!("no timings of single kernels for this model"); }
     pub fn profile_prefill(&mut self) {}
-    fn forget(&mut self) { let own = &self.chats[self.cur].own; own.tpos.borrow_mut().clear(); own.next_pos.set(0); }
-    fn now(&mut self, ids: &[u32]) { *self.near.now.borrow_mut() = ids.to_vec(); }
+    fn forget(&mut self) { let own = &self.chats[self.cur].own; own.tpos.borrow_mut().clear(); own.next_pos.set(0); self.near.next.clear(); }
+    fn now(&mut self, ids: &[u32]) { self.near.now.borrow_mut().clear(); self.now_too(ids); }
     fn draft_catch_up(&mut self, input: u32) {
         let m = self.m.clone();
         let Some(draft::Drafter::Nextn(nx)) = m.draft.as_ref() else { return; };
@@ -874,9 +963,9 @@ impl Engine {
         }
         let row_bytes = model.rows.row();
         let near_bytes = row_bytes * ROWS_PER_TOKEN;
-        let (row_ids, valids) = many_ids(&model.table, &nears);
+        let (_, valids) = many_ids(&model.table, &nears);
         let flat_valid: Vec<f32> = valids.iter().flat_map(|v| v.iter().copied()).collect();
-        let batch = model.rows.fetch(&row_ids, Some(self.near.buf));
+        let mut next = if decode { None } else { Some(std::mem::take(&mut self.near.next)) };
         for i in 0..n {
             let tok = toks[i];
             if tok >> 31 == 0 {
@@ -900,14 +989,16 @@ impl Engine {
         s.copy_h2d(sc.tail, tails.as_ptr() as _, n * 16);
         s.copy_h2d(sc.chunk_pos, pos_host.as_ptr() as _, n * 3 * 4);
         s.copy_h2d(sc.chunk_start, start_host.as_ptr() as _, n * 4);
-        batch.wait();
-        s.copy_h2d(sc.eng_rows, self.near.buf as *const u8, n * near_bytes);
         let engram_kind = if model.table_ty == gguf::IQ4_NL { 1 } else { 0 };
         for b in 0..BLOCKS {
             let blk = &model.blocks[b];
             let sparse = model::is_sparse(b);
             let heads = model::head_count(b);
             let turns = if sparse { sc.turns_sparse } else { sc.turns_swa };
+            if b == model::ENGRAM_LAYERS[0] {
+                let at = if decode { self.near_pass(&nears, n) } else { self.near_ready(toks, next.take().unwrap_or_default()) };
+                s.copy_h2d(sc.eng_rows, at as *const u8, n * near_bytes);
+            }
             if let Some(eng) = &blk.engram {
                 let mi = model::engram_index(b).unwrap();
                 let rows_ptr = sc.eng_rows + (mi * ENGRAM_COLS * row_bytes) as Ptr;
@@ -1056,6 +1147,7 @@ impl Engine {
     }
     fn chunk(&mut self, ids: &[u32]) {
         let pos = self.tokens.len();
+        self.near_chunk(ids);
         self.eval_batch(ids, pos, false);
     }
 }
