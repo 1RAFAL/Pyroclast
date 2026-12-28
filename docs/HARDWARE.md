@@ -11,8 +11,8 @@ Pyroclast was built on one PC with Windows and has been tested on [two with Linu
 | | Graphics card | Memory | Chip |
 | --- | --- | --- | --- |
 | ✅ | **RX 7900 XTX** | 24 GB | RDNA 3, `gfx1100` |
-| ✅ | **RX 7900 XT**, with 4-bit Qwen4 | 20 GB | RDNA 3, `gfx1100` |
-| ✅ | **RX 7800 XT**, with NemoChonk | 16 GB | RDNA 3, `gfx1101` |
+| ✅ | **RX 7900 XT**, with 3-bit and 4-bit Qwen4 and Muse Glimmer INT4 | 20 GB | RDNA 3, `gfx1100` |
+| ✅ | **RX 7800 XT**, with NemoChonk and 3-bit Muse Glimmer | 16 GB | RDNA 3, `gfx1101` |
 | ✅ | **RX 9070 XT**, on Linux with NemoChonk and 3-bit Muse Glimmer | 16 GB | RDNA 4, `gfx1201` |
 | ✅ | **RX 9060 XT**, with 3-bit Qwen4 and 3-bit Muse Glimmer | 16 GB | RDNA 4, `gfx1200` |
 | ✅ | **RX 6800 XT**, with NemoChonk, 4-bit Qwen4 and 3-bit Muse Glimmer | 16 GB | RDNA 2, `gfx1030` |
@@ -40,6 +40,8 @@ Pyroclast was built on one PC with Windows and has been tested on [two with Linu
   [passed all checks on an RX 7900 XTX](bench-results/2026-12-21-rdna2/README.md), and `probe` and `check` on [an RX 6800 XT](bench-results/2026-12-22-rx-6800-xt/README.md) with Windows 10. AMD's [list for Windows](https://rocm.docs.amd.com/projects/install-on-windows/en/latest/reference/system-requirements.html)
   shows these cards as not supported by ROCm.
 - ⚠️ **8 GB is very tight.** It starts only if other programs use hardly any graphics memory, and may need `--reserve 2`.
+
+**How fast is it on these cards?** [Speeds measured by their owners](benchmarks/community.md)
 
 Pyroclast finds the card by itself, and **Setup** on [the page](USAGE.md#page-in-the-browser) says what it makes of your PC. **Have one that is not tested?** Please run `pyroclast.exe probe` and open an issue with what it prints.
 It needs no model.

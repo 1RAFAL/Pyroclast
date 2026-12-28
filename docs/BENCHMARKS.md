@@ -26,6 +26,7 @@ a run behind it does not go in this file or in the README.
 <!-- end of summary -->
 
 **Every task and prompt length:** [NemoChonk](benchmarks/nemochonk.md) · [Qwen4](benchmarks/qwen4.md) · [Muse Glimmer](benchmarks/muse.md) · [Qwen3.8-Flash-Next](benchmarks/flash-next.md) · [DeepSeek V4.1 Flash](benchmarks/deepseek.md)<br>
+**On other PCs:** [measured by users](benchmarks/community.md), by model and graphics card<br>
 **Quality:** [against Avalon and Strata](QUALITY.md)<br>
 **Over time:** [from version to version](benchmarks/versions.md) · [older runs](benchmarks/older-runs.md)
 

@@ -30,14 +30,6 @@ except that what you write stays on your computer.
   <sub>Version 0.6.1 with 4-bit Qwen4 and four agents at once on an RX 7900 XTX. <a href="docs/USAGE.md#page-in-the-browser">More about the page</a></sub>
 </p>
 
-**New in 0.6.25:** [long chats that outlast a restart](docs/USAGE.md#chats-that-outlast-a-restart), and a choice who comes first [while a long prompt is read](docs/USAGE.md#several-agents-at-once). [Changelog](CHANGELOG.md#0625---2026-12-28)
-
-**New in 0.6.24:** [several agents at once](docs/USAGE.md#several-agents-at-once) with Muse Glimmer too. **In 0.6.23:** a new chat page that can [look things up on the internet](docs/USAGE.md#looking-things-up-on-the-internet) if you let it, a bar for long prompts, [deleting models](docs/USAGE.md#delete-a-model) and [filters for Get models](docs/USAGE.md#get-models). [Changelog](CHANGELOG.md#0623---2026-12-27)
-
-**New in 0.6.22:** [finetunes of Qwen3.8-Flash-Next](docs/MODELS.md#qwen38-flash-next-finetunes-and-other-files), and one search for all models. [Changelog](CHANGELOG.md#0622---2026-12-27)
-
-**New in 0.6.2:** a fix for very long NemoChonk chats, [longer chats in the same memory](docs/MODELS.md#a-chat-in-fewer-bits) for NemoChonk and Muse, and [NemoChonk in 2 and 3 bits](docs/MODELS.md#nemochonk-in-2-and-3-bits-gsq-rco). [What else changed](CHANGELOG.md#062---2026-12-26)
-
 > [!NOTE]
 > **Testers wanted:** the page on Linux, where it has not been tried yet; [NemoChonk and 8-bit Qwen4 with 32 GB of RAM](docs/bench-results/2026-12-23-experts-on-ssd/README.md) and an SSD, and
 > [4-bit Qwen4 with 32 GB](docs/bench-results/2026-12-22-table-on-ssd/README.md) and a 12 or 16 GB card, both only measured by limiting a bigger PC ([tell us how it goes](https://github.com/AlienTekOrigin/Pyroclast/issues/29));
@@ -70,6 +62,8 @@ One quick run each, so small differences mean nothing. Avalon cannot run DeepSee
 **Writing code:** where a coding tool shows files and the model repeats parts of them, 0.5.5 is [7 to 21% faster than 0.5.3](docs/bench-results/2026-12-23-copies/README.md#with-version-055).
 
 **[All numbers](docs/BENCHMARKS.md)** · [NemoChonk](docs/benchmarks/nemochonk.md) · [Qwen4](docs/benchmarks/qwen4.md) · [Muse Glimmer](docs/benchmarks/muse.md) · [Qwen3.8-Flash-Next](docs/benchmarks/flash-next.md) · [DeepSeek](docs/benchmarks/deepseek.md) · [from version to version](docs/benchmarks/versions.md)
+
+**On other PCs:** [speeds measured by users](docs/benchmarks/community.md), by model and graphics card, from the RX 6800 XT to the RX 7900 XTX.
 
 ## Will it run on my PC?
 
