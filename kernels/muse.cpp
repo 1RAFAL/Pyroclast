@@ -455,20 +455,19 @@ KERNEL WG(256) void m_turn(TurnArgs a) {
 
 // The same for prompts. A lane has pieces of 4 values 128 apart, so that a wave reads and writes whole lines: three times as fast.
 KERNEL WG(224) void p_turn(TurnArgs a) {
-    LDS f32 r[7];
+    LDS f32 r[2][7];
     const int t = gid(), l = tid(), w = l >> 5, at = w * 1024 + (l & 31) * 4, some = w < 6 ? 8 : 4;
     f32x4* hp = (f32x4*)(a.h + (i64)t * WIDE + at);
-    auto rms = [&](const f32x4 (&v)[8]) {
+    auto rms = [&](const f32x4 (&v)[8], int slot) {
         f32 s = 0;
 #pragma unroll
         for (int j = 0; j < 8; ++j) if (j < some) s += v[j].x * v[j].x + v[j].y * v[j].y + v[j].z * v[j].z + v[j].w * v[j].w;
         s = lane_sum<32>(s);
-        if ((l & 31) == 0) r[w] = s;
+        if ((l & 31) == 0) r[slot][w] = s;
         barrier();
         s = 0;
 #pragma unroll
-        for (int i = 0; i < 7; ++i) s += r[i];
-        barrier();
+        for (int i = 0; i < 7; ++i) s += r[slot][i];
         return s * (1.0f / WIDE);
     };
     f32x4 h[8];
@@ -479,7 +478,7 @@ KERNEL WG(224) void p_turn(TurnArgs a) {
         f32x4 y[8];
 #pragma unroll
         for (int j = 0; j < 8; ++j) if (j < some) y[j] = yp[j * 32];
-        const f32 k = rsqrt(rms(y) + 1e-8f);
+        const f32 k = rsqrt(rms(y, 0) + 1e-8f);
 #pragma unroll
         for (int j = 0; j < 8; ++j) if (j < some) { h[j] += y[j] * k * wy[j * 32]; hp[j * 32] = h[j]; }
     }
@@ -488,7 +487,7 @@ KERNEL WG(224) void p_turn(TurnArgs a) {
 #pragma unroll
         for (int j = 0; j < 8; ++j) if (j < some) ((f16x4*)(a.tap + (i64)t * TAPS * WIDE + at))[j * 32] = small(h[j]);
     if (!a.wx) return;
-    const f32 k = rsqrt(rms(h) + 1e-5f);
+    const f32 k = rsqrt(rms(h, 1) + 1e-5f);
     const f32x4* wx = (const f32x4*)(a.wx + at);
 #pragma unroll
     for (int j = 0; j < 8; ++j) if (j < some) ((f16x4*)(a.x + (i64)t * WIDE + at))[j * 32] = small(h[j] * k * wx[j * 32]);
