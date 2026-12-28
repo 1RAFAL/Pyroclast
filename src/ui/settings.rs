@@ -44,7 +44,7 @@ pub const OPTIONS: [Opt; 23] = [
         "Whether the model can look at pictures. Its picture reader is only loaded when the first one comes, so switching it off gains little."),
     o("draft", "Draft model", "nqm", &[("", "on"), ("off", "off")],
         "The small model or head that does the guessing takes graphics memory. Without it more room is left for the model and the chat, but it writes much more slowly."),
-    o("guess", "Words guessed ahead", "nqm", &[("", "automatic (3)"), ("0", "off"), ("1", "1"), ("2", "2")],
+    o("guess", "Words guessed ahead", "nqm", &[("", "automatic"), ("0", "off"), ("1", "1"), ("2", "2"), ("3", "3")],
         "Pyroclast guesses the next words and checks them together. The text stays the same, only the speed changes. Automatic is nearly always fastest."),
     o("swaps", "Experts swapped at once", "nq", &[("", "automatic"), ("0", "none"), ("4", "4"), ("8", "8"), ("16", "16"), ("24", "24"), ("32", "32")],
         "How many experts change places between RAM and the card at a time while Pyroclast writes. More follows a new topic sooner, but keeps the card busier."),

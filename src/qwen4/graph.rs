@@ -123,7 +123,7 @@ fn kv_kv_block(kv: Kv) -> usize { ATTN * kv_kv_layer(kv) }
 /// Bytes of keys and values of one layer in one block, without the raw indexer keys that staging does not carry.
 fn kv_stage_layer(kv: Kv) -> usize { KV_POS * (kvq::per_position(kv) - 64 - 256) }
 const VT: usize = 6; // most tokens in one decode pass: one real token and the guesses; more would not fit into the registers
-const DRAFTS: usize = 3; // guesses in a row from the draft head
+const DRAFTS: usize = 5; // guesses in a row from the draft head, as long as they are likely enough (`bar`); passes of four, on small cards, have room for 3
 const SEEN: usize = 2048; // pairs the draft head attends to; kernels know this number too
 const SHORT: usize = 32768; // the draft head only proposes the most common tokens: the first rows of the output head
 /// Tokens and milliseconds per pass, without and with guesses, until some have been timed; and the longest that one counts.
@@ -1871,8 +1871,8 @@ fn spill_test_kind(module: &Module, kv: Kv) -> Result<(), String> {
     };
     s.zero(fd0, fd_len); s.zero(fd1, fd_len);
     s.zero(fp0, fp_len); s.zero(fp1, fp_len);
-    s.launch(k(&flash_n), ((2 * FLASH_SPLIT) as u32, at as u32), 128, &fan);
-    s.launch(k(&flash_s), ((2 * FLASH_SPLIT) as u32, at as u32), 128, &fas);
+    s.launch(k(&flash_n), ((2 * FLASH_SPLIT) as u32, at as u32), flash_group(kv), &fan);
+    s.launch(k(&flash_s), ((2 * FLASH_SPLIT) as u32, at as u32), flash_group(kv), &fas);
     s.sync();
     check(&format!("flash_list dots {kv:?}"), fd0, fd1, fd_len)?;
     check(&format!("flash_list part {kv:?}"), fp0, fp1, fp_len)?;
@@ -1882,8 +1882,8 @@ fn spill_test_kind(module: &Module, kv: Kv) -> Result<(), String> {
     an2.y = y0; as2.y = y1;
     s.zero(fd0, fd_len); s.zero(fd1, fd_len);
     s.zero(fp0, fp_len); s.zero(fp1, fp_len);
-    s.launch(k(&flash_plain_n), ((2 * FLASH_SPLIT) as u32, at as u32), 128, &an2);
-    s.launch(k(&flash_plain_s), ((2 * FLASH_SPLIT) as u32, at as u32), 128, &as2);
+    s.launch(k(&flash_plain_n), ((2 * FLASH_SPLIT) as u32, at as u32), flash_group(kv), &an2);
+    s.launch(k(&flash_plain_s), ((2 * FLASH_SPLIT) as u32, at as u32), flash_group(kv), &as2);
     s.sync();
     check(&format!("flash dots {kv:?}"), fd0, fd1, fd_len)?;
     check(&format!("flash part {kv:?}"), fp0, fp1, fp_len)?;
