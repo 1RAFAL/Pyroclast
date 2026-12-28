@@ -429,10 +429,9 @@ DEV constexpr u32 kq_bytes(u32 bits, u32 n) { return kq_size(bits == 14 ? 4 : bi
 DEV constexpr i64 up_offset(int kind) { return (i64)kq_bytes((u32)(kind & 255), (u32)X2); }
 
 // A matrix of N weights in a K format or IQ4_XS, tiled as src/qwen4/model.rs lays experts out. `ext` is unused (no mixed formats here).
-template <int BITS, int K, int NW, i64 N, class Fin> DEV void tilek(const u8* w, const f32* x, int r0, Fin fin) {
+template <int BITS, int K, int NW, i64 N, class Fin> DEV void tilek(const u8* w, const f32* x, int r0, f32 (&part)[NW][64], Fin fin) {
     constexpr int STEPS = K / 64 / NW;
     static_assert(STEPS * 64 <= 256);
-    LDS f32 part[NW][64];
     KParts p = kq_parts(w, N);
     const int l = tid(), wave = l >> 5, sub = l & 1, row = (l & 31) >> 1;
     const int tile = (r0 >> 8) * 256 * K + (r0 & 255) * 64;
@@ -488,17 +487,17 @@ template <int BITS, int K, int NW, i64 N, class Fin> DEV void tilek(const u8* w,
 }
 
 template <int K, i64 N, class Fin> DEV void tile_any(const u8* w, const f32* x, int r0, int bits, Fin fin) {
-    if (bits == 4) tilek<4, K, K / 256, N>(w, x, r0, fin);
-    else if (bits == 5) tilek<5, K, K / 256, N>(w, x, r0, fin);
-    else if (bits == 6) tilek<6, K, K / 256, N>(w, x, r0, fin);
-    else tilek<14, K, K / 256, N>(w, x, r0, fin);
+    LDS f32 part[K / 256][64];
+    if (bits == 4) tilek<4, K, K / 256, N>(w, x, r0, part, fin);
+    else if (bits == 5) tilek<5, K, K / 256, N>(w, x, r0, part, fin);
+    else if (bits == 6) tilek<6, K, K / 256, N>(w, x, r0, part, fin);
+    else tilek<14, K, K / 256, N>(w, x, r0, part, fin);
 }
 
 // Two tokens of one expert share the weight read and unpacking; each token keeps the exact order of tilek.
-template <int BITS, int K, int NW, i64 N, class Fin> DEV void tilek2(const u8* w, const f32* xa, const f32* xb, int r0, Fin fin) {
+template <int BITS, int K, int NW, i64 N, class Fin> DEV void tilek2(const u8* w, const f32* xa, const f32* xb, int r0, f32 (&part)[2][NW][64], Fin fin) {
     constexpr int STEPS = K / 64 / NW;
     static_assert(STEPS * 64 <= 256);
-    LDS f32 part[2][NW][64];
     KParts p = kq_parts(w, N);
     const int l = tid(), wave = l >> 5, sub = l & 1, row = (l & 31) >> 1;
     const int tile = (r0 >> 8) * 256 * K + (r0 & 255) * 64;
@@ -568,10 +567,101 @@ template <int BITS, int K, int NW, i64 N, class Fin> DEV void tilek2(const u8* w
 }
 
 template <int K, i64 N, class Fin> DEV void tile_any2(const u8* w, const f32* xa, const f32* xb, int r0, int bits, Fin fin) {
-    if (bits == 4) tilek2<4, K, K / 256, N>(w, xa, xb, r0, fin);
-    else if (bits == 5) tilek2<5, K, K / 256, N>(w, xa, xb, r0, fin);
-    else if (bits == 6) tilek2<6, K, K / 256, N>(w, xa, xb, r0, fin);
-    else tilek2<14, K, K / 256, N>(w, xa, xb, r0, fin);
+    LDS f32 part[2][K / 256][64];
+    if (bits == 4) tilek2<4, K, K / 256, N>(w, xa, xb, r0, part, fin);
+    else if (bits == 5) tilek2<5, K, K / 256, N>(w, xa, xb, r0, part, fin);
+    else if (bits == 6) tilek2<6, K, K / 256, N>(w, xa, xb, r0, part, fin);
+    else tilek2<14, K, K / 256, N>(w, xa, xb, r0, part, fin);
+}
+
+// Four tokens of one expert share the weight read and unpacking; each token keeps the exact order of tilek.
+template <int BITS, int K, int NW, i64 N, class XAt, class Fin> DEV void tilek4(const u8* w, XAt xat, int r0, f32 (&accbuf)[4][4][192], Fin fin) {
+    constexpr int STEPS = K / 64 / NW;
+    static_assert(STEPS * 64 <= 256);
+    KParts p = kq_parts(w, N);
+    const int l = tid(), wave = l >> 5, sub = l & 1, row = (l & 31) >> 1;
+    const int tile = (r0 >> 8) * 256 * K + (r0 & 255) * 64;
+    f16x2 sup[4];
+#pragma unroll
+    for (int t = 0; t < 4; ++t) { accbuf[t][0][l] = 0; accbuf[t][1][l] = 0; accbuf[t][2][l] = 0; accbuf[t][3][l] = 0; }
+#pragma unroll
+    for (int r = 0; r < 4; ++r) sup[r] = ((const f16x2*)p.sup)[(r0 + r * 16 + row) * (K / 256) + (wave * STEPS * 64 >> 8)];
+#pragma unroll 1
+    for (int st = wave * STEPS; st < (wave + 1) * STEPS; ++st) {
+        const int b = (tile + st * 256 * 64) / 32 + row * 2 + sub;
+        u32x4 v[4];
+        u32 sc[4], e0[4], e1[4];
+#pragma unroll
+        for (int r = 0; r < 4; ++r) v[r] = ((const u32x4*)p.low)[b + r * 32];
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            sc[r] = p.sc[b + r * 32];
+            if constexpr (BITS == 5) e0[r] = p.ext[b + r * 32];
+            if constexpr (BITS == 6) { const u32x2 e = ((const u32x2*)p.ext)[b + r * 32]; e0[r] = e.x; e1[r] = e.y; }
+        }
+        KScale ks[4];
+#pragma unroll
+        for (int r = 0; r < 4; ++r) ks[r] = kq_scale<BITS>(sc[r], sup[r]);
+#pragma unroll 1
+        for (int t = 0; t < 4; ++t) {
+            const f32* x = xat(t);
+            f32 a[4];
+#pragma unroll
+            for (int r = 0; r < 4; ++r) a[r] = accbuf[t][r][l];
+            const f32x4* xp = (const f32x4*)(x + st * 64 + sub * 32);
+            f32x4 xv[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) xv[i] = xp[i];
+            f32 xs[2] = {0, 0};
+#pragma unroll
+            for (int i = 0; i < 8; ++i) xs[i >> 2] += (xv[i].x + xv[i].y) + (xv[i].z + xv[i].w);
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                f32 d[2] = {0, 0};
+#pragma unroll
+                for (int h = 0; h < 2; ++h)
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const u32 q = kq_codes<BITS>(v[r][i], e0[r], e1[r], i, h);
+                        const f32x4 y = xv[h * 4 + i];
+                        d[h] += (f32)(q & 255) * y.x; d[h] += (f32)(q >> 8 & 255) * y.y; d[h] += (f32)(q >> 16 & 255) * y.z; d[h] += (f32)(q >> 24) * y.w;
+                    }
+                if constexpr (BITS == 6) a[r] += (d[0] - 32.0f * xs[0]) * ks[r].a0 + (d[1] - 32.0f * xs[1]) * ks[r].a1;
+                else a[r] += (d[0] + d[1]) * ks[r].a0 - (xs[0] + xs[1]) * ks[r].c0;
+            }
+#pragma unroll
+            for (int r = 0; r < 4; ++r) accbuf[t][r][l] = a[r];
+        }
+    }
+    f32 out[4][4];
+#pragma unroll
+    for (int t = 0; t < 4; ++t)
+#pragma unroll
+        for (int r = 0; r < 4; ++r) out[t][r] = lane_sum<2>(accbuf[t][r][l]);
+    barrier();
+    f32* part = &accbuf[0][0][0];
+    if (sub == 0) {
+#pragma unroll
+        for (int t = 0; t < 4; ++t)
+#pragma unroll
+            for (int r = 0; r < 4; ++r) part[(t * NW + wave) * 64 + r * 16 + row] = out[t][r];
+    }
+    barrier();
+    fin([&](int t, int r) {
+        f32 v = 0;
+#pragma unroll
+        for (int i = 0; i < NW; ++i) v += part[(t * NW + i) * 64 + r];
+        return v;
+    });
+    barrier();
+}
+
+template <int K, i64 N, class XAt, class Fin> DEV void tile_any4(const u8* w, XAt xat, int r0, int bits, Fin fin) {
+    LDS f32 scratch[4][4][192];
+    if (bits == 4) tilek4<4, K, K / 256, N>(w, xat, r0, scratch, fin);
+    else if (bits == 5) tilek4<5, K, K / 256, N>(w, xat, r0, scratch, fin);
+    else if (bits == 6) tilek4<6, K, K / 256, N>(w, xat, r0, scratch, fin);
+    else tilek4<14, K, K / 256, N>(w, xat, r0, scratch, fin);
 }
 
 struct Expert1Args { const u8* w; const f32* x; f32* mid; i32 kind; };
@@ -983,7 +1073,21 @@ KERNEL WG(192) void p_groups_s1(PGroupsS1Args a) {
     const int grp = gid(), l = tid();
     const u8* w = g.expert + up_offset(a.kind);
     u32 j = 0;
-    for (; j + 1 < g.cnt; j += 2) {
+    for (; j + 3 < g.cnt; j += 4) {
+        const u32 p0 = g.off + j;
+        tile_any4<LAT, X1>(w, [&](int u) { return a.x + (i64)(a.tasks[p0 + u] / KX) * LAT; }, grp * 64, a.kind >> 8, [&](auto v) {
+            if (l < 32) {
+                for (int u = 0; u < 4; ++u) {
+                    const u32 p = p0 + u;
+                    f32 gv = v(u, l), uv = v(u, 32 + l);
+                    gv = gv < CLAMP ? gv : CLAMP;
+                    uv = uv < -CLAMP ? -CLAMP : (uv > CLAMP ? CLAMP : uv);
+                    a.mid[(i64)p * XM + grp * 32 + l] = silu(gv) * uv;
+                }
+            }
+        });
+    }
+    if (j + 1 < g.cnt) {
         const u32 p0 = g.off + j, p1 = p0 + 1;
         const f32* xa = a.x + (i64)(a.tasks[p0] / KX) * LAT;
         const f32* xb = a.x + (i64)(a.tasks[p1] / KX) * LAT;
@@ -998,6 +1102,7 @@ KERNEL WG(192) void p_groups_s1(PGroupsS1Args a) {
                 }
             }
         });
+        j += 2;
     }
     for (; j < g.cnt; ++j) {
         const u32 p = g.off + j;
@@ -1020,7 +1125,19 @@ KERNEL WG(192) void p_groups_s2(PGroupsS2Args a) {
     const SGroup g = a.groups[gidy()];
     const int grp = gid(), l = tid();
     u32 j = 0;
-    for (; j + 1 < g.cnt; j += 2) {
+    for (; j + 3 < g.cnt; j += 4) {
+        const u32 p0 = g.off + j;
+        const u32 t0 = a.tasks[p0], t1 = a.tasks[p0 + 1], t2 = a.tasks[p0 + 2], t3 = a.tasks[p0 + 3];
+        tile_any4<XM, X2>(g.expert, [&](int u) { return a.mid + (i64)(p0 + u) * XM; }, grp * 64, a.kind & 255, [&](auto v) {
+            if (l < 64) {
+                a.part[(i64)t0 * LAT + grp * 64 + l] = v(0, l);
+                a.part[(i64)t1 * LAT + grp * 64 + l] = v(1, l);
+                a.part[(i64)t2 * LAT + grp * 64 + l] = v(2, l);
+                a.part[(i64)t3 * LAT + grp * 64 + l] = v(3, l);
+            }
+        });
+    }
+    if (j + 1 < g.cnt) {
         const u32 p0 = g.off + j, p1 = p0 + 1;
         const f32* ma = a.mid + (i64)p0 * XM;
         const f32* mb = a.mid + (i64)p1 * XM;
@@ -1028,6 +1145,7 @@ KERNEL WG(192) void p_groups_s2(PGroupsS2Args a) {
         tile_any2<XM, X2>(g.expert, ma, mb, grp * 64, a.kind & 255, [&](auto v) {
             if (l < 64) { a.part[(i64)t0 * LAT + grp * 64 + l] = v(0, l); a.part[(i64)t1 * LAT + grp * 64 + l] = v(1, l); }
         });
+        j += 2;
     }
     for (; j < g.cnt; ++j) {
         const u32 p = g.off + j;
@@ -1038,11 +1156,95 @@ KERNEL WG(192) void p_groups_s2(PGroupsS2Args a) {
         tile_any<XM, X2>(g.expert, mid, grp * 64, a.kind & 255, out);
     }
 }
+template <int FA, int FB, int K, int NW, i64 N, int TOK, int ROWS, bool TWO, class XAt>
+DEV void tile_rows_multi(const u8* a, const u8* b, XAt xat, int r0, int first, f32 (&part)[TOK][NW][64], f32 (&accbuf)[TOK][4][192]) {
+    constexpr int STEPS = K / 64 / NW, PER = TWO ? ROWS / 2 : ROWS;
+    static_assert(STEPS * 64 <= 256);
+    const int l = tid(), wave = l >> 5, sub = l & 1, row = (l & 31) >> 1;
+    const int tile = (r0 >> 8) * 256 * K + (r0 & 255) * 64, high = (int)any_tile(N / K, r0);
+    f16x2 sup[4];
+#pragma unroll
+    for (int t = 0; t < TOK; ++t) { accbuf[t][0][l] = 0; accbuf[t][1][l] = 0; accbuf[t][2][l] = 0; accbuf[t][3][l] = 0; }
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) sup[r] = ((const f16x2*)((r < PER ? a : b) + N / 2 + N / 16))[(r0 + r % PER * 16 + row) * (K / 256) + (wave * STEPS * 64 >> 8)];
+#pragma unroll 1
+    for (int st = wave * STEPS; st < (wave + 1) * STEPS; ++st) {
+        const int at = (tile + st * high * 64) / 32 + row * 2 + sub;
+        u32x4 v[4], up[4]; u32 sc[4];
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) v[r] = ((const u32x4*)(r < PER ? a : b))[at + r % PER * 32];
+        any_more_of<FA, 0, PER, N>(a, at, up, sc);
+        if constexpr (TWO) any_more_of<FB, PER, PER, N>(b, at, up, sc);
+#pragma unroll 1
+        for (int t = 0; t < TOK; ++t) {
+            const f32* x = xat(t);
+            f32 acc_t[4];
+#pragma unroll
+            for (int r = 0; r < ROWS; ++r) acc_t[r] = accbuf[t][r][l];
+            const f32x4* xp = (const f32x4*)(x + st * 64 + sub * 32);
+            f32x4 xv[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) xv[i] = xp[i];
+            f32 xs[2] = {0, 0};
+#pragma unroll
+            for (int i = 0; i < 8; ++i) xs[i >> 2] += (xv[i].x + xv[i].y) + (xv[i].z + xv[i].w);
+            any_add<FA, 0, PER>(v, up, sc, sup, xv, xs, acc_t);
+            if constexpr (TWO) any_add<FB, PER, PER>(v, up, sc, sup, xv, xs, acc_t);
+#pragma unroll
+            for (int r = 0; r < ROWS; ++r) accbuf[t][r][l] = acc_t[r];
+        }
+    }
+#pragma unroll 1
+    for (int t = 0; t < TOK; ++t) {
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) { const f32 val = lane_sum<2>(accbuf[t][r][l]); if (sub == 0) part[t][wave][(first + r) * 16 + row] = val; }
+    }
+}
+
+#define HY4_ANY_MULTI_TWO(A, B) case A | B << 5: tile_rows_multi<A, B, K, NW, N, TOK, 4, true>(a.w, b.w, xat, r0, 0, part, accbuf); break;
+template <int TOK, int K, int NW, i64 N, bool TWO, class XAt, class Fin>
+DEV void tile_any_multi(AnyM a, AnyM b, XAt xat, int r0, Fin fin) {
+    LDS f32 part[TOK][NW][64];
+    LDS f32 accbuf[TOK][4][192];
+    if constexpr (!TWO) any_pick(a.f, [&](auto F) { tile_rows_multi<decltype(F)::f, decltype(F)::f, K, NW, N, TOK, 4, false>(a.w, a.w, xat, r0, 0, part, accbuf); });
+    else if (a.f == b.f) any_pick(a.f, [&](auto F) { tile_rows_multi<decltype(F)::f, decltype(F)::f, K, NW, N, TOK, 4, true>(a.w, b.w, xat, r0, 0, part, accbuf); });
+    else switch (a.f | b.f << 5) {
+        ANY_PAIRS(HY4_ANY_MULTI_TWO)
+        default:
+#pragma unroll 1
+            for (int i = 0; i < 2; ++i) any_pick(i ? b.f : a.f, [&](auto F) { tile_rows_multi<decltype(F)::f, decltype(F)::f, K, NW, N, TOK, 2, false>(i ? b.w : a.w, i ? b.w : a.w, xat, r0, i * 2, part, accbuf); });
+    }
+    barrier();
+    fin([&](int t, int r) {
+        f32 v = 0;
+#pragma unroll
+        for (int i = 0; i < NW; ++i) v += part[t][i][r];
+        return v;
+    });
+    barrier();
+}
+#undef HY4_ANY_MULTI_TWO
+
 KERNEL WG(192) void p_groups_s1_any(PGroupsS1Args a) {
     const SGroup g = a.groups[gidy()];
     const int grp = gid(), l = tid();
     const AnyM gate = any_gate_m(g.expert, a.kind), up = any_up_m(g.expert, a.kind);
-    for (u32 j = 0; j < g.cnt; ++j) {
+    u32 j = 0;
+    for (; j + 3 < g.cnt; j += 4) {
+        const u32 p0 = g.off + j;
+        tile_any_multi<4, LAT, LAT / 256, XN, true>(gate, up, [&](int u) { return a.x + (i64)(a.tasks[p0 + u] / KX) * LAT; }, grp * 32, [&](auto v) {
+            if (l < 32) {
+                for (int u = 0; u < 4; ++u) {
+                    const u32 p = p0 + u;
+                    f32 gv = v(u, l), uv = v(u, 32 + l);
+                    gv = gv < CLAMP ? gv : CLAMP;
+                    uv = uv < -CLAMP ? -CLAMP : (uv > CLAMP ? CLAMP : uv);
+                    a.mid[(i64)p * XM + grp * 32 + l] = silu(gv) * uv;
+                }
+            }
+        });
+    }
+    for (; j < g.cnt; ++j) {
         const u32 p = g.off + j;
         const f32* x = a.x + (i64)(a.tasks[p] / KX) * LAT;
         f32* mid = a.mid + (i64)p * XM;
@@ -1061,7 +1263,20 @@ KERNEL WG(192) void p_groups_s2_any(PGroupsS2Args a) {
     const SGroup g = a.groups[gidy()];
     const int grp = gid(), l = tid();
     const AnyM down = any_down_m(g.expert, a.kind);
-    for (u32 j = 0; j < g.cnt; ++j) {
+    u32 j = 0;
+    for (; j + 3 < g.cnt; j += 4) {
+        const u32 p0 = g.off + j;
+        const u32 t0 = a.tasks[p0], t1 = a.tasks[p0 + 1], t2 = a.tasks[p0 + 2], t3 = a.tasks[p0 + 3];
+        tile_any_multi<4, XM, XM / 256, XN, false>(down, down, [&](int u) { return a.mid + (i64)(p0 + u) * XM; }, grp * 64, [&](auto v) {
+            if (l < 64) {
+                a.part[(i64)t0 * LAT + grp * 64 + l] = v(0, l);
+                a.part[(i64)t1 * LAT + grp * 64 + l] = v(1, l);
+                a.part[(i64)t2 * LAT + grp * 64 + l] = v(2, l);
+                a.part[(i64)t3 * LAT + grp * 64 + l] = v(3, l);
+            }
+        });
+    }
+    for (; j < g.cnt; ++j) {
         const u32 p = g.off + j;
         const f32* mid = a.mid + (i64)p * XM;
         f32* y = a.part + (i64)a.tasks[p] * LAT;

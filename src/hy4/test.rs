@@ -1606,6 +1606,24 @@ fn any_experts(l: &mut Lab) {
         let mut tmp = Vec::new();
         unsafe { maths::expert(maths::E { p: slot.as_ptr(), kind: maths::ANY + kind, more: std::ptr::null() }, &[x.as_ptr()], &[want.as_mut_ptr()], &mut tmp) };
         l.near(&format!("p_groups any kind {types:?} against CPU maths::expert"), &got, &wide(&want), 5e-5);
+        let x7 = l.nums(7 * LAT, 4.0);
+        let px7 = l.up(&x7);
+        let (pm7, py7) = (l.room(7 * XM * 4), l.room(7 * KX * LAT * 4));
+        let g7 = l.up(&[PGroupDesc { w: pw, off: 0, cnt: 7 }]);
+        let t7: Vec<i32> = (0..7).map(|i| (i * KX) as i32).collect();
+        let (pt7, pd7) = (l.up(&t7), l.up(&t7));
+        l.run("p_groups_s1_any", (XM / 32, 1), 192, &PGroups1Args { groups: g7, toks: pt7, x: px7, mid: pm7, kind: kind as i32 });
+        l.run("p_groups_s2_any", (LAT / 64, 1), 192, &PGroups2Args { groups: g7, dsts: pd7, mid: pm7, y: py7, kind: kind as i32 });
+        let got7 = l.get::<f32>(py7, 7 * KX * LAT);
+        for j in 0..7 {
+            let xv = x7[j * LAT..(j + 1) * LAT].to_vec();
+            let mut wv = vec![0f32; LAT];
+            let mut tmp = Vec::new();
+            unsafe { maths::expert(maths::E { p: slot.as_ptr(), kind: maths::ANY + kind, more: std::ptr::null() }, &[xv.as_ptr()], &[wv.as_mut_ptr()], &mut tmp) };
+            let row = t7[j] as usize;
+            l.near(&format!("p_groups any kind {types:?} token {j} against CPU maths::expert"), &got7[row * LAT..(row + 1) * LAT], &wide(&wv), 5e-5);
+        }
+        for p in [px7, pm7, py7, g7, pt7, pd7] { hip::free(p); }
         let off = 4 + KX * 4 + KX * 4;
         let mut route = vec![0u8; 4 + KX * 12];
         for k in 0..KX { route[off + k * 4..off + k * 4 + 4].copy_from_slice(&(-1i32).to_le_bytes()); }
