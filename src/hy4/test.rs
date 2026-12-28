@@ -705,6 +705,8 @@ fn runtime() -> Result<(), String> {
 
 // ---------------------------------------------------------------- Phase 5: MLA, attention and pooled indexer
 #[repr(C)] #[derive(Clone, Copy)] struct RopeArgs { x: Ptr, turns: Ptr, pos: Ptr, p0: i32, p1: i32, p2: i32, n: i32, stride: i32, off: i32, mrope: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct P8Args { w: Ptr, s: Ptr, x: Ptr, y: Ptr, bias: Ptr, k: i32, rows: i32, t: i32, scale: f32 }
+#[repr(C)] #[derive(Clone, Copy)] struct P8GluArgs { gw: Ptr, gs: Ptr, uw: Ptr, us: Ptr, x: Ptr, mid: Ptr, k: i32, rows: i32, t: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PAttnSwaArgs { q: Ptr, ring: Ptr, fresh: Ptr, sinks: Ptr, vw: Ptr, vs: Ptr, out: Ptr, work: Ptr, starts: Ptr, pos0: i32, t: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PAttnSparseArgs { q: Ptr, cache: Ptr, cells: Ptr, sinks: Ptr, vw: Ptr, vs: Ptr, out: Ptr, n_cells: i32, pos0: i32, t: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PRopeArgs { x: Ptr, turns: Ptr, pos: Ptr, p0: i32, p1: i32, p2: i32, n: i32, stride: i32, off: i32, mrope: i32, t: i32 }
@@ -1486,8 +1488,6 @@ fn vision(l: &mut Lab) {
 
 fn prompt_parity(l: &mut Lab) {
     println!("Prompt chunk kernels");
-    #[repr(C)] #[derive(Clone, Copy)] struct P8Args { w: Ptr, s: Ptr, x: Ptr, y: Ptr, bias: Ptr, k: i32, rows: i32, t: i32, scale: f32 }
-    #[repr(C)] #[derive(Clone, Copy)] struct P8GluArgs { gw: Ptr, gs: Ptr, uw: Ptr, us: Ptr, x: Ptr, mid: Ptr, k: i32, rows: i32, t: i32 }
     #[repr(C)] #[derive(Clone, Copy)] struct PF32Args { w: Ptr, x: Ptr, y: Ptr, k: i32, rows: i32, t: i32 }
     #[repr(C)] #[derive(Clone, Copy)] struct PIhcPostArgs { st: Ptr, cur: Ptr, mix: Ptr, n: i32, t: i32 }
     #[repr(C)] #[derive(Clone, Copy)] struct PHeadArgs { w: Ptr, x: Ptr, y: Ptr, k: i32, rows: i32, t: i32, scale: f32, stride: i32 }
@@ -1731,6 +1731,30 @@ fn any_dense(l: &mut Lab) {
     hip::free(px); hip::free(pb);
 }
 
+/// p_q8_glu_wmma equals the two-pass gate and up kernels bit for bit.
+fn q8_glu_wmma(l: &mut Lab) {
+    println!("GLU projection on the matrix units");
+    const K: usize = 64;
+    for rows in [1536usize, 13824] {
+        let g = q8_make(l, rows, K);
+        let u = q8_make(l, rows, K);
+        let (pgw, pgs) = q8_upload(l, &g, rows, K);
+        let (puw, pus) = q8_upload(l, &u, rows, K);
+        for t in [1usize, 7, 128] {
+            let x: Vec<f32> = (0..t * K).map(|_| l.num()).collect();
+            let px = l.up(&x);
+            let (pgot, pwant) = (l.room(t * rows * 4), l.room(t * rows * 4));
+            l.run("p_q8_wmma", (t.div_ceil(128), rows.div_ceil(128)), 128, &P8Args { w: pgw, s: pgs, x: px, y: pwant, bias: 0, k: K as i32, rows: rows as i32, t: t as i32, scale: 1.0 });
+            l.run("p_q8_glu_up_wmma", (t.div_ceil(128), rows.div_ceil(128)), 128, &P8GluArgs { gw: pgw, gs: pgs, uw: puw, us: pus, x: px, mid: pwant, k: K as i32, rows: rows as i32, t: t as i32 });
+            l.run("p_q8_glu_wmma", (t.div_ceil(128), rows.div_ceil(128)), 256, &P8GluArgs { gw: pgw, gs: pgs, uw: puw, us: pus, x: px, mid: pgot, k: K as i32, rows: rows as i32, t: t as i32 });
+            let (got, want) = (l.get::<u32>(pgot, t * rows), l.get::<u32>(pwant, t * rows));
+            l.told(&format!("p_q8_glu_wmma: {t} tokens x {rows} rows match gate + up bit for bit"), got == want, format!("{} words", got.len()));
+            for p in [px, pgot, pwant] { hip::free(p); }
+        }
+        for p in [pgw, puw] { hip::free(p); }
+    }
+}
+
 /// The 16-head SWA kernel and the bounded sparse attention kernel equal their predecessors bit for bit.
 fn attn_wmma(l: &mut Lab) {
     println!("Matrix-unit attention: 16 heads per workgroup, bounded sparse tiles");
@@ -1838,6 +1862,7 @@ pub fn run() -> Result<(), String> {
     engram(&mut l);
     routing(&mut l);
     q8_kernels(&mut l);
+    q8_glu_wmma(&mut l);
     batched(&mut l);
     attn_wmma(&mut l);
     experts(&mut l);

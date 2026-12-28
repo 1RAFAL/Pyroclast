@@ -1301,6 +1301,9 @@ DEV void gemm_f32_any(Tile<TW * P * 16, NW * Q * 16, KS>& m, RowAt rows, int K, 
     }
 }
 
+// Tile K depth of the prompt expert and attention value kernels: 64 (48 KB, one workgroup per CU) or 32 (24 KB, two per CU).
+static constexpr int KS_GROUPS = 32, KS_ATTN_V = 32;
+
 template <int TW, class Store> DEV void pair_out_clamp(const Acc<4, 4>& c, Store store) {
     const int l = tid(), wave = l >> 5, n = l & 31;
 #pragma unroll
@@ -1317,7 +1320,7 @@ template <int TW, class Store> DEV void pair_out_clamp(const Acc<4, 4>& c, Store
 }
 
 KERNEL WG(256) void p_groups_s1_wmma(PGroupsS1Args a) {
-    LDS Tile<128, 256, 64> m;
+    LDS Tile<128, 256, KS_GROUPS> m;
     LDS u32 tok[128];
     const SGroup g = a.groups[gidy()];
     const int y = gid();
@@ -1328,12 +1331,12 @@ KERNEL WG(256) void p_groups_s1_wmma(PGroupsS1Args a) {
     const int fmt = bits == 4 ? A_Q4K : bits == 5 ? A_Q5K : bits == 6 ? A_Q6K : A_IQ4XS;
     AnyRows<false, true> rows{{w, fmt}, {w, fmt}, 2 * XM, LAT, y * 256};
     Acc<4, 4> c;
-    gemm_f32_any<2, 4, 4, 4, 64>(m, rows, LAT, g.cnt, [&](int t) { return a.x + (i64)tok[t] * LAT; }, c);
+    gemm_f32_any<2, 4, 4, 4, KS_GROUPS>(m, rows, LAT, g.cnt, [&](int t) { return a.x + (i64)tok[t] * LAT; }, c);
     pair_out_clamp<2>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.mid[(i64)(g.off + t) * XM + y * 128 + r] = v; });
 }
 
 KERNEL WG(256) void p_groups_s1_any_wmma(PGroupsS1Args a) {
-    LDS Tile<128, 256, 64> m;
+    LDS Tile<128, 256, KS_GROUPS> m;
     LDS u32 tok[128];
     const SGroup g = a.groups[gidy()];
     const int y = gid();
@@ -1342,30 +1345,30 @@ KERNEL WG(256) void p_groups_s1_any_wmma(PGroupsS1Args a) {
     const AnyM gate = any_gate_m(g.expert, a.kind), up = any_up_m(g.expert, a.kind);
     AnyRows<true, true> rows{gate, up, XM, LAT, y * 128};
     Acc<4, 4> c;
-    gemm_f32_any<2, 4, 4, 4, 64>(m, rows, LAT, g.cnt, [&](int t) { return a.x + (i64)tok[t] * LAT; }, c);
+    gemm_f32_any<2, 4, 4, 4, KS_GROUPS>(m, rows, LAT, g.cnt, [&](int t) { return a.x + (i64)tok[t] * LAT; }, c);
     pair_out_clamp<2>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.mid[(i64)(g.off + t) * XM + y * 128 + r] = v; });
 }
 
 KERNEL WG(256) void p_groups_s2_wmma(PGroupsS2Args a) {
-    LDS Tile<128, 256, 64> m;
+    LDS Tile<128, 256, KS_GROUPS> m;
     const SGroup g = a.groups[gidy()];
     const int y = gid();
     const int bits = a.kind & 255;
     const int fmt = bits == 4 ? A_Q4K : bits == 5 ? A_Q5K : bits == 6 ? A_Q6K : A_IQ4XS;
     AnyRows<false, true> rows{{g.expert, fmt}, {g.expert, fmt}, LAT, XM, y * 256};
     Acc<4, 4> c;
-    gemm_f32_any<2, 4, 4, 4, 64>(m, rows, XM, g.cnt, [&](int t) { return a.mid + (i64)(g.off + t) * XM; }, c);
+    gemm_f32_any<2, 4, 4, 4, KS_GROUPS>(m, rows, XM, g.cnt, [&](int t) { return a.mid + (i64)(g.off + t) * XM; }, c);
     gemm_out<2, 4, 4>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * LAT + y * 256 + r] = v; });
 }
 
 KERNEL WG(256) void p_groups_s2_any_wmma(PGroupsS2Args a) {
-    LDS Tile<128, 256, 64> m;
+    LDS Tile<128, 256, KS_GROUPS> m;
     const SGroup g = a.groups[gidy()];
     const int y = gid();
     const AnyM down = any_down_m(g.expert, a.kind);
     AnyRows<false, true> rows{down, down, LAT, XM, y * 256};
     Acc<4, 4> c;
-    gemm_f32_any<2, 4, 4, 4, 64>(m, rows, XM, g.cnt, [&](int t) { return a.mid + (i64)(g.off + t) * XM; }, c);
+    gemm_f32_any<2, 4, 4, 4, KS_GROUPS>(m, rows, XM, g.cnt, [&](int t) { return a.mid + (i64)(g.off + t) * XM; }, c);
     gemm_out<2, 4, 4>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * LAT + y * 256 + r] = v; });
 }
 
@@ -2542,6 +2545,106 @@ KERNEL WG(128) void p_q8_glu_up_wmma(P8GluArgs a) {
     });
 }
 
+// Gate and up of a GLU projection in one 128 x 256 tile: in each 64-row block the first 32 rows come from the gate matrix and the
+// next 32 from the up matrix for the same output rows (the pair layout of pair_out_clamp, without its clamp: shared and dense
+// FFNs are unclamped). Each row keeps the K order of p_q8_wmma / p_q8_glu_up_wmma, so the bits match the two-pass result.
+KERNEL WG(256) void p_q8_glu_wmma(P8GluArgs a) {
+    constexpr int TW = 2, NW = 4, P = 4, Q = 4, KS = 32;
+    constexpr int TT = TW * P * 16, NN = NW * Q * 16, NT = TW * NW * 32;
+    const int tile_t = gid() * TT, tile_r = gidy() * 128;
+    if (tile_t >= a.T || tile_r >= a.rows) return;
+    LDS Tile<TT, NN, KS> m;
+    Acc<P, Q> c;
+    const int l = tid(), wave = l >> 5, n = l & 15;
+    const int t0 = (wave % TW) * P * 16, n0 = (wave / TW) * Q * 16;
+    const int cnt = a.T - tile_t;
+#pragma unroll
+    for (int j = 0; j < P; ++j)
+#pragma unroll
+        for (int i = 0; i < Q; ++i) c.c[j][i] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll 1
+    for (int k0 = 0; k0 < a.k; k0 += KS) {
+#pragma unroll
+        for (int q = l; q < TT * (KS / 8); q += NT) {
+            const int t = q / (KS / 8), off = (q % (KS / 8)) * 8;
+            f16x8 v = {0, 0, 0, 0, 0, 0, 0, 0};
+            if (t < cnt) {
+                const f32* xp = a.x + (i64)(tile_t + t) * a.k + k0 + off;
+                v = {(f16)xp[0], (f16)xp[1], (f16)xp[2], (f16)xp[3], (f16)xp[4], (f16)xp[5], (f16)xp[6], (f16)xp[7]};
+            }
+            m.x[off / 8][t] = v;
+        }
+#pragma unroll
+        for (int q = l; q < NN * (KS / 16); q += NT) {
+            const int r = q / (KS / 16), off = (q % (KS / 16)) * 16;
+            const int g = r >> 6, sub = r & 63;
+            const bool up = sub >= 32;
+            const int row = tile_r + g * 32 + (sub & 31);
+            f16x8 lo = {0, 0, 0, 0, 0, 0, 0, 0}, hi = lo;
+            if (row < a.rows) {
+                const u8* w = up ? a.uw : a.gw;
+                const u8* s = up ? a.us : a.gs;
+                const i64 at = (i64)row * a.k + k0 + off;
+                const u32x4 v = *(const u32x4*)(w + at);
+                const f16 sc = ((const f16*)s)[at >> 5];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const u32 b = v[i] ^ 0x80808080u;
+                    const f16x2 p = i8_pair(b, 0x04010400u) * sc, qq = i8_pair(b, 0x04030402u) * sc;
+                    f16x8& d = i < 2 ? lo : hi;
+                    const int o = (i & 1) * 4;
+                    d[o] = p.x; d[o + 1] = p.y; d[o + 2] = qq.x; d[o + 3] = qq.y;
+                }
+            }
+            m.w[off / 8][r] = lo;
+            m.w[off / 8 + 1][r] = hi;
+        }
+        barrier();
+        if (t0 < cnt) {
+#pragma unroll
+            for (int st = 0; st < KS / 16; ++st) {
+                Operand fa[P], fb[Q];
+#if RDNA4
+                const int half = (l >> 4) & 1;
+#pragma unroll
+                for (int j = 0; j < P; ++j) fa[j] = m.x[st * 2 + half][t0 + j * 16 + n];
+#pragma unroll
+                for (int i = 0; i < Q; ++i) fb[i] = m.w[st * 2 + half][n0 + i * 16 + n];
+#else
+#pragma unroll
+                for (int j = 0; j < P; ++j) { fa[j].lo = m.x[st * 2][t0 + j * 16 + n]; fa[j].hi = m.x[st * 2 + 1][t0 + j * 16 + n]; }
+#pragma unroll
+                for (int i = 0; i < Q; ++i) { fb[i].lo = m.w[st * 2][n0 + i * 16 + n]; fb[i].hi = m.w[st * 2 + 1][n0 + i * 16 + n]; }
+#endif
+#if RDNA2
+#pragma unroll
+                for (int j = 0; j < P; ++j) mmuls<false, Q>(__builtin_bit_cast(Row16, fa[j]), (const Row16 (&)[Q])fb, c.c[j]);
+#else
+#pragma unroll
+                for (int j = 0; j < P; ++j)
+#pragma unroll
+                    for (int i = 0; i < Q; ++i) c.c[j][i] = mmul(fa[j], fb[i], c.c[j][i]);
+#endif
+            }
+        }
+        barrier();
+    }
+    {
+        const int lane = l & 31;
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+#pragma unroll
+            for (int i = 0; i < 2; ++i)
+#pragma unroll
+                for (int q = 0; q < 8; ++q) {
+                    const f32 g = c.c[j][i][q], u = c.c[j][i + 2][q];
+                    const int tt = mm_token((wave % TW) * 64 + j * 16, lane, q);
+                    const int rr = (wave / TW) * 32 + i * 16 + (lane & 15);
+                    if (tile_t + tt < a.T && tile_r + rr < a.rows) a.mid[(i64)(tile_t + tt) * a.rows + tile_r + rr] = silu(g) * u;
+                }
+    }
+}
+
 // ================================================================ format-agnostic dense projections
 // One output row per warp; a token chunk of up to 16 shares each weight block, and each token keeps the same block order for every
 // chunk size, so decode and prompt logits stay bit-identical. Matrix formats are the shared any.h/any.rs formats plus BF16/F16.
@@ -3449,7 +3552,7 @@ KERNEL WG(256) void p_attn_sparse_wmma_full(PAttnSparseArgs a) { attn_sparse_wmm
 
 struct PVProjArgs { const f32* lat; const u8* vw; const u8* vs; f32* out; i32 heads, T; };
 KERNEL WG(256) void p_attn_v_wmma(PVProjArgs a) {
-    constexpr int TW = 2, NW = 4, P = 4, Q = 4, KS = 64;
+    constexpr int TW = 2, NW = 4, P = 4, Q = 4, KS = KS_ATTN_V;
     constexpr int TT = TW * P * 16, NN = NW * Q * 16, NT = TW * NW * 32;
     LDS Tile<TT, NN, KS> m;
     const int l = tid(), wave = l >> 5, n = l & 15;

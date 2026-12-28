@@ -71,7 +71,7 @@ fn touch(m: &Model, e: usize, p: usize, _: usize) {
 kernels! {
     d_table d_token d_copy d_flag d_stamp s_adjust s_max s_gum s_sum s_pick t_hist t_pick t_count t_emit m_sum m_pick
     d_rms_norm d_q8 p_q8 p_q8_wmma d_rope p_rope d_add d_ihc_pre d_ihc_post d_ihc_head d_sandwich p_sandwich
-    d_q8_glu p_q8_glu p_q8_glu_up_wmma d_routed_up d_routed_down d_f32_rows p_f32_rows p_f32_rows_wmma d_gate_mul
+    d_q8_glu p_q8_glu p_q8_glu_up_wmma p_q8_glu_wmma d_routed_up d_routed_down d_f32_rows p_f32_rows p_f32_rows_wmma d_gate_mul
     d_absorb_q p_absorb_q p_absorb_q_wmma d_mla_kv d_attn_swa p_attn_swa p_attn_swa_wmma p_attn_swa_long d_attn_sparse p_attn_sparse p_attn_sparse_wmma p_attn_v_wmma
     d_indexer_store p_indexer_store d_indexer_pool d_pool_norm d_indexer_weights p_indexer_weights d_indexer_score d_indexer_topk
     d_put4 d_embed p_embed d_engram_norm d_engram_kv d_engram_delta d_head_bf16 p_head_bf16 p_kv_store
@@ -636,9 +636,8 @@ impl Engine {
         t("router (p_f32_rows_wmma)", 41, &|| s.launch(k.p_f32_rows_wmma, (n.div_ceil(128) as u32, EXPERTS.div_ceil(128) as u32), 128, &PF32Args { w: moe.router, x: sc.xn, y: sc.route_logits, k: H as i32, rows: EXPERTS as i32, t: n as i32 }));
         t("proj: routed_down", 41, &|| proj(&moe.routed_down, sc.xn, sc.latf, 0, H, LATENT));
         t("route (p_route_shared)", 41, &|| s.launch(k.p_route_shared, (n as u32, 1), 32, &PRouteSArgs { logits: sc.route_logits, bias: moe.bias, ids: self.h_route as Ptr, wts: self.h_wts as Ptr }));
-        t("glu: shared gate", 41, &|| proj(&moe.shared_gate, sc.xn, sc.shared_mid, 0, H, M));
-        t("glu: shared up", 41, &|| if moe.shared_gate.fmt == 0 && moe.shared_up.fmt == 0 {
-            s.launch(k.p_q8_glu_up_wmma, rows8(M), 128, &P8GluArgs { gw: moe.shared_gate.w, gs: moe.shared_gate.s, uw: moe.shared_up.w, us: moe.shared_up.s, x: sc.xn, mid: sc.shared_mid, k: H as i32, rows: M as i32, t: n as i32 });
+        t("glu: shared (p_q8_glu_wmma)", 41, &|| if moe.shared_gate.fmt == 0 && moe.shared_up.fmt == 0 {
+            s.launch(k.p_q8_glu_wmma, rows8(M), 256, &P8GluArgs { gw: moe.shared_gate.w, gs: moe.shared_gate.s, uw: moe.shared_up.w, us: moe.shared_up.s, x: sc.xn, mid: sc.shared_mid, k: H as i32, rows: M as i32, t: n as i32 });
         } else {
             s.launch(k.p_any_glu, (M.div_ceil(8) as u32, 1), 256, &PAnyGluArgs { gw: moe.shared_gate.w, uw: moe.shared_up.w, x: sc.xn, mid: sc.shared_mid, gfmt: moe.shared_gate.fmt, ufmt: moe.shared_up.fmt, k: H as i32, rows: M as i32, t: n as i32 });
         });
@@ -646,9 +645,8 @@ impl Engine {
         t("merge_shared (p_merge_shared)", 41, &|| s.launch(k.p_merge_shared, (LATENT.div_ceil(256) as u32, n as u32), 256, &PMergeSArgs { wts: self.h_wts as Ptr, on: self.h_on as Ptr, part: sc.part, cpu: 0, y: sc.lat_out }));
         t("proj: routed_up", 41, &|| proj(&moe.routed_up, sc.lat_out, sc.routed_full, 0, LATENT, H));
         t("add", 41, &|| s.launch(k.d_add, (((H * n).div_ceil(256)) as u32, 1), 256, &AddArgs { a: sc.routed_full, b: sc.shared_out, n: (H * n) as i32 }));
-        t("glu: dense gate", 1, &|| proj(dg, sc.xn, sc.ffn_mid, 0, H, DENSE_FFN));
-        t("glu: dense up", 1, &|| if dg.fmt == 0 && du.fmt == 0 {
-            s.launch(k.p_q8_glu_up_wmma, rows8(DENSE_FFN), 128, &P8GluArgs { gw: dg.w, gs: dg.s, uw: du.w, us: du.s, x: sc.xn, mid: sc.ffn_mid, k: H as i32, rows: DENSE_FFN as i32, t: n as i32 });
+        t("glu: dense (p_q8_glu_wmma)", 1, &|| if dg.fmt == 0 && du.fmt == 0 {
+            s.launch(k.p_q8_glu_wmma, rows8(DENSE_FFN), 256, &P8GluArgs { gw: dg.w, gs: dg.s, uw: du.w, us: du.s, x: sc.xn, mid: sc.ffn_mid, k: H as i32, rows: DENSE_FFN as i32, t: n as i32 });
         } else {
             s.launch(k.p_any_glu, (DENSE_FFN.div_ceil(8) as u32, 1), 256, &PAnyGluArgs { gw: dg.w, uw: du.w, x: sc.xn, mid: sc.ffn_mid, gfmt: dg.fmt, ufmt: du.fmt, k: H as i32, rows: DENSE_FFN as i32, t: n as i32 });
         });
@@ -1285,9 +1283,7 @@ impl Engine {
                 if t == 1 {
                     s.launch(k.d_q8_glu, (rows.div_ceil(8) as u32, 1), 256, &Q8GluArgs { gw: g.w, gs: g.s, uw: u.w, us: u.s, x, mid, k: width as i32, rows: rows as i32 });
                 } else {
-                    let g8 = (t.div_ceil(128) as u32, rows.div_ceil(128) as u32);
-                    s.launch(k.p_q8_wmma, g8, 128, &P8Args { w: g.w, s: g.s, x, y: mid, bias: 0, k: width as i32, rows: rows as i32, t: t as i32, scale: 1.0 });
-                    s.launch(k.p_q8_glu_up_wmma, g8, 128, &P8GluArgs { gw: g.w, gs: g.s, uw: u.w, us: u.s, x, mid, k: width as i32, rows: rows as i32, t: t as i32 });
+                    s.launch(k.p_q8_glu_wmma, (t.div_ceil(128) as u32, rows.div_ceil(128) as u32), 256, &P8GluArgs { gw: g.w, gs: g.s, uw: u.w, us: u.s, x, mid, k: width as i32, rows: rows as i32, t: t as i32 });
                 }
             } else {
                 s.launch(k.p_any_glu, (rows.div_ceil(8) as u32, 1), 256, &PAnyGluArgs { gw: g.w, uw: u.w, x, mid, gfmt: g.fmt, ufmt: u.fmt, k: width as i32, rows: rows as i32, t: t as i32 });
