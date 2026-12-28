@@ -32,7 +32,7 @@ Pyroclast was built on one PC with Windows and has been tested on [two with Linu
 - ✅ **Tested.** Unless it says otherwise, the speeds on this page were measured on the RX 7900 XTX. On the RX 6800 XT its owner ran `probe`, `check` and
   `bench`, not the server or pictures; the same goes for the [RX 7800 XT](https://github.com/AlienTekOrigin/Pyroclast/issues/49) and the [RX 9060 XT](https://github.com/AlienTekOrigin/Pyroclast/issues/44). The RX 7900 XT was used with the server and OpenCode; no `check` or pictures were reported.
   On an RX 9070 XT with Linux, [one owner](https://github.com/AlienTekOrigin/Pyroclast/issues/77) ran NemoChonk with the whole server test, pictures and chats of up to 605,000 tokens, and [another](https://github.com/AlienTekOrigin/Pyroclast/issues/81) `check` and `bench` with Muse Glimmer.
-  On Windows an RX 9070 XT [once needed `PYROCLAST_LOCK=0`](https://github.com/AlienTekOrigin/Pyroclast/issues/48).
+  On Windows an RX 9070 XT [once needed `PYROCLAST_LOCK=0`](https://github.com/AlienTekOrigin/Pyroclast/issues/48); since 0.6.25 Pyroclast locks less RAM by itself after such a failed start, which has not been tried on that PC yet.
 - 🟡 **Should work, but nobody has reported trying it on such a card yet.** With NemoChonk, the GPU code for these chips gives bit-identical results on an RX 7900 XTX.
 - 🧪 **Experimental.** RDNA 4 has its own code for its matrix units, tested by imitating them on an RX 7900 XTX and by the owners of an RX 9060 XT and two RX 9070 XT.
   For the graphics inside processors, the RDNA 3 code (`gfx1103`) gave the right results on that card too; the RDNA 3.5 code has only been compiled.

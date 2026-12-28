@@ -81,6 +81,8 @@ fn api() -> &'static Api { API.get().expect("hip::init was not called") }
 fn ck(r: i32, what: &str) {
     if r != 0 {
         let s = unsafe { CStr::from_ptr((api().hipGetErrorString)(r)) }.to_string_lossy();
+        // at a start with much page-locked RAM that is the first suspect, and the next start will lock less
+        if let Some((had, most)) = if r == 719 { crate::pins::gave_up() } else { None } { panic!("HIP {what} failed: {s} ({r})\n{}", less(had, most)); }
         let several = match GPU.get() { Some(g) if r == 719 && std::env::var_os("HIP_VISIBLE_DEVICES").is_none() && g.siblings > 1 => format!("\nThis PC has {} AMD graphics units. On one such PC this went away once HIP saw only the card: set the environment variable HIP_VISIBLE_DEVICES to {}.", g.siblings, g.index), _ => String::new() };
         let hint = if r == 719 && crate::mem::MUCH.load(std::sync::atomic::Ordering::Relaxed) { "\nIf this happens at every start: some PCs do not cope with so much page-locked RAM. Set the environment variable PYROCLAST_LOCK to the most GiB to\nlock, for example 16, or 0. That is slower, but the answers are as good." } else { "" };
         panic!("HIP {what} failed: {s} ({r}){several}{hint}");
@@ -89,8 +91,12 @@ fn ck(r: i32, what: &str) {
 fn try_ck(r: i32, what: &str) -> Result<(), String> {
     if r == 0 { return Ok(()); }
     let s = unsafe { CStr::from_ptr((api().hipGetErrorString)(r)) }.to_string_lossy().into_owned();
-    Err(format!("HIP {what}: {s} ({r})"))
+    let more = if r == 719 { crate::pins::gave_up() } else { None }.map_or(String::new(), |(had, most)| format!("\n{}", less(had, most)));
+    Err(format!("HIP {what}: {s} ({r}){more}"))
 }
+fn less(had: f64, most: f64) -> String { format!("The graphics driver gave up with {had:.1} GiB of RAM page-locked, which is too much on some PCs. Pyroclast has noted that and will lock at most {most:.1} GiB\non this PC: please start the model again. Reading gets a little slower that way, the answers are as good.") }
+/// For tests: as if HIP had returned this error.
+pub fn pretend(r: i32) { ck(r, "nothing, for a test") }
 
 /// Finds the ROCm folder: PYROCLAST_ROCM, or `rocm-10.2` (Windows) / `rocm` (Linux) beside any parent folder of the program; on Linux then
 /// /opt/rocm and what HIP_PATH or ROCM_PATH name. Not so on Windows: these often name an older ROCm, and the driver brings a library that fits.

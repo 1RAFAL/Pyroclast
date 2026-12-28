@@ -15,7 +15,7 @@ use crate::grammar::Rules;
 use crate::hip::{self, Event, Ferry, Kernel, Module, Ptr, Relay, Stream};
 use super::eyes::Eyes;
 use crate::picture::{Picture, Reader};
-use crate::run::{Kv, Options, Pen, Penalty, ProgressCallback, Sampling, Stats};
+use crate::run::{Head, Kv, Options, Part as Piece, Pen, Penalty, ProgressCallback, Sampling, Stats};
 use crate::store::Sizes;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
@@ -674,7 +674,7 @@ impl Engine {
             let t = Instant::now();
             st.begin(e, place, st.pieces[0]);
             self.svc.fetch.ask(e, 0..st.pieces[0], true);
-            while !st.has(e) { if self.svc.fetch.bad.load(Acquire) || t.elapsed().as_secs() > 20 { return Err("the drive with the model file does not answer".into()); } std::hint::spin_loop(); }
+            while !st.has(e) { if self.svc.fetch.stuck(t, 20) { return Err(format!("the drive with the model file does not answer{}", self.svc.fetch.why())); } std::hint::spin_loop(); }
             ms.push(t.elapsed().as_secs_f64() * 1e3);
             st.release(e);
         }
@@ -770,7 +770,7 @@ impl Engine {
         }
         let t = Instant::now();
         while all.iter().any(|&e| !st.has(e)) {
-            if self.svc.fetch.bad.load(Acquire) || t.elapsed().as_secs() > 60 { return Err("the drive with the model file does not answer".into()); }
+            if self.svc.fetch.stuck(t, 60) { return Err(format!("the drive with the model file does not answer{}", self.svc.fetch.why())); }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         Ok(())
@@ -1626,7 +1626,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
                     let of = &of[from..from + nu];
                     if wait {
                         let t = Instant::now();
-                        while of.iter().any(|o| !m.store.has(o.0)) { if svc.lost.load(Relaxed) || t.elapsed() > crate::fetch::PATIENCE || svc.fetch.bad.load(Acquire) { svc.lost.store(true, Release); break; } std::hint::spin_loop(); }
+                        while of.iter().any(|o| !m.store.has(o.0)) { if svc.lost.load(Relaxed) || t.elapsed() > crate::fetch::PATIENCE { svc.lost.store(true, Release); break; } std::hint::spin_loop(); }
                         st.ssd += nu as u64;
                         st.ssd_us += t.elapsed().as_micros() as u64;
                         if svc.lost.load(Acquire) { break; }
@@ -2222,6 +2222,61 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         self.restored();
         (self.pairs, self.last_n) = (0, 0); // the draft head starts afresh: that costs a few guesses, no correctness
     }
+    // ------------------------------------------------------------ chats for the SSD, see run.rs and keep.rs
+    fn known(&self) -> Vec<&[u32]> { (0..self.chats.len()).map(|i| self.chat(i).0).chain(self.parked.iter().map(|p| &p.tokens[..])).collect() }
+    fn knows(&self, ids: &[u32]) -> usize {
+        let slots = (0..self.chats.len()).map(|i| { let (t, m) = self.chat(i); if t.is_empty() { 0 } else { Self::keeps(t, m.iter().map(|m| m.pos), ids) } });
+        slots.chain(self.parked.iter().map(|p| Self::keeps(&p.tokens, p.marks.iter().map(|m| m.0), ids))).max().unwrap_or(0)
+    }
+    /// Bytes of context that a chat of so many tokens has, in the order of `Parked::kv`.
+    fn context(&self, tokens: usize) -> usize { tokens.div_ceil(KV_POS) * if self.win > 0 { self.kv_idxb + self.kvkvb } else { self.kvb } }
+    fn hand_out(&mut self, i: usize, out: &mut dyn FnMut(Piece) -> bool) -> Result<bool, String> {
+        const PIECE: usize = 32 << 20;
+        let slots = self.chats.len();
+        if i >= slots {
+            let p = &self.parked[i - slots];
+            let h = Head { tokens: p.tokens.clone(), marks: p.marks.iter().map(|m| (m.0, m.1, 0)).collect(), bytes: p.bytes() };
+            return Ok(out(Piece::Head(&h)) && p.kv.chunks(PIECE).all(|c| out(Piece::Bytes(c))) && out(Piece::Bytes(&p.state)) && p.marks.iter().all(|m| out(Piece::Bytes(&m.2))));
+        }
+        self.select(i);
+        self.main.sync();
+        if self.win > 0 { self.copy.sync(); }
+        let newest = self.marks.len().saturating_sub(3);
+        let keep: Vec<&Checkpoint> = self.marks.iter().enumerate().filter(|(i, m)| m.base || *i >= newest).map(|x| x.1).collect();
+        let (n, blocks) = (self.context(self.tokens.len()), self.tokens.len().div_ceil(KV_POS));
+        let h = Head { tokens: self.tokens.clone(), marks: keep.iter().map(|m| (m.pos, m.base, 0)).collect(), bytes: n + STATE * (1 + keep.len()) };
+        if !out(Piece::Head(&h)) { return Ok(false); }
+        // where the pieces lie: on the card, or in RAM what has left the window
+        let mut card = |from: Ptr, n: usize| (0..n).step_by(PIECE).all(|at| out(Piece::Bytes(&grab(self.main, from + at as Ptr, PIECE.min(n - at)))));
+        if self.win > 0 {
+            let idx = blocks * self.kv_idxb;
+            if !card(self.win_base - idx as Ptr, idx) { return Ok(false); }
+            for b in 0..blocks {
+                let go = if b < self.first { out(Piece::Bytes(unsafe { std::slice::from_raw_parts(self.spill_host.add(b * self.kvkvb), self.kvkvb) })) }
+                    else { out(Piece::Bytes(&grab(self.main, self.win_base + ((b & self.win_mask as usize) * self.kvkvb) as Ptr, self.kvkvb))) };
+                if !go { return Ok(false); }
+            }
+        } else if !card(self.kv_end - n as Ptr, n) { return Ok(false); }
+        let state = grab(self.main, self.state[self.ring], STATE);
+        Ok(out(Piece::Bytes(&state)) && keep.iter().all(|m| out(Piece::Bytes(unsafe { std::slice::from_raw_parts(m.buf, STATE) }))))
+    }
+    fn take_in(&mut self, h: Head, read: &mut dyn FnMut(&mut [u8]) -> Result<(), String>) -> Result<(), String> {
+        let (len, n) = (h.tokens.len(), self.context(h.tokens.len()));
+        if len == 0 || h.bytes != n + STATE * (1 + h.marks.len()) || h.marks.iter().any(|m| m.0 == 0 || m.0 > len) || h.marks.windows(2).any(|w| w[0].0 >= w[1].0) { return Err("the file does not fit this model".into()); }
+        if len >= self.max_ctx() { return Err(format!("the chat has {len} tokens, and {} is the longest possible now", self.max_ctx())); }
+        if h.bytes > self.opt.park { return Err(format!("the chat takes {:.1} GiB, and --park allows {:.1} GiB of RAM for chats", h.bytes as f64 / (1u64 << 30) as f64, self.opt.park as f64 / (1u64 << 30) as f64)); }
+        while self.parked.iter().map(|p| p.bytes()).sum::<usize>() + h.bytes > self.opt.park {
+            let i = (0..self.parked.len()).min_by_key(|&i| self.parked[i].used).unwrap();
+            self.parked.remove(i);
+        }
+        let mut get = |n: usize| -> Result<Vec<u8>, String> { let mut v = vec![0u8; n]; read(&mut v)?; Ok(v) };
+        let (kv, state) = (get(n)?, get(STATE)?);
+        let marks = h.marks.iter().map(|m| Ok((m.0, m.1, get(STATE)?))).collect::<Result<Vec<_>, String>>()?;
+        self.parked.retain(|p| !h.tokens.starts_with(&p.tokens));
+        self.clock += 1;
+        self.parked.push(Parked { tokens: h.tokens, kv, state, marks, used: self.clock, streaming: self.win > 0, kvb: self.kvb, kvkvb: self.kvkvb, idxb: self.kv_idxb });
+        Ok(())
+    }
     /// Back to an empty context. Only measurements and checks call this; the server goes from chat to chat with `prepare`.
     pub fn reset(&mut self) {
         self.main.sync();
@@ -2482,7 +2537,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
     }
     /// While waiting for the SSD since `t`, with nothing on the GPU that waits too.
     fn drive(&self, t: Instant) {
-        if self.svc.fetch.bad.load(Acquire) || t.elapsed().as_secs() > 60 { panic!("the drive with the model file does not deliver: is it still there?"); }
+        if self.svc.fetch.stuck(t, 60) { panic!("the drive with the model file has delivered nothing for a minute: is it still there?{}", self.svc.fetch.why()); }
         std::thread::yield_now();
     }
     /// The CPU's share of a layer's experts, largest first.
@@ -2757,6 +2812,11 @@ impl crate::run::Engine for Engine {
     fn profile(&mut self) { if self.win > 0 { eprintln!("profile: kernel timings need --kv-spill 0"); return; } self.all_hot(); self.profile_decode(); self.profile_prefill(); }
     fn timeline(&mut self) { Engine::timeline(self) }
     fn share_test(&mut self) -> Result<String, String> { Engine::share_test(self) }
+    fn shape(&self) -> String { format!("kv {} {} {} {} state {STATE}{}", self.opt.kv.name(), self.kvb, self.kvkvb, self.kv_idxb, if self.win > 0 { " streamed" } else { "" }) }
+    fn known(&self) -> Vec<&[u32]> { Engine::known(self) }
+    fn knows(&self, ids: &[u32]) -> usize { Engine::knows(self, ids) }
+    fn hand_out(&mut self, i: usize, out: &mut dyn FnMut(Piece) -> bool) -> Result<bool, String> { Engine::hand_out(self, i, out) }
+    fn take_in(&mut self, h: Head, read: &mut dyn FnMut(&mut [u8]) -> Result<(), String>) -> Result<(), String> { Engine::take_in(self, h, read) }
     fn slots(&self) -> usize { self.chats.len() }
     fn set_pause(&mut self, p: Arc<AtomicBool>) { self.pause = Some(p); }
     fn seat(&mut self, ids: &[u32], pictures: &[(usize, Arc<Picture>)], busy: &[usize]) -> Option<(usize, bool)> { Engine::seat(self, ids, pictures, busy) }

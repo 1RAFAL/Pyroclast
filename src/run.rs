@@ -61,6 +61,20 @@ fn prefill_cost_limits() {
     assert_eq!(prefill_cost(1.0, Some(4.0), 512), 1.0);
 }
 
+/// A chat as the engines hand it out for a file (keep.rs). `marks`: where it can go on from: the position, whether others are likely to branch
+/// off there, and a number of the engine's own. `bytes`: how many follow.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct Head { pub tokens: Vec<u32>, pub marks: Vec<(usize, bool, usize)>, pub bytes: usize }
+impl Head {
+    /// How many tokens of `ids` it can spare a reader.
+    pub fn keeps(&self, ids: &[u32]) -> usize {
+        let same = self.tokens.iter().zip(ids).take_while(|(a, b)| a == b).count().min(ids.len().saturating_sub(1));
+        if same == self.tokens.len() { same } else { self.marks.iter().map(|m| m.0).filter(|&p| p <= same).max().unwrap_or(0) }
+    }
+}
+/// First the head comes, then the bytes in as many pieces as the engine likes.
+pub enum Part<'a> { Head(&'a Head), Bytes(&'a [u8]) }
+
 /// One of several answers that are being written: its slot, its rules, who gets the tokens (false: stop), and whether it is over.
 pub struct Pen<'a> { pub slot: usize, pub rules: Option<&'a mut Rules>, pub f: &'a mut dyn FnMut(u32) -> bool, pub over: bool }
 /// How an answer was written. A pass for several chats counts for each of them, and so do the experts it looked up.
@@ -113,6 +127,17 @@ pub trait Engine: Send {
     fn profile(&mut self);
     fn timeline(&mut self);
     fn share_test(&mut self) -> Result<String, String> { Err("this model keeps no experts in RAM".into()) }
+    // ---- chats for the SSD (keep.rs). No pass may be on its way.
+    /// What the bytes of a chat depend on besides the model's files.
+    fn shape(&self) -> String;
+    /// The tokens of all chats it has: those of the slots, then those set aside in RAM.
+    fn known(&self) -> Vec<&[u32]>;
+    /// How many tokens of `ids` it need not read.
+    fn knows(&self, ids: &[u32]) -> usize;
+    /// Hands out chat `i` of `known`, bit for bit. `out` says whether to go on; the result, whether it did to the end.
+    fn hand_out(&mut self, i: usize, out: &mut dyn FnMut(Part) -> bool) -> Result<bool, String>;
+    /// Puts a chat beside those set aside in RAM, where `switch_to` and `seat` find it. `read` fills what it is given.
+    fn take_in(&mut self, h: Head, read: &mut dyn FnMut(&mut [u8]) -> Result<(), String>) -> Result<(), String>;
     // ---- several chats at once: only for engines whose `slots` is more than 1. `busy`: the slots that read or write, the oldest first.
     fn slots(&self) -> usize { 1 }
     /// While this is set, `write` returns after the next pass.

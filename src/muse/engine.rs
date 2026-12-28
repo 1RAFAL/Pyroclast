@@ -1388,6 +1388,11 @@ impl crate::run::Engine for Engine {
     fn verify_experts(&mut self) -> Result<String, String> { Ok("no experts in this model".into()) }
     fn profile(&mut self) { println!("not available for this model"); }
     fn timeline(&mut self) { Engine::timeline(self) }
+    fn shape(&self) -> String { format!("kv {} {} of {FULL_LAYERS} held {}{}", self.opt.kv.name(), self.form.both(), self.held_bytes(), if self.flash.is_some() { " with a draft model" } else { "" }) }
+    fn known(&self) -> Vec<&[u32]> { self.known_chats() }
+    fn knows(&self, ids: &[u32]) -> usize { self.knows_of(ids) }
+    fn hand_out(&mut self, i: usize, out: &mut dyn FnMut(crate::run::Part) -> bool) -> Result<bool, String> { self.hand_out_chat(i, out) }
+    fn take_in(&mut self, h: crate::run::Head, read: &mut dyn FnMut(&mut [u8]) -> Result<(), String>) -> Result<(), String> { self.take_in_chat(h, read) }
     fn slots(&self) -> usize { self.chats.len() }
     fn set_pause(&mut self, p: Arc<AtomicBool>) { self.pause = Some(p); }
     fn seat(&mut self, ids: &[u32], _: &[(usize, Arc<Picture>)], busy: &[usize]) -> Option<(usize, bool)> { self.seat_chat(ids, busy) }
