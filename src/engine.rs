@@ -434,7 +434,7 @@ fn pow2_le(n: usize) -> usize { if n == 0 { 0 } else { 1 << (usize::BITS - 1 - n
 /// `--kv` format; returns the plan and the chunk size (shrunk when that lets the window fit a power of two).
 fn kv_plan(ctx: usize, chunk: usize, kv_spill: usize, kv_window: usize, scratch: impl Fn(usize) -> usize, arena_len: usize, size: usize, kv_kv_block: usize, kv_idx_block: usize, kv_name: &str) -> Result<(KvPlan, usize), String> {
     if kv_spill == 0 { return Ok((KvPlan::default(), chunk)); }
-    if kv_kv_block == 0 || kv_idx_block == 0 { return Err("KV streaming: invalid block size".into()); }
+    if kv_kv_block == 0 { return Err("KV streaming: invalid block size".into()); }
     let spill_blocks = kv_spill / kv_kv_block;
     let mib = kv_kv_block as f64 / (1u64 << 20) as f64;
     if spill_blocks == 0 { return Err(format!("--kv-spill is smaller than one spill block ({mib:.2} MiB for --kv {kv_name})")); }
@@ -1438,10 +1438,9 @@ impl Engine {
                         if m_draft { self.draft_catch_up(input); }
                         (p(self.h_ids) + 32, text.clone(), vec![])
                     } else {
-                        // the guesser may use the random numbers of the model's own draw, where that simply adds one to every score
-                let luck = if draw_mode(sp) == 2 { 1.0 / sp.temp } else { 0.0 };
-                let at = self.tokens.len();
-                let (ids, g) = self.draft(input, room.min(self.opt.guess).min(DRAFTS), (luck, std::array::from_fn(|i| uniform(at + i))));
+                        // the guesser may use the random numbers of the model's own draw
+                        let at = self.tokens.len();
+                        let (ids, g) = self.draft(input, room.min(self.opt.guess).min(DRAFTS), (sp, std::array::from_fn(|i| uniform(at + i))));
                         (ids, g.iter().map(|x| x.0).collect(), g.iter().map(|x| x.1).collect::<Vec<f32>>())
                     };
                     let drafted = sure.len();
@@ -2015,8 +2014,8 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
             return (text.clone(), vec![], text);
         }
         if !m_draft || self.last_n == 0 || room == 0 || way == 0 { return (vec![], vec![], text); }
-        let (luck, at) = (if draw_mode(sp) == 2 { 1.0 / sp.temp } else { 0.0 }, self.tokens.len());
-        let (_, mut g) = self.draft(input, room.min(self.opt.guess).min(DRAFTS), (luck, std::array::from_fn(|i| uniform(sp.seed, at + i))));
+        let at = self.tokens.len();
+        let (_, mut g) = self.draft(input, room.min(self.opt.guess).min(DRAFTS), (sp, std::array::from_fn(|i| uniform(sp.seed, at + i))));
         if way == 1 { let sure = (0..g.len()).take_while(|&i| self.trust[i][bin(g[i].1)] >= SURE).count(); g.truncate(sure); }
         if self.m.all() > MOE * EXPERTS {
             let mut c = self.svc.cache.lock().unwrap();
@@ -2487,7 +2486,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
             // a chunk also ends where a checkpoint is wanted
             let (now, end) = (self.tokens.len(), self.tokens.len() + ids.len() - at);
             let split = self.splits.iter().copied().filter(|&s| s >= now + 512 && s < end).min().map(|s| s - now);
-            let t = (ids.len() - at).min(self.opt.chunk).min(split.unwrap_or(usize::MAX));
+            let t = self.uncut(now, (ids.len() - at).min(self.opt.chunk).min(split.unwrap_or(usize::MAX)));
             self.ring_of(PARTS); // gives the borrowed slots back first: the room for this chunk may come out of them
             self.prompt_room(t);
             // at most an eighth of the experts in VRAM, and no more than a layer streams
@@ -3400,6 +3399,9 @@ mod tests {
             let (plan, _) = p(1 << 16, 1 << 30, 0, 16384, 1 << 30, block, idx, name).unwrap();
             assert_eq!(plan.spill_blocks, want, "{name}");
         }
+        // Gemma 4 has no index; a model that cannot stream has no blocks
+        assert_eq!(p(1 << 16, 1 << 30, 4, 4096, 1 << 30, 80 << 20, 0, "f16").unwrap().0.spill_blocks, 12);
+        assert!(p(1 << 16, 1 << 30, 4, 4096, 1 << 30, 0, 0, "f16").is_err());
         // NemoChonk: 32 MiB vertex blocks with its 8 MiB indexer stack.
         let nemo = |spill, window, arena| p(1 << 16, spill, window, 16384, arena, 32 << 20, 8 << 20, "f16");
         assert!(nemo((32 << 20) - 1, 0, 1 << 30).is_err());
