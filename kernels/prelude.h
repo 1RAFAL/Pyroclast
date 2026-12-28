@@ -20,6 +20,12 @@
 #define DEV static __attribute__((device)) __attribute__((always_inline)) inline
 #define LDS __attribute__((shared))
 #define WG(n) __attribute__((amdgpu_flat_work_group_size(n, n)))
+// RDNA 4 (gfx1200, 1201) has 1536 registers per SIMD: with at most 192 a kernel leaves room for eight waves, not seven.
+#if defined(__GFX12__)
+#define W8 __attribute__((amdgpu_waves_per_eu(8, 8)))
+#else
+#define W8
+#endif
 
 typedef unsigned char u8;
 typedef signed char i8;
