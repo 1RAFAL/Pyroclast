@@ -144,19 +144,12 @@ pub struct Block {
     pub ffn: Ffn,
     pub engram: Option<Engram>,
 }
-/// Block 42 (nextn/MTP) of a file loaded with its draft head enabled. It has no hyper-connection mixers.
-pub struct Nextn {
-    pub enorm: Ptr, pub hnorm: Ptr, pub join_e: Mat, pub join_h: Mat,
-    pub attn: Attn, pub ffn_norm: Ptr, pub post_ffw_norm: Ptr,
-    pub moe: Box<Moe>, pub head_norm: Ptr,
-}
-
 pub struct Model {
     pub blocks: Vec<Block>,
     pub head: Head,
     pub output_norm: Ptr,
     pub head_hc: HeadMix,
-    pub draft: Option<Nextn>,
+    pub draft: Option<super::draft::Drafter>,
     pub table: Table,
     pub rows: Rows,
     pub store: Store,
@@ -203,7 +196,7 @@ fn bools(g: &Gguf, k: &str) -> Option<Vec<bool>> {
     }
 }
 
-fn want(g: &Gguf, name: &str, ty: u32, dims: &[usize], file: usize) -> Result<(), String> {
+pub(crate) fn want(g: &Gguf, name: &str, ty: u32, dims: &[usize], file: usize) -> Result<(), String> {
     let t = g.tensor(name)?;
     if t.ty != ty || t.dims.as_slice() != dims {
         return Err(format!("{name}: expected type {ty} {dims:?}, found type {} {:?}", t.ty, t.dims));
@@ -318,56 +311,6 @@ fn check_block(g: &Gguf, b: usize) -> Result<(), String> {
             if !expert_ok(t.ty) { return Err(format!("{}: expert type {} is not supported", t.name, t.ty)); }
         }
     }
-    Ok(())
-}
-
-fn check_nextn(g: &Gguf) -> Result<(), String> {
-    let b = NEXTN;
-    let n = |s: &str| format!("blk.{b}.{s}");
-    let heads = HEADS_SPARSE;
-    let qdim = heads * KEY_MLA;
-    let vdim = heads * VAL_MLA;
-    let bf = gguf::BF16;
-    let f32 = gguf::F32;
-    want(g, &n("attn_norm.weight"), f32, &[H], 0)?;
-    want(g, &n("attn_q_a.weight"), bf, &[H, QR], 0)?;
-    want(g, &n("attn_q_a_norm.weight"), f32, &[QR], 0)?;
-    want(g, &n("attn_q_b.weight"), bf, &[QR, qdim], 0)?;
-    want(g, &n("attn_kv_a_mqa.weight"), bf, &[H, KEY_LEN], 0)?;
-    want(g, &n("attn_kv_a_norm.weight"), f32, &[KVR], 0)?;
-    want(g, &n("attn_k_b.weight"), bf, &[NOPE, KVR, heads], 0)?;
-    want(g, &n("attn_v_b.weight"), bf, &[KVR, VAL_MLA, heads], 0)?;
-    want(g, &n("attn_gate.weight"), bf, &[H, vdim], 0)?;
-    want(g, &n("attn_output.weight"), bf, &[vdim, H], 0)?;
-    want(g, &n("attn_sinks.weight"), f32, &[heads], 0)?;
-    want(g, &n("post_attention_norm.weight"), f32, &[H], 0)?;
-    want(g, &n("ffn_norm.weight"), f32, &[H], 0)?;
-    want(g, &n("ffn_gate_inp.weight"), f32, &[H, EXPERTS], 0)?;
-    want(g, &format!("blk.{b}.exp_probs_b.bias"), f32, &[EXPERTS], 0)?;
-    want(g, &n("ffn_routed_down.weight"), bf, &[H, LATENT], 0)?;
-    want(g, &n("ffn_routed_up.weight"), bf, &[LATENT, H], 0)?;
-    want(g, &n("ffn_gate_shexp.weight"), bf, &[H, M], 0)?;
-    want(g, &n("ffn_up_shexp.weight"), bf, &[H, M], 0)?;
-    want(g, &n("ffn_down_shexp.weight"), bf, &[M, H], 0)?;
-    want(g, &n("ffn_gate_exps.weight"), bf, &[LATENT, M, EXPERTS], 0)?;
-    want(g, &n("ffn_up_exps.weight"), bf, &[LATENT, M, EXPERTS], 0)?;
-    want(g, &n("ffn_down_exps.weight"), bf, &[M, LATENT, EXPERTS], 0)?;
-    want(g, &n("post_ffw_norm.weight"), f32, &[H], 0)?;
-    want(g, &n("indexer.attn_k.weight"), bf, &[H, INDEXER_KEY], 0)?;
-    want(g, &n("indexer.attn_q_b.weight"), bf, &[QR, INDEXER_HEADS * INDEXER_KEY], 0)?;
-    want(g, &n("indexer.k_norm.weight"), f32, &[INDEXER_KEY], 0)?;
-    want(g, &n("indexer.proj.weight"), bf, &[H, INDEXER_HEADS], 0)?;
-    want(g, &n("indexer_compressor_ape.weight"), f32, &[INDEXER_KEY, KPOOL], 0)?;
-    want(g, &n("indexer_compressor_gate.weight"), bf, &[INDEXER_KEY, INDEXER_KEY], 0)?;
-    want(g, &n("indexer_compressor_norm.weight"), f32, &[INDEXER_KEY], 0)?;
-    want(g, &n("indexer_compressor_value.weight"), bf, &[INDEXER_KEY, INDEXER_KEY], 0)?;
-    for name in ["blk.42.nextn.eh_proj.weight", "blk.42.nextn.enorm.weight", "blk.42.nextn.hnorm.weight", "blk.42.nextn.shared_head_norm.weight"] {
-        g.tensor(name)?;
-    }
-    want(g, "blk.42.nextn.eh_proj.weight", bf, &[2 * H, H], 0)?;
-    want(g, "blk.42.nextn.enorm.weight", f32, &[H], 0)?;
-    want(g, "blk.42.nextn.hnorm.weight", f32, &[H], 0)?;
-    want(g, "blk.42.nextn.shared_head_norm.weight", f32, &[H], 0)?;
     Ok(())
 }
 
@@ -488,7 +431,7 @@ impl Model {
         want_mat(g, "token_embd.weight", &[H, VOCAB], 0)?;
         want_any(g, "per_layer_token_embd.weight", &[gguf::F8, gguf::IQ4_NL], &[ENGRAM_ROW, ENGRAM_ROWS], 1)?;
         for b in 0..BLOCKS { check_block(g, b)?; }
-        if has_nextn { check_nextn(g)?; }
+        if has_nextn { super::draft::check_nextn(g)?; }
         check_offsets(g)?;
         Ok(())
     }
@@ -507,10 +450,13 @@ impl Model {
     }
 
     /// Loads the trunk only: block 42 stays unallocated unless `--draft on` was asked for.
-    pub fn load(g: &Gguf, threads: usize) -> Result<Model, String> { Self::load_draft(g, threads, false) }
+    pub fn load(g: &Gguf, threads: usize) -> Result<Model, String> { Self::load_models(g, threads, false, None) }
 
-    pub fn load_draft(g: &Gguf, threads: usize, with_nextn: bool) -> Result<Model, String> {
+    pub fn load_draft(g: &Gguf, threads: usize, with_nextn: bool) -> Result<Model, String> { Self::load_models(g, threads, with_nextn, None) }
+
+    pub fn load_models(g: &Gguf, threads: usize, with_nextn: bool, draft_g: Option<&Gguf>) -> Result<Model, String> {
         Model::check(g)?;
+        let with_nextn = with_nextn && draft_g.is_none();
         if with_nextn && !g.tensors.contains_key("blk.42.nextn.eh_proj.weight") {
             return Err("this Hy4 file has no nextn block: --draft on is not available".into());
         }
@@ -533,9 +479,14 @@ impl Model {
         let ctx = g.int("hy_v4_flash.context_length").unwrap_or(1 << 20) as usize;
         let layer_sizes: Vec<usize> = kinds.iter().map(|&k| if k == NEXTN_KIND { experts::SLOT } else if expert_any { any::used(k as usize) } else { kq::used(k as usize) }).collect();
         let classes = Sizes::of(&layer_sizes);
-        let vram = l.v.total;
+        let mut vram = l.v.total;
+        let draft = if let Some(dg) = draft_g {
+            let d = super::draft::Dfly::load(dg, threads.max(1))?;
+            vram += d.vram;
+            Some(super::draft::Drafter::Dfly(Box::new(d)))
+        } else { nextn.map(|n| super::draft::Drafter::Nextn(Box::new(n))) };
         let rope_sections = g.meta.contains_key(&key("rope.dimension_sections"));
-        Ok(Model { blocks, head, output_norm, head_hc, draft: nextn, table, rows, store: Store::none(), classes, kinds, expert_any, embed_fmt, names: vec![], source: None, later, host: embed_bytes + crate::rows::CACHE, embed_dev, ctx, vram, rope_sections, table_ty })
+        Ok(Model { blocks, head, output_norm, head_hc, draft, table, rows, store: Store::none(), classes, kinds, expert_any, embed_fmt, names: vec![], source: None, later, host: embed_bytes + crate::rows::CACHE, embed_dev, ctx, vram, rope_sections, table_ty })
     }
 
     pub fn all(&self) -> usize { self.kinds.len() * EXPERTS }
@@ -641,7 +592,7 @@ impl Model {
 }
 
 #[derive(Clone)]
-enum Job {
+pub(crate) enum Job {
     /// rows of a Q8_0 tensor -> rows of a Q8_0 device matrix
     Q8 { name: String, from: usize, rows: usize, to: Mat },
     /// rows of a tensor into a generic row-major matrix (any.rs layout, or raw BF16/F16)
@@ -665,9 +616,9 @@ fn job_name(j: &Job) -> &str {
     match j { Job::Q8 { name, .. } | Job::Rows { name, .. } | Job::Tiled { name, .. } | Job::TiledRaw { name, .. } | Job::Bf16 { name, .. } | Job::TiledBf16 { name, .. } | Job::Experts { name, .. } => name, Job::Head { name, .. } => name, Job::Embed { .. } => "token_embd.weight" }
 }
 
-struct Loader<'a> { g: &'a Gguf, jobs: Vec<Job>, v: crate::mem::Vram, s: Stream, dry: bool }
+pub(crate) struct Loader<'a> { g: &'a Gguf, pub(crate) jobs: Vec<Job>, v: crate::mem::Vram, s: Stream, dry: bool }
 impl Loader<'_> {
-    fn new(g: &Gguf, dry: bool) -> Loader<'_> {
+    pub(crate) fn new(g: &Gguf, dry: bool) -> Loader<'_> {
         Loader { g, jobs: vec![], v: if dry { crate::mem::Vram::counting() } else { crate::mem::Vram::new() }, s: if dry { Stream::nowhere() } else { Stream::new() }, dry }
     }
     fn dev<T>(&mut self, v: &[T]) -> Ptr {
@@ -676,7 +627,8 @@ impl Loader<'_> {
         if !self.dry { self.s.copy_h2d(p, v.as_ptr() as _, n); self.s.sync(); }
         p
     }
-    fn floats(&mut self, name: &str, n: usize) -> Result<Ptr, String> {
+    pub(crate) fn vram(&self) -> usize { self.v.total }
+    pub(crate) fn floats(&mut self, name: &str, n: usize) -> Result<Ptr, String> {
         let t = self.g.tensor(name)?;
         if t.ty != gguf::F32 || t.count() != n { return Err(format!("{name}: expected F32 with {n} values, found type {} {}", t.ty, t.count())); }
         if self.dry { return Ok(self.v.get(n * 4)); }
@@ -684,7 +636,7 @@ impl Loader<'_> {
         Ok(self.dev(&v))
     }
     /// A BF16/F32 small tensor taken as f32 on the device; block 42's indexer.proj is BF16 in the file.
-    fn floats_any(&mut self, name: &str, n: usize) -> Result<Ptr, String> {
+    pub(crate) fn floats_any(&mut self, name: &str, n: usize) -> Result<Ptr, String> {
         let t = self.g.tensor(name)?;
         if !matches!(t.ty, gguf::BF16 | gguf::F16 | gguf::F32) || t.count() != n { return Err(format!("{name}: expected F32/BF16/F16 with {n} values, found type {} {}", t.ty, t.count())); }
         if self.dry { return Ok(self.v.get(n * 4)); }
@@ -701,7 +653,7 @@ impl Loader<'_> {
             _ => Err(format!("{name}: expected Q8_0, F32, BF16 or F16, found type {}", t.ty)),
         }
     }
-    fn q8(&mut self, name: &str, k: usize, n: usize) -> Result<Mat, String> {
+    pub(crate) fn q8(&mut self, name: &str, k: usize, n: usize) -> Result<Mat, String> {
         let t = self.g.tensor(name)?;
         if t.ty != gguf::Q8_0 || t.dims.as_slice() != [k, n] { return Err(format!("{name}: expected Q8_0 [{k}, {n}], found type {} {:?}", t.ty, t.dims)); }
         let w = self.v.get(n * k + n * k / 16);
@@ -713,7 +665,7 @@ impl Loader<'_> {
         Ok(m)
     }
     /// A dense matrix in whatever format the file has; Q8_0 keeps the fast layout and all other formats use the shared `any` layout.
-    fn mat(&mut self, name: &str, k: usize, n: usize) -> Result<Mat, String> {
+    pub(crate) fn mat(&mut self, name: &str, k: usize, n: usize) -> Result<Mat, String> {
         let t = self.g.tensor(name)?;
         if t.dims.as_slice() != [k, n] { return Err(format!("{name}: expected [{k}, {n}], found {:?}", t.dims)); }
         if t.ty == gguf::Q8_0 { return self.q8(name, k, n); }
@@ -733,7 +685,7 @@ impl Loader<'_> {
         for from in (0..n).step_by(step) { self.jobs.push(Job::Rows { name: name.into(), from, rows: step.min(n - from), to: w, n, ty }); }
         Ok(m)
     }
-    fn tiled(&mut self, name: &str, k: usize, n: usize, heads: usize) -> Result<TiledQ8, String> {
+    pub(crate) fn tiled(&mut self, name: &str, k: usize, n: usize, heads: usize) -> Result<TiledQ8, String> {
         let t = self.g.tensor(name)?;
         if t.dims.as_slice() != [k, n, heads] { return Err(format!("{name}: expected [{k}, {n}, {heads}], found {:?}", t.dims)); }
         let each = heads * n * k;
@@ -752,7 +704,7 @@ impl Loader<'_> {
         Err(format!("{name}: tiled matrix type {} is not supported", t.ty))
     }
     /// A BF16 matrix [src_k, n] converted to a Q8_0 device matrix [k, n] from columns `col` on.
-    fn q8_bf16(&mut self, name: &str, k: usize, n: usize, src_k: usize, col: usize) -> Result<Mat, String> {
+    pub(crate) fn q8_bf16(&mut self, name: &str, k: usize, n: usize, src_k: usize, col: usize) -> Result<Mat, String> {
         let t = self.g.tensor(name)?;
         if t.ty != gguf::BF16 || t.dims.as_slice() != [src_k, n] || col + k > src_k { return Err(format!("{name}: expected BF16 [{src_k}, {n}], found type {} {:?}", t.ty, t.dims)); }
         let w = self.v.get(n * k + n * k / 16);
@@ -763,7 +715,7 @@ impl Loader<'_> {
         }
         Ok(m)
     }
-    fn tiled_bf16(&mut self, name: &str, k: usize, n: usize, heads: usize) -> Result<TiledQ8, String> {
+    pub(crate) fn tiled_bf16(&mut self, name: &str, k: usize, n: usize, heads: usize) -> Result<TiledQ8, String> {
         let t = self.g.tensor(name)?;
         if t.ty != gguf::BF16 || t.dims.as_slice() != [k, n, heads] { return Err(format!("{name}: expected BF16 [{k}, {n}, {heads}], found type {} {:?}", t.ty, t.dims)); }
         let each = heads * n * k;
@@ -797,7 +749,7 @@ impl Loader<'_> {
     }
 }
 
-struct Plan { blocks: Vec<Block>, head: Head, output_norm: Ptr, head_hc: HeadMix, kinds: Vec<u16>, nextn: Option<Nextn>, expert_any: bool }
+struct Plan { blocks: Vec<Block>, head: Head, output_norm: Ptr, head_hc: HeadMix, kinds: Vec<u16>, nextn: Option<super::draft::Nextn>, expert_any: bool }
 
 fn plan(l: &mut Loader, with_nextn: bool) -> Result<Plan, String> {
     let mut blocks = Vec::with_capacity(BLOCKS);
@@ -898,65 +850,7 @@ fn plan(l: &mut Loader, with_nextn: bool) -> Result<Plan, String> {
         } else { None };
         blocks.push(Block { hc_attn, hc_ffn, attn, ffn_norm, post_ffw_norm, ffn, engram });
     }
-    let nextn = if with_nextn {
-        let b = NEXTN;
-        let n = |s: &str| format!("blk.{b}.{s}");
-        let heads = HEADS_SPARSE;
-        let qdim = heads * KEY_MLA;
-        let vdim = heads * VAL_MLA;
-        let indexer = Indexer {
-            attn_k: l.q8_bf16(&n("indexer.attn_k.weight"), H, INDEXER_KEY, H, 0)?,
-            attn_q_b: l.q8_bf16(&n("indexer.attn_q_b.weight"), QR, INDEXER_HEADS * INDEXER_KEY, QR, 0)?,
-            k_norm: l.floats(&n("indexer.k_norm.weight"), INDEXER_KEY)?,
-            proj: l.floats_any(&n("indexer.proj.weight"), H * INDEXER_HEADS)?,
-            comp_ape: l.floats(&n("indexer_compressor_ape.weight"), INDEXER_KEY * KPOOL)?,
-            comp_gate: l.q8_bf16(&n("indexer_compressor_gate.weight"), INDEXER_KEY, INDEXER_KEY, INDEXER_KEY, 0)?,
-            comp_gate_f32: 0,
-            comp_norm: l.floats(&n("indexer_compressor_norm.weight"), INDEXER_KEY)?,
-            comp_value: l.q8_bf16(&n("indexer_compressor_value.weight"), INDEXER_KEY, INDEXER_KEY, INDEXER_KEY, 0)?,
-            comp_value_f32: 0,
-        };
-        let attn = Attn {
-            norm: l.floats(&n("attn_norm.weight"), H)?,
-            q_a: l.q8_bf16(&n("attn_q_a.weight"), H, QR, H, 0)?,
-            q_a_norm: l.floats(&n("attn_q_a_norm.weight"), QR)?,
-            q_b: l.q8_bf16(&n("attn_q_b.weight"), QR, qdim, QR, 0)?,
-            kv_a_mqa: l.q8_bf16(&n("attn_kv_a_mqa.weight"), H, KEY_LEN, H, 0)?,
-            kv_a_norm: l.floats(&n("attn_kv_a_norm.weight"), KVR)?,
-            k_b: l.tiled_bf16(&n("attn_k_b.weight"), NOPE, KVR, heads)?,
-            v_b: l.tiled_bf16(&n("attn_v_b.weight"), KVR, VAL_MLA, heads)?,
-            gate: l.q8_bf16(&n("attn_gate.weight"), H, vdim, H, 0)?,
-            output: l.q8_bf16(&n("attn_output.weight"), vdim, H, vdim, 0)?,
-            sinks: l.floats(&n("attn_sinks.weight"), heads)?,
-            post_norm: l.floats(&n("post_attention_norm.weight"), H)?,
-            indexer: Some(indexer),
-        };
-        let ffn_norm = l.floats(&n("ffn_norm.weight"), H)?;
-        let post_ffw_norm = l.floats(&n("post_ffw_norm.weight"), H)?;
-        for (which, suffix) in EXPS.iter().enumerate() {
-            let name = n(&format!("ffn_{suffix}_exps.weight"));
-            for e in 0..EXPERTS { l.jobs.push(Job::Experts { name: name.clone(), b, which, e0: e, e1: e + 1 }); }
-        }
-        kinds.push(NEXTN_KIND);
-        Some(Nextn {
-            enorm: l.floats(&n("nextn.enorm.weight"), H)?,
-            hnorm: l.floats(&n("nextn.hnorm.weight"), H)?,
-            join_e: l.q8_bf16(&n("nextn.eh_proj.weight"), H, H, 2 * H, 0)?,
-            join_h: l.q8_bf16(&n("nextn.eh_proj.weight"), H, H, 2 * H, H)?,
-            attn, ffn_norm, post_ffw_norm,
-            moe: Box::new(Moe {
-                router: l.floats(&n("ffn_gate_inp.weight"), H * EXPERTS)?,
-                bias: l.floats(&n("exp_probs_b.bias"), EXPERTS)?,
-                routed_down: l.q8_bf16(&n("ffn_routed_down.weight"), H, LATENT, H, 0)?,
-                routed_up: l.q8_bf16(&n("ffn_routed_up.weight"), LATENT, H, LATENT, 0)?,
-                shared_gate: l.q8_bf16(&n("ffn_gate_shexp.weight"), H, M, H, 0)?,
-                shared_up: l.q8_bf16(&n("ffn_up_shexp.weight"), H, M, H, 0)?,
-                shared_down: l.q8_bf16(&n("ffn_down_shexp.weight"), M, H, M, 0)?,
-                kind: NEXTN_KIND,
-            }),
-            head_norm: l.floats(&n("nextn.shared_head_norm.weight"), H)?,
-        })
-    } else { None };
+    let nextn = if with_nextn { Some(super::draft::load_nextn(l, &mut kinds)?) } else { None };
     let output_norm = l.floats("output_norm.weight", H)?;
     let head_hc = HeadMix { func: l.floats("output_hc_fn.weight", 4 * H * HC)?, base: l.floats("output_hc_base.weight", HC)?, scale: l.floats("output_hc_scale.weight", 1)? };
     let head = l.bf16("output.weight", H, VOCAB)?;
@@ -1008,7 +902,7 @@ fn store_bf16_expert(src: &[u8], dst: *mut u8, which: usize) {
 }
 
 /// Runs the jobs in file order, so the drive sees long sequential runs. `together`: expert by expert, if they need a place only until they are whole.
-fn run_all(g: &Gguf, mut jobs: Vec<Job>, threads: usize, store: &Store, kinds: &[u16], embed: *mut u8, together: bool) -> Result<(), String> {
+pub(crate) fn run_all(g: &Gguf, mut jobs: Vec<Job>, threads: usize, store: &Store, kinds: &[u16], embed: *mut u8, together: bool) -> Result<(), String> {
     if together {
         jobs.sort_by_key(|j| if let Job::Experts { b, e0, which, .. } = j { (*b, *e0, *which) } else { (0, 0, 0) });
     } else {

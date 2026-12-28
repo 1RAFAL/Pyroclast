@@ -55,7 +55,7 @@ const USAGE: &str = "Pyroclast - NemoChonk Nano 95B, Qwen4 35B-A3B or Muse Glimm
   pyroclast probe                                                    hardware checks, no model needed
   pyroclast --version                                                which version this is
 
-Common: --model nemochonk|qwen4|muse|DIR  --ple FILE (Qwen4, DeepSeek, Hy4: n-gram table from a separate GGUF)  --ctx N (longest chat in tokens; without it what the model was made for, if it fits)  --chunk 16384  --reserve GIB (VRAM left for others)  --swaps 16 (8-bit Qwen4: 32, Hy4: 1024)  --guess 3 (tokens guessed per pass, 0 = off)  --draft DIR|on|off (draft head or draft model; Hy4: on loads its nextn block)
+Common: --model nemochonk|qwen4|muse|DIR  --ple FILE (Qwen4, DeepSeek, Hy4: n-gram table from a separate GGUF)  --ctx N (longest chat in tokens; without it what the model was made for, if it fits)  --chunk 16384  --reserve GIB (VRAM left for others)  --swaps 16 (8-bit Qwen4: 32, Hy4: 1024)  --guess 3 (tokens guessed per pass, 0 = off; Hy4: 7)  --draft DIR|on|off (draft head or draft model; Hy4: on loads nextn, dfly-*.gguf is used automatically)
         --gpu N (which graphics card, if there are several)  --card GIB (use no more VRAM than a card of this size has)  --ram GIB (use no more RAM than this)
         --ssd auto|on|off (whether the rarest experts may stay on the SSD: if they fit nowhere else, for a longer context too, or never)
         --table auto|ram|disk (Qwen4: whether its word table for the layers lies in RAM or stays on the SSD)
@@ -221,17 +221,19 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     let cpu_pace = ["prefill-cpu-cost", "prefill-cpu-cost-1k"].iter().any(|k| a.str(k).is_some()).then_some((1.0, 1.0));
     let mut g = gguf::Gguf::open(&model_dir(a)?)?;
     let tk = tok::Tokenizer::load(&g)?;
-    let hy4_draft = if tk.family == tok::Family::Hy4 {
+    let (hy4_nextn, hy4_draft_file) = if tk.family == tok::Family::Hy4 {
         let kv = a.str("kv").map_or(Ok(run::Kv::F16), run::Kv::parse)?;
         if kv != run::Kv::F16 { return Err(format!("--kv {}: Hy4 keeps its latent KV and indexer caches in f16 only", kv.name())); }
         if a.num("kv-spill", 0.0f64)? != 0.0 { return Err("--kv-spill is not supported for Hy4 models".into()); }
         if a.num("slots", 1usize)? > 1 { return Err("--slots more than 1 is not supported for Hy4 models yet".into()); }
-        match a.str("draft") {
-            None | Some("off") => false,
-            Some("on") => true,
-            Some(x) => return Err(format!("--draft {x}: Hy4 uses on or off; its nextn block is inside the model file")),
+        let off = a.str("draft") == Some("off");
+        let mut nextn = !off && a.str("draft") == Some("on");
+        let mut file = if off { None } else { a.str("draft").filter(|x| *x != "on").map(PathBuf::from) };
+        if !off && file.is_none() && a.str("draft").is_none() {
+            if let Some(p) = gguf::draft_near(&g.dir, |n| { let n = n.to_lowercase(); n.starts_with("dfly") || n.ends_with("-dfly.gguf") }, hy4::draft::Dfly::fits) { file = Some(p); nextn = false; }
         }
-    } else { false };
+        (nextn, file)
+    } else { (false, None) };
     let (qwen, deepseek, hy4) = (tk.family == tok::Family::Qwen, tk.family == tok::Family::DeepSeek, tk.family == tok::Family::Hy4);
     if let Some(file) = a.str("ple") {
         if !qwen && !deepseek && !hy4 { return Err("--ple is only for Qwen4, DeepSeek and Hy4 models".into()); }
@@ -262,7 +264,9 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
         let v = m.vram + d.as_ref().map_or(0, |d| d.vram);
         (Loaded::M(m, d), v, None)
     } else if tk.family == tok::Family::Hy4 {
-        let m = hy4::model::Model::load_draft(&g, 16, hy4_draft)?;
+        let file = borrowed(&g.dir, hy4_draft_file);
+        let dg = file.as_ref().map(|f| gguf::Gguf::open_draft(f)).transpose()?;
+        let m = hy4::model::Model::load_models(&g, 16, hy4_nextn, dg.as_ref())?;
         let v = m.vram;
         (Loaded::H(m), v, None)
     } else if deepseek {
@@ -313,13 +317,14 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     let ssd = match a.str("ssd").unwrap_or("auto") { "auto" => None, "on" => Some(true), "off" => Some(false), x => return Err(format!("--ssd {x}: it is auto, on or off")) };
     let mut opt = Options { ssd, ram, cpu_pace, prefill_cpu_cost, prefill_cpu_cost_1k,
         chunk: a.num("chunk", 16384usize)?.clamp(256, 16384).next_multiple_of(128), reserve, card: (card * (1u64 << 30) as f64) as usize, threads: a.num("threads", if cpu::cores().is_empty() { 16 } else { cpu::cores().len() })?.clamp(1, 16), ctx: a.num("ctx", LONGEST)?, ctx_asked: a.str("ctx").is_some() || deepseek /* its context is small: a million tokens cost 0.5% of the places for experts */,
-        swaps: a.num("swaps", busy)?, belt: a.str("belt").map(|_| a.num("belt", 1)).transpose()?, guess: a.num("guess", if deepseek { deepseek::args::GT } else { 3 })?, copy: a.num("copy", if tk.family == tok::Family::Muse { 15 } else { 7 })?, bar: a.num("bar", if deepseek || matches!(m, Loaded::F(_)) { 0.45 } else { 0.35 })?, memory: a.num("memory", 160.0)?, checkpoints: a.num("checkpoints", 16)?, park: (a.num("park", 8.0f64)? * (1u64 << 30) as f64) as usize, kv: a.str("kv").map_or(Ok(run::Kv::F16), run::Kv::parse)?, profile: Some(g.dir.join(if tk.family == tok::Family::Hy4 { "hy4.eprof" } else if qwen { "qwen4.eprof" } else if deepseek { "deepseek.eprof" } else { "nemochonk.eprof" })),
+        swaps: a.num("swaps", busy)?, belt: a.str("belt").map(|_| a.num("belt", 1)).transpose()?, guess: a.num("guess", if deepseek { deepseek::args::GT } else if tk.family == tok::Family::Hy4 { 7 } else { 3 })?, copy: a.num("copy", if tk.family == tok::Family::Muse { 15 } else { 7 })?, bar: a.num("bar", if deepseek || matches!(m, Loaded::F(_)) { 0.45 } else { 0.35 })?, memory: a.num("memory", 160.0)?, checkpoints: a.num("checkpoints", 16)?, park: (a.num("park", 8.0f64)? * (1u64 << 30) as f64) as usize, kv: a.str("kv").map_or(Ok(run::Kv::F16), run::Kv::parse)?, profile: Some(g.dir.join(if tk.family == tok::Family::Hy4 { "hy4.eprof" } else if qwen { "qwen4.eprof" } else if deepseek { "deepseek.eprof" } else { "nemochonk.eprof" })),
         slots: a.num("slots", 1usize)?.clamp(1, server::MOST_SLOTS), kv_spill: (kv_spill_gib * (1u64 << 30) as f64) as usize, kv_window: a.num("kv-window", 0usize)?,
     };
     if let Loaded::H(ref m) = m {
         opt.park = 0;
         let reserve = (opt.reserve.max(0.0) * (1u64 << 30) as f64) as usize;
-        opt.ctx = opt.ctx.min(hy4::engine::context_limit(hip::mem_info().0, reserve, m.ctx)).max(1);
+        let nextn = matches!(m.draft, Some(hy4::draft::Drafter::Nextn(_)));
+        opt.ctx = opt.ctx.min(hy4::engine::context_limit(hip::mem_info().0, reserve, m.ctx, nextn)).max(1);
     }
     let chunk = opt.chunk;
     let mut e: Box<dyn Engine> = match m { Loaded::N(m) => Box::new(nemochonk::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, dg.as_ref(), 16, n, d, k))?), Loaded::Q(m) => Box::new(qwen4::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, dg.as_ref(), 16, n, d, k))?), Loaded::F(m) => Box::new(flash::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, dg.as_ref(), 16, n, d, k))?), Loaded::M(m, d) => Box::new(muse::engine::Engine::new(m, d, opt)?), Loaded::D(m) => Box::new(deepseek::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, 16, n, d, k))?), Loaded::H(m) => Box::new(hy4::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, 16, n, d, k))?) };

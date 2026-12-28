@@ -2442,6 +2442,217 @@ KERNEL WG(256) void p_head_bf16(PHeadArgs a) {
     }
 }
 
+// ================================================================ Hy4.1 flash DFly2.1 drafter
+// One token embedding row of the target's table as f32 (0 is the fast Q8_0 layout, otherwise any.h).
+struct DraftEmbedArgs { const u8* table; const u32* ids; f32* y; i32 T; u32 fmt; };
+KERNEL WG(128) void d_draft_embed(DraftEmbedArgs a) {
+    const int t = gid(), b = tid();
+    if (t >= a.T || b >= H / 32) return;
+    const u32 row = a.ids[t];
+    const int col = b * 32;
+    f32 vals[32];
+    if (a.fmt == 0) {
+        const u8* blk = a.table + (i64)row * ((H / 32) * 34) + (i64)b * 34;
+        const f32 sc = (f32)*(const f16*)blk;
+        const u16* qp = (const u16*)(blk + 2);
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const u16 w = qp[i];
+            vals[i * 2] = (f32)(i32)(i8)(w & 255) * sc;
+            vals[i * 2 + 1] = (f32)(i32)(i8)(w >> 8) * sc;
+        }
+    } else {
+        any_pick<true>(a.fmt, [&](auto F_) {
+            constexpr int F = decltype(F_)::f;
+            constexpr bool wide = F == A_F16 || F == A_BF16;
+            if constexpr (wide) {
+                const u8* rp = a.table + ((i64)row * H + col) * 2;
+                if constexpr (F == A_F16) { const f16* p = (const f16*)rp; for (int i = 0; i < 32; ++i) vals[i] = (f32)p[i]; }
+                else { const u16* p = (const u16*)rp; for (int i = 0; i < 32; ++i) vals[i] = as_f32((u32)p[i] << 16); }
+            } else {
+                const i64 n = (i64)VOCAB * H;
+                const u8* sc = a.table + n / 2;
+                const u8* sup = sc + n / 16;
+                const u8* ext = sup + any_third(F, n);
+                const i64 at = (i64)row * (H / 32) + b;
+                const u32x4 v = ((const u32x4*)a.table)[at];
+                const u32x4 up = any_ext<F>(ext + at * any_extra(F));
+                f16x2 d = {0, 0};
+                if constexpr (!(F == A_Q80 || F == A_Q40 || F == A_Q50)) d = ((const f16x2*)sup)[(i64)row * (H / 256) + (b >> 3)];
+                const KScale ks = any_ks<F>(any_sc<F>(sc, sup, at), d);
+                for (int i = 0; i < 8; ++i) {
+                    const u32 q = any_q<F>(v, up, i);
+                    const f32 al = i < 4 ? ks.a0 : ks.a1;
+                    const f32 be = F == A_Q80 ? 0.0f : (i < 4 ? ks.c0 : ks.c1);
+                    for (int j = 0; j < 4; ++j) vals[i * 4 + j] = any_num<F>(q, j) * al - be;
+                }
+            }
+        });
+    }
+    f32* y = a.y + (i64)t * H + col;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) y[i] = vals[i];
+}
+
+// Draft sparse MLA: the target layer's cached latent rows as context (history cells) plus the draft
+// block's own rows, which lie at positions pos..pos+t in the same target cache.
+constexpr int DFLY_CELLS = TOP_K_CELLS + 16;
+struct DFlyAttnArgs { const f32* q; const u8* cache; const u32* cells; const f32* sinks; const u8* vw; const u8* vs; f32* out; i32 n_hist, pos, T; u32 vfmt; };
+KERNEL WG(256) void p_dfly_attn(DFlyAttnArgs a) {
+    LDS f32 ql[KEY_LEN];
+    LDS f32 logits[DFLY_CELLS];
+    LDS f32 lat[KVR];
+    LDS f32 red[8];
+    const int l = tid(), lane = l & 31, wave = l >> 5, head = gid(), t = gidy();
+    if (head >= HEADS_SPARSE || t >= a.T) return;
+    const f32* qh = a.q + ((i64)t * HEADS_SPARSE + head) * KEY_LEN;
+    for (int i = l; i < KEY_LEN; i += 256) ql[i] = qh[i];
+    barrier();
+    const int nh = a.n_hist < TOP_K_CELLS ? a.n_hist : TOP_K_CELLS;
+    const int nc = nh + t + 1;
+    for (int c = wave; c < nc; c += 8) {
+        u32 cell;
+        if (c < nh) {
+            cell = a.cells[c];
+            if (cell == 0xFFFFFFFFu || cell >= (u32)a.pos) { if (lane == 0) logits[c] = -__builtin_inff(); continue; }
+        } else { cell = (u32)(a.pos + (c - nh)); }
+        const f16* key = (const f16*)(a.cache + (i64)cell * KEY_LEN * 2);
+        f32 acc = 0;
+        for (int k = lane; k < KEY_LEN; k += 32) acc += ql[k] * (f32)key[k];
+        acc = lane_sum<32>(acc) * KQ_SCALE;
+        if (lane == 0) logits[c] = acc;
+    }
+    barrier();
+    f32 mx = -__builtin_inff();
+    for (int c = l; c < nc; c += 256) { const f32 v = logits[c]; if (v > mx) mx = v; }
+    mx = block_max(mx, red, lane, wave);
+    const f32 sk = a.sinks[head];
+    if (sk > mx) mx = sk;
+    f32 ss = 0;
+    for (int c = l; c < nc; c += 256) { const f32 w = __ocml_exp_f32(logits[c] - mx); logits[c] = w; ss += w; }
+    ss = block_sum(ss, red, lane, wave) + __ocml_exp_f32(sk - mx);
+    barrier();
+    const f32 invz = ss > 0.0f ? 1.0f / ss : 0.0f;
+    for (int half = 0; half < 2; ++half) {
+        const int d = l + half * 256;
+        f32 acc = 0;
+        for (int c = 0; c < nc; ++c) {
+            u32 cell;
+            if (c < nh) {
+                cell = a.cells[c];
+                if (cell == 0xFFFFFFFFu || cell >= (u32)a.pos) continue;
+            } else { cell = (u32)(a.pos + (c - nh)); }
+            const f16* row = (const f16*)(a.cache + (i64)cell * KEY_LEN * 2);
+            acc += logits[c] * invz * (f32)row[d];
+        }
+        lat[d] = acc;
+    }
+    barrier();
+    const u8* vw = a.vw + (i64)head * VAL_MLA * KVR;
+    const u8* vs = a.vs + (i64)head * (VAL_MLA * KVR / 16);
+    for (int row = wave; row < VAL_MLA; row += 8) {
+        const f32 v = tiled_row_fmt(vw, vs, row, KVR, lat, lane, 0);
+        if (lane == 0) a.out[((i64)t * HEADS_SPARSE + head) * VAL_MLA + row] = v;
+    }
+}
+// The same for raw BF16/F16 tiled attn_v_b.
+KERNEL WG(256) void p_dfly_attn_any(DFlyAttnArgs a) {
+    LDS f32 ql[KEY_LEN];
+    LDS f32 logits[DFLY_CELLS];
+    LDS f32 lat[KVR];
+    LDS f32 red[8];
+    const int l = tid(), lane = l & 31, wave = l >> 5, head = gid(), t = gidy();
+    if (head >= HEADS_SPARSE || t >= a.T) return;
+    const f32* qh = a.q + ((i64)t * HEADS_SPARSE + head) * KEY_LEN;
+    for (int i = l; i < KEY_LEN; i += 256) ql[i] = qh[i];
+    barrier();
+    const int nh = a.n_hist < TOP_K_CELLS ? a.n_hist : TOP_K_CELLS;
+    const int nc = nh + t + 1;
+    for (int c = wave; c < nc; c += 8) {
+        u32 cell;
+        if (c < nh) {
+            cell = a.cells[c];
+            if (cell == 0xFFFFFFFFu || cell >= (u32)a.pos) { if (lane == 0) logits[c] = -__builtin_inff(); continue; }
+        } else { cell = (u32)(a.pos + (c - nh)); }
+        const f16* key = (const f16*)(a.cache + (i64)cell * KEY_LEN * 2);
+        f32 acc = 0;
+        for (int k = lane; k < KEY_LEN; k += 32) acc += ql[k] * (f32)key[k];
+        acc = lane_sum<32>(acc) * KQ_SCALE;
+        if (lane == 0) logits[c] = acc;
+    }
+    barrier();
+    f32 mx = -__builtin_inff();
+    for (int c = l; c < nc; c += 256) { const f32 v = logits[c]; if (v > mx) mx = v; }
+    mx = block_max(mx, red, lane, wave);
+    const f32 sk = a.sinks[head];
+    if (sk > mx) mx = sk;
+    f32 ss = 0;
+    for (int c = l; c < nc; c += 256) { const f32 w = __ocml_exp_f32(logits[c] - mx); logits[c] = w; ss += w; }
+    ss = block_sum(ss, red, lane, wave) + __ocml_exp_f32(sk - mx);
+    barrier();
+    const f32 invz = ss > 0.0f ? 1.0f / ss : 0.0f;
+    for (int half = 0; half < 2; ++half) {
+        const int d = l + half * 256;
+        f32 acc = 0;
+        for (int c = 0; c < nc; ++c) {
+            u32 cell;
+            if (c < nh) {
+                cell = a.cells[c];
+                if (cell == 0xFFFFFFFFu || cell >= (u32)a.pos) continue;
+            } else { cell = (u32)(a.pos + (c - nh)); }
+            const f16* row = (const f16*)(a.cache + (i64)cell * KEY_LEN * 2);
+            acc += logits[c] * invz * (f32)row[d];
+        }
+        lat[d] = acc;
+    }
+    barrier();
+    const u8* vw = a.vw + (i64)head * VAL_MLA * KVR * 2;
+    for (int row = wave; row < VAL_MLA; row += 8) {
+        const f32 v = tiled_row_fmt(vw, 0, row, KVR, lat, lane, a.vfmt);
+        if (lane == 0) a.out[((i64)t * HEADS_SPARSE + head) * VAL_MLA + row] = v;
+    }
+}
+// Adds gate*fused to slot 0 and gate1/gate2*fused to slots 1 and 2 of the draft block.
+struct DFlyFuseArgs { f32* h; const f32* fused; const f32* gate; const f32* gate1; const f32* gate2; i32 q; };
+KERNEL WG(256) void d_dfly_fuse(DFlyFuseArgs a) {
+    for (int i = tid(); i < H; i += 256) {
+        const f32 v = a.fused[i];
+        a.h[i] += a.gate[i] * v;
+        if (a.q > 1) a.h[H + i] += a.gate1[i] * v;
+        if (a.q > 2) a.h[2 * H + i] += a.gate2[i] * v;
+    }
+}
+// Picks the best of the 64 sample groups (gumbel keys in red[64..128] when mode is 2, else s_max maxima).
+struct DFlyTakeArgs { const f32* red; u32* token; u32* slot; i32 mode; };
+KERNEL WG(32) void d_dfly_take(DFlyTakeArgs a) {
+    if (tid() != 0) return;
+    const int base = a.mode == 2 ? 64 : 0;
+    f32 b = -__builtin_inff(); u32 tok = 0;
+    for (int i = 0; i < 64; ++i) {
+        const f32 v = a.red[(base + i) * 4];
+        if (v > b) { b = v; tok = ((const u32*)a.red)[(base + i) * 4 + 1]; }
+    }
+    *a.token = tok; *a.slot = tok;
+}
+// Confidence head: sigmoid(dot(w, [hidden, slot_scale * low_rank]) + bias).
+struct DFlyConfArgs { const f32* hidden; const f32* low; const f32* w; const f32* bias; f32* out; f32 scale; };
+KERNEL WG(256) void d_dfly_conf(DFlyConfArgs a) {
+    LDS f32 sums[8];
+    const int l = tid(), lane = l & 31, wave = l >> 5;
+    f32 acc = 0;
+    for (int i = l; i < H; i += 256) acc += a.w[i] * a.hidden[i];
+    for (int i = l; i < 128; i += 256) acc += a.w[H + i] * a.scale * a.low[i];
+    acc = lane_sum<32>(acc);
+    if (lane == 0) sums[wave] = acc;
+    barrier();
+    if (l == 0) {
+        f32 tot = 0;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) tot += sums[i];
+        a.out[0] = sigmoid(tot + a.bias[0]);
+    }
+}
+
 // ================================================================ Hy4 picture reader (mmproj)
 // ViT: 27 layers of width 1152, 16 heads of 72, FFN 4304, patch 16, merge 2; no ViT rope.
 // The blocks are in f32 between layers; the products use BF16 weights via eyes.h's v_gemm (input split to BF16).

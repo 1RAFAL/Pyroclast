@@ -490,7 +490,7 @@ impl Engine {
         let (k, kt) = (Kernels::new(&module), Batched::new(&module));
         let (main, copy) = (Stream::new(), Stream::new());
         let mut v = Vram::new();
-        let zero = Scratch::fixed(&mut v);
+        let zero = Scratch::fixed(&mut v, &m);
         let sc = zero.sized(&mut |n| v.get(n), VT, opt.ctx.min(m.ctx));
         main.zero(sc.hist, ABATCH * 2048 * 4);
         if VOCAB < LOGITS { // rows past the vocabulary stay impossible
