@@ -211,9 +211,10 @@ struct Near {
 }
 unsafe impl Send for Near {}
 impl Near {
-    fn new(_: &Model, chunk: usize) -> Near {
+    fn new(m: &Model, chunk: usize) -> Near {
         let slots = chunk.max(VT);
-        let (ring, b0, b1) = (hip::host_alloc(NEAR * VT * NEAR_BYTES, true) as usize, hip::host_alloc(slots * NEAR_BYTES, true) as usize, hip::host_alloc(slots * NEAR_BYTES, true) as usize);
+        let bytes = m.rows.row() * ROWS_PER_TOKEN;
+        let (ring, b0, b1) = (hip::host_alloc(NEAR * VT * bytes, true) as usize, hip::host_alloc(slots * bytes, true) as usize, hip::host_alloc(slots * bytes, true) as usize);
         Near { ring, big: [b0, b1], asked: [None, None], turn: 0, soon: Vec::new(), now: RefCell::new(vec![]), next: Vec::new(), was: Vec::new() }
     }
 }
@@ -302,12 +303,13 @@ impl Engine {
     /// Waits for the rows of a token pass and puts them in its ring slot.
     fn near_pass(&self, nears: &[NearWords], n: usize) -> Ptr {
         assert!(n <= VT);
-        let to = self.near.ring + (self.step as usize % NEAR) * VT * NEAR_BYTES;
+        let bytes = self.m.rows.row() * ROWS_PER_TOKEN;
+        let to = self.near.ring + (self.step as usize % NEAR) * VT * bytes;
         for i in 0..n {
             let b = &self.near.soon.iter().find(|x| x.0 == nears[i]).expect("rows asked for in now").1;
             let own = b.own();
-            assert_eq!(own.len(), NEAR_BYTES);
-            unsafe { std::ptr::copy_nonoverlapping(own.as_ptr(), (to + i * NEAR_BYTES) as *mut u8, NEAR_BYTES) };
+            assert_eq!(own.len(), bytes);
+            unsafe { std::ptr::copy_nonoverlapping(own.as_ptr(), (to + i * bytes) as *mut u8, bytes) };
         }
         to as Ptr
     }
