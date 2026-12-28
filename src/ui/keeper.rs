@@ -80,7 +80,7 @@ fn start(ui: &Ui, what: Start, note: String, child: &mut Option<Child>) -> Resul
     // PYROCLAST_UI_ENGINE: another program in place of this one, its words separated by |, for tests without a graphics card
     let other = std::env::var("PYROCLAST_UI_ENGINE").unwrap_or_default();
     let mut c = if other.is_empty() { Command::new(std::env::current_exe().map_err(|e| e.to_string())?) } else { let mut w = other.split('|'); let mut c = Command::new(w.next().unwrap_or_default()); c.args(w); c };
-    c.args(["serve", "--model", &what.model]).args(settings::args(&settings::load(&ui.root, &what.key)));
+    c.args(["serve", "--model", &what.model]).args(settings::engine_args(&settings::load(&ui.root, &what.key)));
     if ui.engine != super::PORTS { c.args(["--port", &ui.engine.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",")]); }
     c.current_dir(&ui.root).stdin(Stdio::null()).stdout(out).stderr(err);
     super::pc::prepare(&mut c);

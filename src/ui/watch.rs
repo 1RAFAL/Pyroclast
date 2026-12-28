@@ -26,6 +26,24 @@ pub fn ask(port: u16, path: &str) -> Option<String> {
 pub fn ours(health: &str) -> Option<J> { J::parse(health).ok().filter(|h| h.get("engine").and_then(J::str) == Some("pyroclast")) }
 pub fn connect(port: u16) -> Option<TcpStream> { TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_millis(300)).ok() }
 
+/// Asks the running engine to open or close LAN access. Only the UI process on this PC can call this.
+pub fn set_lan(ui: &Ui, on: bool) -> Result<(), String> {
+    let port = ui.engine[0];
+    let mut s = connect(port).ok_or("No model is running.")?;
+    s.set_read_timeout(Some(Duration::from_secs(3))).ok();
+    s.set_write_timeout(Some(Duration::from_secs(3))).ok();
+    let body = format!("{{\"on\":{on}}}");
+    s.write_all(format!("POST /_pyroclast/lan HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).map_err(|e| e.to_string())?;
+    let mut b = vec![];
+    let _ = s.take(1 << 20).read_to_end(&mut b);
+    let text = String::from_utf8_lossy(&b);
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let code = head.lines().next().and_then(|l| l.split_whitespace().nth(1)).and_then(|x| x.parse::<u16>().ok()).unwrap_or(0);
+    if code == 200 { ui.seen.lock().unwrap().lan = on; return Ok(()); }
+    let why = J::parse(body).ok().and_then(|j| j.get("error").and_then(|e| e.get("message")).and_then(J::str).map(|x| x.to_string())).unwrap_or_else(|| format!("LAN access could not be switched ({code})."));
+    Err(why)
+}
+
 /// The last speeds of a model. `read`: new tokens, all tokens of the prompt, seconds; `write`: tokens, tokens per second; `long`: reading
 /// speed of the last prompt with 1,000 or more new tokens; with several agents, who write between its portions, that of the portions.
 #[derive(Clone, Default, PartialEq, Debug)]
@@ -89,6 +107,7 @@ pub struct Seen {
     pid: Option<u32>, mine: bool,
     /// a script or a terminal started it, but from this very program: then the page may stop it too
     same: bool, from: Option<SystemTime>, log: Log,
+    lan: bool, lan_control: bool,
     prompts: (f64, f64), // tokens read, and tokens that were still there
     most: f64, least: f64, // bytes: the most it had on the card, the least it had in RAM as graphics memory
     count: Option<(f64, f64)>, // /stats "read": tokens and milliseconds so far
@@ -107,6 +126,7 @@ impl Seen {
         self.up = true;
         self.ready = s("status") == "ok";
         (self.version, self.sees, self.ctx, self.fit, self.experts) = (s("version"), h.get("vision").is_some_and(J::is_true), n("max_ctx"), n("vram_experts"), n("total_experts"));
+        (self.lan, self.lan_control) = (h.get("lan").is_some_and(J::is_true), h.get("lan_control").is_some_and(J::is_true));
     }
     /// Takes /stats. Whether there are new last speeds.
     fn stats(&mut self, s: &J) -> bool {
@@ -247,7 +267,7 @@ pub fn run(ui: &Ui) {
         std::thread::sleep(Duration::from_millis(if watched { 350 } else { 2000 }));
     }
 }
-pub fn gone(s: &mut Seen) { (s.up, s.ready, s.doing, s.active, s.queued, s.raw, s.chat) = (false, false, "idle", 0, 0, None, 0); s.agents.clear(); s.marks.clear(); s.prompt = None; (s.pid, s.same, s.from, s.prompts) = (None, false, None, (0.0, 0.0)); }
+pub fn gone(s: &mut Seen) { (s.up, s.ready, s.doing, s.active, s.queued, s.raw, s.chat) = (false, false, "idle", 0, 0, None, 0); s.agents.clear(); s.marks.clear(); s.prompt = None; (s.pid, s.same, s.from, s.prompts, s.lan, s.lan_control) = (None, false, None, (0.0, 0.0), false, false); }
 
 /// GiB of graphics memory in use and in all.
 fn vram(ui: &Ui) -> Option<(f64, f64)> {
@@ -277,7 +297,7 @@ pub fn state(ui: &Ui) -> String {
     let lines = |l: Vec<String>| l.iter().map(|x| q(x)).collect::<Vec<_>>().join(",");
     let secs = |t: Option<Instant>| t.map_or("null".into(), |t| format!("{:.1}", t.elapsed().as_secs_f64()));
     let stage = s.log.stage.unwrap_or("Starting");
-    let mut o = format!("{{\"ui\":\"pyroclast\",\"version\":{},\"port\":{},\"engine\":\"{engine}\",\"own\":{},\"id\":{},\"name\":{},", q(crate::VERSION), ui.engine[0], ours || s.theirs().is_some(), q(&id), q(&name));
+    let mut o = format!("{{\"ui\":\"pyroclast\",\"version\":{},\"port\":{},\"lan\":{},\"lan_control\":{},\"engine\":\"{engine}\",\"own\":{},\"id\":{},\"name\":{},", q(crate::VERSION), ui.engine[0], if live { s.lan } else { false }, if live { s.lan_control } else { false }, ours || s.theirs().is_some(), q(&id), q(&name));
     o += &format!("\"since\":{},\"stage\":{},\"why\":{},\"note\":{},\"log\":[{}],", if ours { secs(Some(own.since)) } else { "null".into() }, if engine == "loading" { q(stage) } else { "null".into() },
         q(if crashed { &own.why } else { "" }), q(if ours || crashed { &own.note } else { "" }), if crashed { lines(keeper::last_words(&ui.root)) } else { String::new() });
     o += &format!("\"engine_version\":{},\"pictures\":{},\"ctx\":{},\"fit\":{},\"experts\":{},", q(if live { &s.version } else { "" }), live && s.sees, if live { some(s.ctx) } else { "null".into() }, s.fit, s.experts);

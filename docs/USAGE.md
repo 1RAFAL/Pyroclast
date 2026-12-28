@@ -67,7 +67,7 @@ model of the same family is on the PC: that one may use it. A running model is s
 ### Settings
 
 The settings are kept in `settings.json` beside `pyroclast.ps1` and `pyroclast.sh`, for each model. They are the [start options](#start-options) below and count for every start from the page, from these scripts and from opencode, but not for
-`pyroclast serve`. Saving them for the running model restarts it, which takes 10 to 30 seconds. If it does not start with the new ones, the ones before come back. Options that open Pyroclast to a network are left out on purpose: they are only for the command line.
+`pyroclast serve`. Saving them for the running model restarts it, which takes 10 to 30 seconds. If it does not start with the new ones, the ones before come back. The LAN access section under For other programs on Status and the command line can open Pyroclast to a network; the settings page itself leaves network options out on purpose.
 
 ### Good to know
 
@@ -197,6 +197,7 @@ For `pyroclast serve`, `chat` and the other commands. Most of them are also on t
 | `--belt` | auto | how many batches of experts move between RAM and the graphics card at once. More than 1 also lets the card calculate some experts straight from RAM (Qwen4 only). `auto` is 4 where few experts fit on the card, otherwise 1. The answers are as good either way |
 | `--port` | 8083,8082 | ports to listen on |
 | `--bind` | 127.0.0.1 | address to listen on. `0.0.0.0` opens Pyroclast to your network: **every device there can use it, without password or encryption** |
+| `--lan` | off | `on` or `off`: listen on `0.0.0.0` so that the page can switch LAN access live, while only this PC can use the model until it is turned on. The UI starts the engine this way. Without password or encryption |
 | `--tailscale` | off | `on`: learn this PC's name from Tailscale at the start, so that `tailscale serve --bg 8083`, which you run yourself, can pass requests on. Everyone your tailnet lets in can then use the model |
 | `--hosts` | none | names under which a proxy on this PC, such as llama-swap, is reached, separated by commas. Not needed for `localhost` and plain addresses, except if a web page served by the proxy is to use Pyroclast |
 | `--kv` | f16 | Not for DeepSeek. Keeps the context's keys and values in fewer bits than 16, so that more tokens fit on the card. Qwen4: `int8`, or `nvfp4` or `q4_0` with 4 bits, for 1.7 or 2.6 times as many tokens. NemoChonk and Muse Glimmer: `int8`, `k6v4` (keys in 6 bits, values in 4) or `q4_0`, for 1.6, 2.1 or 2.4 times as many with NemoChonk and 1.9, 2.9 or 3.6 times with Muse. **Not exact:** answers can differ from those without it ([Qwen4](MODELS.md#qwen4-files-with-nvfp4-experts), [NemoChonk and Muse](MODELS.md#a-chat-in-fewer-bits)) |

@@ -97,6 +97,25 @@ pub fn save(root: &Path, key: &str, chosen: &Chosen) -> Result<(), String> {
     if chosen.is_empty() { all.retain(|x| x.0 != key); } else if let Some(x) = all.iter_mut().find(|x| x.0 == key) { x.1 = new; } else { all.push((key.into(), new)); }
     replace(&file, &pretty(&J::Obj(all), 0))
 }
+/// The network address for one model. The default is this PC only; LAN stores 0.0.0.0.
+pub fn set_bind(root: &Path, key: &str, bind: &str) -> Result<(), String> {
+    if !matches!(bind, "127.0.0.1" | "0.0.0.0") { return Err("bind must be 127.0.0.1 or 0.0.0.0".into()); }
+    let mut chosen = load(root, key);
+    chosen.retain(|(k, _)| k != "bind");
+    if bind == "0.0.0.0" { chosen.push(("bind".into(), bind.into())); }
+    save(root, key, &chosen)
+}
+
+/// The engine options for the UI. `--lan on|off` listens on 0.0.0.0 either way so the page can switch the gate
+/// live; `--bind 0.0.0.0` from an older settings file stays compatible and simply starts fully open.
+pub fn engine_args(chosen: &Chosen) -> Vec<String> {
+    let lan_on = chosen.iter().any(|(k, v)| k == "bind" && v == "0.0.0.0");
+    let cleaned: Chosen = chosen.iter().filter(|(k, _)| k != "bind").cloned().collect();
+    let mut out = args(&cleaned);
+    out.push("--lan".into());
+    out.push(if lan_on { "on" } else { "off" }.into());
+    out
+}
 /// Writes a file in one go: whoever reads it meanwhile sees the old or the new one.
 pub fn replace(file: &Path, text: &str) -> Result<(), String> {
     let new = file.with_extension("json.new");
@@ -117,7 +136,7 @@ fn plain(v: &str) -> bool { !v.is_empty() && v.chars().all(|c| c.is_ascii_alphan
 /// As options for the start. Only known names and plain values get through, as in pyroclast.ps1.
 pub fn args(chosen: &Chosen) -> Vec<String> {
     let spill = chosen.iter().any(|c| c.0 == "kv-spill"); // without it the window says nothing
-    chosen.iter().filter(|(k, v)| OPTIONS.iter().any(|o| o.name == k) && plain(v) && (k != "kv-window" || spill)).flat_map(|(k, v)| [format!("--{k}"), v.clone()]).collect()
+    chosen.iter().filter(|(k, v)| (k == "bind" || OPTIONS.iter().any(|o| o.name == k)) && plain(v) && (k != "kv-window" || spill)).flat_map(|(k, v)| [format!("--{k}"), v.clone()]).collect()
 }
 
 /// Settings from the page: only options for this model, with values that are offered or that were there before.
@@ -149,8 +168,24 @@ mod tests {
     }
     #[test] fn only_known_and_plain_options_start() {
         let c = |x: &[(&str, &str)]| -> Chosen { x.iter().map(|x| (x.0.into(), x.1.into())).collect() };
-        assert_eq!(args(&c(&[("ctx", "65536"), ("bind", "0.0.0.0"), ("kv", "int8 --bind 0.0.0.0"), ("kv-window", "4")])), ["--ctx", "65536"]);
+        assert_eq!(args(&c(&[("ctx", "65536"), ("bind", "0.0.0.0"), ("kv", "int8 --bind 0.0.0.0"), ("kv-window", "4")])), ["--ctx", "65536", "--bind", "0.0.0.0"]);
         assert_eq!(args(&c(&[("kv-window", "4"), ("kv-spill", "2")])), ["--kv-window", "4", "--kv-spill", "2"]);
+    }
+    #[test] fn network_binding() {
+        let d = folder("bind");
+        let key = "model";
+        save(&d, key, &vec![("ctx".into(), "65536".into())]).unwrap();
+        set_bind(&d, key, "0.0.0.0").unwrap();
+        let chosen = load(&d, key);
+        assert_eq!(chosen, [("ctx".into(), "65536".into()), ("bind".into(), "0.0.0.0".into())]);
+        assert_eq!(args(&chosen), ["--ctx", "65536", "--bind", "0.0.0.0"]);
+        set_bind(&d, key, "127.0.0.1").unwrap();
+        assert_eq!(load(&d, key), [("ctx".into(), "65536".into())]);
+        assert_eq!(engine_args(&load(&d, key)), ["--ctx", "65536", "--lan", "off"]);
+        set_bind(&d, key, "0.0.0.0").unwrap();
+        assert_eq!(engine_args(&load(&d, key)), ["--ctx", "65536", "--lan", "on"]);
+        assert!(set_bind(&d, key, "192.168.1.2").is_err());
+        let _ = std::fs::remove_dir_all(&d);
     }
     #[test] fn checks_what_the_page_sends() {
         let old = vec![("ctx".to_string(), "70000".to_string()), ("later".to_string(), "1".to_string())];

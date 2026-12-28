@@ -222,6 +222,21 @@ mod imp {
 }
 pub use imp::{end, is_us, leash, open, prepare, room, sent_away, total_ram};
 
+/// IPv4 addresses this PC's network uses for outbound traffic. UDP connect only selects a route; it sends nothing.
+pub fn lan_ips() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for target in ["8.8.8.8:80", "1.1.1.1:80", "192.168.1.1:80", "192.168.0.1:80", "10.0.0.1:80"] {
+        let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") else { continue };
+        if sock.connect(target).is_err() { continue; }
+        let Ok(local) = sock.local_addr() else { continue };
+        let std::net::IpAddr::V4(ip) = local.ip() else { continue };
+        if ip.is_loopback() || ip.is_unspecified() || ip.is_link_local() { continue; }
+        let text = ip.to_string();
+        if !out.contains(&text) { out.push(text); }
+    }
+    out
+}
+
 const GIB: f64 = (1u64 << 30) as f64;
 
 /// The card Pyroclast would most likely take: the largest one from AMD.
@@ -342,5 +357,13 @@ mod tests {
         assert!(super::total_ram().unwrap() >= crate::win::free_ram().unwrap());
         let (free, total) = super::room(&std::env::temp_dir()).unwrap();
         assert!(free <= total && total > 1 << 30);
+    }
+    #[test] fn network_addresses_are_usable_ipv4() {
+        let ips = super::lan_ips();
+        assert_eq!(ips.len(), ips.iter().collect::<std::collections::HashSet<_>>().len());
+        for ip in ips {
+            let parsed: std::net::Ipv4Addr = ip.parse().unwrap();
+            assert!(!parsed.is_loopback() && !parsed.is_unspecified() && !parsed.is_link_local(), "{ip}");
+        }
     }
 }

@@ -111,6 +111,21 @@ select { padding: 6px 10px; max-width: 100%; }
 #facts li { margin-bottom: 5px; }
 #facts li::marker { color: var(--ember); }
 
+#lan-panel { margin-top: 4px; }
+.lan-head { color: var(--name); font-weight: 600; }
+.lan-state { display: inline-block; margin-left: 10px; padding: 1px 9px; border: 1px solid var(--line); border-radius: 99px; color: var(--dim); font: 12.5px/1.6 var(--mono); vertical-align: 1px; }
+#lan-panel.live .lan-state { border-color: var(--ember); background: rgb(217 88 28 / .16); color: var(--title); }
+.lan-body { margin-top: 10px; padding: 12px 14px; border-left: 3px solid var(--line); border-radius: 0 5px 5px 0; background: rgb(46 35 29 / .25); }
+#lan-panel.live .lan-body { border-left-color: var(--ember); }
+.lan-body > * + * { margin-top: 8px; }
+#lan-address-list { list-style: none; margin: 4px 0 0; font: 14px/1.7 var(--mono); overflow-wrap: anywhere; }
+#lan-address-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 2px 0; }
+#lan-address-list code { color: var(--name); }
+#lan-note:empty { display: none; }
+.connect-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-top: 10px; }
+.connect-foot a { padding: 2px 10px; border: 1px solid var(--line); border-radius: 5px; background: var(--ash); color: var(--title); font-size: 13.5px; text-decoration: none; }
+.connect-foot a:hover { border-color: var(--ember); color: var(--flame); }
+
 .agent { display: grid; grid-template-columns: 82px 74px 1fr 104px 250px; gap: 14px; align-items: center; padding: 5px 0; font: 14px/1.4 var(--mono); font-variant-numeric: tabular-nums; }
 .agent .doing { font-weight: 600; }
 .agent.writing .doing { color: var(--flame); }

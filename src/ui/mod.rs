@@ -297,6 +297,7 @@ fn answer(ui: &Arc<Ui>, method: &str, path: &str, body: &[u8]) -> Option<Result<
         ("GET", "/api/checks") => Ok(format!("[{}]", pc::checks(&ui.folders(), &ui.store()).iter().map(|c| c.json()).collect::<Vec<_>>().join(","))),
         ("GET", "/api/opencode") => Ok(connect::state(ui)),
         ("POST", "/api/opencode") => done(sent().and_then(|b| connect::switch(ui, b.get("on").is_some_and(J::is_true)))),
+        ("GET", "/api/network") => Ok(format!("{{\"ips\":[{}]}}", pc::lan_ips().iter().map(|ip| q(ip)).collect::<Vec<_>>().join(","))),
         ("GET", "/api/log") => { let l = |n: &str| keeper::tail(&ui.root, n, 200).iter().map(|x| q(x)).collect::<Vec<_>>().join(","); Ok(format!("{{\"engine\":[{}],\"server\":[{}]}}", l("engine.log"), l("server.log"))) }
         ("POST", "/api/web/search") => sent().and_then(|b| web::search(&b)),
         ("POST", "/api/web/open") => sent().and_then(|b| web::open(&b)),
@@ -322,6 +323,26 @@ fn answer(ui: &Arc<Ui>, method: &str, path: &str, body: &[u8]) -> Option<Result<
             let new = settings::check(b.get("values").unwrap_or(&J::Null), f.verdict.kind.who(), &old, &ui.limits())?;
             settings::save(&ui.root, f.key(), &new)?;
             if b.get("restart").is_some_and(J::is_true) && ui.runs(&f) { ui.start(&f, Some(old)) } else { Ok(()) }
+        })),
+        ("POST", "/api/bind") => done(sent().and_then(|b| {
+            let f = ui.found(&b)?;
+            let on = b.get("bind").and_then(J::str) == Some("0.0.0.0");
+            let state = watch::state(ui);
+            if let Ok(j) = J::parse(&state) {
+                if j.get("engine").and_then(J::str) == Some("ready") && !j.get("own").is_some_and(J::is_true) {
+                    return Err("The model runs from another program. Switch it there or use --lan on|off in that command.".into());
+                }
+                if j.get("engine").and_then(J::str) == Some("ready") {
+                    if !j.get("lan_control").is_some_and(J::is_true) {
+                        return Err("Restart the model from this page first so LAN access can be switched live.".into());
+                    }
+                    if j.get("lan").is_some_and(J::is_true) != on {
+                        watch::set_lan(ui, on)?;
+                    }
+                }
+            }
+            settings::set_bind(&ui.root, f.key(), if on { "0.0.0.0" } else { "127.0.0.1" })?;
+            Ok(())
         })),
         _ => return None,
     })

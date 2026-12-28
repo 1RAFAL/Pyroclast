@@ -74,10 +74,12 @@ pub struct Shared {
     files: AtomicBool,     // whether that is possible (--slot-save-path)
     https_host: Option<String>, // automatically discovered Tailscale Serve name
     hosts: Vec<String>, // names besides this PC's own that requests may carry
+    lan_control: bool, // the UI can switch LAN access without loading the model again
+    lan_open: AtomicBool, // whether devices other than this PC may use the server
 }
 impl Shared {
-    fn new(name: String, kind: usize, hosts: Vec<String>, https_host: Option<String>) -> Shared {
-        Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), reading: AtomicUsize::new(0), slots: AtomicUsize::new(1), lanes: Default::default(), front: AtomicUsize::new(0), tokens: AtomicU64::new(0), pp_tokens: AtomicU64::new(0), pp_us: AtomicU64::new(0), tg_tokens: AtomicU64::new(0), tg_us: AtomicU64::new(0), cached: AtomicU64::new(0), last_prompt: AtomicU64::new(0), last_gen: AtomicU64::new(0), last: Mutex::new("null".into()), read: Mutex::default(), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind), name, album: Album::default(), words: OnceLock::new(), asks: Mutex::default(), files: AtomicBool::new(false), hosts, https_host }
+    fn new(name: String, kind: usize, hosts: Vec<String>, https_host: Option<String>, lan_control: bool, lan_open: bool) -> Shared {
+        Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), reading: AtomicUsize::new(0), slots: AtomicUsize::new(1), lanes: Default::default(), front: AtomicUsize::new(0), tokens: AtomicU64::new(0), pp_tokens: AtomicU64::new(0), pp_us: AtomicU64::new(0), tg_tokens: AtomicU64::new(0), tg_us: AtomicU64::new(0), cached: AtomicU64::new(0), last_prompt: AtomicU64::new(0), last_gen: AtomicU64::new(0), last: Mutex::new("null".into()), read: Mutex::default(), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind), name, album: Album::default(), words: OnceLock::new(), asks: Mutex::default(), files: AtomicBool::new(false), hosts, https_host, lan_control, lan_open: AtomicBool::new(lan_open) }
     }
     /// The slots as JSON; none with one slot, where the other numbers say it all.
     fn agents(&self) -> String {
@@ -159,12 +161,14 @@ pub struct Server { shared: Arc<Shared>, jobs: Receiver<Job> }
 
 impl Server {
     /// Takes the ports. Requests that come in while the model is loading wait for it.
-    pub fn open(ports: &[u16], family: Family, name: String, hosts: Vec<String>, https_host: Option<String>, bind: &str) -> Result<Server, String> {
-        let shared = Arc::new(Shared::new(name, kind(family), hosts, https_host));
+    pub fn open(ports: &[u16], family: Family, name: String, hosts: Vec<String>, https_host: Option<String>, bind: &str, lan: Option<bool>) -> Result<Server, String> {
+        // The UI uses --lan on|off: it always binds 0.0.0.0, but only lets other devices in while the gate is open, so it can switch it live.
+        let ip: std::net::IpAddr = if lan.is_some() { std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED) } else { bind.parse().map_err(|e| format!("bind {bind}: {e}"))? };
+        let lan_open = lan.unwrap_or(!ip.is_loopback());
+        let lan_control = ip.is_unspecified();
+        let shared = Arc::new(Shared::new(name, kind(family), hosts, https_host, lan_control, lan_open));
         let (tx, jobs) = channel();
-        // By default this PC only: nothing is reachable from the network. --bind lifts that, and there is no password.
-        let ip: std::net::IpAddr = bind.parse().map_err(|e| format!("bind {bind}: {e}"))?;
-        if !ip.is_loopback() { eprintln!("  warning: --bind {ip}: every device that reaches this address can use the model and read its answers; there is no password and no encryption"); }
+        if lan_open { eprintln!("  warning: --bind {ip}: every device that reaches this address can use the model and read its answers; there is no password and no encryption"); }
         let open = ports.iter().map(|&p| TcpListener::bind((ip, p)).map_err(|e| format!("port {p}: {e}"))).collect::<Result<Vec<_>, _>>()?;
         for l in open {
             let (shared, tx) = (shared.clone(), tx.clone());
@@ -526,17 +530,44 @@ pub fn gone(s: &TcpStream) -> bool {
     back.is_err() || match r { Ok(n) => n == 0, Err(e) => e.kind() != std::io::ErrorKind::WouldBlock }
 }
 
+/// Whether this connection comes from this very PC: over loopback, or over one of this PC's own addresses.
+fn local_peer(s: &TcpStream) -> bool {
+    let (Ok(peer), Ok(local)) = (s.peer_addr(), s.local_addr()) else { return false };
+    peer.ip().is_loopback() || peer.ip() == local.ip()
+}
+
+/// Whether a request may pass: while the UI-managed LAN gate is open, or from this PC, or on a server started
+/// without the gate (`--bind 127.0.0.1` never sees remote peers anyway).
+fn lan_allows(lan_control: bool, lan_open: bool, local: bool) -> bool {
+    !lan_control || lan_open || local
+}
+
 fn serve(mut s: TcpStream, sh: &Shared, jobs: &Sender<Job>) -> std::io::Result<()> {
     s.set_nodelay(true)?;
     s.set_read_timeout(Some(Duration::from_secs(120)))?;
     s.set_write_timeout(Some(Duration::from_secs(60)))?;
+    let local = local_peer(&s);
     let mut r = BufReader::new(s.try_clone()?);
     loop {
         let rq = match read_request(&mut r)? { Ok(q) => q, Err((code, why)) => return reply(&mut s, None, code, &fail("invalid_request_error", why)) };
+        if !lan_allows(sh.lan_control, sh.lan_open.load(SeqCst), local) { return reply(&mut s, Some(&rq), 403, &fail("forbidden", "LAN access is off. Turn it on in Pyroclast on this PC.")); }
         if let Err(why) = welcome(&rq.host, rq.origin.as_deref(), &sh.hosts, sh.https_host.as_deref()) { return reply(&mut s, None, 403, &fail("forbidden", &why)); }
         let path = rq.path.strip_prefix("/v1").unwrap_or(&rq.path);
         match (rq.method.as_str(), path) {
             ("OPTIONS", _) => reply(&mut s, Some(&rq), 204, "")?,
+            ("POST", "/_pyroclast/lan") => {
+                if !local {
+                    reply(&mut s, Some(&rq), 403, &fail("forbidden", "only this PC can switch LAN access"))?;
+                } else if !sh.lan_control {
+                    reply(&mut s, Some(&rq), 501, &fail("server_error", "LAN access can be switched live only when the server listens on 0.0.0.0"))?;
+                } else if let Some(on) = std::str::from_utf8(&rq.body).ok().and_then(|t| J::parse(t).ok()).and_then(|b| b.get("on").map(|v| v.is_true())) {
+                    sh.lan_open.store(on, SeqCst);
+                    eprintln!("  LAN access {}: other devices {}use the model; there is no password and no encryption", if on { "turned on" } else { "turned off" }, if on { "can " } else { "cannot " });
+                    reply(&mut s, Some(&rq), 200, &format!("{{\"lan\":{on}}}"))?;
+                } else {
+                    reply(&mut s, Some(&rq), 400, &fail("invalid_request_error", "body must be {\"on\": true} or {\"on\": false}"))?;
+                }
+            }
             ("GET", "/health") => {
                 // llama.cpp contract: 503 with an error body while the model loads, so llama-swap keeps polling instead of
                 // calling it ready at once. Progress is not reported: set healthCheckTimeout in llama-swap for slow loads.
@@ -907,7 +938,7 @@ mod tests {
     #[test]
     fn progress_callback_keeps_the_original_cache() {
         let (tx, rx) = channel();
-        let sh = Arc::new(Shared::new("x".into(), 0, vec![], None));
+        let sh = Arc::new(Shared::new("x".into(), 0, vec![], None, false, false));
         assert_eq!(sh.prompt(), "null");
         sh.takes(2, 100);
         let mut f = progress_callback(sh.clone(), 2, Some(tx), 100, Instant::now(), None, 5000.0);
@@ -948,5 +979,19 @@ mod tests {
         for o in ["http://localhost:3000", "http://127.0.0.1", "https://llm.lan"] { assert!(ok("127.0.0.1:8083", Some(o)), "{o}"); }
         for o in ["https://evil.example", "null", "http://192.168.1.5:8080", "http://6.6.6.6"] { assert!(!ok("127.0.0.1:8083", Some(o)), "{o}"); }
         assert!(welcome("llm.lan", None, &[], None).is_err());
+    }
+    #[test]
+    fn lan_gate_opens_without_loading_model() {
+        assert!(!super::lan_allows(true, false, false));
+        assert!(super::lan_allows(true, false, true));
+        assert!(super::lan_allows(true, true, false));
+        assert!(super::lan_allows(false, false, false));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = std::thread::spawn(move || std::net::TcpStream::connect(addr).unwrap());
+        let (accepted, _) = listener.accept().unwrap();
+        let connected = client.join().unwrap();
+        assert!(super::local_peer(&accepted));
+        assert!(super::local_peer(&connected));
     }
 }
