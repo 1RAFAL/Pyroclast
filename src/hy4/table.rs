@@ -86,12 +86,9 @@ impl Table {
     /// All four modules' rows for one token, with the shared validity mask.
     pub fn all(&self, near: [Option<u32>; ENGRAM_NGRAM]) -> ([[u32; ENGRAM_COLS]; ENGRAM_MODULES], [f32; ENGRAM_COLS]) {
         let mut ids = [[0u32; ENGRAM_COLS]; ENGRAM_MODULES];
-        let (_, mut valid) = self.hash(0, near);
-        for (m, row) in ids.iter_mut().enumerate() {
-            let (r, v) = self.hash(m, near);
-            *row = r;
-            if m == 0 { valid = v; }
-        }
+        let (first, valid) = self.hash(0, near);
+        ids[0] = first;
+        for m in 1..ENGRAM_MODULES { ids[m] = self.hash(m, near).0; }
         (ids, valid)
     }
 }
@@ -135,6 +132,17 @@ mod tests {
         assert_eq!(valid, [1.0; 16]);
         let (ids, _) = t.hash(1, [Some(100), Some(101), Some(102)]);
         assert_eq!(ids, [169337124, 183461185, 194913655, 201111317, 210043354, 225490242, 233230810, 237648197, 255714361, 260009126, 268809596, 286489952, 298308526, 302773009, 311757031, 323574075]);
+    }
+    #[test] fn all_equals_four_hash_calls() {
+        let t = table();
+        for near in [[Some(100), Some(101), Some(102)], [Some(100), None, Some(102)], [None, Some(101), Some(102)], [Some(100), Some(101), None], [Some(120999), Some(101), Some(102)]] {
+            let (ids, valid) = t.all(near);
+            for m in 0..ENGRAM_MODULES {
+                let (want, v) = t.hash(m, near);
+                assert_eq!(ids[m], want, "module {m}");
+                assert_eq!(v, valid, "module {m}");
+            }
+        }
     }
     #[test] fn padding_and_dead_tokens() {
         let t = table();

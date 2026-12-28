@@ -74,7 +74,7 @@ kernels! {
     d_q8_glu p_q8_glu p_q8_glu_up_wmma d_routed_up d_routed_down d_f32_rows p_f32_rows p_f32_rows_wmma d_gate_mul
     d_absorb_q p_absorb_q p_absorb_q_wmma d_mla_kv d_attn_swa p_attn_swa p_attn_swa_wmma p_attn_swa_long d_attn_sparse p_attn_sparse p_attn_sparse_wmma p_attn_v_wmma
     d_indexer_store p_indexer_store d_indexer_pool d_pool_norm d_indexer_weights p_indexer_weights d_indexer_score d_indexer_topk
-    d_put4 d_embed d_engram_norm d_engram_kv d_engram_delta d_head_bf16 p_head_bf16 p_kv_store
+    d_put4 d_embed p_embed d_engram_norm d_engram_kv d_engram_delta d_head_bf16 p_head_bf16 p_kv_store
     d_route_shared d_route_share d_experts_shared1 d_experts_shared2 d_merge_shared
     p_route_shared p_groups_s1 p_groups_s2 p_groups_s1_wmma p_groups_s1_any_wmma p_groups_s2_wmma p_groups_s2_any_wmma p_merge_shared
     d_embed_any p_any p_any_glu d_head_any p_head_any
@@ -100,7 +100,7 @@ struct Scratch {
     ffn_mid: Ptr, ffn_out: Ptr, shared_mid: Ptr,
     latf: Ptr, lat_out: Ptr, routed_full: Ptr, shared_out: Ptr,
     route_logits: Ptr, route: Ptr, cur_h: Ptr,
-    eng_norm: Ptr, eng_kv: Ptr, valid: Ptr, eng_rows: Ptr,
+    eng_norm: Ptr, eng_kv: Ptr, valid: Ptr, eng_rows: Ptr, embed_ids: Ptr,
     idx_ik_raw: Ptr, idx_ik: Ptr, idx_q: Ptr, idx_w: Ptr,
     pool_raw: Ptr, pool_norm: Ptr, pool_keys: Ptr, pool_cells: Ptr, pool_mask: Ptr, pool_pos: Ptr,
     tail: Ptr, scores: Ptr, selected: Ptr, kv_chunk: Ptr, chunk_pos: Ptr, chunk_start: Ptr, pic_buf: Ptr, swa_work: Ptr,
@@ -175,7 +175,7 @@ impl Scratch {
             ffn_mid: part, ffn_out: ffn_io, shared_mid: g(get, n * M),
             latf, lat_out: g(get, n * LATENT), routed_full: g(get, n * H), shared_out: ffn_io,
             route_logits: g(get, n * EXPERTS), route, cur_h: g(get, n * H),
-            eng_norm: ffn_io, eng_kv: qraw, valid: g(get, n * 16), eng_rows: get(n * NEAR_BYTES),
+            eng_norm: ffn_io, eng_kv: qraw, valid: g(get, n * 16), eng_rows: get(n * NEAR_BYTES), embed_ids: g(get, n),
             idx_ik_raw: g(get, n * INDEXER_KEY), idx_ik: g(get, n * INDEXER_KEY), idx_q: g(get, n * INDEXER_HEADS * INDEXER_KEY), idx_w: g(get, n * INDEXER_HEADS),
             pool_raw, pool_norm, pool_keys, pool_cells, pool_mask, pool_pos,
             tail: g(get, n * 4), scores: g(get, maxp * n), selected: g(get, n * TOP_K), kv_chunk: get(n * KEY_LEN * 2), chunk_pos: g(get, n * 3), chunk_start: g(get, n),
@@ -217,6 +217,7 @@ struct Near {
     now: RefCell<Vec<u32>>,              // the token ids of the next pass
     next: Vec<u32>,                      // the tokens after the chunk that comes
     was: Vec<u32>,                       // the tokens the chunk rows on their way are for
+    pending: Option<(Vec<u32>, Vec<u32>, Vec<[f32; ENGRAM_COLS]>)>, // next chunk's tokens, row ids and valid flags
 }
 unsafe impl Send for Near {}
 impl Near {
@@ -224,7 +225,7 @@ impl Near {
         let slots = chunk.max(VT);
         let bytes = m.rows.row() * ROWS_PER_TOKEN;
         let (ring, b0, b1) = (hip::host_alloc(NEAR * VT * bytes, true) as usize, hip::host_alloc(slots * bytes, true) as usize, hip::host_alloc(slots * bytes, true) as usize);
-        Near { ring, big: [b0, b1], asked: [None, None], turn: 0, soon: Vec::new(), now: RefCell::new(vec![]), next: Vec::new(), was: Vec::new() }
+        Near { ring, big: [b0, b1], asked: [None, None], turn: 0, soon: Vec::new(), now: RefCell::new(vec![]), next: Vec::new(), was: Vec::new(), pending: None }
     }
 }
 impl Drop for Near {
@@ -276,37 +277,33 @@ impl Engine {
     }
     /// The current token and the two before it at position `i`.
     fn near_words(&self, more: &[u32], i: isize) -> NearWords { [self.near_word(more, i), self.near_word(more, i - 1), self.near_word(more, i - 2)] }
-    /// Begins to fetch the rows for `more[skip..]`, into the next chunk buffer.
-    fn near_ask(&mut self, more: &[u32], skip: usize) {
-        let n = more.len().saturating_sub(skip);
+    /// Begins to fetch the rows `ids` of the chunk `toks` at position `pos`, into the next chunk buffer.
+    fn near_ask_ids(&mut self, pos: usize, toks: &[u32], ids: &[u32]) {
+        let n = ids.len() / ROWS_PER_TOKEN;
         if n == 0 { return; }
         self.near.turn ^= 1;
         let i = self.near.turn;
         if let Some(a) = self.near.asked[i].take() { let b = a.job.join().expect("row fetch thread panicked"); b.wait(); }
-        let pos = self.tokens.len() + skip;
-        let mut nears = Vec::with_capacity(n);
-        for j in 0..n { nears.push(self.near_words(more, (pos + j) as isize)); }
-        let (m, to) = (self.m.clone(), self.near.big[i]);
-        let job = std::thread::spawn(move || {
-            let mut rows = Vec::with_capacity(n * ROWS_PER_TOKEN);
-            for w in nears { let (ids, _) = row_ids(&m.table, w); rows.extend_from_slice(&ids); }
-            m.rows.fetch(&rows, Some(to as *mut u8))
-        });
+        let (m, to, flat) = (self.m.clone(), self.near.big[i], ids.to_vec());
+        let job = std::thread::spawn(move || m.rows.fetch(&flat, Some(to as *mut u8)));
         self.near.asked[i] = Some(Asked { pos, n, job });
+        self.near.was = toks.to_vec();
     }
-    /// Before a prompt chunk: its rows are on their way, unless they are already.
-    fn near_chunk(&mut self, ids: &[u32]) {
+    /// Before a prompt chunk: its rows are on their way, from the ids computed once for the chunk.
+    fn near_chunk_ids(&mut self, toks: &[u32], pos: usize, ids: &[u32]) {
         let i = self.near.turn;
-        if self.near.asked[i].as_ref().is_some_and(|a| a.pos == self.tokens.len() && a.n >= ids.len()) && self.near.was.starts_with(ids) { return; }
-        self.near_ask(ids, 0);
+        if self.near.asked[i].as_ref().is_some_and(|a| a.pos == pos && a.n >= toks.len()) && self.near.was == toks { return; }
+        self.near_ask_ids(pos, toks, ids);
     }
-    /// Waits for the rows of the prompt chunk `ids`, and asks for those of the next one.
-    fn near_ready(&mut self, ids: &[u32], next: Vec<u32>) -> Ptr {
+    /// Waits for the rows of the prompt chunk `toks`, and asks for those of the next one (its tokens, row ids and valid flags).
+    fn near_ready(&mut self, pos: usize, toks: &[u32], next: Option<(Vec<u32>, Vec<u32>, Vec<[f32; ENGRAM_COLS]>)>) -> Ptr {
         let i = self.near.turn;
         if let Some(a) = self.near.asked[i].take() { let b = a.job.join().expect("row fetch thread panicked"); b.wait(); }
         let at = self.near.big[i] as Ptr;
-        if !next.is_empty() { let all = [ids, &next[..]].concat(); self.near_ask(&all, ids.len()); }
-        self.near.was = next;
+        if let Some((toks_next, ids, valids)) = next {
+            self.near_ask_ids(pos + toks.len(), &toks_next, &ids);
+            self.near.pending = Some((toks_next, ids, valids));
+        }
         at
     }
     /// Waits for the rows of a token pass and puts them in its ring slot.
@@ -412,9 +409,9 @@ impl Engine {
         t("q_a (d_q8)", 42.0, sw.q_a.bytes(), &|| s.launch(k.d_q8, (QR.div_ceil(8) as u32, 1), 256, &Q8Args { w: sw.q_a.w, s: sw.q_a.s, x: sc.xn, y: sc.qr_raw, k: H as i32, rows: QR as i32, scale: 1.0, bias: 0 }));
         t("q_b SWA (d_q8)", 30.0, sw.q_b.bytes(), &|| s.launch(k.d_q8, ((HEADS_SWA * KEY_MLA).div_ceil(8) as u32, 1), 256, &Q8Args { w: sw.q_b.w, s: sw.q_b.s, x: sc.qr, y: sc.qraw, k: QR as i32, rows: (HEADS_SWA * KEY_MLA) as i32, scale: 1.0, bias: 0 }));
         t("q_b sparse (d_q8)", 12.0, att.q_b.bytes(), &|| s.launch(k.d_q8, ((HEADS_SPARSE * KEY_MLA).div_ceil(8) as u32, 1), 256, &Q8Args { w: att.q_b.w, s: att.q_b.s, x: sc.qr, y: sc.qraw, k: QR as i32, rows: (HEADS_SPARSE * KEY_MLA) as i32, scale: 1.0, bias: 0 }));
-        t("p_rope SWA q (64 heads)", 30.0, 0, &|| s.launch(k.p_rope, (HEADS_SWA as u32, 1), 32, &PRopeArgs { x: sc.qraw, turns: turns_w, pos: sc.chunk_pos, p0: 0, p1: 0, p2: 0, n: HEADS_SWA as i32, stride: KEY_MLA as i32, off: NOPE as i32, mrope, t: 1 }));
-        t("p_rope sparse q (32 heads)", 12.0, 0, &|| s.launch(k.p_rope, (HEADS_SPARSE as u32, 1), 32, &PRopeArgs { x: sc.qraw, turns: turns_s, pos: sc.chunk_pos, p0: 0, p1: 0, p2: 0, n: HEADS_SPARSE as i32, stride: KEY_MLA as i32, off: NOPE as i32, mrope, t: 1 }));
-        t("p_rope indexer q (16 heads)", 12.0, 0, &|| s.launch(k.p_rope, (INDEXER_HEADS as u32, 1), 32, &PRopeArgs { x: sc.idx_q, turns: turns_s, pos: sc.chunk_pos, p0: 0, p1: 0, p2: 0, n: INDEXER_HEADS as i32, stride: INDEXER_KEY as i32, off: (INDEXER_KEY - ROT) as i32, mrope, t: 1 }));
+        t("p_rope SWA q (64 heads)", 30.0, 0, &|| s.launch(k.p_rope, (1, 1), 32, &PRopeArgs { x: sc.qraw, turns: turns_w, pos: sc.chunk_pos, p0: 0, p1: 0, p2: 0, n: HEADS_SWA as i32, stride: KEY_MLA as i32, off: NOPE as i32, mrope, t: 1 }));
+        t("p_rope sparse q (32 heads)", 12.0, 0, &|| s.launch(k.p_rope, (1, 1), 32, &PRopeArgs { x: sc.qraw, turns: turns_s, pos: sc.chunk_pos, p0: 0, p1: 0, p2: 0, n: HEADS_SPARSE as i32, stride: KEY_MLA as i32, off: NOPE as i32, mrope, t: 1 }));
+        t("p_rope indexer q (16 heads)", 12.0, 0, &|| s.launch(k.p_rope, (1, 1), 32, &PRopeArgs { x: sc.idx_q, turns: turns_s, pos: sc.chunk_pos, p0: 0, p1: 0, p2: 0, n: INDEXER_HEADS as i32, stride: INDEXER_KEY as i32, off: (INDEXER_KEY - ROT) as i32, mrope, t: 1 }));
         t("absorb_q SWA", 30.0, sw.k_b.bytes(), &|| if sw.k_b.fmt == 0 {
             s.launch(k.d_absorb_q, ((HEADS_SWA * (KVR / 8)) as u32, 1), 256, &AbsorbArgs { qraw: sc.qraw, qcur: sc.qcur, kw: sw.k_b.w, ks: sw.k_b.s, heads: HEADS_SWA as i32 });
         } else {
@@ -572,11 +569,13 @@ impl Engine {
                 s.launch(k.p_any, (rows.div_ceil(8) as u32, 1), 256, &PAnyArgs { w: mat.w, x, y, bias, fmt: mat.fmt, k: width as i32, rows: rows as i32, t: n as i32, stride: rows as i32, scale: 1.0 });
             }
         };
-        t("embed (per token)", n, &|| if m.embed_fmt == 0 {
-            s.launch(k.d_embed, (1, 1), 128, &EmbedArgs { table: m.embed_dev, y: sc.st, row: 2000 });
+        let ids_host: Vec<u32> = (0..n).map(|i| 2000 + (i * 7) as u32 % 4000).collect();
+        s.copy_h2d(sc.embed_ids, ids_host.as_ptr() as _, n * 4);
+        if m.embed_fmt == 0 {
+            t("embed (p_embed)", 1, &|| s.launch(k.p_embed, (n as u32, 1), 128, &PEmbedArgs { table: m.embed_dev, ids: sc.embed_ids, y: sc.st, t: n as i32 }));
         } else {
-            s.launch(k.d_embed_any, (1, 1), 128, &EmbedAnyArgs { table: m.embed_dev, y: sc.st, row: 2000, fmt: m.embed_fmt });
-        });
+            t("embed (d_embed_any, per token)", n, &|| s.launch(k.d_embed_any, (1, 1), 128, &EmbedAnyArgs { table: m.embed_dev, y: sc.st, row: 2000, fmt: m.embed_fmt }));
+        }
         t("engram norm", 4, &|| s.launch(k.d_engram_norm, (n as u32, 1), 256, &EngramNormArgs { rows: sc.eng_rows, norm: eng.lookup_norm, valid: sc.valid, y: sc.eng_norm, t: n as i32, row_stride: near_bytes as i32, row_bytes: row_bytes as i32, kind: engram_kind }));
         t("engram kv (projection)", 4, &|| proj(&eng.kv, sc.eng_norm, sc.eng_kv, eng.kv_b, eng.kv.k, eng.kv.n));
         t("engram delta", 4, &|| s.launch(k.d_engram_delta, (n as u32, 1), 256, &EngramDeltaArgs { st: sc.st, kv: sc.eng_kv, gate: eng.gate, pre_gamma: eng.pre_gamma, hc_scale: eng.hc_scale, valid: sc.valid, t: n as i32 }));
@@ -587,9 +586,9 @@ impl Engine {
         t("proj: q_a", 42, &|| proj(&sw.q_a, sc.xn, sc.qr_raw, 0, H, QR));
         t("proj: q_b SWA", 30, &|| proj(&sw.q_b, sc.qr, sc.qraw, 0, QR, HEADS_SWA * KEY_MLA));
         t("proj: q_b sparse", 12, &|| proj(&att.q_b, sc.qr, sc.qraw, 0, QR, HEADS_SPARSE * KEY_MLA));
-        t("p_rope SWA q (64 heads)", 30, &|| s.launch(k.p_rope, (HEADS_SWA as u32, n as u32), 32, &PRopeArgs { x: sc.qraw, turns: turns_w, pos: sc.chunk_pos, p0: 0, p1: 0, p2: 0, n: HEADS_SWA as i32, stride: KEY_MLA as i32, off: NOPE as i32, mrope, t: n as i32 }));
-        t("p_rope sparse q (32 heads)", 12, &|| s.launch(k.p_rope, (HEADS_SPARSE as u32, n as u32), 32, &PRopeArgs { x: sc.qraw, turns: turns_s, pos: sc.chunk_pos, p0: 0, p1: 0, p2: 0, n: HEADS_SPARSE as i32, stride: KEY_MLA as i32, off: NOPE as i32, mrope, t: n as i32 }));
-        t("p_rope indexer q (16 heads)", 12, &|| s.launch(k.p_rope, (INDEXER_HEADS as u32, n as u32), 32, &PRopeArgs { x: sc.idx_q, turns: turns_s, pos: sc.chunk_pos, p0: 0, p1: 0, p2: 0, n: INDEXER_HEADS as i32, stride: INDEXER_KEY as i32, off: (INDEXER_KEY - ROT) as i32, mrope, t: n as i32 }));
+        t("p_rope SWA q (64 heads)", 30, &|| s.launch(k.p_rope, (n as u32, 1), 32, &PRopeArgs { x: sc.qraw, turns: turns_w, pos: sc.chunk_pos, p0: 0, p1: 0, p2: 0, n: HEADS_SWA as i32, stride: KEY_MLA as i32, off: NOPE as i32, mrope, t: n as i32 }));
+        t("p_rope sparse q (32 heads)", 12, &|| s.launch(k.p_rope, (n as u32, 1), 32, &PRopeArgs { x: sc.qraw, turns: turns_s, pos: sc.chunk_pos, p0: 0, p1: 0, p2: 0, n: HEADS_SPARSE as i32, stride: KEY_MLA as i32, off: NOPE as i32, mrope, t: n as i32 }));
+        t("p_rope indexer q (16 heads)", 12, &|| s.launch(k.p_rope, (n as u32, 1), 32, &PRopeArgs { x: sc.idx_q, turns: turns_s, pos: sc.chunk_pos, p0: 0, p1: 0, p2: 0, n: INDEXER_HEADS as i32, stride: INDEXER_KEY as i32, off: (INDEXER_KEY - ROT) as i32, mrope, t: n as i32 }));
         t("absorb_q_wmma SWA", 30, &|| if sw.k_b.fmt == 0 {
             s.launch(k.p_absorb_q_wmma, ((HEADS_SWA * (KVR / 256)) as u32, n.div_ceil(128) as u32), 256, &PAbsorbArgs { qraw: sc.qraw, qcur: sc.qcur, kw: sw.k_b.w, ks: sw.k_b.s, heads: HEADS_SWA as i32, t: n as i32 });
         } else {
@@ -746,7 +745,7 @@ impl Engine {
             proj(&ly.q_a, sc.dl_xn, sc.dl_qr_raw, H, QR, q);
             norm(sc.dl_qr_raw, ly.q_a_norm, sc.dl_qr, QR, q);
             proj(&ly.q_b, sc.dl_qr, sc.dl_qraw, QR, HEADS_SPARSE * KEY_MLA, q);
-            s.launch(k.p_rope, (HEADS_SPARSE as u32, q as u32), 32, &PRopeArgs { x: sc.dl_qraw, turns, pos: sc.chunk_pos, p0: 0, p1: 0, p2: 0, n: HEADS_SPARSE as i32, stride: KEY_MLA as i32, off: NOPE as i32, mrope: 1, t: q as i32 });
+            s.launch(k.p_rope, (q as u32, 1), 32, &PRopeArgs { x: sc.dl_qraw, turns, pos: sc.chunk_pos, p0: 0, p1: 0, p2: 0, n: HEADS_SPARSE as i32, stride: KEY_MLA as i32, off: NOPE as i32, mrope: 1, t: q as i32 });
             if ly.k_b.fmt == 0 {
                 if q == 1 {
                     s.launch(k.d_absorb_q, ((HEADS_SPARSE * (KVR / 8)) as u32, 1), 256, &AbsorbArgs { qraw: sc.dl_qraw, qcur: sc.dl_qcur, kw: ly.k_b.w, ks: ly.k_b.s, heads: HEADS_SPARSE as i32 });
@@ -839,6 +838,7 @@ impl Engine {
 #[repr(C)] #[derive(Clone, Copy)] struct TopkArgs { scores: Ptr, pools: Ptr, tail: Ptr, out: Ptr, n: i32, pos0: i32, t: i32, stride: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct HeadArgs { w: Ptr, x: Ptr, y: Ptr, k: i32, rows: i32, scale: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct EmbedArgs { table: Ptr, y: Ptr, row: u32 }
+#[repr(C)] #[derive(Clone, Copy)] struct PEmbedArgs { table: Ptr, ids: Ptr, y: Ptr, t: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct F32RowsArgs { w: Ptr, x: Ptr, y: Ptr, k: i32, rows: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct AddArgs { a: Ptr, b: Ptr, n: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct P8Args { w: Ptr, s: Ptr, x: Ptr, y: Ptr, bias: Ptr, k: i32, rows: i32, t: i32, scale: f32 }
@@ -1127,14 +1127,14 @@ impl Engine {
         proj(&att.q_a, sc.dl_xn, sc.dl_qr_raw, H, QR);
         norm1(sc.dl_qr_raw, att.q_a_norm, sc.dl_qr, QR);
         proj(&att.q_b, sc.dl_qr, sc.dl_qraw, QR, HEADS_SPARSE * KEY_MLA);
-        s.launch(k.p_rope, (HEADS_SPARSE as u32, 1), 32, &PRopeArgs { x: sc.dl_qraw, turns: sc.turns_sparse, pos: sc.chunk_pos, p0: 0, p1: 0, p2: 0, n: HEADS_SPARSE as i32, stride: KEY_MLA as i32, off: NOPE as i32, mrope, t: 1 });
+        s.launch(k.p_rope, (1, 1), 32, &PRopeArgs { x: sc.dl_qraw, turns: sc.turns_sparse, pos: sc.chunk_pos, p0: 0, p1: 0, p2: 0, n: HEADS_SPARSE as i32, stride: KEY_MLA as i32, off: NOPE as i32, mrope, t: 1 });
         s.launch(k.d_absorb_q, ((HEADS_SPARSE * (KVR / 8)) as u32, 1), 256, &AbsorbArgs { qraw: sc.dl_qraw, qcur: sc.dl_qcur, kw: att.k_b.w, ks: att.k_b.s, heads: HEADS_SPARSE as i32 });
         proj(&att.kv_a_mqa, sc.dl_xn, sc.dl_kvraw, H, KEY_LEN);
         s.launch(k.d_mla_kv, (1, 1), 256, &MlaKvArgs { raw: sc.dl_kvraw, norm: att.kv_a_norm, out: sc.dl_kvchunk, turns: sc.turns_sparse, pos: sc.chunk_pos, p0: 0, p1: 0, p2: 0, n: 1, mrope });
         s.launch(k.p_kv_store, (KEY_LEN.div_ceil(256) as u32, 1), 256, &PKvStoreArgs { src: sc.dl_kvchunk, dst: sc.n_sparse, pos0: pos as i32, n: 1, slots: 0 });
         let ix = att.indexer.as_ref().expect("nextn has an indexer");
         proj(&ix.attn_q_b, sc.dl_qr, sc.dl_attn_out, QR, INDEXER_HEADS * INDEXER_KEY);
-        s.launch(k.p_rope, (INDEXER_HEADS as u32, 1), 32, &PRopeArgs { x: sc.dl_attn_out, turns: sc.turns_sparse, pos: sc.chunk_pos, p0: 0, p1: 0, p2: 0, n: INDEXER_HEADS as i32, stride: INDEXER_KEY as i32, off: (INDEXER_KEY - ROT) as i32, mrope, t: 1 });
+        s.launch(k.p_rope, (1, 1), 32, &PRopeArgs { x: sc.dl_attn_out, turns: sc.turns_sparse, pos: sc.chunk_pos, p0: 0, p1: 0, p2: 0, n: INDEXER_HEADS as i32, stride: INDEXER_KEY as i32, off: (INDEXER_KEY - ROT) as i32, mrope, t: 1 });
         proj(&ix.attn_k, sc.dl_xn, sc.dl_qr_raw, H, INDEXER_KEY);
         norm1(sc.dl_qr_raw, ix.k_norm, sc.dl_qr, INDEXER_KEY);
         s.launch(k.d_indexer_store, ((2 * INDEXER_KEY / 8) as u32, 1), 256, &IdxStoreArgs { ik: sc.dl_qr, vw: ix.comp_value.w, vs: ix.comp_value.s, gw: ix.comp_gate.w, gs: ix.comp_gate.s, vf: ix.comp_value_f32, gf: ix.comp_gate_f32, out: sc.n_indexer + (pos * IDX_BYTES) as Ptr });
@@ -1307,20 +1307,32 @@ impl Engine {
         }
         let row_bytes = model.rows.row();
         let near_bytes = row_bytes * ROWS_PER_TOKEN;
-        let (_, valids) = many_ids(&model.table, &nears);
+        // One Engram row-id pass per chunk: a chunk reuses the ids its predecessor computed for its prefetch, else computes them here.
+        let reuse = if decode { None } else { self.near.pending.take().filter(|p| p.0 == toks).map(|p| (p.1, p.2)) };
+        let (eng_ids, valids) = match reuse { Some(x) => x, None => many_ids(&model.table, &nears) };
         let flat_valid: Vec<f32> = valids.iter().flat_map(|v| v.iter().copied()).collect();
-        let mut next = if decode { None } else { Some(std::mem::take(&mut self.near.next)) };
-        for i in 0..n {
-            let tok = toks[i];
-            if tok >> 31 == 0 {
-                let y = sc.st + (i * 4 * H * 4) as Ptr;
-                if model.embed_fmt == 0 {
-                    s.launch(k.d_embed, (1, 1), 128, &EmbedArgs { table: model.embed_dev, y, row: tok });
-                } else {
-                    s.launch(k.d_embed_any, (1, 1), 128, &EmbedAnyArgs { table: model.embed_dev, y, row: tok, fmt: model.embed_fmt });
-                }
+        let next = if decode { None } else { Some(std::mem::take(&mut self.near.next)) };
+        if !decode { self.near_chunk_ids(toks, pos0, &eng_ids); }
+        if model.embed_fmt == 0 {
+            let ids: Vec<u32> = toks.iter().map(|&t| if t >> 31 == 0 { t } else { 0 }).collect();
+            s.copy_h2d(sc.embed_ids, ids.as_ptr() as _, n * 4);
+            s.launch(k.p_embed, (n as u32, 1), 128, &PEmbedArgs { table: model.embed_dev, ids: sc.embed_ids, y: sc.st, t: n as i32 });
+        } else {
+            for i in 0..n {
+                let tok = toks[i];
+                if tok >> 31 == 0 { s.launch(k.d_embed_any, (1, 1), 128, &EmbedAnyArgs { table: model.embed_dev, y: sc.st + (i * 4 * H * 4) as Ptr, row: tok, fmt: model.embed_fmt }); }
             }
         }
+        // The next chunk's Engram rows are asked for once its ids are known: computed here, reused by that chunk.
+        let mut next_eng = if decode { None } else {
+            let nx = next.as_deref().unwrap_or(&[]);
+            if nx.is_empty() { None } else {
+                let more = [toks, nx].concat();
+                let nears_next: Vec<NearWords> = (0..nx.len()).map(|j| self.near_words(&more, (pos0 + n + j) as isize)).collect();
+                let (ids, valids) = many_ids(&model.table, &nears_next);
+                Some((nx.to_vec(), ids, valids))
+            }
+        };
         for (at, pic) in &self.pictures {
             let (from, to) = (pos0.max(*at), (pos0 + n).min(*at + pic.tokens()));
             if from >= to { continue; }
@@ -1340,7 +1352,7 @@ impl Engine {
             let heads = model::head_count(b);
             let turns = if sparse { sc.turns_sparse } else { sc.turns_swa };
             if b == model::ENGRAM_LAYERS[0] {
-                let at = if decode { self.near_pass(&nears, n) } else { self.near_ready(toks, next.take().unwrap_or_default()) };
+                let at = if decode { self.near_pass(&nears, n) } else { self.near_ready(pos0, toks, next_eng.take()) };
                 s.copy_h2d(sc.eng_rows, at as *const u8, n * near_bytes);
             }
             if let Some(eng) = &blk.engram {
@@ -1358,7 +1370,7 @@ impl Engine {
             s.launch(k.d_rms_norm, (n as u32, 1), 256, &RmsArgs { x: sc.qr_raw, w: att.q_a_norm, y: sc.qr, n: QR as i32, rows: n as i32, eps: NORM_EPS as f32 });
             let qrows = heads * KEY_MLA;
             proj(&att.q_b, sc.qr, sc.qraw, 0, QR, qrows, n);
-            s.launch(k.p_rope, (heads as u32, n as u32), 32, &PRopeArgs { x: sc.qraw, turns, pos: sc.chunk_pos, p0: 0, p1: 0, p2: 0, n: heads as i32, stride: KEY_MLA as i32, off: NOPE as i32, mrope, t: n as i32 });
+            s.launch(k.p_rope, (n as u32, 1), 32, &PRopeArgs { x: sc.qraw, turns, pos: sc.chunk_pos, p0: 0, p1: 0, p2: 0, n: heads as i32, stride: KEY_MLA as i32, off: NOPE as i32, mrope, t: n as i32 });
             if att.k_b.fmt == 0 {
                 if n == 1 {
                     s.launch(k.d_absorb_q, ((heads * (KVR / 8)) as u32, 1), 256, &AbsorbArgs { qraw: sc.qraw, qcur: sc.qcur, kw: att.k_b.w, ks: att.k_b.s, heads: heads as i32 });
@@ -1397,7 +1409,7 @@ impl Engine {
                 let ibase = self.indexer_base(b);
                 let sbase = self.sparse_base(b);
                 proj(&ix.attn_q_b, sc.qr, sc.idx_q, 0, QR, INDEXER_HEADS * INDEXER_KEY, n);
-                s.launch(k.p_rope, (INDEXER_HEADS as u32, n as u32), 32, &PRopeArgs { x: sc.idx_q, turns, pos: sc.chunk_pos, p0: 0, p1: 0, p2: 0, n: INDEXER_HEADS as i32, stride: INDEXER_KEY as i32, off: (INDEXER_KEY - ROT) as i32, mrope, t: n as i32 });
+                s.launch(k.p_rope, (n as u32, 1), 32, &PRopeArgs { x: sc.idx_q, turns, pos: sc.chunk_pos, p0: 0, p1: 0, p2: 0, n: INDEXER_HEADS as i32, stride: INDEXER_KEY as i32, off: (INDEXER_KEY - ROT) as i32, mrope, t: n as i32 });
                 proj(&ix.attn_k, sc.xn, sc.idx_ik_raw, 0, H, INDEXER_KEY, n);
                 s.launch(k.d_rms_norm, (n as u32, 1), 256, &RmsArgs { x: sc.idx_ik_raw, w: ix.k_norm, y: sc.idx_ik, n: INDEXER_KEY as i32, rows: n as i32, eps: NORM_EPS as f32 });
                 let store_out = ibase + (pos0 * IDX_BYTES) as Ptr;
@@ -1528,7 +1540,6 @@ impl Engine {
     }
     fn chunk(&mut self, ids: &[u32]) {
         let pos = self.tokens.len();
-        self.near_chunk(ids);
         self.eval_batch(ids, pos, false);
     }
 }

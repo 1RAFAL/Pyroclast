@@ -2199,6 +2199,27 @@ KERNEL WG(128) void d_embed(EmbedArgs a) {
     }
 }
 
+// Batched token embedding: one workgroup per token row, the per-element math of d_embed.
+struct PEmbedArgs { const u8* table; const u32* ids; f32* y; i32 t; };
+KERNEL WG(128) void p_embed(PEmbedArgs a) {
+    const int b = tid(), row = gid();
+    if (b >= H / 32 || row >= a.t) return;
+    const u8* blk = a.table + (i64)a.ids[row] * ((H / 32) * 34) + b * 34;
+    const f32 sc = (f32)*(const f16*)blk;
+    const u16* qp = (const u16*)(blk + 2);
+    const int base = b * 32;
+    f32* y = a.y + (i64)row * WIDE;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const u16 w = qp[i];
+        const f32 v0 = (f32)(i32)(i8)(w & 255) * sc;
+        const f32 v1 = (f32)(i32)(i8)(w >> 8) * sc;
+        const int j = base + i * 2;
+        y[j] = v0; y[H + j] = v0; y[2 * H + j] = v0; y[3 * H + j] = v0;
+        y[j + 1] = v1; y[H + j + 1] = v1; y[2 * H + j + 1] = v1; y[3 * H + j + 1] = v1;
+    }
+}
+
 struct F32RowsArgs { const f32* w; const f32* x; f32* y; i32 k, rows; };
 KERNEL WG(256) void d_f32_rows(F32RowsArgs a) {
     const int l = tid(), wave = l >> 5, lane = l & 31, row = gid() * 8 + wave;
@@ -2828,10 +2849,8 @@ KERNEL WG(256) void p_sandwich(PSandwichArgs a) {
 struct PRopeArgs { f32* x; const double* turns; const i32* pos; i32 p0, p1, p2, n, stride, off, mrope, T; };
 KERNEL WG(32) void p_rope(PRopeArgs a) {
     LDS f32 t0[32], t1[32];
-    const int lane = tid(), v = gid(), t = gidy();
-    if (v >= a.n || t >= a.T) return;
-    f32* x = a.x + (i64)(t * a.n + v) * a.stride + a.off;
-    const f32 a0 = x[lane * 2], a1 = x[lane * 2 + 1];
+    const int lane = tid(), t = gid();
+    if (t >= a.T) return;
     Turn tr;
     if (a.mrope) {
         const int sec = lane;
@@ -2842,13 +2861,20 @@ KERNEL WG(32) void p_rope(PRopeArgs a) {
     } else {
         tr = turn_at(a.turns, lane, a.pos ? a.pos[(i64)t * 3] : a.p0 + t);
     }
-    const f32 r0 = a0 * tr.c - a1 * tr.s, r1 = a0 * tr.s + a1 * tr.c;
-    if (a.mrope) {
-        t0[lane] = r0; t1[lane] = r1;
-        barrier();
-        x[lane] = t0[lane]; x[32 + lane] = t1[lane];
-    } else {
-        x[lane * 2] = r0; x[lane * 2 + 1] = r1;
+    for (int v = 0; v < a.n; ++v) {
+        f32* x = a.x + (i64)(t * a.n + v) * a.stride + a.off;
+        const f32 a0 = x[lane * 2], a1 = x[lane * 2 + 1];
+        // Explicit fused form: the batched kernel gives the same bits as d_rope whatever the loop unrolling.
+        const f32 r0 = __builtin_fmaf(a0, tr.c, -(a1 * tr.s));
+        const f32 r1 = __builtin_fmaf(a1, tr.c, a0 * tr.s);
+        if (a.mrope) {
+            t0[lane] = r0; t1[lane] = r1;
+            barrier();
+            x[lane] = t0[lane]; x[32 + lane] = t1[lane];
+            barrier();
+        } else {
+            x[lane * 2] = r0; x[lane * 2 + 1] = r1;
+        }
     }
 }
 

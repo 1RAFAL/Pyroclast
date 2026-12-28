@@ -705,6 +705,7 @@ fn runtime() -> Result<(), String> {
 
 // ---------------------------------------------------------------- Phase 5: MLA, attention and pooled indexer
 #[repr(C)] #[derive(Clone, Copy)] struct RopeArgs { x: Ptr, turns: Ptr, pos: Ptr, p0: i32, p1: i32, p2: i32, n: i32, stride: i32, off: i32, mrope: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct PRopeArgs { x: Ptr, turns: Ptr, pos: Ptr, p0: i32, p1: i32, p2: i32, n: i32, stride: i32, off: i32, mrope: i32, t: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct MlaKvArgs { raw: Ptr, norm: Ptr, out: Ptr, turns: Ptr, pos: Ptr, p0: i32, p1: i32, p2: i32, n: i32, mrope: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct AbsorbArgs { qraw: Ptr, qcur: Ptr, kw: Ptr, ks: Ptr, heads: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct GateArgs { a: Ptr, g: Ptr, n: i32 }
@@ -717,6 +718,7 @@ fn runtime() -> Result<(), String> {
 #[repr(C)] #[derive(Clone, Copy)] struct IdxScoreArgs { q: Ptr, keys: Ptr, w: Ptr, mask: Ptr, out: Ptr, n: i32, pos0: i32, t: i32, stride: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct TopkArgs { scores: Ptr, pools: Ptr, tail: Ptr, out: Ptr, n: i32, pos0: i32, t: i32, stride: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct EmbedArgs { table: Ptr, y: Ptr, row: u32 }
+#[repr(C)] #[derive(Clone, Copy)] struct PEmbedArgs { table: Ptr, ids: Ptr, y: Ptr, t: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct F32RowsArgs { w: Ptr, x: Ptr, y: Ptr, k: i32, rows: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct AddArgs { a: Ptr, b: Ptr, n: i32 }
 
@@ -1486,7 +1488,6 @@ fn prompt_parity(l: &mut Lab) {
     #[repr(C)] #[derive(Clone, Copy)] struct P8GluArgs { gw: Ptr, gs: Ptr, uw: Ptr, us: Ptr, x: Ptr, mid: Ptr, k: i32, rows: i32, t: i32 }
     #[repr(C)] #[derive(Clone, Copy)] struct PF32Args { w: Ptr, x: Ptr, y: Ptr, k: i32, rows: i32, t: i32 }
     #[repr(C)] #[derive(Clone, Copy)] struct PIhcPostArgs { st: Ptr, cur: Ptr, mix: Ptr, n: i32, t: i32 }
-    #[repr(C)] #[derive(Clone, Copy)] struct PRopeArgs { x: Ptr, turns: Ptr, pos: Ptr, p0: i32, p1: i32, p2: i32, n: i32, stride: i32, off: i32, mrope: i32, t: i32 }
     #[repr(C)] #[derive(Clone, Copy)] struct PHeadArgs { w: Ptr, x: Ptr, y: Ptr, k: i32, rows: i32, t: i32, scale: f32, stride: i32 }
     #[repr(C)] #[derive(Clone, Copy)] struct PKvStoreArgs { src: Ptr, dst: Ptr, pos0: i32, n: i32, slots: i32 }
     let mut ok = true;
@@ -1591,7 +1592,7 @@ fn prompt_parity(l: &mut Lab) {
         for i in 0..t {
             l.run("d_rope", (n, 1), 32, &RopeArgs { x: rd + (i * n * stride * 4) as Ptr, turns, pos: 0, p0: 100 + i as i32, p1: 0, p2: 0, n: n as i32, stride: stride as i32, off: off as i32, mrope: 0 });
         }
-        l.run("p_rope", (n, t), 32, &PRopeArgs { x: rp, turns, pos: ppos, p0: 0, p1: 0, p2: 0, n: n as i32, stride: stride as i32, off: off as i32, mrope: 0, t: t as i32 });
+        l.run("p_rope", (t, 1), 32, &PRopeArgs { x: rp, turns, pos: ppos, p0: 0, p1: 0, p2: 0, n: n as i32, stride: stride as i32, off: off as i32, mrope: 0, t: t as i32 });
         ok &= l.get::<f32>(rd, t * n * stride) == l.get::<f32>(rp, t * n * stride);
     }
     let src: Vec<u16> = (0..VT * KEY_LEN).map(|_| l.next() as u16).collect();
@@ -1728,6 +1729,52 @@ fn any_dense(l: &mut Lab) {
     hip::free(px); hip::free(pb);
 }
 
+/// p_embed and the head-batched p_rope equal the per-item kernels bit for bit.
+fn batched(l: &mut Lab) {
+    println!("Batched host-side kernels");
+    const ROWS: usize = 64;
+    let block = 34usize;
+    let mut table = vec![0u8; ROWS * (H / 32) * block];
+    for r in 0..ROWS {
+        for b in 0..H / 32 {
+            let at = (r * (H / 32) + b) * block;
+            table[at..at + 2].copy_from_slice(&f32_to_f16(1e-4 + (l.next() % 100) as f32 * 1e-5).to_le_bytes());
+            for i in 0..32 { table[at + 2 + i] = (l.next() % 201) as i32 as i8 as u8 - 100; }
+        }
+    }
+    let ptab = l.up(&table);
+    for t in [1usize, 33, 4096] {
+        let ids: Vec<u32> = (0..t).map(|_| l.next() % ROWS as u32).collect();
+        let pids = l.up(&ids);
+        let (yd, yp) = (l.room(t * 4 * H * 4), l.room(t * 4 * H * 4));
+        for i in 0..t { l.run("d_embed", (1, 1), 128, &EmbedArgs { table: ptab, y: yd + (i * 4 * H * 4) as Ptr, row: ids[i] }); }
+        l.run("p_embed", (t, 1), 128, &PEmbedArgs { table: ptab, ids: pids, y: yp, t: t as i32 });
+        let (gd, gp) = (l.get::<u32>(yd, t * 4 * H), l.get::<u32>(yp, t * 4 * H));
+        l.told(&format!("p_embed: {t} rows match per-row d_embed bit for bit"), gd == gp, format!("{} words", gd.len()));
+        for p in [pids, yd, yp] { hip::free(p); }
+    }
+    hip::free(ptab);
+    let turns = rope_turns(ROPE_BASE);
+    let pt = l.up(&turns);
+    for (t, heads) in [(1usize, 1usize), (64, 1), (1, 64), (25, 40)] {
+        let stride = KEY_MLA;
+        let off = NOPE;
+        let x: Vec<f32> = (0..t * heads * stride).map(|_| l.num()).collect();
+        let pos: Vec<i32> = (0..t).flat_map(|i| [100 + i as i32, 7 + i as i32, 3 + i as i32]).collect();
+        let (pxd, pxp, ppos) = (l.up(&x), l.up(&x), l.up(&pos));
+        for i in 0..t {
+            for h in 0..heads {
+                l.run("d_rope", (1, 1), 32, &RopeArgs { x: pxd + ((i * heads + h) * stride * 4) as Ptr, turns: pt, pos: ppos + (i * 12) as Ptr, p0: 0, p1: 0, p2: 0, n: 1, stride: stride as i32, off: off as i32, mrope: 1 });
+            }
+        }
+        l.run("p_rope", (t, 1), 32, &PRopeArgs { x: pxp, turns: pt, pos: ppos, p0: 0, p1: 0, p2: 0, n: heads as i32, stride: stride as i32, off: off as i32, mrope: 1, t: t as i32 });
+        let (gd, gp) = (l.get::<u32>(pxd, t * heads * stride), l.get::<u32>(pxp, t * heads * stride));
+        l.told(&format!("p_rope: {t} tokens x {heads} heads match per-head d_rope bit for bit"), gd == gp, format!("{} words", gd.len()));
+        for p in [pxd, pxp, ppos] { hip::free(p); }
+    }
+    hip::free(pt);
+}
+
 pub fn run() -> Result<(), String> {
     let t0 = Instant::now();
     let mut l = Lab::new()?;
@@ -1735,6 +1782,7 @@ pub fn run() -> Result<(), String> {
     engram(&mut l);
     routing(&mut l);
     q8_kernels(&mut l);
+    batched(&mut l);
     experts(&mut l);
     any_experts(&mut l);
     any_dense(&mut l);
