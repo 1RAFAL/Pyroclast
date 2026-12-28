@@ -491,7 +491,7 @@ impl Engine {
         let mut v = Vram::new();
         let zero = Scratch::fixed(&mut v);
         let sc = zero.sized(&mut |n| v.get(n), VT, opt.ctx.min(m.ctx));
-        main.zero(sc.hist, ABATCH * 2048 * 4);
+        main.zero(sc.hist, ABATCH * 2048 * 4); main.zero(sc.token, 256);
         if VOCAB < LOGITS { // rows past the vocabulary stay impossible
             let none = vec![f32::NEG_INFINITY; LOGITS];
             for t in 0..VT { main.copy_h2d(sc.vocab + (t * LOGITS * 4) as Ptr, none.as_ptr() as _, LOGITS * 4); main.sync(); }

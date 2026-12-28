@@ -72,9 +72,14 @@ pub struct Block { pub mixer: Mixer, pub ffn: Ffn, pub aread: ReadOp, pub awrite
 
 /// The draft head ("MTP"): one more attention + MoE block that guesses the next token from the model's last hidden state.
 pub struct Draft { pub e_norm: Ptr, pub h_norm: Ptr, pub join: Mat, pub attn_norm: Ptr, pub attn: Attn, pub ffn_norm: Ptr, pub moe: Moe, pub norm: Ptr,
-    /// On cards with room for it: weights and scales of the output head's first `FEW` rows in MXFP4. Only for guesses, which the model checks: half the bits, twice
-    /// the tokens in the same time.
+    /// Where the output head is plain Q8_0: its first `FEW` rows, mostly as signs. Only for guesses, which the model checks: an eighth of the bits.
+    /// In ten chats as many guesses were right as with 4 bits per weight (62.1 and 62.0%), in 106 instead of 266 us.
+    pub signs: Option<Signs>,
+    /// For other formats of the head, on cards with room for it: weights and scales of those rows in MXFP4.
     pub few: Option<(Ptr, Ptr)> }
+/// SignsArgs in kernels/nemochonk.cpp: the first `FEW` rows of the output head as signs, and `BIG` columns in 8 bits.
+#[repr(C)] #[derive(Clone, Copy)] pub struct Signs { pub signs: Ptr, pub big: Ptr, pub by: Ptr, pub rest: Ptr, pub which: Ptr, pub unit: Ptr }
+pub const BIG: usize = 64;
 /// Rows of the output head that the draft head looks at: the most common tokens. With 32,768 in 8 bits 52 guesses in 100 were right, with these 57.
 pub const FEW: usize = 131072;
 /// On smaller cards the draft head looks at so many rows of the output head itself. There the copy's 214 MB are worth more as places for
@@ -383,7 +388,10 @@ impl Model {
         mem::told(host, 0, t);
         let mut later = [l.run(threads, embed)?, vec![]];
         let mut vram = l.v.total;
-        let draft = match draft { None => None, Some(g) => { let (mut d, n, jobs, kinds) = Draft::load(g, threads, way, l.round)?; l.kinds.extend(kinds); vram += n; later[1] = jobs; if roomy { d.few = Some(if any || few_bits && head.s & FEW_BITS != 0 { few_of(&l.s, l.g, threads, &mut vram)? } else { few(&l.s, &head, threads, &mut vram) }); } Some(d) } };
+        let draft = match draft { None => None, Some(g) => { let (mut d, n, jobs, kinds) = Draft::load(g, threads, way, l.round)?; l.kinds.extend(kinds); vram += n; later[1] = jobs; 
+            if any || few_bits && head.s & FEW_BITS != 0 { if roomy { d.few = Some(few_of(&l.s, l.g, threads, &mut vram)?); } }
+            else { d.signs = Some(signs(&l.s, &head, head_read.norm, threads, &mut vram)); }
+            Some(d) } };
         let eps = match g.meta.get("nemochonk.attention.layer_norm_rms_epsilon") { Some(gguf::Value::Float(f)) => *f as f32, _ => 1e-5 };
         let ctx = g.int("nemochonk.context_length").unwrap_or(1 << 20) as usize;
         // the draft head's experts are used for writing alone, where all of these kernels know MXFP4
@@ -545,32 +553,70 @@ fn four_bits(q: &[i8], unit: f32) -> ([u8; 16], u8) {
     let (_, e, c) = if a.0 < b.0 { a } else { b };
     (std::array::from_fn(|i| c[i] | c[i + 16] << 4), (e + 127) as u8)
 }
-/// `Draft::few`, made from the head as it lies in VRAM, whatever the file has. `s`: the loader's stream, since one more would share a queue with the others.
-fn few(s: &Stream, head: &Mat, threads: usize, vram: &mut usize) -> (Ptr, Ptr) {
-    let (nw, ns) = (FEW * H, FEW * H / 32);
-    let (mut w, mut sc, mut to, mut ts) = (vec![0i8; nw], vec![0u16; ns], vec![[0u8; 16]; ns], vec![0u8; ns]);
-    s.copy_d2h(w.as_mut_ptr() as _, head.w, nw);
-    s.copy_d2h(sc.as_mut_ptr() as _, head.s, ns * 2);
+/// `Draft::signs`, made from the head as it lies in VRAM. `s`: the loader's stream, since one more would share a queue with the others. What all rows have in common changes no choice, so it is taken off first. The columns
+/// that differ most between the rows, times what the model's last norm makes of the state there, keep 8 bits.
+pub fn signs(s: &Stream, head: &Mat, norm: Ptr, threads: usize, vram: &mut usize) -> Signs {
+    let (mut w, mut sc, mut by_col) = (vec![0i8; FEW * H], vec![0u16; FEW * H / 32], vec![0f32; H]);
+    s.copy_d2h(w.as_mut_ptr() as _, head.w, w.len());
+    s.copy_d2h(sc.as_mut_ptr() as _, head.s, sc.len() * 2);
+    s.copy_d2h(by_col.as_mut_ptr() as _, norm, H * 4);
     s.sync();
-    let part = ns.div_ceil(threads.max(1));
-    std::thread::scope(|t| for (((w, sc), to), ts) in w.chunks(part * 32).zip(sc.chunks(part)).zip(to.chunks_mut(part)).zip(ts.chunks_mut(part)) {
+    let rows = FEW.div_ceil(threads.max(1));
+    let row = |r: usize, to: &mut [f32]| for (b, to) in to.chunks_exact_mut(32).enumerate() {
+        let unit = gguf::f16_to_f32(sc[r * H / 32 + b]);
+        for (t, &q) in to.iter_mut().zip(&w[r * H + b * 32..][..32]) { *t = q as f32 * unit; }
+    };
+    let (mut sum, mut sq) = (vec![0f64; H], vec![0f64; H]);
+    std::thread::scope(|t| {
+        let row = &row;
+        let parts: Vec<_> = (0..FEW).step_by(rows).map(|a| t.spawn(move || {
+            let (mut sum, mut sq, mut v) = (vec![0f64; H], vec![0f64; H], vec![0f32; H]);
+            for r in a..(a + rows).min(FEW) { row(r, &mut v); for i in 0..H { sum[i] += v[i] as f64; sq[i] += (v[i] * v[i]) as f64; } }
+            (sum, sq)
+        })).collect();
+        for p in parts { let (a, b) = p.join().unwrap(); for i in 0..H { sum[i] += a[i]; sq[i] += b[i]; } }
+    });
+    let mean: Vec<f32> = sum.iter().map(|x| (x / FEW as f64) as f32).collect();
+    let weight: Vec<f64> = (0..H).map(|i| (sq[i] / FEW as f64 - (sum[i] / FEW as f64).powi(2)) * (by_col[i] as f64).powi(2)).collect();
+    let mut which: Vec<u32> = (0..H as u32).collect();
+    which.sort_by(|&a, &b| weight[b as usize].total_cmp(&weight[a as usize]));
+    which.truncate(BIG);
+    let mut rest = vec![!0u32; H / 32];
+    for &i in &which { rest[i as usize / 32] &= !(1 << (i % 32)); }
+    let (mut bits, mut big, mut by, mut most) = (vec![0u32; FEW * H / 32], vec![0f32; FEW * BIG], vec![[0f32; 2]; FEW], [0f32; BIG]);
+    std::thread::scope(|t| for (i, ((bits, big), by)) in bits.chunks_mut(rows * H / 32).zip(big.chunks_mut(rows * BIG)).zip(by.chunks_mut(rows)).enumerate() {
+        let (row, mean, rest, which) = (&row, &mean, &rest, &which);
         t.spawn(move || {
-            let mut unit = vec![0f32; sc.len().next_multiple_of(16)];
-            let mut half = sc.to_vec(); half.resize(unit.len(), 0);
-            unsafe { crate::cpu::half_to_f32(half.as_ptr(), unit.as_mut_ptr(), unit.len()) };
-            for (i, q) in w.chunks_exact(32).enumerate() { (to[i], ts[i]) = four_bits(q, unit[i]); }
+            let mut v = vec![0f32; H];
+            for (j, ((bits, big), by)) in bits.chunks_exact_mut(H / 32).zip(big.chunks_exact_mut(BIG)).zip(by).enumerate() {
+                row(i * rows + j, &mut v);
+                for (v, m) in v.iter_mut().zip(mean) { *v -= m; }
+                for (b, &c) in big.iter_mut().zip(which) { *b = v[c as usize]; v[c as usize] = 0.0; }
+                let (mut size, mut square, mut ones) = (0f32, 0f32, 0);
+                for ((b, v), rest) in bits.iter_mut().zip(v.chunks_exact(32)).zip(rest) {
+                    for (i, &v) in v.iter().enumerate() { *b |= ((v >= 0.0) as u32) << i; size += v.abs(); square += v * v; }
+                    *b &= rest;
+                    ones += b.count_ones();
+                }
+                let f = if size > 0.0 { square / size } else { 0.0 };
+                *by = [f, f * (3.5 * (H - BIG) as f32 - 7.0 * ones as f32)];
+            }
         });
     });
+    for r in big.chunks_exact(BIG) { for (m, v) in most.iter_mut().zip(r) { *m = m.max(v.abs()); } }
+    let unit: Vec<f32> = most.iter().map(|m| m.max(1e-30) / 127.0).collect();
+    let big: Vec<i8> = big.chunks_exact(BIG).flat_map(|r| r.iter().zip(&unit).map(|(v, u)| (v / u).round() as i8)).collect();
     let mut v = Vram::new();
-    let at = (v.get(nw / 2), v.get(ns));
-    s.copy_h2d(at.0, to.as_ptr() as _, nw / 2);
-    s.copy_h2d(at.1, ts.as_ptr(), ns);
+    // one piece: small ones would take a block of 64 MiB, which has room for 20 experts
+    let mut at = v.get(FEW * (H / 8 + BIG + 8) + 4096);
+    let mut up = |p: *const u8, n: usize| { let to = at; at += n.next_multiple_of(256) as Ptr; s.copy_h2d(to, p, n); to };
+    let out = Signs { signs: up(bits.as_ptr() as _, bits.len() * 4), big: up(big.as_ptr() as _, big.len()), by: up(by.as_ptr() as _, by.len() * 8), rest: up(rest.as_ptr() as _, rest.len() * 4), which: up(which.as_ptr() as _, BIG * 4), unit: up(unit.as_ptr() as _, BIG * 4) };
     s.sync();
     *vram += v.total;
-    at
+    out
 }
 
-/// The same from the file, for a head in another format.
+/// `Draft::few`, from the file, for a head in another format.
 fn few_of(s: &Stream, g: &Gguf, threads: usize, vram: &mut usize) -> Result<(Ptr, Ptr), String> {
     let (nw, ns) = (FEW * H, FEW * H / 32);
     let (mut to, mut ts) = (vec![[0u8; 16]; ns], vec![0u8; ns]);
@@ -615,7 +661,7 @@ impl Draft {
         let mut l = Loader::new(g, way, round, false);
         let d = Draft {
             e_norm: l.floats(&n("nextn.enorm"))?, h_norm: l.floats(&n("nextn.hnorm"))?, join: l.mat(&[(n("nextn.eh_proj"), H)], 2 * H)?, attn_norm: l.floats(&n("attn_norm"))?,
-            attn: l.attn(b, 0)?, ffn_norm: l.floats(&n("ffn_norm"))?, moe: l.moe(b, 0, false)?, norm: l.floats(&n("nextn.shared_head_norm"))?, few: None,
+            attn: l.attn(b, 0)?, ffn_norm: l.floats(&n("ffn_norm"))?, moe: l.moe(b, 0, false)?, norm: l.floats(&n("nextn.shared_head_norm"))?, few: None, signs: None,
         };
         l.experts(b, MOE)?;
         let later = l.run(threads, std::ptr::null_mut())?;
