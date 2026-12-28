@@ -545,7 +545,9 @@ impl Engine {
                 let ssd = |wishes: &[(usize, usize)]| if opt.ssd == Some(false) { None } else { wishes.iter().find_map(|&(ctx, least)| cuts(least).filter(|&c| c <= SSD_CHUNK).find_map(|c| {
                     let (vram, places) = (slots(c, ctx), sizes.whole(fit(c)));
                     let held = vram + places.saturating_sub(sizes.spare());
-                    (places > sizes.spare() + EXPERTS && held as f64 >= HELD * m.all() as f64).then_some((c, vram, held.min(m.all())))
+                    // a class of few layers has few of the places, and a pass may miss that many experts of a layer at once
+                    let enough = (0..sizes.classes() as u8).all(|c| m.places().count(c, places) >= sizes.spare_of().max(VT * KX));
+                    (enough && places > sizes.spare() + EXPERTS && held as f64 >= HELD * m.all() as f64).then_some((c, vram, held.min(m.all())))
                 })) };
                 let found = |wishes: &[(usize, usize)]| fits(wishes).map(|c| (c, alone_at(c), m.all())).or_else(|| ssd(wishes));
                 // A longer chat that someone asked for comes first, even if more experts go to the SSD for it.
@@ -594,7 +596,7 @@ impl Engine {
             if held == m.all() { continue; }
             // never the draft head's
             let hold = at.len() + m.places().count(class, places) - sizes.spare_of() - if m.all() > MOE * EXPERTS && class == m.class(MOE * EXPERTS) { EXPERTS } else { 0 };
-            for &e in mine.iter().skip(hold) { skip[e] = true; }
+            for &e in mine.iter().skip(hold.max(at.len())) { skip[e] = true; } // whoever has a slot in VRAM must be loaded
         }
         held = m.all() - skip.iter().filter(|&&s| s).count();
         for &(e, s) in &first { direct[e] = arena + sizes.at(s) as Ptr; }
