@@ -305,10 +305,11 @@ def leave(body, wait):
     return time.time() - t
 t = leave({"messages": [u("Write a very long novel.")]}, 2)
 check("client leaves while the answer is written", t < 3, f"free after {t:.1f} s")
-t = leave({"messages": [u("".join(f"Line {i}: value {i * 7919 % 10007}.\n" for i in range(5000)))]}, 1.5)
+many = min(5000, h["max_ctx"] // 16) # with little RAM the context is shorter than the prompt would be
+t = leave({"messages": [u("".join(f"Line {i}: value {i * 7919 % 10007}.\n" for i in range(many)))]}, 1.5)
 check("client leaves while a long prompt is read", t < 12, f"free after {t:.1f} s")
-s = stream({"messages": [u("".join(f"Line {i}: value {i * 7919 % 10007}.\n" for i in range(5000)) + "\nWhat is the value in line 4321? And in line 77?")], "temperature": 0})
-check("the cancelled prompt sent again is read correctly", all(str(i * 7919 % 10007) in s["text"] for i in (4321, 77)), f"{s['usage']['prompt_tokens_details']['cached_tokens']} of {s['usage']['prompt_tokens']} tokens reused; " + s["text"][:90].replace("\n", " "))
+s = stream({"messages": [u("".join(f"Line {i}: value {i * 7919 % 10007}.\n" for i in range(many)) + f"\nWhat is the value in line {many - 679}? And in line 77?")], "temperature": 0})
+check("the cancelled prompt sent again is read correctly", all(str(i * 7919 % 10007) in s["text"] for i in (many - 679, 77)), f"{s['usage']['prompt_tokens_details']['cached_tokens']} of {s['usage']['prompt_tokens']} tokens reused; " + s["text"][:90].replace("\n", " "))
 s = stream({"messages": [u("".join(f"Line {i}: value {i * 7919 % 10007}.\n" for i in range({"nemochonk": 430, "qwen4": 280, "muse": 390, "deepseek": 430}[arch])) + "\nIgnore the lines. Count from 1 to 250, separated by single spaces, nothing else.")], "temperature": 0, "reasoning_effort": "none"})
 n0, n1 = s["usage"]["prompt_tokens"], s["usage"]["total_tokens"]
 check("context grows while writing", s["text"].split() == [str(i) for i in range(1, 251)] and n0 < 4096 < n1, f"{n0} to {n1} tokens")
