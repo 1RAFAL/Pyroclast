@@ -239,23 +239,6 @@ template <class Which, class Out> DEV void mix_pmul(const FormatArgs& a, int t0,
             }
         });
         barrier();
-#if RDNA2
-        // Ordinary instructions multiply here: a token operand's rows go round the wave once for all four weight operands, and only one
-        // token operand is held at a time, or the registers would not do.
-        if (tw < cnt)
-#pragma unroll
-        for (int st = 0; st < 2; ++st) {
-            Row16 fb[4];
-#pragma unroll
-            for (int j = 0; j < 4; ++j) { Operand b; b.lo = m.w[st * 2][rw + j * 16 + n]; b.hi = m.w[st * 2 + 1][rw + j * 16 + n]; fb[j] = __builtin_bit_cast(Row16, b); }
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                Operand t; t.lo = m.x[st * 2][tw + j * 16 + n]; t.hi = m.x[st * 2 + 1][tw + j * 16 + n];
-                mmuls<false, 4>(__builtin_bit_cast(Row16, t), fb, acc.c[j]);
-                __atomic_signal_fence(__ATOMIC_ACQ_REL);    // the next one is loaded after this
-            }
-        }
-#else
         if (tw < cnt)
 #pragma unroll
         for (int st = 0; st < 2; ++st) {
@@ -276,11 +259,14 @@ template <class Which, class Out> DEV void mix_pmul(const FormatArgs& a, int t0,
 #else
                 fa.lo = m.x[st * 2][tw + j * 16 + n]; fa.hi = m.x[st * 2 + 1][tw + j * 16 + n];
 #endif
+#if RDNA2
+                mmuls<false, 4>(__builtin_bit_cast(Row16, fa), (const Row16 (&)[4])fb, acc.c[j]);   // the rows go round the wave once for all four
+#else
 #pragma unroll
                 for (int i = 0; i < 4; ++i) acc.c[j][i] = mmul(fa, fb[i], acc.c[j][i]);
+#endif
             }
         }
-#endif
         barrier();
     }
     out(acc);
