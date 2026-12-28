@@ -603,7 +603,7 @@ impl Engine {
         t("mla_kv", 42, &|| s.launch(k.d_mla_kv, (n as u32, 1), 256, &MlaKvArgs { raw: sc.kvraw, norm: sw.kv_a_norm, out: sc.kv_chunk, turns: turns_w, pos: sc.chunk_pos, p0: 0, p1: 0, p2: 0, n: n as i32, mrope }));
         t("kv_store SWA", 30, &|| s.launch(k.p_kv_store, (((n * KEY_LEN) as u32).div_ceil(256), 1), 256, &PKvStoreArgs { src: sc.kv_chunk, dst: swa_base, pos0: at as i32, n: n as i32, slots: 0 }));
         t("attention SWA (QK + latent)", 30, &|| if sw.v_b.fmt == 0 {
-            s.launch(k.p_attn_swa_wmma, ((HEADS_SWA / 8) as u32, n as u32), 256, &PAttnSwaArgs { q: sc.qcur, ring: swa_base, fresh: sc.kv_chunk, sinks: sw.sinks, vw: sw.v_b.w, vs: sw.v_b.s, out: sc.attn_lat, work: sc.swa_work, starts: sc.chunk_start, pos0: at as i32, t: n as i32 });
+            s.launch(k.p_attn_swa_wmma, ((HEADS_SWA / 16) as u32, n as u32), 256, &PAttnSwaArgs { q: sc.qcur, ring: swa_base, fresh: sc.kv_chunk, sinks: sw.sinks, vw: sw.v_b.w, vs: sw.v_b.s, out: sc.attn_lat, work: sc.swa_work, starts: sc.chunk_start, pos0: at as i32, t: n as i32 });
         } else {
             s.launch(k.p_attn_swa_any, ((HEADS_SWA / 2) as u32, n as u32), 256, &PAttnSwaAnyArgs { q: sc.qcur, ring: swa_base, fresh: sc.kv_chunk, sinks: sw.sinks, vw: sw.v_b.w, vs: sw.v_b.s, out: sc.attn_lat, work: sc.swa_work, starts: sc.chunk_start, pos0: at as i32, t: n as i32, vfmt: sw.v_b.fmt });
         });
@@ -621,7 +621,7 @@ impl Engine {
         t("indexer topk", 12, &|| s.launch(k.d_indexer_topk, (1, n as u32), 256, &TopkArgs { scores: sc.scores, pools: sc.pool_cells, tail: sc.tail, out: sc.selected, n: max_sel as i32, pos0: at as i32, t: n as i32, stride: max_pool as i32 }));
         t("kv_store sparse", 12, &|| s.launch(k.p_kv_store, (((n * KEY_LEN) as u32).div_ceil(256), 1), 256, &PKvStoreArgs { src: sc.kv_chunk, dst: spa_base, pos0: at as i32, n: n as i32, slots: 0 }));
         t("attention sparse (QK + latent)", 12, &|| if att.v_b.fmt == 0 {
-            s.launch(k.p_attn_sparse_wmma, ((HEADS_SPARSE / 4) as u32, n as u32), 256, &PAttnSparseArgs { q: sc.qcur, cache: spa_base, cells: sc.selected, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, n_cells: TOP_K as i32, t: n as i32 });
+            s.launch(k.p_attn_sparse_wmma, ((HEADS_SPARSE / 4) as u32, n as u32), 256, &PAttnSparseArgs { q: sc.qcur, cache: spa_base, cells: sc.selected, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, n_cells: TOP_K as i32, pos0: at as i32, t: n as i32 });
         } else {
             s.launch(k.p_attn_sparse_any, (HEADS_SPARSE as u32, n as u32), 256, &PAttnSparseAnyArgs { q: sc.qcur, cache: spa_base, cells: sc.selected, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, n_cells: TOP_K as i32, t: n as i32, vfmt: att.v_b.fmt });
         });
@@ -858,7 +858,7 @@ impl Engine {
 #[repr(C)] #[derive(Clone, Copy)] struct PAbsorbArgs { qraw: Ptr, qcur: Ptr, kw: Ptr, ks: Ptr, heads: i32, t: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PKvStoreArgs { src: Ptr, dst: Ptr, pos0: i32, n: i32, slots: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PAttnSwaArgs { q: Ptr, ring: Ptr, fresh: Ptr, sinks: Ptr, vw: Ptr, vs: Ptr, out: Ptr, work: Ptr, starts: Ptr, pos0: i32, t: i32 }
-#[repr(C)] #[derive(Clone, Copy)] struct PAttnSparseArgs { q: Ptr, cache: Ptr, cells: Ptr, sinks: Ptr, vw: Ptr, vs: Ptr, out: Ptr, n_cells: i32, t: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct PAttnSparseArgs { q: Ptr, cache: Ptr, cells: Ptr, sinks: Ptr, vw: Ptr, vs: Ptr, out: Ptr, n_cells: i32, pos0: i32, t: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PIdxStoreArgs { ik: Ptr, vw: Ptr, vs: Ptr, gw: Ptr, gs: Ptr, vf: Ptr, gf: Ptr, out: Ptr, t: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PIdxWArgs { w: Ptr, x: Ptr, out: Ptr, scale: f32, t: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PHeadArgs { w: Ptr, x: Ptr, y: Ptr, k: i32, rows: i32, t: i32, scale: f32, stride: i32 }
@@ -1395,7 +1395,7 @@ impl Engine {
                         stored = true;
                         s.launch(k.d_attn_swa, (HEADS_SWA as u32, 1), 256, &AttnSwaArgs { q: sc.qcur, ring: base, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, work: sc.swa_work, pos: pos0 as i32, start: starts[0] });
                     } else {
-                        s.launch(k.p_attn_swa_wmma, ((HEADS_SWA / 8) as u32, n as u32), 256, &args);
+                        s.launch(k.p_attn_swa_wmma, ((HEADS_SWA / 16) as u32, n as u32), 256, &args);
                         s.launch(k.p_attn_v_wmma, (HEADS_SWA as u32, n.div_ceil(128) as u32), 256, &VProjArgs { lat: sc.qcur, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, heads: HEADS_SWA as i32, t: n as i32 });
                     }
                 } else {
@@ -1453,7 +1453,7 @@ impl Engine {
                     if n == 1 {
                         s.launch(k.d_attn_sparse, (HEADS_SPARSE as u32, 1), 256, &AttnSparseArgs { q: sc.qcur, cache: sbase, cells: sc.selected, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, n_cells: TOP_K as i32 });
                     } else {
-                        let args = PAttnSparseArgs { q: sc.qcur, cache: sbase, cells: sc.selected, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, n_cells: TOP_K as i32, t: n as i32 };
+                        let args = PAttnSparseArgs { q: sc.qcur, cache: sbase, cells: sc.selected, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, n_cells: TOP_K as i32, pos0: pos0 as i32, t: n as i32 };
                         s.launch(k.p_attn_sparse_wmma, ((HEADS_SPARSE / 4) as u32, n as u32), 256, &args);
                         s.launch(k.p_attn_v_wmma, (HEADS_SPARSE as u32, n.div_ceil(128) as u32), 256, &VProjArgs { lat: sc.qcur, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, heads: HEADS_SPARSE as i32, t: n as i32 });
                     }

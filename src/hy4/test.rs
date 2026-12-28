@@ -705,6 +705,8 @@ fn runtime() -> Result<(), String> {
 
 // ---------------------------------------------------------------- Phase 5: MLA, attention and pooled indexer
 #[repr(C)] #[derive(Clone, Copy)] struct RopeArgs { x: Ptr, turns: Ptr, pos: Ptr, p0: i32, p1: i32, p2: i32, n: i32, stride: i32, off: i32, mrope: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct PAttnSwaArgs { q: Ptr, ring: Ptr, fresh: Ptr, sinks: Ptr, vw: Ptr, vs: Ptr, out: Ptr, work: Ptr, starts: Ptr, pos0: i32, t: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct PAttnSparseArgs { q: Ptr, cache: Ptr, cells: Ptr, sinks: Ptr, vw: Ptr, vs: Ptr, out: Ptr, n_cells: i32, pos0: i32, t: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PRopeArgs { x: Ptr, turns: Ptr, pos: Ptr, p0: i32, p1: i32, p2: i32, n: i32, stride: i32, off: i32, mrope: i32, t: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct MlaKvArgs { raw: Ptr, norm: Ptr, out: Ptr, turns: Ptr, pos: Ptr, p0: i32, p1: i32, p2: i32, n: i32, mrope: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct AbsorbArgs { qraw: Ptr, qcur: Ptr, kw: Ptr, ks: Ptr, heads: i32 }
@@ -1729,6 +1731,60 @@ fn any_dense(l: &mut Lab) {
     hip::free(px); hip::free(pb);
 }
 
+/// The 16-head SWA kernel and the bounded sparse attention kernel equal their predecessors bit for bit.
+fn attn_wmma(l: &mut Lab) {
+    println!("Matrix-unit attention: 16 heads per workgroup, bounded sparse tiles");
+    let sinks: Vec<f32> = (0..HEADS_SWA).map(|_| l.num() * 2.0).collect();
+    let psinks = l.up(&sinks);
+    let sv_slot = tiled_q8_make(l, HEADS_SWA, VAL_MLA, KVR);
+    let sv_total = HEADS_SWA * VAL_MLA * KVR;
+    let psv = l.up(&sv_slot);
+    let pout = l.room(HEADS_SWA * VAL_MLA * 4);
+    let pwork = l.room(HEADS_SWA * SWA_RING * 4);
+    let qraw: Vec<f32> = (0..HEADS_SWA * KEY_LEN).map(|_| l.num()).collect();
+    for w in [1usize, 16, 511, 512] {
+        let pos0 = w - 1;
+        let ring_bits: Vec<u16> = (0..pos0.max(1) * KEY_LEN).map(|_| f32_to_f16(l.num())).collect();
+        let fresh_bits: Vec<u16> = (0..KEY_LEN).map(|_| f32_to_f16(l.num())).collect();
+        let (pring, pfresh) = (l.up(&ring_bits), l.up(&fresh_bits));
+        let starts = [0i32];
+        let pstarts = l.up(&starts);
+        let (pq8, pq16) = (l.up(&qraw), l.up(&qraw));
+        l.run("p_attn_swa_wmma8", (HEADS_SWA / 8, 1), 256, &PAttnSwaArgs { q: pq8, ring: pring, fresh: pfresh, sinks: psinks, vw: psv, vs: psv + sv_total as Ptr, out: pout, work: pwork, starts: pstarts, pos0: pos0 as i32, t: 1 });
+        l.run("p_attn_swa_wmma", (HEADS_SWA / 16, 1), 256, &PAttnSwaArgs { q: pq16, ring: pring, fresh: pfresh, sinks: psinks, vw: psv, vs: psv + sv_total as Ptr, out: pout, work: pwork, starts: pstarts, pos0: pos0 as i32, t: 1 });
+        let (g8, g16) = (l.get::<u32>(pq8, HEADS_SWA * KEY_LEN), l.get::<u32>(pq16, HEADS_SWA * KEY_LEN));
+        l.told(&format!("p_attn_swa_wmma: 16 heads per workgroup match 8 at window {w} bit for bit"), g8 == g16, format!("{} words", g8.len()));
+        for p in [pring, pfresh, pstarts, pq8, pq16] { hip::free(p); }
+    }
+    hip::free(psinks); hip::free(psv); hip::free(pout); hip::free(pwork);
+    // Sparse: bounded tiles against the unbounded kernel at the pool boundaries.
+    let ctx_cells = 64usize;
+    let cache_bits: Vec<u16> = (0..ctx_cells * KEY_LEN).map(|_| f32_to_f16(l.num())).collect();
+    let pcache = l.up(&cache_bits);
+    let qs: Vec<f32> = (0..HEADS_SPARSE * KEY_LEN).map(|_| l.num()).collect();
+    let ssinks: Vec<f32> = (0..HEADS_SPARSE).map(|_| l.num() * 2.0).collect();
+    let pssinks = l.up(&ssinks);
+    let sv_slot = tiled_q8_make(l, HEADS_SPARSE, VAL_MLA, KVR);
+    let sv_total = HEADS_SPARSE * VAL_MLA * KVR;
+    let psv = l.up(&sv_slot);
+    let psout = l.room(HEADS_SPARSE * VAL_MLA * 4);
+    for pos in [0usize, 3, 4, 5, 2047] {
+        let nc = TOP_K;
+        let n = (pos / KPOOL).min(nc);
+        let mut cells = vec![u32::MAX; nc];
+        for c in 0..n * KPOOL { cells[c] = ((c * 7 + 3) % ctx_cells) as u32; }
+        for j in 0..KPOOL { cells[nc - KPOOL + j] = ((j * 11 + pos + 1) % ctx_cells) as u32; }
+        let pcells = l.up(&cells);
+        let (pqb, pqu) = (l.up(&qs), l.up(&qs));
+        l.run("p_attn_sparse_wmma", (HEADS_SPARSE / 4, 1), 256, &PAttnSparseArgs { q: pqb, cache: pcache, cells: pcells, sinks: pssinks, vw: psv, vs: psv + sv_total as Ptr, out: psout, n_cells: nc as i32, pos0: pos as i32, t: 1 });
+        l.run("p_attn_sparse_wmma_full", (HEADS_SPARSE / 4, 1), 256, &PAttnSparseArgs { q: pqu, cache: pcache, cells: pcells, sinks: pssinks, vw: psv, vs: psv + sv_total as Ptr, out: psout, n_cells: nc as i32, pos0: pos as i32, t: 1 });
+        let (gb, gu) = (l.get::<u32>(pqb, HEADS_SPARSE * KEY_LEN), l.get::<u32>(pqu, HEADS_SPARSE * KEY_LEN));
+        l.told(&format!("p_attn_sparse_wmma: bounded tiles match unbounded at position {pos} bit for bit"), gb == gu, format!("{} words", gb.len()));
+        for p in [pcells, pqb, pqu] { hip::free(p); }
+    }
+    for p in [pcache, pssinks, psv, psout] { hip::free(p); }
+}
+
 /// p_embed and the head-batched p_rope equal the per-item kernels bit for bit.
 fn batched(l: &mut Lab) {
     println!("Batched host-side kernels");
@@ -1783,6 +1839,7 @@ pub fn run() -> Result<(), String> {
     routing(&mut l);
     q8_kernels(&mut l);
     batched(&mut l);
+    attn_wmma(&mut l);
     experts(&mut l);
     any_experts(&mut l);
     any_dense(&mut l);

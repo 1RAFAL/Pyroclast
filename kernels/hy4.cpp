@@ -3155,7 +3155,7 @@ KERNEL WG(256) void p_attn_swa_long(PAttnSwaArgs a) {
     }
 }
 
-struct PAttnSparseArgs { const f32* q; const u8* cache; const u32* cells; const f32* sinks; const u8* vw; const u8* vs; f32* out; i32 n_cells, T; };
+struct PAttnSparseArgs { const f32* q; const u8* cache; const u32* cells; const f32* sinks; const u8* vw; const u8* vs; f32* out; i32 n_cells, pos0, T; };
 template <bool LAT> DEV void attn_sparse_t(PAttnSparseArgs a) {
     LDS f32 ql[KEY_LEN];
     LDS f32 logits[TOP_K_CELLS];
@@ -3243,17 +3243,17 @@ template <bool LAT> DEV void attn_sparse_t(PAttnSparseArgs a) {
 }
 KERNEL WG(256) void p_attn_sparse(PAttnSparseArgs a) { attn_sparse_t<false>(a); }
 
-// Matrix-unit SWA core: 8 heads per workgroup, 16 keys per wave tile.
-KERNEL WG(256) void p_attn_swa_wmma(PAttnSwaArgs a) {
-    LDS f16 qf[8][KEY_LEN];
-    LDS f32 logits[8][SWA_WINDOW];
-    LDS f32 invz[8];
-    const int l = tid(), lane = l & 31, wave = l >> 5, head = gid() * 8, t = gidy();
-    if (head + 7 >= HEADS_SWA || t >= a.T) return;
+// Matrix-unit SWA core: NH heads per workgroup (16 in production, 8 kept for the bit-identity test), 16 keys per wave tile.
+template <int NH> DEV void attn_swa_wmma_t(PAttnSwaArgs a) {
+    LDS f16 qf[NH][KEY_LEN];
+    LDS f32 logits[NH][SWA_WINDOW];
+    LDS f32 invz[NH];
+    const int l = tid(), lane = l & 31, wave = l >> 5, head = gid() * NH, t = gidy();
+    if (head + NH - 1 >= HEADS_SWA || t >= a.T) return;
     const i32 pos = a.pos0 + t, start = a.starts[t];
     const int n = pos - start + 1;
     if (n > SWA_WINDOW) return;
-    for (int i = l; i < 8 * KEY_LEN; i += 256) {
+    for (int i = l; i < NH * KEY_LEN; i += 256) {
         const int h = i / KEY_LEN, k = i % KEY_LEN;
         qf[h][k] = (f16)a.q[((i64)t * HEADS_SWA + head + h) * KEY_LEN + k];
     }
@@ -3267,7 +3267,8 @@ KERNEL WG(256) void p_attn_swa_wmma(PAttnSwaArgs a) {
           #if RDNA4
             const Operand zero = {};
             const int ar = lane & 15, khalf = (lane >> 4) & 1;
-            Operand fa = ar < 8 ? *(const Operand*)(&qf[ar][k + khalf * 8]) : zero;
+            const int ars = ar < NH ? ar : 0;
+            Operand fa = ar < NH ? *(const Operand*)(&qf[ars][k + khalf * 8]) : zero;
             const int ki = kt * 16 + ar, qp = start + ki;
             Operand fb = zero;
             if (ki < n) {
@@ -3279,7 +3280,8 @@ KERNEL WG(256) void p_attn_swa_wmma(PAttnSwaArgs a) {
           #else
             const Operand zero = {};
             const int ar = lane & 15;
-            Operand fa = ar < 8 ? *(const Operand*)(&qf[ar][k]) : zero;
+            const int ars = ar < NH ? ar : 0;
+            Operand fa = ar < NH ? *(const Operand*)(&qf[ars][k]) : zero;
             const int ki = kt * 16 + ar, qp = start + ki;
             Operand fb = zero;
             if (ki < n) {
@@ -3298,45 +3300,50 @@ KERNEL WG(256) void p_attn_swa_wmma(PAttnSwaArgs a) {
             const int hh = 2 * i + (lane >> 4);
           #endif
             const int ki = kt * 16 + (lane & 15);
-            if (hh < 8 && ki < n) logits[hh][ki] = acc[i] * KQ_SCALE;
+            if (hh < NH && ki < n) logits[hh][ki] = acc[i] * KQ_SCALE;
         }
     }
     barrier();
     {
-        const int h = wave;
-        f32* lg = logits[h];
-        f32 mx = -__builtin_inff();
-        for (int i = lane; i < n; i += 32) { const f32 v = lg[i]; if (v > mx) mx = v; }
-        mx = warp_max(mx);
-        const f32 sk = a.sinks[head + h];
-        if (sk > mx) mx = sk;
-        f32 ss = 0;
-        for (int i = lane; i < n; i += 32) { const f32 w = __ocml_exp_f32(lg[i] - mx); lg[i] = w; ss += w; }
-        ss = lane_sum<32>(ss) + __ocml_exp_f32(sk - mx);
-        if (lane == 0) invz[h] = ss > 0.0f ? 1.0f / ss : 0.0f;
+        for (int h = wave; h < NH; h += 8) {
+            f32* lg = logits[h];
+            f32 mx = -__builtin_inff();
+            for (int i = lane; i < n; i += 32) { const f32 v = lg[i]; if (v > mx) mx = v; }
+            mx = warp_max(mx);
+            const f32 sk = a.sinks[head + h];
+            if (sk > mx) mx = sk;
+            f32 ss = 0;
+            for (int i = lane; i < n; i += 32) { const f32 w = __ocml_exp_f32(lg[i] - mx); lg[i] = w; ss += w; }
+            ss = lane_sum<32>(ss) + __ocml_exp_f32(sk - mx);
+            if (lane == 0) invz[h] = ss > 0.0f ? 1.0f / ss : 0.0f;
+        }
     }
     barrier();
     {
-        f32 s0[8] = {}, s1[8] = {};
+        f32 s0[NH] = {}, s1[NH] = {};
         for (int i = 0; i < n; ++i) {
             const int qp = start + i;
             const f16* row = qp >= a.pos0 ? (const f16*)(a.fresh + (i64)(qp - a.pos0) * KEY_LEN * 2)
                                           : (const f16*)(a.ring + (i64)qp * KEY_LEN * 2);
             const f32 r0 = (f32)row[l], r1 = (f32)row[l + 256];
 #pragma unroll
-            for (int h = 0; h < 8; ++h) {
+            for (int h = 0; h < NH; ++h) {
                 const f32 w = logits[h][i] * invz[h];
                 s0[h] = __builtin_fmaf(w, r0, s0[h]); s1[h] = __builtin_fmaf(w, r1, s1[h]);
             }
         }
         f32* qout = const_cast<f32*>(a.q) + ((i64)t * HEADS_SWA + head) * KEY_LEN;
 #pragma unroll
-        for (int h = 0; h < 8; ++h) { qout[h * KEY_LEN + l] = s0[h]; qout[h * KEY_LEN + l + 256] = s1[h]; }
+        for (int h = 0; h < NH; ++h) { qout[h * KEY_LEN + l] = s0[h]; qout[h * KEY_LEN + l + 256] = s1[h]; }
     }
 }
+KERNEL WG(256) void p_attn_swa_wmma(PAttnSwaArgs a) { attn_swa_wmma_t<16>(a); }
+KERNEL WG(256) void p_attn_swa_wmma8(PAttnSwaArgs a) { attn_swa_wmma_t<8>(a); }
 
 // Matrix-unit sparse attention core: 4 heads per workgroup, 16 selected cells per wave tile.
-KERNEL WG(256) void p_attn_sparse_wmma(PAttnSparseArgs a) {
+// BOUNDED: the QK loop runs only the tiles over the first n * 4 cells and the last tile (the tail pool), with
+// n = min(n_cells, (pos0 + t) / KPOOL); the cells in between are sentinels in the selected list, so skipping them changes no bit.
+template <bool BOUNDED> DEV void attn_sparse_wmma_t(PAttnSparseArgs a) {
     LDS f16 qf[4][KEY_LEN];
     LDS f32 logits[4][TOP_K_CELLS];
     LDS f32 invz[4];
@@ -3350,8 +3357,14 @@ KERNEL WG(256) void p_attn_sparse_wmma(PAttnSparseArgs a) {
     }
     barrier();
     const int ntiles = (nc + 15) >> 4;
+    const int vis = (a.pos0 + t) / KPOOL;
+    const int nsel = nc < vis ? nc : vis;
+    const int pool_cells = nsel * KPOOL < nc ? nsel * KPOOL : nc;
+    const int pool_tiles = (pool_cells + 15) >> 4;
+    const int tail0 = nc >= KPOOL ? nc - KPOOL : nc;
 #pragma unroll 1
     for (int kt = wave; kt < ntiles; kt += 8) {
+        if (BOUNDED && kt >= pool_tiles && kt != ntiles - 1) continue;
         f32x8 acc = {0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll 1
         for (int k = 0; k < KEY_LEN; k += 16) {
@@ -3404,12 +3417,12 @@ KERNEL WG(256) void p_attn_sparse_wmma(PAttnSparseArgs a) {
         const int h = wave;
         f32* lg = logits[h];
         f32 mx = -__builtin_inff();
-        for (int c = lane; c < nc; c += 32) { const f32 v = lg[c]; if (v > mx) mx = v; }
+        for (int c = lane; c < nc; c += 32) { if (BOUNDED && c >= pool_cells && c < tail0) continue; const f32 v = lg[c]; if (v > mx) mx = v; }
         mx = warp_max(mx);
         const f32 sk = a.sinks[head + h];
         if (sk > mx) mx = sk;
         f32 ss = 0;
-        for (int c = lane; c < nc; c += 32) { const f32 w = __ocml_exp_f32(lg[c] - mx); lg[c] = w; ss += w; }
+        for (int c = lane; c < nc; c += 32) { if (BOUNDED && c >= pool_cells && c < tail0) continue; const f32 w = __ocml_exp_f32(lg[c] - mx); lg[c] = w; ss += w; }
         ss = lane_sum<32>(ss) + __ocml_exp_f32(sk - mx);
         if (lane == 0) invz[h] = ss > 0.0f ? 1.0f / ss : 0.0f;
     }
@@ -3431,6 +3444,8 @@ KERNEL WG(256) void p_attn_sparse_wmma(PAttnSparseArgs a) {
     qout[l] = s00; qout[l + 256] = s01; qout[KEY_LEN + l] = s10; qout[KEY_LEN + l + 256] = s11;
     qout[2 * KEY_LEN + l] = s20; qout[2 * KEY_LEN + l + 256] = s21; qout[3 * KEY_LEN + l] = s30; qout[3 * KEY_LEN + l + 256] = s31;
 }
+KERNEL WG(256) void p_attn_sparse_wmma(PAttnSparseArgs a) { attn_sparse_wmma_t<true>(a); }
+KERNEL WG(256) void p_attn_sparse_wmma_full(PAttnSparseArgs a) { attn_sparse_wmma_t<false>(a); }
 
 struct PVProjArgs { const f32* lat; const u8* vw; const u8* vs; f32* out; i32 heads, T; };
 KERNEL WG(256) void p_attn_v_wmma(PVProjArgs a) {
