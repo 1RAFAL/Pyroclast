@@ -7,6 +7,9 @@ services:
         CHIPS: ${CHIPS:-}
     image: pyroclast:local
     restart: unless-stopped
+    # Pyroclast does not handle SIGTERM, and as process 1 it would ignore it: without this,
+    # stopping waits 10 seconds and then kills it.
+    init: true
     # Host networking keeps Pyroclast's own default: it listens on 127.0.0.1 only.
     network_mode: host
     devices:

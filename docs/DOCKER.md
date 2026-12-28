@@ -32,7 +32,9 @@ The server answers at `http://127.0.0.1:8083/v1`.
 
 ## Good to know
 
-- **Memory:** set `RAM` and `MEM_LIMIT` to what your PC can spare. If the container reaches its limit it is stopped, and the rest of the PC stays usable.
+- **Memory:** set `RAM` and `MEM_LIMIT` to what your PC can spare. If the container reaches its limit it is stopped, and the rest of the PC stays usable. Keep `MEM_LIMIT` well above `RAM`, because parked chats and other buffers come on top of it, as in the example above.
+- **Build time:** without `CHIPS` the GPU code is built for all 13 supported chips, which takes longer.
+- **Network:** the container uses the host's network, which needs Linux. A `ports:` entry has no effect; change `PORT` instead.
 - **User:** the container runs as user 1000. Set `PUID` and `PGID` if yours differ, so that it can write the profile file beside the model.
 - **Other commands:** stop the server first (`docker compose down`), then for example:
 
