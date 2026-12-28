@@ -182,9 +182,15 @@ impl Gpu {
 }
 /// The card to use: the wanted one, else the largest supported one, graphics inside a processor last.
 fn choose(want: Option<usize>, all: Vec<Gpu>, built: impl Fn(&str) -> bool) -> Result<Gpu, String> {
-    let list = all.iter().map(|g| format!("\n  --gpu {}  {} ({}, {:.0} GiB){}", g.index, g.name, g.chip, g.total as f64 / (1u64 << 30) as f64, if built(&g.chip) { "" } else { "  not supported" })).collect::<String>();
+    // a build is for the cards of the PC it was made on, unless PYROCLAST_CHIPS said otherwise
+    let known = |c: &str| env!("PYROCLAST_ALL_CHIPS").split(',').any(|k| k == c);
+    let missing = all.iter().find(|g| want.map_or(true, |n| n == g.index as usize) && !built(&g.chip) && known(&g.chip)).map(|g| g.chip.clone());
+    let list = all.iter().map(|g| format!("\n  --gpu {}  {} ({}, {:.0} GiB){}", g.index, g.name, g.chip, g.total as f64 / (1u64 << 30) as f64, if built(&g.chip) { "" } else if known(&g.chip) { "  not in this build" } else { "  not supported" })).collect::<String>();
     let chips = CODES.iter().map(|c| c.0).collect::<Vec<_>>().join(", ");
-    let none = || format!("no supported graphics card. This program has GPU code for {chips} (RDNA 2, 3 and 4). Found:{}", if list.is_empty() { " no AMD card at all" } else { &list });
+    let none = || match &missing {
+        Some(c) => format!("this program was built for {chips} only, not for the card in this PC. Set PYROCLAST_CHIPS={c} and run cargo build --release again. Found:{list}"),
+        None => format!("no supported graphics card. This program has GPU code for {chips} (Pyroclast supports RDNA 2, 3 and 4). Found:{}", if list.is_empty() { " no AMD card at all" } else { &list }),
+    };
     match want {
         Some(n) => {
             let g = all.into_iter().find(|g| g.index as usize == n).ok_or_else(|| format!("--gpu {n}: there is no such card. Found:{list}"))?;
@@ -407,6 +413,15 @@ unsafe impl Send for Module {}
 unsafe impl Sync for Module {}
 impl Module {
     pub fn load(code: &[u8]) -> Result<Module, String> {
+        // A build with PYROCLAST_KERNELS embeds the kernels it did not build empty; say so instead of a HIP error.
+        if code.is_empty() {
+            let included = match gpu().codes() {
+                Some(c) => [("nemochonk", c.1), ("qwen4", c.2), ("probe", c.3), ("qwen4k", c.4), ("muse", c.5), ("qwen4n", c.6), ("qwen4k3", c.7), ("qwen4i", c.8), ("qwen4km", c.9), ("deepseek", c.10), ("qwen4f", c.11), ("qwen4a", c.12), ("nemochonka", c.13), ("nemochonki", c.14), ("qwen4g", c.15), ("deepseekm", c.16), ("nemochonkm", c.17)]
+                    .iter().filter(|(_, code)| !code.is_empty()).map(|(name, _)| *name).collect::<Vec<_>>().join(", "),
+                None => String::new(),
+            };
+            return Err(format!("this build does not contain the GPU kernels for this model: it was built with PYROCLAST_KERNELS (included: {included}). Rebuild without PYROCLAST_KERNELS, or add the kernels this model needs"));
+        }
         let mut m = null_mut();
         try_ck(unsafe { (api().hipModuleLoadData)(&mut m, code.as_ptr() as _) }, "hipModuleLoadData")?;
         Ok(Module(m))

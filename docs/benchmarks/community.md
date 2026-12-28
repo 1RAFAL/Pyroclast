@@ -10,7 +10,7 @@ Speeds that owners of other PCs posted in issues and pull requests, open and clo
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../img/community-dark.svg">
-  <img src="../img/community-light.svg" width="880" alt="Fastest speeds reported by users, in tokens per second. Qwen4 35B-A3B: RX 7900 XTX writes 255, reads 7,097; RX 7900 XT writes 221, reads 5,665; RX 9060 XT writes 172, reads 2,185; RX 9070 XT writes 150, reads 2,143; RX 6800 XT writes 110, reads 2,328. NemoChonk Nano 95B: RX 7900 XTX writes 172, reads 4,973; RX 9060 XT writes 124; RX 9070 XT writes 81, reads 5,063; RX 7800 XT writes 80, reads 2,961; RX 6800 XT writes 73, reads 1,574. Muse Glimmer 1.5 30B: RX 9070 XT writes 174, reads 1,488; RX 7900 XTX writes 159, reads 1,505; RX 7800 XT writes 126, reads 815; RX 9060 XT writes 117, reads 837; RX 7900 XT writes 102 to 107, reads 1,297; RX 6800 XT writes 61, reads 231.">
+  <img src="../img/community-light.svg" width="880" alt="Fastest speeds reported by users, in tokens per second. Qwen4 35B-A3B: RX 7900 XTX writes 255, reads 7,097; RX 7900 XT writes 221, reads 5,665; RX 9060 XT writes 172, reads 2,185; RX 9070 XT writes 150, reads 2,143; RX 6800 XT writes 110, reads 2,328. NemoChonk Nano 95B: RX 7900 XTX writes 172, reads 4,973; RX 9060 XT writes 124; RX 6950 XT writes 99, reads 1,665; RX 9070 XT writes 81, reads 5,063; RX 7800 XT writes 80, reads 2,961; RX 6800 XT writes 73, reads 1,574; RX 6800M writes 59, reads 757. Muse Glimmer 1.5 30B: RX 9070 XT writes 174, reads 1,488; RX 7900 XTX writes 159, reads 1,505; RX 7800 XT writes 126, reads 815; RX 9060 XT writes 117, reads 837; RX 7900 XT writes 102 to 107, reads 1,297; RX 6800 XT writes 61, reads 231. Qwen3.8-Flash-Next: RX 6800 XT writes 38, reads 925.">
 </picture>
 
 <!-- end of chart -->
@@ -42,9 +42,11 @@ How fast a model writes also depends on the text: code goes faster than a story.
 | --- | ---: | --- | ---: | --- |
 | RX 7900 XTX | **172** | MXFP4, [#73](https://github.com/AlienTekOrigin/Pyroclast/issues/73) | 4,973 (66K) | MXFP4, [#25](https://github.com/AlienTekOrigin/Pyroclast/issues/25) |
 | RX 9060 XT | **124** | IQ3_S, [#101](https://github.com/AlienTekOrigin/Pyroclast/issues/101) |  |  |
+| RX 6950 XT | **99** | MXFP4, [#120](https://github.com/AlienTekOrigin/Pyroclast/issues/120) | 1,665 (8K) | MXFP4, [#120](https://github.com/AlienTekOrigin/Pyroclast/issues/120) |
 | RX 9070 XT | **81** | MXFP4, [#77](https://github.com/AlienTekOrigin/Pyroclast/issues/77) | 5,063 (15K) | MXFP4, [#77](https://github.com/AlienTekOrigin/Pyroclast/issues/77) |
 | RX 7800 XT | **80** | file not named, [#49](https://github.com/AlienTekOrigin/Pyroclast/issues/49) | 2,961 (8K) | file not named, [#49](https://github.com/AlienTekOrigin/Pyroclast/issues/49) |
 | RX 6800 XT | **73** | MXFP4, [#26](https://github.com/AlienTekOrigin/Pyroclast/issues/26) | 1,574 (8K) | MXFP4, [#26](https://github.com/AlienTekOrigin/Pyroclast/issues/26) |
+| RX 6800M | **59** | GSQ-RCO IQ2_S, [#122](https://github.com/AlienTekOrigin/Pyroclast/issues/122) | 757 (8K) | GSQ-RCO IQ2_S, [#122](https://github.com/AlienTekOrigin/Pyroclast/issues/122) |
 
 **Muse Glimmer 1.5 30B**
 
@@ -56,6 +58,12 @@ How fast a model writes also depends on the text: code goes faster than a story.
 | RX 9060 XT | **117** | GSQ-RCO IQ3_S, [#76](https://github.com/AlienTekOrigin/Pyroclast/issues/76) | 837 (8K) | GSQ-RCO IQ3_S, [#76](https://github.com/AlienTekOrigin/Pyroclast/issues/76) |
 | RX 7900 XT | **102 to 107** | INT4, [#51](https://github.com/AlienTekOrigin/Pyroclast/issues/51) | 1,297 (4K) | INT4, [#51](https://github.com/AlienTekOrigin/Pyroclast/issues/51) |
 | RX 6800 XT | **61** | GSQ-RCO IQ3_XXS, [#70](https://github.com/AlienTekOrigin/Pyroclast/issues/70) | 231 (8K) | GSQ-RCO IQ3_XXS, [#70](https://github.com/AlienTekOrigin/Pyroclast/issues/70) |
+
+**Qwen3.8-Flash-Next**
+
+| Graphics card | Writes, tokens/s | File | Reads up to, tokens/s | File |
+| --- | ---: | --- | ---: | --- |
+| RX 6800 XT | **38** | GSQ-RCO IQ3_S, [#114](https://github.com/AlienTekOrigin/Pyroclast/issues/114) | 925 (32K) | GSQ-RCO IQ3_S, [#114](https://github.com/AlienTekOrigin/Pyroclast/issues/114) |
 
 <!-- end of summary -->
 
@@ -193,6 +201,16 @@ Fastest writing first; reports with reading only are at the end.
 | ---: | ---: | --- | --- | --- | --- | --- |
 | **117** | 837 (8K) | GSQ-RCO IQ3_S | Core i5-14600KF, 96 GB DDR4, Windows 11 | 0.5.12 | `bench` | [#76](https://github.com/AlienTekOrigin/Pyroclast/issues/76), dsErickOD |
 
+### RX 6950 XT
+
+16 GB, RDNA 2
+
+**NemoChonk Nano 95B**
+
+| Writes | Reads up to | File | PC | Pyroclast | How it was measured | Report |
+| ---: | ---: | --- | --- | --- | --- | --- |
+| **99** | 1,665 (8K) | MXFP4 | Ryzen 7 5800X3D, 64 GB, Debian 13 | 0.6.25 | `bench`, middle one of three rounds | [#120](https://github.com/AlienTekOrigin/Pyroclast/issues/120), boerak |
+
 ### RX 6800 XT
 
 16 GB, RDNA 2
@@ -214,6 +232,22 @@ Fastest writing first; reports with reading only are at the end.
 | Writes | Reads up to | File | PC | Pyroclast | How it was measured | Report |
 | ---: | ---: | --- | --- | --- | --- | --- |
 | **61** | 231 (8K) | GSQ-RCO IQ3_XXS | Ryzen 7 5800X3D, 96 GB, Windows 10 | 0.5.11 | `bench`. After 32K: reads 141, writes 39 | [#70](https://github.com/AlienTekOrigin/Pyroclast/issues/70), maxrightgame |
+
+**Qwen3.8-Flash-Next**
+
+| Writes | Reads up to | File | PC | Pyroclast | How it was measured | Report |
+| ---: | ---: | --- | --- | --- | --- | --- |
+| **38** | 925 (32K) | GSQ-RCO IQ3_S | Ryzen 7 5800X3D, 96 GB, Windows 10 | 0.6.25 | `bench`, word table on the SSD. After 32K: writes 29 | [#114](https://github.com/AlienTekOrigin/Pyroclast/issues/114), maxrightgame |
+
+### RX 6800M
+
+12 GB, RDNA 2, in laptops
+
+**NemoChonk Nano 95B**
+
+| Writes | Reads up to | File | PC | Pyroclast | How it was measured | Report |
+| ---: | ---: | --- | --- | --- | --- | --- |
+| **59** | 757 (8K) | GSQ-RCO IQ2_S | Laptop, Ryzen 9 5900HX, 32 GB DDR4, openSUSE Leap 16 | 0.6.25 | `bench`, middle one of three rounds. On the page, with `--kv k6v4`: reads 15K at 983 | [#122](https://github.com/AlienTekOrigin/Pyroclast/issues/122), mamei16 |
 
 <!-- end of cards -->
 
