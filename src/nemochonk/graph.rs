@@ -56,7 +56,9 @@ const TOPN: usize = 2048;
 fn search_keys(n: usize) -> usize { (n / 512).next_power_of_two().clamp(16, 128) }
 const DOTS: usize = 8; // keys per group of a_dot while writing: a wave reads its keys one after another, so short rows of them wait less
 const SHARES: bool = false; // no kernels for it
-const DRAFT_WORTH: f32 = 0.5; // a draft expert in VRAM only makes a guess better, a main one saves the CPU its work
+/// A draft expert in VRAM makes guesses better, a main one saves the CPU its work. With 16 GB (simulated) 0.5 left 16% of the draft head's experts there
+/// and 47 guesses in 100 right, 2.0 has 75% and 59: 170 instead of 154 tok/s. With 24 GB all of them are there either way.
+const DRAFT_WORTH: f32 = 2.0;
 const DRAFT_LEAVES: bool = false;
 const VT: usize = 8; // most tokens in one decode pass: one real token and the guesses
 const DRAFTS: usize = 3; // guesses in a row from the draft head; text that was seen before may fill the whole pass
