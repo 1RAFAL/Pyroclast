@@ -1485,7 +1485,7 @@ fn prompt_parity(l: &mut Lab) {
     let px = l.up(&x);
     let pd = l.room(rows * 4);
     let pp = l.room(VT * rows * 4);
-    for t in [2usize, 5, 16] {
+    for t in [1usize, 2, 5, 16] {
         let mut want = vec![];
         for i in 0..t {
             l.run("d_q8", (rows / 8, 1), 256, &Q8Args { w: pw1, s: ps1, x: px + (i * k * 4) as Ptr, y: pd, k: k as i32, rows: rows as i32, scale: 1.25, bias: 0 });
@@ -1496,7 +1496,7 @@ fn prompt_parity(l: &mut Lab) {
     }
     let gd = l.room(rows * 4);
     let gp = l.room(VT * rows * 4);
-    for t in [2usize, 5, 16] {
+    for t in [1usize, 2, 5, 16] {
         let mut want = vec![];
         for i in 0..t {
             l.run("d_q8_glu", (rows / 8, 1), 256, &Q8GluArgs { gw: pw1, gs: ps1, uw: pw2, us: ps2, x: px + (i * k * 4) as Ptr, mid: gd, k: k as i32, rows: rows as i32 });
@@ -1509,7 +1509,7 @@ fn prompt_parity(l: &mut Lab) {
     let pfw = l.up(&fw);
     let fd = l.room(rows * 4);
     let fp = l.room(VT * rows * 4);
-    for t in [2usize, 5, 16] {
+    for t in [1usize, 2, 5, 16] {
         let mut want = vec![];
         for i in 0..t {
             l.run("d_f32_rows", (rows / 8, 1), 256, &F32RowsArgs { w: pfw, x: px + (i * k * 4) as Ptr, y: fd, k: k as i32, rows: rows as i32 });

@@ -292,14 +292,22 @@ impl Engine {
         let turns = sc.turns_sparse;
         let proj = |mat: &model::Mat, x: Ptr, y: Ptr, width: usize, rows: usize, t: usize| {
             if mat.fmt == 0 {
-                s.launch(k.p_q8, (rows.div_ceil(16) as u32, 1), 256, &P8Args { w: mat.w, s: mat.s, x, y, bias: 0, k: width as i32, rows: rows as i32, t: t as i32, scale: 1.0 });
+                if t == 1 {
+                    s.launch(k.d_q8, (rows.div_ceil(8) as u32, 1), 256, &Q8Args { w: mat.w, s: mat.s, x, y, k: width as i32, rows: rows as i32, scale: 1.0, bias: 0 });
+                } else {
+                    s.launch(k.p_q8, (rows.div_ceil(16) as u32, 1), 256, &P8Args { w: mat.w, s: mat.s, x, y, bias: 0, k: width as i32, rows: rows as i32, t: t as i32, scale: 1.0 });
+                }
             } else {
                 s.launch(k.p_any, (rows.div_ceil(8) as u32, 1), 256, &PAnyArgs { w: mat.w, x, y, bias: 0, fmt: mat.fmt, k: width as i32, rows: rows as i32, t: t as i32, stride: rows as i32, scale: 1.0 });
             }
         };
         let glu = |g: &model::Mat, u: &model::Mat, x: Ptr, mid: Ptr, width: usize, rows: usize, t: usize| {
             if g.fmt == 0 && u.fmt == 0 {
-                s.launch(k.p_q8_glu, (rows.div_ceil(8) as u32, 1), 256, &P8GluArgs { gw: g.w, gs: g.s, uw: u.w, us: u.s, x, mid, k: width as i32, rows: rows as i32, t: t as i32 });
+                if t == 1 {
+                    s.launch(k.d_q8_glu, (rows.div_ceil(8) as u32, 1), 256, &Q8GluArgs { gw: g.w, gs: g.s, uw: u.w, us: u.s, x, mid, k: width as i32, rows: rows as i32 });
+                } else {
+                    s.launch(k.p_q8_glu, (rows.div_ceil(8) as u32, 1), 256, &P8GluArgs { gw: g.w, gs: g.s, uw: u.w, us: u.s, x, mid, k: width as i32, rows: rows as i32, t: t as i32 });
+                }
             } else {
                 s.launch(k.p_any_glu, (rows.div_ceil(8) as u32, 1), 256, &PAnyGluArgs { gw: g.w, uw: u.w, x, mid, gfmt: g.fmt, ufmt: u.fmt, k: width as i32, rows: rows as i32, t: t as i32 });
             }
@@ -363,7 +371,7 @@ impl Engine {
             proj(&d.corr_down, sc.dl_corr_mid, sc.dl_corr_low, H, draft::RANK, 1);
             let scale = d.corr_scale[step];
             if d.corr_out.fmt == 0 {
-                s.launch(k.p_q8, (model::VOCAB.div_ceil(16) as u32, 1), 256, &P8Args { w: d.corr_out.w, s: d.corr_out.s, x: sc.dl_corr_low, y: sc.dl_delta, bias: 0, k: draft::RANK as i32, rows: model::VOCAB as i32, t: 1, scale });
+                s.launch(k.d_q8, (model::VOCAB.div_ceil(8) as u32, 1), 256, &Q8Args { w: d.corr_out.w, s: d.corr_out.s, x: sc.dl_corr_low, y: sc.dl_delta, k: draft::RANK as i32, rows: model::VOCAB as i32, scale, bias: 0 });
             } else {
                 s.launch(k.p_any, (model::VOCAB.div_ceil(8) as u32, 1), 256, &PAnyArgs { w: d.corr_out.w, x: sc.dl_corr_low, y: sc.dl_delta, bias: 0, fmt: d.corr_out.fmt, k: draft::RANK as i32, rows: model::VOCAB as i32, t: 1, stride: model::VOCAB as i32, scale });
             }
@@ -644,7 +652,11 @@ impl Engine {
             s.launch(k.d_rms_norm, (n as u32, 1), 256, &RmsArgs { x, w, y, n: width as i32, rows: n as i32, eps: NORM_EPS as f32 });
         };
         let proj = |w: &model::Mat, x: Ptr, y: Ptr, width: usize, rows: usize| {
-            s.launch(k.p_q8, (rows.div_ceil(16) as u32, 1), 256, &P8Args { w: w.w, s: w.s, x, y, bias: 0, k: width as i32, rows: rows as i32, t: n as i32, scale: 1.0 });
+            if w.fmt == 0 && n == 1 {
+                s.launch(k.d_q8, (rows.div_ceil(8) as u32, 1), 256, &Q8Args { w: w.w, s: w.s, x, y, k: width as i32, rows: rows as i32, scale: 1.0, bias: 0 });
+            } else {
+                s.launch(k.p_q8, (rows.div_ceil(16) as u32, 1), 256, &P8Args { w: w.w, s: w.s, x, y, bias: 0, k: width as i32, rows: rows as i32, t: n as i32, scale: 1.0 });
+            }
         };
         s.launch(k.d_draft_embed, (n as u32, 1), 128, &DraftEmbedArgs { table: m.embed_dev, ids, y: sc.dl_h, t: n as i32, fmt: m.embed_fmt });
         norm(sc.dl_h, nx.enorm, sc.dl_xn, H);
@@ -674,7 +686,11 @@ impl Engine {
             s.launch(k.d_rms_norm, (1, 1), 256, &RmsArgs { x, w, y, n: width as i32, rows: 1, eps: NORM_EPS as f32 });
         };
         let proj = |w: &model::Mat, x: Ptr, y: Ptr, width: usize, rows: usize| {
-            s.launch(k.p_q8, (rows.div_ceil(16) as u32, 1), 256, &P8Args { w: w.w, s: w.s, x, y, bias: 0, k: width as i32, rows: rows as i32, t: 1, scale: 1.0 });
+            if w.fmt == 0 {
+                s.launch(k.d_q8, (rows.div_ceil(8) as u32, 1), 256, &Q8Args { w: w.w, s: w.s, x, y, k: width as i32, rows: rows as i32, scale: 1.0, bias: 0 });
+            } else {
+                s.launch(k.p_q8, (rows.div_ceil(16) as u32, 1), 256, &P8Args { w: w.w, s: w.s, x, y, bias: 0, k: width as i32, rows: rows as i32, t: 1, scale: 1.0 });
+            }
         };
         s.launch(k.d_draft_embed, (1, 1), 128, &DraftEmbedArgs { table: m.embed_dev, ids, y: sc.dl_embed, t: 1, fmt: m.embed_fmt });
         norm1(sc.dl_embed, nx.enorm, sc.dl_h, H);
@@ -726,7 +742,7 @@ impl Engine {
         s.launch(k.d_add, (H.div_ceil(256) as u32, 1), 256, &AddArgs { a: sc.dl_fused, b: sc.dl_ffn_out, n: H as i32 });
         norm1(sc.dl_fused, nx.ffn_norm, sc.dl_xn, H);
         proj(&nx.moe.routed_down, sc.dl_xn, sc.dl_attn_lat, H, LATENT);
-        s.launch(k.p_f32_rows, (EXPERTS.div_ceil(8) as u32, 1), 256, &PF32Args { w: nx.moe.router, x: sc.dl_xn, y: sc.route_logits, k: H as i32, rows: EXPERTS as i32, t: 1 });
+        s.launch(k.d_f32_rows, (EXPERTS.div_ceil(8) as u32, 1), 256, &F32RowsArgs { w: nx.moe.router, x: sc.dl_xn, y: sc.route_logits, k: H as i32, rows: EXPERTS as i32 });
         let mut lat_in = vec![0f32; LATENT];
         let mut logits = vec![0f32; EXPERTS];
         let mut bias = vec![0f32; EXPERTS];
@@ -751,7 +767,7 @@ impl Engine {
         }
         s.copy_h2d(sc.dl_attn_lat, lat_out.as_ptr() as _, LATENT * 4);
         proj(&nx.moe.routed_up, sc.dl_attn_lat, sc.dl_attn_out, LATENT, H);
-        s.launch(k.p_q8_glu, (M.div_ceil(8) as u32, 1), 256, &P8GluArgs { gw: nx.moe.shared_gate.w, gs: nx.moe.shared_gate.s, uw: nx.moe.shared_up.w, us: nx.moe.shared_up.s, x: sc.dl_xn, mid: sc.dl_mid, k: H as i32, rows: M as i32, t: 1 });
+        s.launch(k.d_q8_glu, (M.div_ceil(8) as u32, 1), 256, &Q8GluArgs { gw: nx.moe.shared_gate.w, gs: nx.moe.shared_gate.s, uw: nx.moe.shared_up.w, us: nx.moe.shared_up.s, x: sc.dl_xn, mid: sc.dl_mid, k: H as i32, rows: M as i32 });
         proj(&nx.moe.shared_down, sc.dl_mid, sc.dl_ffn_out, M, H);
         s.launch(k.d_add, (H.div_ceil(256) as u32, 1), 256, &AddArgs { a: sc.dl_attn_out, b: sc.dl_ffn_out, n: H as i32 });
         norm1(sc.dl_attn_out, nx.post_ffw_norm, sc.dl_ffn_out, H);
@@ -824,14 +840,22 @@ impl Engine {
         let (s, k) = (self.main, self.k);
         let proj = |m: &model::Mat, x: Ptr, y: Ptr, bias: Ptr, width: usize, rows: usize, t: usize| {
             if m.fmt == 0 {
-                s.launch(k.p_q8, (rows.div_ceil(16) as u32, 1), 256, &P8Args { w: m.w, s: m.s, x, y, bias, k: width as i32, rows: rows as i32, t: t as i32, scale: 1.0 });
+                if t == 1 {
+                    s.launch(k.d_q8, (rows.div_ceil(8) as u32, 1), 256, &Q8Args { w: m.w, s: m.s, x, y, k: width as i32, rows: rows as i32, scale: 1.0, bias });
+                } else {
+                    s.launch(k.p_q8, (rows.div_ceil(16) as u32, 1), 256, &P8Args { w: m.w, s: m.s, x, y, bias, k: width as i32, rows: rows as i32, t: t as i32, scale: 1.0 });
+                }
             } else {
                 s.launch(k.p_any, (rows.div_ceil(8) as u32, 1), 256, &PAnyArgs { w: m.w, x, y, bias, fmt: m.fmt, k: width as i32, rows: rows as i32, t: t as i32, stride: rows as i32, scale: 1.0 });
             }
         };
         let glu = |g: &model::Mat, u: &model::Mat, x: Ptr, mid: Ptr, width: usize, rows: usize, t: usize| {
             if g.fmt == 0 && u.fmt == 0 {
-                s.launch(k.p_q8_glu, (rows.div_ceil(8) as u32, 1), 256, &P8GluArgs { gw: g.w, gs: g.s, uw: u.w, us: u.s, x, mid, k: width as i32, rows: rows as i32, t: t as i32 });
+                if t == 1 {
+                    s.launch(k.d_q8_glu, (rows.div_ceil(8) as u32, 1), 256, &Q8GluArgs { gw: g.w, gs: g.s, uw: u.w, us: u.s, x, mid, k: width as i32, rows: rows as i32 });
+                } else {
+                    s.launch(k.p_q8_glu, (rows.div_ceil(8) as u32, 1), 256, &P8GluArgs { gw: g.w, gs: g.s, uw: u.w, us: u.s, x, mid, k: width as i32, rows: rows as i32, t: t as i32 });
+                }
             } else {
                 s.launch(k.p_any_glu, (rows.div_ceil(8) as u32, 1), 256, &PAnyGluArgs { gw: g.w, uw: u.w, x, mid, gfmt: g.fmt, ufmt: u.fmt, k: width as i32, rows: rows as i32, t: t as i32 });
             }
@@ -970,7 +994,11 @@ impl Engine {
                     ffn_src = sc.ffn_out;
                 }
                 Ffn::Moe(moe) => {
-                    s.launch(k.p_f32_rows, ((EXPERTS / 8) as u32, 1), 256, &PF32Args { w: moe.router, x: sc.xn, y: sc.route_logits, k: H as i32, rows: EXPERTS as i32, t: n as i32 });
+                    if n == 1 {
+                        s.launch(k.d_f32_rows, ((EXPERTS / 8) as u32, 1), 256, &F32RowsArgs { w: moe.router, x: sc.xn, y: sc.route_logits, k: H as i32, rows: EXPERTS as i32 });
+                    } else {
+                        s.launch(k.p_f32_rows, ((EXPERTS / 8) as u32, 1), 256, &PF32Args { w: moe.router, x: sc.xn, y: sc.route_logits, k: H as i32, rows: EXPERTS as i32, t: n as i32 });
+                    }
                     proj(&moe.routed_down, sc.xn, sc.latf, 0, H, LATENT, n);
                     let mi = b - 1;
                     let kind = model::Model::kernel_kind(model.kinds[mi]);
