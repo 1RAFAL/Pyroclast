@@ -1,6 +1,8 @@
 # Pyroclast on Linux in a container, for an AMD Radeon card. See docs/DOCKER.md.
-# AMD's ROCm image is large (about 23 GB on disk); it is used both to build and to run.
+# AMD's ROCm image is large (about 23 GB on disk). It is needed to build. The image that runs holds only the
+# libraries the server uses.
 ARG ROCM_IMAGE=rocm/dev-ubuntu-24.04:10.2.0-full@sha256:21801c0ba1bc4aba31f81ab11fe576c43daa7f2c7f42bac7baaa4d2f75273f86
+ARG BASE_IMAGE=ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
 
 FROM ${ROCM_IMAGE} AS base
 ENV PYROCLAST_ROCM=/opt/rocm/core-10.2
@@ -17,6 +19,19 @@ COPY . .
 ARG CHIPS=
 RUN if [ -n "$CHIPS" ]; then export PYROCLAST_CHIPS="$CHIPS"; fi; cargo build --release
 
-FROM base
+# The whole ROCm image with Pyroclast in it, in case the small one lacks something: --target full
+FROM base AS full
+COPY --from=build /build/target/release/pyroclast /usr/local/bin/pyroclast
+ENTRYPOINT ["pyroclast"]
+
+# The HIP runtime and what it loads, without compilers and headers.
+FROM base AS rocm-runtime
+RUN set -e; mkdir -p /runtime$PYROCLAST_ROCM/lib; cd $PYROCLAST_ROCM/lib; \
+    cp -a libamdhip64.so* libhsa-runtime64.so* libamd_comgr.so* libhsa-amd-aqlprofile64.so* \
+          librocprofiler-register.so* librocm_kpack.so* rocm_sysdeps /runtime$PYROCLAST_ROCM/lib/
+
+FROM ${BASE_IMAGE} AS runtime
+ENV PYROCLAST_ROCM=/opt/rocm/core-10.2
+COPY --from=rocm-runtime /runtime/ /
 COPY --from=build /build/target/release/pyroclast /usr/local/bin/pyroclast
 ENTRYPOINT ["pyroclast"]

@@ -2,7 +2,7 @@
 
 Runs the server without installing ROCm or Rust on the host. The host needs the `amdgpu` driver and Docker with Compose.
 
-The image is built on AMD's `rocm/dev-ubuntu-24.04:10.2.0-full`: a download of about 9 GB, about 23 GB on disk.
+The image that runs is about 440 MB: Ubuntu 24.04 with the HIP runtime and Pyroclast. Building it needs AMD's `rocm/dev-ubuntu-24.04:10.2.0-full`, a download of about 9 GB and about 23 GB on disk. Docker keeps that image until you remove it.
 
 ## Start
 
@@ -27,6 +27,7 @@ The server answers at `http://127.0.0.1:8083/v1`.
 ## Good to know
 
 - **Memory:** set `RAM` and `MEM_LIMIT` to what your PC can spare. If the container reaches its limit it is stopped, and the rest of the PC stays usable. Keep `MEM_LIMIT` well above `RAM`, because parked chats and other buffers come on top of it, as in the example above.
+- **Full image:** if the small image lacks something your card or your use needs, set `TARGET=full` in `.env` and build again. That keeps the whole ROCm image, about 23 GB.
 - **Build time:** without `CHIPS` the GPU code is built for all 13 supported chips, which takes longer.
 - **Network:** the container uses the host's network, which needs Linux. A `ports:` entry has no effect; change `PORT` instead.
 - **User:** the container runs as user 1000. Set `PUID` and `PGID` if yours differ, so that it can write the profile file beside the model.
@@ -39,4 +40,4 @@ The server answers at `http://127.0.0.1:8083/v1`.
   docker compose run --rm pyroclast bench --pp 8000 --tg 256 $M
   ```
 - **Tested** on an RX 7900 XTX with Arch Linux as the host, with NemoChonk.
-- **Not covered:** the page in the browser (`pyroclast ui`), its saved chats and settings, and pictures (they need Python's Pillow in the image).
+- **Not covered:** the page in the browser, `pyroclast ui`, its saved chats and settings, and pictures. Pictures need Python and Pillow, which neither image installs.

@@ -3,6 +3,8 @@ services:
   pyroclast:
     build:
       context: .
+      # "full" keeps the whole ROCm image, see docs/DOCKER.md
+      target: ${TARGET:-runtime}
       args:
         CHIPS: ${CHIPS:-}
     image: pyroclast:local
