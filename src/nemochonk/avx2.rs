@@ -90,19 +90,24 @@ static PICK: [[u8; 8]; 256] = {
     }
     t
 };
-/// Piece `q` of the second layer: rows q * 128 .. + 128. Reads only the columns whose input is not zero.
+/// The columns of `inter` that are not zero, in order, into `list`. `list` has room for `I + 16` numbers; only the first return value are filled.
 #[target_feature(enable = "avx2,fma")]
-pub unsafe fn layer2(e: *const u8, inter: *const f32, q: usize, out: *mut f32) {
-    let w = e.add(W_NIB + W_SCL + q * I * 64);
-    let s = e.add(2 * W_NIB + W_SCL + q * I / 32 * ROWS);
-    let mut list = [0i32; I + 16];
+pub unsafe fn columns(inter: *const f32, list: *mut i32) -> usize {
     let mut n = 0;
     for i in (0..I).step_by(8) {
         let k = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_NEQ_UQ>(_mm256_loadu_ps(inter.add(i)), _mm256_setzero_ps())) as usize;
         let at = _mm256_cvtepu8_epi32(_mm_loadl_epi64(PICK[k].as_ptr() as _));
-        _mm256_storeu_si256(list.as_mut_ptr().add(n) as _, _mm256_add_epi32(at, _mm256_set1_epi32(i as i32)));
+        _mm256_storeu_si256(list.add(n) as _, _mm256_add_epi32(at, _mm256_set1_epi32(i as i32)));
         n += k.count_ones() as usize;
     }
+    n
+}
+/// Piece `q` of the second layer: rows q * 128 .. + 128, with the columns `list[..n]` built by `columns`.
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn layer2_cols(e: *const u8, inter: *const f32, list: *const i32, n: usize, q: usize, out: *mut f32) {
+    let w = e.add(W_NIB + W_SCL + q * I * 64);
+    let s = e.add(2 * W_NIB + W_SCL + q * I / 32 * ROWS);
+    let list = std::slice::from_raw_parts(list, n);
     const AHEAD: usize = 40; // columns
     for &c in &list[..n.min(AHEAD)] { _mm_prefetch::<_MM_HINT_T0>(w.add(c as usize * 64) as _); }
     // the bytes of eight rows' scales as pack2 leaves them -> rows 16 j .. + 16, then rows 16 j + 64 .. + 16
@@ -136,6 +141,14 @@ pub unsafe fn layer2(e: *const u8, inter: *const f32, q: usize, out: *mut f32) {
         _mm256_storeu_ps(out.add(q * ROWS + j * 16), v[0]);
         _mm256_storeu_ps(out.add(q * ROWS + j * 16 + 8), v[1]);
     }
+}
+/// Piece `q` of the second layer: rows q * 128 .. + 128. Reads only the columns whose input is not zero.
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn layer2(e: *const u8, inter: *const f32, q: usize, out: *mut f32) {
+    let mut list = std::mem::MaybeUninit::<[i32; I + 16]>::uninit();
+    let list = list.as_mut_ptr() as *mut i32;
+    let n = columns(inter, list);
+    layer2_cols(e, inter, list, n, q, out);
 }
 
 /// The products of R rows with T tokens, `k` columns. Every product is the sum of 64 running sums, as in avx512.rs; they take turns by
@@ -258,14 +271,9 @@ pub unsafe fn second<const TY: u32>(m: *const u8, inter: *const f32, q: usize, o
     let sc = m.add(kq::sc_at(N) + q * (I / 32) * 256);
     let sup = m.add(kq::sup_at(N) + q * (I / 256) * 512);
     let ext = m.add(kq::ext_at(N) + q * I * extra);
-    let mut list = [0i32; I + 16];
-    let mut n = 0;
-    for i in (0..I).step_by(8) {
-        let k = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_NEQ_UQ>(_mm256_loadu_ps(inter.add(i)), _mm256_setzero_ps())) as usize;
-        let at = _mm256_cvtepu8_epi32(_mm_loadl_epi64(PICK[k].as_ptr() as _));
-        _mm256_storeu_si256(list.as_mut_ptr().add(n) as _, _mm256_add_epi32(at, _mm256_set1_epi32(i as i32)));
-        n += k.count_ones() as usize;
-    }
+    let mut list = std::mem::MaybeUninit::<[i32; I + 16]>::uninit();
+    let n = columns(inter, list.as_mut_ptr() as *mut i32);
+    let list = std::slice::from_raw_parts(list.as_mut_ptr() as *const i32, n);
     const AHEAD: usize = 40; // columns
     let ahead = |c: i32| { _mm_prefetch::<_MM_HINT_T0>(w.add(c as usize * 64) as _); if extra > 0 { _mm_prefetch::<_MM_HINT_T0>(ext.add(c as usize * extra) as _); } };
     for &c in &list[..n.min(AHEAD)] { ahead(c); }

@@ -3,7 +3,7 @@
 //
 // The first matrix comes first in a slot. It lies like those of Qwen4's experts (kq.rs, in tiles), the second column by column, because
 // five of six columns meet a zero and are never read: how is in kernels/anyx.h. In MXFP4 both lie as in files with nothing else.
-use super::experts::{pack2, I, L, PIECES, ROWS, W_NIB, W_SCL};
+use super::experts::{pack2, second_all, Columns, I, L, PIECES, ROWS, W_NIB, W_SCL};
 use super::{avx2, avx512};
 use crate::cpu::wide;
 use crate::gguf::{IQ3_S, IQ4_XS, MXFP4, Q2_K, Q3_K, Q4_0, Q4_K, Q5_0, Q5_K, Q6_K, Q8_0};
@@ -126,6 +126,15 @@ pub unsafe fn expert(e: *const u8, kind: usize, lat: &[*const f32], out: &[*mut 
     if ty == MXFP4 { if wide() { avx512::gemm::<KB>(e, e.add(W_NIB), lat, I, &mid) } else { avx2::gemm::<KB>(e, e.add(W_NIB), lat, I, &mid) } }
     else { for (x, y) in lat.chunks(32).zip(mid.chunks(32)) { with!(ty, many, (x, y), e); } }
     for m in &mid { if wide() { avx512::act(*m, I) } else { avx2::act(*m, I) } }
+    let t2 = types(kind)[1];
+    if t2 == MXFP4 {
+        let base = e.add(second_at(kind)).wrapping_sub(W_NIB + W_SCL);
+        let mids: Vec<*const f32> = mid.iter().map(|&m| m as *const f32).collect();
+        let mut cols: Vec<Columns> = (0..mid.len()).map(|_| Columns::empty()).collect();
+        for (c, m) in cols.iter_mut().zip(&mid) { c.build(*m); }
+        second_all(base, &mids, &cols, out);
+        return;
+    }
     for q in 0..PIECES { for (m, o) in mid.iter().zip(out) { layer2(e, kind, *m, q, *o); } }
 }
 
