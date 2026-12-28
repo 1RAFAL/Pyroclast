@@ -271,13 +271,13 @@ pub fn recipient(head: &str) -> Option<&str> {
     let rest = head.trim().strip_prefix("assistant")?;
     Some(rest.trim().strip_prefix("to=").unwrap_or("").split_whitespace().next().unwrap_or("user"))
 }
-/// The calls in a message to the tool `to`, as name and JSON arguments. `whole`: the model ended the message itself.
 /// Map a namespaced tool name ("exec.exec", "functions.exec") to the declared tool.
 fn declared(name: &str, schemas: &[(String, J)]) -> String {
     if schemas.iter().any(|t| t.0 == name) { return name.to_string(); }
     name.rsplit('.').find(|part| schemas.iter().any(|t| t.0 == *part)).unwrap_or(name).to_string()
 }
 
+/// The calls in a message to the tool `to`, as name and JSON arguments. `whole`: the model ended the message itself.
 pub fn calls(raw: &str, to: &str, schemas: &[(String, J)], whole: bool) -> Vec<(String, String)> {
     const OPEN: &str = "<atem:invoke name=\"";
     const PARAMETER: &str = "<atem:parameter name=\"";

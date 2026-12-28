@@ -20,7 +20,8 @@ KERNEL WG(128) void j_prep(JointArgs j) {
     const f32 k = rsqrt((r[0] + r[1] + r[2] + r[3]) * (1.0f / HD) + 1e-5f);
     f32 o = x * k * (key < 0 ? a.wq : a.wk)[d];
     if (a.turns) {
-        const f32 mate = as_f32(xmask<1>(as_u32(o)));
+        f32 mate = as_f32(xmask<1>(as_u32(o)));
+        __asm__ volatile("" : "+v"(mate));               // as in a_prep
         const double turn = (double)pos * a.turns[d >> 1];
         const f32 angle = (f32)(turn - __builtin_floor(turn)) * 6.283185307179586f;
         const f32 sn = __ocml_sin_f32(angle), cs = __ocml_cos_f32(angle);
