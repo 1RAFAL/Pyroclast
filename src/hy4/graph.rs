@@ -157,22 +157,30 @@ impl Scratch {
         } else {
             (self.snap, self.dl_h, self.dl_xn, self.dl_qr_raw, self.dl_qr, self.dl_qraw, self.dl_qcur, self.dl_kvraw, self.dl_kvchunk, self.dl_attn_lat, self.dl_gate, self.dl_attn_out, self.dl_mid, self.dl_ffn_out, self.dl_out, self.dl_fusion, self.dl_fused, self.dl_cnorm, self.dl_corr_mid, self.dl_corr_low, self.dl_delta, self.dl_embed, self.dl_ids, self.dl_prev_tok, self.dl_toks, self.dl_conf, self.n_hid)
         };
+        // Buffers whose lifetimes do not overlap share one allocation: ffn_io holds attn_out, ffn_out, shared_out, pic_buf and eng_norm; ffn_mid uses part; expert_mid and part use the attention buffers; eng_kv uses qraw.
+        let ffn_io = g(get, n * H);
+        let attn_region = g(get, n * (HEADS_SWA * KEY_LEN + HEADS_SWA * VAL_MLA));
+        let qcur = attn_region;
+        let attn_lat = attn_region + (n * HEADS_SWA * KEY_LEN * 4) as Ptr;
+        let qraw = g(get, n * HEADS_SWA * KEY_MLA);
+        let expert_mid = attn_region;
+        let part = attn_region + (n * KX * M * 4) as Ptr;
         let s = Scratch {
             hist, meta, cnt, red, vocab, token, list, groups, tasks, xa: g(get, n * H), lat: latf,
             ctx: if init { ctx } else { self.ctx }, swa, sparse, indexer, n_sparse, n_indexer, turns_sparse, turns_swa,
             st: g(get, n * 4 * H), cur: g(get, n * H), cur2: g(get, n * H), xn: g(get, n * H),
             mix1: g(get, n * 8), mix2: g(get, n * 8),
-            qr_raw: g(get, n * QR), qr: g(get, n * QR), qraw: g(get, n * HEADS_SWA * KEY_MLA), qcur: g(get, n * HEADS_SWA * KEY_LEN), kvraw: g(get, n * KEY_LEN),
-            attn_lat: g(get, n * HEADS_SWA * VAL_MLA), gate_logits: g(get, n * HEADS_SWA * VAL_MLA), attn_out: g(get, n * H),
-            ffn_mid: g(get, n * DENSE_FFN), ffn_out: g(get, n * H), shared_mid: g(get, n * M),
-            latf, lat_out: g(get, n * LATENT), routed_full: g(get, n * H), shared_out: g(get, n * H),
+            qr_raw: g(get, n * QR), qr: g(get, n * QR), qraw, qcur, kvraw: g(get, n * KEY_LEN),
+            attn_lat, gate_logits: g(get, n * HEADS_SWA * VAL_MLA), attn_out: ffn_io,
+            ffn_mid: part, ffn_out: ffn_io, shared_mid: g(get, n * M),
+            latf, lat_out: g(get, n * LATENT), routed_full: g(get, n * H), shared_out: ffn_io,
             route_logits: g(get, n * EXPERTS), route, cur_h: g(get, n * H),
-            eng_norm: g(get, n * 16 * ENGRAM_ROW), eng_kv: g(get, n * 5 * H), valid: g(get, n * 16), eng_rows: get(n * NEAR_BYTES),
+            eng_norm: ffn_io, eng_kv: qraw, valid: g(get, n * 16), eng_rows: get(n * NEAR_BYTES),
             idx_ik_raw: g(get, n * INDEXER_KEY), idx_ik: g(get, n * INDEXER_KEY), idx_q: g(get, n * INDEXER_HEADS * INDEXER_KEY), idx_w: g(get, n * INDEXER_HEADS),
             pool_raw, pool_norm, pool_keys, pool_cells, pool_mask, pool_pos,
             tail: g(get, n * 4), scores: g(get, maxp * n), selected: g(get, n * TOP_K), kv_chunk: get(n * KEY_LEN * 2), chunk_pos: g(get, n * 3), chunk_start: g(get, n),
-            pic_buf: g(get, n * H), swa_work,
-            expert_mid: g(get, n * KX * M), expert_out, part: g(get, n * KX * LATENT),
+            pic_buf: ffn_io, swa_work,
+            expert_mid, expert_out, part,
             snap, dl_h, dl_xn, dl_qr_raw, dl_qr, dl_qraw, dl_qcur, dl_kvraw, dl_kvchunk, dl_attn_lat, dl_gate, dl_attn_out, dl_mid, dl_ffn_out, dl_out, dl_fusion, dl_fused, dl_cnorm, dl_corr_mid, dl_corr_low, dl_delta, dl_embed, dl_ids, dl_prev_tok, dl_toks, dl_conf, n_pool_keys, n_hid, nextn: self.nextn,
             ..Scratch::default()
         };
