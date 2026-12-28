@@ -3346,7 +3346,7 @@ template <bool LAT> DEV void attn_sparse_t(PAttnSparseArgs a) {
 }
 KERNEL WG(256) void p_attn_sparse(PAttnSparseArgs a) { attn_sparse_t<false>(a); }
 
-// Matrix-unit SWA core: NH heads per workgroup (16 in production, 8 kept for the bit-identity test), 16 keys per wave tile.
+// Matrix-unit SWA core: NH heads per workgroup (8 in production, 16 kept for the bit-identity test), 16 keys per wave tile.
 template <int NH> DEV void attn_swa_wmma_t(PAttnSwaArgs a) {
     LDS f16 qf[NH][KEY_LEN];
     LDS f32 logits[NH][SWA_WINDOW];
@@ -3440,8 +3440,9 @@ template <int NH> DEV void attn_swa_wmma_t(PAttnSwaArgs a) {
         for (int h = 0; h < NH; ++h) { qout[h * KEY_LEN + l] = s0[h]; qout[h * KEY_LEN + l + 256] = s1[h]; }
     }
 }
-KERNEL WG(256) void p_attn_swa_wmma(PAttnSwaArgs a) { attn_swa_wmma_t<16>(a); }
-KERNEL WG(256) void p_attn_swa_wmma8(PAttnSwaArgs a) { attn_swa_wmma_t<8>(a); }
+// 8 heads per workgroup: the 16-head variant (50 KB LDS, one workgroup per CU) measured about 8% slower at 2048 tokens.
+KERNEL WG(256) void p_attn_swa_wmma(PAttnSwaArgs a) { attn_swa_wmma_t<8>(a); }
+KERNEL WG(256) void p_attn_swa_wmma16(PAttnSwaArgs a) { attn_swa_wmma_t<16>(a); }
 
 // Matrix-unit sparse attention core: 4 heads per workgroup, 16 selected cells per wave tile.
 // BOUNDED: the QK loop runs only the tiles over the first n * 4 cells and the last tile (the tail pool), with

@@ -1774,8 +1774,8 @@ fn attn_wmma(l: &mut Lab) {
         let starts = [0i32];
         let pstarts = l.up(&starts);
         let (pq8, pq16) = (l.up(&qraw), l.up(&qraw));
-        l.run("p_attn_swa_wmma8", (HEADS_SWA / 8, 1), 256, &PAttnSwaArgs { q: pq8, ring: pring, fresh: pfresh, sinks: psinks, vw: psv, vs: psv + sv_total as Ptr, out: pout, work: pwork, starts: pstarts, pos0: pos0 as i32, t: 1 });
-        l.run("p_attn_swa_wmma", (HEADS_SWA / 16, 1), 256, &PAttnSwaArgs { q: pq16, ring: pring, fresh: pfresh, sinks: psinks, vw: psv, vs: psv + sv_total as Ptr, out: pout, work: pwork, starts: pstarts, pos0: pos0 as i32, t: 1 });
+        l.run("p_attn_swa_wmma", (HEADS_SWA / 8, 1), 256, &PAttnSwaArgs { q: pq8, ring: pring, fresh: pfresh, sinks: psinks, vw: psv, vs: psv + sv_total as Ptr, out: pout, work: pwork, starts: pstarts, pos0: pos0 as i32, t: 1 });
+        l.run("p_attn_swa_wmma16", (HEADS_SWA / 16, 1), 256, &PAttnSwaArgs { q: pq16, ring: pring, fresh: pfresh, sinks: psinks, vw: psv, vs: psv + sv_total as Ptr, out: pout, work: pwork, starts: pstarts, pos0: pos0 as i32, t: 1 });
         let (g8, g16) = (l.get::<u32>(pq8, HEADS_SWA * KEY_LEN), l.get::<u32>(pq16, HEADS_SWA * KEY_LEN));
         l.told(&format!("p_attn_swa_wmma: 16 heads per workgroup match 8 at window {w} bit for bit"), g8 == g16, format!("{} words", g8.len()));
         for p in [pring, pfresh, pstarts, pq8, pq16] { hip::free(p); }

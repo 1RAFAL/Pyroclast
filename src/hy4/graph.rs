@@ -142,9 +142,9 @@ impl Scratch {
         let maxp = if init { ctx } else { self.ctx }.div_ceil(KPOOL).max(1) + 1;
         let (hist, meta, cnt, red, vocab, token, list, groups, tasks, route, expert_out) = if init {
             (get(ABATCH * 2048 * 4), get(ABATCH * 16), get(ABATCH * 1024), get(VT * 2048), get(VT * LOGITS * 4), get(256),
-             get(VT * TOPN * 4), get(1 << 20), get(TASKS * 4 + 4096), get(VT * ROUTE), g(get, VT * KX * LATENT))
+             get(VT * TOPN * 4), get(1 << 20), get(n * KX * 4 + 4096), get(VT * ROUTE), g(get, VT * KX * LATENT))
         } else {
-            (self.hist, self.meta, self.cnt, self.red, self.vocab, self.token, self.list, self.groups, self.tasks, self.route, self.expert_out)
+            (self.hist, self.meta, self.cnt, self.red, self.vocab, self.token, self.list, self.groups, get(n * KX * 4 + 4096), self.route, self.expert_out)
         };
         let latf = g(get, n * LATENT);
         let (snap, dl_h, dl_xn, dl_qr_raw, dl_qr, dl_qraw, dl_qcur, dl_kvraw, dl_kvchunk, dl_attn_lat, dl_gate, dl_attn_out, dl_mid, dl_ffn_out, dl_out, dl_fusion, dl_fused, dl_cnorm, dl_corr_mid, dl_corr_low, dl_delta, dl_embed, dl_ids, dl_prev_tok, dl_toks, dl_conf, n_hid) = if init {
@@ -619,7 +619,7 @@ impl Engine {
         t("mla_kv", 42 * slices, &|| s.launch(k.d_mla_kv, (sn as u32, 1), 256, &MlaKvArgs { raw: sc.kvraw, norm: sw.kv_a_norm, out: sc.kv_chunk, turns: turns_w, pos: sc.chunk_pos, p0: 0, p1: 0, p2: 0, n: sn as i32, mrope }));
         t("kv_store SWA", 30 * slices, &|| s.launch(k.p_kv_store, (((sn * KEY_LEN) as u32).div_ceil(256), 1), 256, &PKvStoreArgs { src: sc.kv_chunk, dst: swa_base, pos0: at as i32, n: sn as i32, slots: 0 }));
         t("attention SWA (QK + latent)", 30 * slices, &|| if sw.v_b.fmt == 0 {
-            s.launch(k.p_attn_swa_wmma, ((HEADS_SWA / 16) as u32, sn as u32), 256, &PAttnSwaArgs { q: sc.qcur, ring: swa_base, fresh: sc.kv_chunk, sinks: sw.sinks, vw: sw.v_b.w, vs: sw.v_b.s, out: sc.attn_lat, work: sc.swa_work, starts: sc.chunk_start, pos0: at as i32, t: sn as i32 });
+            s.launch(k.p_attn_swa_wmma, ((HEADS_SWA / 8) as u32, sn as u32), 256, &PAttnSwaArgs { q: sc.qcur, ring: swa_base, fresh: sc.kv_chunk, sinks: sw.sinks, vw: sw.v_b.w, vs: sw.v_b.s, out: sc.attn_lat, work: sc.swa_work, starts: sc.chunk_start, pos0: at as i32, t: sn as i32 });
         } else {
             s.launch(k.p_attn_swa_any, ((HEADS_SWA / 2) as u32, sn as u32), 256, &PAttnSwaAnyArgs { q: sc.qcur, ring: swa_base, fresh: sc.kv_chunk, sinks: sw.sinks, vw: sw.v_b.w, vs: sw.v_b.s, out: sc.attn_lat, work: sc.swa_work, starts: sc.chunk_start, pos0: at as i32, t: sn as i32, vfmt: sw.v_b.fmt });
         });
@@ -1437,7 +1437,7 @@ impl Engine {
                             stored = true;
                             s.launch(k.d_attn_swa, (HEADS_SWA as u32, 1), 256, &AttnSwaArgs { q: sc.qcur, ring: base, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, work: sc.swa_work, pos: spos as i32, start: starts[t0] });
                         } else {
-                            s.launch(k.p_attn_swa_wmma, ((HEADS_SWA / 16) as u32, sn as u32), 256, &args);
+                            s.launch(k.p_attn_swa_wmma, ((HEADS_SWA / 8) as u32, sn as u32), 256, &args);
                             s.launch(k.p_attn_v_wmma, (HEADS_SWA as u32, sn.div_ceil(128) as u32), 256, &VProjArgs { lat: sc.qcur, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, heads: HEADS_SWA as i32, t: sn as i32 });
                         }
                     } else {
