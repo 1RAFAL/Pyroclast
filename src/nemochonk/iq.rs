@@ -406,6 +406,36 @@ pub mod tests {
             assert!(one[0].iter().zip(&out[2]).all(|(a, b)| (a - b).abs() < top * 4e-6));
         }
     }
+
+    /// The AVX-512 second layer must not fault when the expert does not
+    /// start on a 16/64-byte boundary: the weights lie in a byte buffer
+    /// whose address carries no alignment guarantee, and the aligned
+    /// loads in `avx512::layer2` fault on a misaligned base.
+    #[test] fn expert_at_an_unaligned_address() {
+        if !wide() { return; }
+        let mut next = dice(6);
+        let k = kind([IQ3_S, MXFP4]).unwrap();
+        let mut e = vec![0u8; used(k) + 4096 + 1];
+        let base = unsafe { e.as_mut_ptr().add(1) };
+        let mut w = [vec![], vec![]];
+        for (i, (ty, at)) in [(types(k)[0], 0), (types(k)[1], second_at(k))].into_iter().enumerate() {
+            let (file, weights) = made_up(ty, &mut next);
+            unsafe { pack(i, ty, &file, base.add(at)) };
+            w[i] = weights;
+        }
+        let e = base as *const u8;
+        assert_ne!(e as usize % 16, 0, "test needs a misaligned base");
+        let xs: Vec<Vec<f32>> = (0..2).map(|_| (0..L).map(|_| ((next() % 2001) as f32 / 1000.0 - 1.0) * 20.0).collect()).collect();
+        let from: Vec<_> = xs.iter().map(|x| x.as_ptr()).collect();
+        let mut out = vec![vec![0f32; L]; 2];
+        unsafe { expert(e, k, &from, &out.iter_mut().map(|o| o.as_mut_ptr()).collect::<Vec<_>>(), &mut vec![]) };
+        for t in 0..2 {
+            let mid: Vec<f64> = (0..I).map(|r| { let v: f64 = w[0][r * L..(r + 1) * L].iter().zip(&xs[t]).map(|(w, x)| w * *x as f64).sum(); if v > 0.0 { (16.0 * (v / 16.0).tanh()).powi(2) } else { 0.0 } }).collect();
+            let want: Vec<f64> = (0..L).map(|r| w[1][r * I..(r + 1) * I].iter().zip(&mid).map(|(w, m)| w * m).sum()).collect();
+            let top = want.iter().fold(0f64, |a, b| a.max(b.abs()));
+            for r in 0..L { assert!(top > 1e-3 && (want[r] - out[t][r] as f64).abs() < top * 4e-6, "t {t}, r {r}: {} instead of {}", out[t][r], want[r]); }
+        }
+    }
     /// What one core can do with weights from its own cache: `cargo test --release nemochonk::iq::tests::speed -- --ignored --nocapture`.
     #[test] #[ignore] fn speed() {
         crate::cpu::pin(2);
