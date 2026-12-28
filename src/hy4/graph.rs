@@ -102,7 +102,7 @@ struct Scratch {
     route_logits: Ptr, route: Ptr, cur_h: Ptr,
     eng_norm: Ptr, eng_kv: Ptr, valid: Ptr, eng_rows: Ptr,
     idx_ik_raw: Ptr, idx_ik: Ptr, idx_q: Ptr, idx_w: Ptr,
-    pool_raw: Ptr, pool_norm: Ptr, pool_cells: Ptr, pool_mask: Ptr, pool_pos: Ptr,
+    pool_raw: Ptr, pool_norm: Ptr, pool_keys: Ptr, pool_cells: Ptr, pool_mask: Ptr, pool_pos: Ptr,
     tail: Ptr, scores: Ptr, selected: Ptr, kv_chunk: Ptr, chunk_pos: Ptr, chunk_start: Ptr, pic_buf: Ptr, swa_work: Ptr,
     expert_mid: Ptr, expert_out: Ptr, part: Ptr,
     // DFly2.1 drafter: target indexer snapshots and the drafter's own small working set
@@ -134,6 +134,7 @@ impl Scratch {
         } else {
             (self.swa, self.sparse, self.indexer, self.n_sparse, self.n_indexer, self.turns_sparse, self.turns_swa, self.pool_cells, self.pool_mask, self.pool_pos, self.pool_raw, self.pool_norm, self.swa_work)
         };
+        let pool_keys = if init { get(SPARSE_LAYERS * max_pool * INDEXER_KEY * 4) } else { self.pool_keys };
         let maxp = if init { ctx } else { self.ctx }.div_ceil(KPOOL).max(1) + 1;
         let (hist, meta, cnt, red, vocab, token, list, groups, tasks, route, expert_out) = if init {
             (get(ABATCH * 2048 * 4), get(ABATCH * 16), get(ABATCH * 1024), get(VT * 2048), get(VT * LOGITS * 4), get(256),
@@ -167,7 +168,7 @@ impl Scratch {
             route_logits: g(get, n * EXPERTS), route, cur_h: g(get, n * H),
             eng_norm: g(get, n * 16 * ENGRAM_ROW), eng_kv: g(get, n * 5 * H), valid: g(get, n * 16), eng_rows: get(n * NEAR_BYTES),
             idx_ik_raw: g(get, n * INDEXER_KEY), idx_ik: g(get, n * INDEXER_KEY), idx_q: g(get, n * INDEXER_HEADS * INDEXER_KEY), idx_w: g(get, n * INDEXER_HEADS),
-            pool_raw, pool_norm, pool_cells, pool_mask, pool_pos,
+            pool_raw, pool_norm, pool_keys, pool_cells, pool_mask, pool_pos,
             tail: g(get, n * 4), scores: g(get, maxp * n), selected: g(get, n * TOP_K), kv_chunk: get(n * KEY_LEN * 2), chunk_pos: g(get, n * 3), chunk_start: g(get, n),
             pic_buf: g(get, n * H), swa_work,
             expert_mid: g(get, n * KX * M), expert_out, part: g(get, n * KX * LATENT),
@@ -226,10 +227,11 @@ impl Drop for Near {
 
 /// Per-chat Hy4 position state. The context caches themselves are position-indexed in Scratch.
 #[derive(Default)]
-struct Own { tpos: RefCell<Vec<i32>>, next_pos: Cell<i32> }
+struct Own { tpos: RefCell<Vec<i32>>, next_pos: Cell<i32>, pool_filled: RefCell<[usize; SPARSE_LAYERS]> }
 impl Own { fn new(_: &mut Vram) -> Own { Own::default() } }
 impl Engine {
-    fn swap_own(&mut self, _: &mut Own) {}
+    fn swap_own(&mut self, own: &mut Own) { own.pool_filled.borrow_mut().fill(0); }
+    fn clear_pools(&self) { self.chats[self.cur].own.pool_filled.borrow_mut().fill(0); }
     fn past(&self, _: &Own) -> Ptr { 0 }
     fn shares(&self) -> bool { false }
     fn step_by_step(&self) -> bool { true }
@@ -344,7 +346,7 @@ impl Engine {
     }
     fn profile_decode(&mut self) { println!("no timings of single kernels for this model"); }
     pub fn profile_prefill(&mut self) {}
-    fn forget(&mut self) { let own = &self.chats[self.cur].own; own.tpos.borrow_mut().clear(); own.next_pos.set(0); self.near.next.clear(); }
+    fn forget(&mut self) { let own = &self.chats[self.cur].own; own.tpos.borrow_mut().clear(); own.next_pos.set(0); self.near.next.clear(); self.clear_pools(); }
     fn now(&mut self, ids: &[u32]) { self.near.now.borrow_mut().clear(); self.now_too(ids); }
     fn draft_catch_up(&mut self, input: u32) {
         let m = self.m.clone();
@@ -479,8 +481,8 @@ impl Engine {
         let out: Vec<(u32, f32)> = (0..q).map(|i| (toks[i], confs[i].max(0.0).min(1.0))).collect();
         (p(self.h_ids) + 32, out)
     }
-    fn restored(&self) { self.sync_pos(); }
-    fn turned(&mut self) { self.sync_pos(); }
+    fn restored(&self) { self.clear_pools(); self.sync_pos(); }
+    fn turned(&mut self) { self.clear_pools(); self.sync_pos(); }
     fn share_test(&self) -> Result<String, String> { super::test::verify_share() }
     pub fn verify_indexer(&self) -> Result<String, String> { super::test::verify_indexer() }
 }
@@ -1048,15 +1050,25 @@ impl Engine {
                 let iw_scale = 1.0f32 / ((INDEXER_KEY * INDEXER_HEADS) as f32).sqrt();
                 s.launch(k.p_indexer_weights, (1, n as u32), 256, &PIdxWArgs { w: ix.proj, x: sc.xn, out: sc.idx_w, scale: iw_scale, t: n as i32 });
                 let max_sel = (pos0 + n - 1) / KPOOL;
-                if max_sel > 0 {
-                    let g = max_sel as u32;
-                    s.launch(k.d_indexer_pool, (g.div_ceil(8), 1), 256, &IdxPoolArgs { cache: ibase, cells: sc.pool_cells, ape: ix.comp_ape, out: sc.pool_raw, n: max_sel as i32 });
-                    s.launch(k.d_pool_norm, (g.div_ceil(8), 1), 256, &PoolNormArgs { x: sc.pool_raw, w: ix.comp_norm, y: sc.pool_norm, n: max_sel as i32 });
-                    s.launch(k.d_rope, (g, 1), 32, &RopeArgs { x: sc.pool_norm, turns, pos: sc.pool_pos, p0: 0, p1: 0, p2: 0, n: max_sel as i32, stride: INDEXER_KEY as i32, off: (INDEXER_KEY - ROT) as i32, mrope });
-                }
                 let max_pool = sc.ctx.div_ceil(KPOOL).max(1) + 1;
+                let sidx = sparse_index(b).unwrap();
+                let base = sc.pool_keys + (sidx * max_pool * INDEXER_KEY * 4) as Ptr;
+                let old = {
+                    let filled = &self.chats[self.cur].own.pool_filled;
+                    let mut filled = filled.borrow_mut();
+                    let old = if max_sel < filled[sidx] { 0 } else { filled[sidx] };
+                    filled[sidx] = max_sel;
+                    old
+                };
+                if max_sel > old {
+                    let add = (max_sel - old) as u32;
+                    let off = (old * INDEXER_KEY * 4) as Ptr;
+                    s.launch(k.d_indexer_pool, (add.div_ceil(8), 1), 256, &IdxPoolArgs { cache: ibase, cells: sc.pool_cells + (old * KPOOL * 4) as Ptr, ape: ix.comp_ape, out: sc.pool_raw + off, n: add as i32 });
+                    s.launch(k.d_pool_norm, (add.div_ceil(8), 1), 256, &PoolNormArgs { x: sc.pool_raw + off, w: ix.comp_norm, y: base + off, n: add as i32 });
+                    s.launch(k.d_rope, (add, 1), 32, &RopeArgs { x: base + off, turns, pos: sc.pool_pos + (old * 3 * 4) as Ptr, p0: 0, p1: 0, p2: 0, n: add as i32, stride: INDEXER_KEY as i32, off: (INDEXER_KEY - ROT) as i32, mrope });
+                }
                 if max_sel > 0 {
-                    s.launch(k.d_indexer_score, ((max_sel as u32).div_ceil(8), n as u32), 256, &IdxScoreArgs { q: sc.idx_q, keys: sc.pool_norm, w: sc.idx_w, mask: sc.pool_mask, out: sc.scores, n: max_sel as i32, pos0: pos0 as i32, t: n as i32, stride: max_pool as i32 });
+                    s.launch(k.d_indexer_score, ((max_sel as u32).div_ceil(8), n as u32), 256, &IdxScoreArgs { q: sc.idx_q, keys: base, w: sc.idx_w, mask: sc.pool_mask, out: sc.scores, n: max_sel as i32, pos0: pos0 as i32, t: n as i32, stride: max_pool as i32 });
                 }
                 s.launch(k.d_indexer_topk, (1, n as u32), 256, &TopkArgs { scores: sc.scores, pools: sc.pool_cells, tail: sc.tail, out: sc.selected, n: max_sel as i32, pos0: pos0 as i32, t: n as i32, stride: max_pool as i32 });
                 if decode { let slot = sparse_index(b).unwrap(); s.copy_d2d(sc.snap + (slot * VT * TOP_K * 4) as Ptr, sc.selected, n * TOP_K * 4); }
