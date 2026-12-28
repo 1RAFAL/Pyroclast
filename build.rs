@@ -65,10 +65,19 @@ fn main() {
             runs(&p).then_some(p)
         }
     };
+    let every = || CHIPS.iter().map(|c| c.to_string()).collect::<Vec<_>>();
     let chips: Vec<String> = match std::env::var("PYROCLAST_CHIPS") {
+        Ok(c) if c.trim().eq_ignore_ascii_case("all") => every(),
         Ok(c) => c.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(),
-        Err(_) => CHIPS.iter().filter(|c| !(as_rdna4 || as_rdna2) || c.starts_with("gfx110")).map(|c| c.to_string()).collect(),
+        Err(_) if as_rdna4 || as_rdna2 => CHIPS.iter().filter(|c| c.starts_with("gfx110")).map(|c| c.to_string()).collect(),
+        // For the cards in this PC only: all 13 chips take many times as long. Without one, or for another system, for all.
+        Err(_) => {
+            let here = if std::env::var("HOST") == std::env::var("TARGET") { cards(clang.parent().unwrap()) } else { vec![] };
+            if here.is_empty() { println!("cargo:warning=no supported card found in this PC: building for all {} chips, which takes long. PYROCLAST_CHIPS=gfx1100 (for example) builds for one", CHIPS.len()); every() }
+            else { println!("cargo:warning=building for the card in this PC only: {}. PYROCLAST_CHIPS=all builds for every card", here.join(", ")); here }
+        }
     };
+    println!("cargo:rustc-env=PYROCLAST_ALL_CHIPS={}", CHIPS.join(","));
     if let Some(c) = chips.iter().find(|c| !CHIPS.contains(&c.as_str())) { panic!("PYROCLAST_CHIPS: {c} is not one of {}", CHIPS.join(", ")); }
     let kernels: Vec<String> = match std::env::var("PYROCLAST_KERNELS") {
         Ok(k) => k.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(),
@@ -117,6 +126,19 @@ fn main() {
     });
     let list: String = chips.iter().map(|c| format!("    (\"{c}\", include_bytes!(\"nemochonk-{c}.co\"), include_bytes!(\"qwen4-{c}.co\"), include_bytes!(\"probe-{c}.co\"), include_bytes!(\"qwen4k-{c}.co\"), include_bytes!(\"muse-{c}.co\"), include_bytes!(\"qwen4n-{c}.co\"), include_bytes!(\"qwen4k3-{c}.co\"), include_bytes!(\"qwen4i-{c}.co\"), include_bytes!(\"qwen4km-{c}.co\"), include_bytes!(\"deepseek-{c}.co\"), include_bytes!(\"qwen4f-{c}.co\"), include_bytes!(\"qwen4a-{c}.co\"), include_bytes!(\"nemochonka-{c}.co\"), include_bytes!(\"nemochonki-{c}.co\"), include_bytes!(\"qwen4g-{c}.co\"), include_bytes!(\"deepseekm-{c}.co\"), include_bytes!(\"nemochonkm-{c}.co\")),\n")).collect();
     std::fs::write(out.join("codes.rs"), format!("&[\n{list}]\n")).unwrap();
+}
+
+/// The supported chips in this PC, as the tool beside clang names them. Empty if there is none or the tool does not work.
+fn cards(bin: &std::path::Path) -> Vec<String> {
+    let exe = if cfg!(windows) { ".exe" } else { "" };
+    for tool in ["amdgpu-arch", "offload-arch"] {
+        let Ok(o) = Command::new(bin.join(format!("{tool}{exe}"))).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output() else { continue };
+        let text = String::from_utf8_lossy(&o.stdout).into_owned();
+        // a line may carry features: gfx1100:xnack-
+        let found: Vec<String> = CHIPS.iter().filter(|c| text.lines().any(|l| l.trim().split(':').next() == Some(**c))).map(|c| c.to_string()).collect();
+        if !found.is_empty() { return found; }
+    }
+    vec![]
 }
 
 /// Whether a program starts and exits successfully (probing for ccache).

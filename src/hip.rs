@@ -178,9 +178,15 @@ impl Gpu {
 }
 /// The card to use: the wanted one, else the largest supported one, graphics inside a processor last.
 fn choose(want: Option<usize>, all: Vec<Gpu>, built: impl Fn(&str) -> bool) -> Result<Gpu, String> {
-    let list = all.iter().map(|g| format!("\n  --gpu {}  {} ({}, {:.0} GiB){}", g.index, g.name, g.chip, g.total as f64 / (1u64 << 30) as f64, if built(&g.chip) { "" } else { "  not supported" })).collect::<String>();
+    // a build is for the cards of the PC it was made on, unless PYROCLAST_CHIPS said otherwise
+    let known = |c: &str| env!("PYROCLAST_ALL_CHIPS").split(',').any(|k| k == c);
+    let missing = all.iter().find(|g| want.map_or(true, |n| n == g.index as usize) && !built(&g.chip) && known(&g.chip)).map(|g| g.chip.clone());
+    let list = all.iter().map(|g| format!("\n  --gpu {}  {} ({}, {:.0} GiB){}", g.index, g.name, g.chip, g.total as f64 / (1u64 << 30) as f64, if built(&g.chip) { "" } else if known(&g.chip) { "  not in this build" } else { "  not supported" })).collect::<String>();
     let chips = CODES.iter().map(|c| c.0).collect::<Vec<_>>().join(", ");
-    let none = || format!("no supported graphics card. This program has GPU code for {chips} (RDNA 2, 3 and 4). Found:{}", if list.is_empty() { " no AMD card at all" } else { &list });
+    let none = || match &missing {
+        Some(c) => format!("this program was built for {chips} only, not for the card in this PC. Set PYROCLAST_CHIPS={c} and run cargo build --release again. Found:{list}"),
+        None => format!("no supported graphics card. This program has GPU code for {chips} (Pyroclast supports RDNA 2, 3 and 4). Found:{}", if list.is_empty() { " no AMD card at all" } else { &list }),
+    };
     match want {
         Some(n) => {
             let g = all.into_iter().find(|g| g.index as usize == n).ok_or_else(|| format!("--gpu {n}: there is no such card. Found:{list}"))?;

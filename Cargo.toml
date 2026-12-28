@@ -18,7 +18,8 @@ as-linux = []
 
 [profile.release]
 opt-level = 3
-lto = "fat"
-codegen-units = 1
+# In parts side by side: 25 s instead of 147 s, and NemoChonk, Flash-Next and DeepSeek, which calculate on the processor too, are as fast as from one piece.
+lto = "off"
+codegen-units = 16
 panic = "abort"
 debug = 1
