@@ -111,7 +111,7 @@ struct Scratch {
     dl_attn_lat: Ptr, dl_gate: Ptr, dl_attn_out: Ptr, dl_mid: Ptr, dl_ffn_out: Ptr, dl_out: Ptr,
     dl_fusion: Ptr, dl_fused: Ptr, dl_cnorm: Ptr, dl_corr_mid: Ptr, dl_corr_low: Ptr, dl_delta: Ptr, dl_embed: Ptr,
     dl_ids: Ptr, dl_prev_tok: Ptr, dl_toks: Ptr, dl_conf: Ptr,
-    n_sparse: Ptr, n_indexer: Ptr, n_hid: Ptr, nextn: bool,
+    n_sparse: Ptr, n_indexer: Ptr, n_pool_keys: Ptr, n_hid: Ptr, nextn: bool,
 }
 impl Scratch {
     fn fixed(_: &mut Vram, m: &Model) -> Scratch { Scratch { nextn: matches!(m.draft, Some(draft::Drafter::Nextn(_))), ..Scratch::default() } }
@@ -135,6 +135,7 @@ impl Scratch {
             (self.swa, self.sparse, self.indexer, self.n_sparse, self.n_indexer, self.turns_sparse, self.turns_swa, self.pool_cells, self.pool_mask, self.pool_pos, self.pool_raw, self.pool_norm, self.swa_work)
         };
         let pool_keys = if init { get(SPARSE_LAYERS * max_pool * INDEXER_KEY * 4) } else { self.pool_keys };
+        let n_pool_keys = if init { if self.nextn { get(max_pool * INDEXER_KEY * 4) } else { 0 } } else { self.n_pool_keys };
         let maxp = if init { ctx } else { self.ctx }.div_ceil(KPOOL).max(1) + 1;
         let (hist, meta, cnt, red, vocab, token, list, groups, tasks, route, expert_out) = if init {
             (get(ABATCH * 2048 * 4), get(ABATCH * 16), get(ABATCH * 1024), get(VT * 2048), get(VT * LOGITS * 4), get(256),
@@ -172,7 +173,7 @@ impl Scratch {
             tail: g(get, n * 4), scores: g(get, maxp * n), selected: g(get, n * TOP_K), kv_chunk: get(n * KEY_LEN * 2), chunk_pos: g(get, n * 3), chunk_start: g(get, n),
             pic_buf: g(get, n * H), swa_work,
             expert_mid: g(get, n * KX * M), expert_out, part: g(get, n * KX * LATENT),
-            snap, dl_h, dl_xn, dl_qr_raw, dl_qr, dl_qraw, dl_qcur, dl_kvraw, dl_kvchunk, dl_attn_lat, dl_gate, dl_attn_out, dl_mid, dl_ffn_out, dl_out, dl_fusion, dl_fused, dl_cnorm, dl_corr_mid, dl_corr_low, dl_delta, dl_embed, dl_ids, dl_prev_tok, dl_toks, dl_conf, n_hid, nextn: self.nextn,
+            snap, dl_h, dl_xn, dl_qr_raw, dl_qr, dl_qraw, dl_qcur, dl_kvraw, dl_kvchunk, dl_attn_lat, dl_gate, dl_attn_out, dl_mid, dl_ffn_out, dl_out, dl_fusion, dl_fused, dl_cnorm, dl_corr_mid, dl_corr_low, dl_delta, dl_embed, dl_ids, dl_prev_tok, dl_toks, dl_conf, n_pool_keys, n_hid, nextn: self.nextn,
             ..Scratch::default()
         };
         if init {
@@ -228,11 +229,11 @@ impl Drop for Near {
 
 /// Per-chat Hy4 position state. The context caches themselves are position-indexed in Scratch.
 #[derive(Default)]
-struct Own { tpos: RefCell<Vec<i32>>, next_pos: Cell<i32>, pool_filled: RefCell<[usize; SPARSE_LAYERS]> }
+struct Own { tpos: RefCell<Vec<i32>>, next_pos: Cell<i32>, pool_filled: RefCell<[usize; SPARSE_LAYERS]>, n_pool_filled: Cell<usize> }
 impl Own { fn new(_: &mut Vram) -> Own { Own::default() } }
 impl Engine {
-    fn swap_own(&mut self, own: &mut Own) { own.pool_filled.borrow_mut().fill(0); }
-    fn clear_pools(&self) { self.chats[self.cur].own.pool_filled.borrow_mut().fill(0); }
+    fn swap_own(&mut self, own: &mut Own) { own.pool_filled.borrow_mut().fill(0); own.n_pool_filled.set(0); }
+    fn clear_pools(&self) { self.chats[self.cur].own.pool_filled.borrow_mut().fill(0); self.chats[self.cur].own.n_pool_filled.set(0); }
     fn past(&self, _: &Own) -> Ptr { 0 }
     fn shares(&self) -> bool { false }
     fn step_by_step(&self) -> bool { true }
@@ -426,7 +427,11 @@ impl Engine {
             proj(&ly.q_b, sc.dl_qr, sc.dl_qraw, QR, HEADS_SPARSE * KEY_MLA, q);
             s.launch(k.p_rope, (HEADS_SPARSE as u32, q as u32), 32, &PRopeArgs { x: sc.dl_qraw, turns, pos: sc.chunk_pos, p0: 0, p1: 0, p2: 0, n: HEADS_SPARSE as i32, stride: KEY_MLA as i32, off: NOPE as i32, mrope: 1, t: q as i32 });
             if ly.k_b.fmt == 0 {
-                s.launch(k.p_absorb_q, ((HEADS_SPARSE * (KVR / 8)) as u32, q.div_ceil(4) as u32), 256, &PAbsorbArgs { qraw: sc.dl_qraw, qcur: sc.dl_qcur, kw: ly.k_b.w, ks: ly.k_b.s, heads: HEADS_SPARSE as i32, t: q as i32 });
+                if q == 1 {
+                    s.launch(k.d_absorb_q, ((HEADS_SPARSE * (KVR / 8)) as u32, 1), 256, &AbsorbArgs { qraw: sc.dl_qraw, qcur: sc.dl_qcur, kw: ly.k_b.w, ks: ly.k_b.s, heads: HEADS_SPARSE as i32 });
+                } else {
+                    s.launch(k.p_absorb_q, ((HEADS_SPARSE * (KVR / 8)) as u32, q.div_ceil(4) as u32), 256, &PAbsorbArgs { qraw: sc.dl_qraw, qcur: sc.dl_qcur, kw: ly.k_b.w, ks: ly.k_b.s, heads: HEADS_SPARSE as i32, t: q as i32 });
+                }
             } else {
                 s.launch(k.p_absorb_q_any, ((HEADS_SPARSE * (KVR / 8)) as u32, q as u32), 256, &PAbsorbAnyArgs { qraw: sc.dl_qraw, qcur: sc.dl_qcur, kw: ly.k_b.w, ks: ly.k_b.s, heads: HEADS_SPARSE as i32, t: q as i32, kfmt: ly.k_b.fmt });
             }
@@ -767,7 +772,11 @@ impl Engine {
         let ix = nx.attn.indexer.as_ref().expect("nextn has an indexer");
         proj(&ix.attn_k, sc.dl_xn, sc.dl_qr_raw, H, INDEXER_KEY);
         norm(sc.dl_qr_raw, ix.k_norm, sc.dl_qr, INDEXER_KEY);
-        s.launch(k.p_indexer_store, ((2 * INDEXER_KEY / 8) as u32, n as u32), 256, &PIdxStoreArgs { ik: sc.dl_qr, vw: ix.comp_value.w, vs: ix.comp_value.s, gw: ix.comp_gate.w, gs: ix.comp_gate.s, vf: ix.comp_value_f32, gf: ix.comp_gate_f32, out: sc.n_indexer + (at * IDX_BYTES) as Ptr, t: n as i32 });
+        if n == 1 {
+            s.launch(k.d_indexer_store, ((2 * INDEXER_KEY / 8) as u32, 1), 256, &IdxStoreArgs { ik: sc.dl_qr, vw: ix.comp_value.w, vs: ix.comp_value.s, gw: ix.comp_gate.w, gs: ix.comp_gate.s, vf: ix.comp_value_f32, gf: ix.comp_gate_f32, out: sc.n_indexer + (at * IDX_BYTES) as Ptr });
+        } else {
+            s.launch(k.p_indexer_store, ((2 * INDEXER_KEY / 8) as u32, n as u32), 256, &PIdxStoreArgs { ik: sc.dl_qr, vw: ix.comp_value.w, vs: ix.comp_value.s, gw: ix.comp_gate.w, gs: ix.comp_gate.s, vf: ix.comp_value_f32, gf: ix.comp_gate_f32, out: sc.n_indexer + (at * IDX_BYTES) as Ptr, t: n as i32 });
+        }
     }
     /// One nextn/MTP transformer step at pair position `pos`: fills its cache row there and leaves the
     /// head-normalized hidden state in `sc.n_hid` for the LM head and the next draft step.
@@ -798,7 +807,7 @@ impl Engine {
         norm1(sc.dl_qr_raw, att.q_a_norm, sc.dl_qr, QR);
         proj(&att.q_b, sc.dl_qr, sc.dl_qraw, QR, HEADS_SPARSE * KEY_MLA);
         s.launch(k.p_rope, (HEADS_SPARSE as u32, 1), 32, &PRopeArgs { x: sc.dl_qraw, turns: sc.turns_sparse, pos: sc.chunk_pos, p0: 0, p1: 0, p2: 0, n: HEADS_SPARSE as i32, stride: KEY_MLA as i32, off: NOPE as i32, mrope, t: 1 });
-        s.launch(k.p_absorb_q, ((HEADS_SPARSE * (KVR / 8)) as u32, 1), 256, &PAbsorbArgs { qraw: sc.dl_qraw, qcur: sc.dl_qcur, kw: att.k_b.w, ks: att.k_b.s, heads: HEADS_SPARSE as i32, t: 1 });
+        s.launch(k.d_absorb_q, ((HEADS_SPARSE * (KVR / 8)) as u32, 1), 256, &AbsorbArgs { qraw: sc.dl_qraw, qcur: sc.dl_qcur, kw: att.k_b.w, ks: att.k_b.s, heads: HEADS_SPARSE as i32 });
         proj(&att.kv_a_mqa, sc.dl_xn, sc.dl_kvraw, H, KEY_LEN);
         s.launch(k.d_mla_kv, (1, 1), 256, &MlaKvArgs { raw: sc.dl_kvraw, norm: att.kv_a_norm, out: sc.dl_kvchunk, turns: sc.turns_sparse, pos: sc.chunk_pos, p0: 0, p1: 0, p2: 0, n: 1, mrope });
         s.launch(k.p_kv_store, (KEY_LEN.div_ceil(256) as u32, 1), 256, &PKvStoreArgs { src: sc.dl_kvchunk, dst: sc.n_sparse, pos0: pos as i32, n: 1, slots: 0 });
@@ -807,28 +816,35 @@ impl Engine {
         s.launch(k.p_rope, (INDEXER_HEADS as u32, 1), 32, &PRopeArgs { x: sc.dl_attn_out, turns: sc.turns_sparse, pos: sc.chunk_pos, p0: 0, p1: 0, p2: 0, n: INDEXER_HEADS as i32, stride: INDEXER_KEY as i32, off: (INDEXER_KEY - ROT) as i32, mrope, t: 1 });
         proj(&ix.attn_k, sc.dl_xn, sc.dl_qr_raw, H, INDEXER_KEY);
         norm1(sc.dl_qr_raw, ix.k_norm, sc.dl_qr, INDEXER_KEY);
-        s.launch(k.p_indexer_store, ((2 * INDEXER_KEY / 8) as u32, 1), 256, &PIdxStoreArgs { ik: sc.dl_qr, vw: ix.comp_value.w, vs: ix.comp_value.s, gw: ix.comp_gate.w, gs: ix.comp_gate.s, vf: ix.comp_value_f32, gf: ix.comp_gate_f32, out: sc.n_indexer + (pos * IDX_BYTES) as Ptr, t: 1 });
+        s.launch(k.d_indexer_store, ((2 * INDEXER_KEY / 8) as u32, 1), 256, &IdxStoreArgs { ik: sc.dl_qr, vw: ix.comp_value.w, vs: ix.comp_value.s, gw: ix.comp_gate.w, gs: ix.comp_gate.s, vf: ix.comp_value_f32, gf: ix.comp_gate_f32, out: sc.n_indexer + (pos * IDX_BYTES) as Ptr });
         let iw_scale = 1.0f32 / ((INDEXER_KEY * INDEXER_HEADS) as f32).sqrt();
-        s.launch(k.p_indexer_weights, (1, 1), 256, &PIdxWArgs { w: ix.proj, x: sc.dl_xn, out: sc.idx_w, scale: iw_scale, t: 1 });
+        s.launch(k.d_indexer_weights, (1, 1), 256, &IdxWArgs { w: ix.proj, x: sc.dl_xn, out: sc.idx_w, scale: iw_scale });
         if pos % KPOOL == 0 {
             let group = pos / KPOOL;
             s.copy_h2d(sc.pool_pos + (group * 3 * 4) as Ptr, p3.as_ptr() as _, 12);
         }
         let max_pool = sc.ctx.div_ceil(KPOOL).max(1) + 1;
         let max_sel = pos / KPOOL;
+        let own = &self.chats[self.cur].own;
+        let filled = own.n_pool_filled.get().min(max_sel);
+        if max_sel > filled {
+            let add = (max_sel - filled) as u32;
+            let off = (filled * INDEXER_KEY * 4) as Ptr;
+            s.launch(k.d_indexer_pool, (add.div_ceil(8), 1), 256, &IdxPoolArgs { cache: sc.n_indexer, cells: sc.pool_cells + (filled * KPOOL * 4) as Ptr, ape: ix.comp_ape, out: sc.pool_raw + off, n: add as i32 });
+            s.launch(k.d_pool_norm, (add.div_ceil(8), 1), 256, &PoolNormArgs { x: sc.pool_raw + off, w: ix.comp_norm, y: sc.n_pool_keys + off, n: add as i32 });
+            s.launch(k.d_rope, (add, 1), 32, &RopeArgs { x: sc.n_pool_keys + off, turns: sc.turns_sparse, pos: sc.pool_pos + (filled * 3 * 4) as Ptr, p0: 0, p1: 0, p2: 0, n: add as i32, stride: INDEXER_KEY as i32, off: (INDEXER_KEY - ROT) as i32, mrope });
+        }
+        own.n_pool_filled.set(max_sel);
         if max_sel > 0 {
             let g = max_sel as u32;
-            s.launch(k.d_indexer_pool, (g.div_ceil(8), 1), 256, &IdxPoolArgs { cache: sc.n_indexer, cells: sc.pool_cells, ape: ix.comp_ape, out: sc.pool_raw, n: max_sel as i32 });
-            s.launch(k.d_pool_norm, (g.div_ceil(8), 1), 256, &PoolNormArgs { x: sc.pool_raw, w: ix.comp_norm, y: sc.pool_norm, n: max_sel as i32 });
-            s.launch(k.d_rope, (g, 1), 32, &RopeArgs { x: sc.pool_norm, turns: sc.turns_sparse, pos: sc.pool_pos, p0: 0, p1: 0, p2: 0, n: max_sel as i32, stride: INDEXER_KEY as i32, off: (INDEXER_KEY - ROT) as i32, mrope });
-            s.launch(k.d_indexer_score, (g.div_ceil(8), 1), 256, &IdxScoreArgs { q: sc.dl_attn_out, keys: sc.pool_norm, w: sc.idx_w, mask: sc.pool_mask, out: sc.scores, n: max_sel as i32, pos0: pos as i32, t: 1, stride: max_pool as i32 });
+            s.launch(k.d_indexer_score, (g.div_ceil(8), 1), 256, &IdxScoreArgs { q: sc.dl_attn_out, keys: sc.n_pool_keys, w: sc.idx_w, mask: sc.pool_mask, out: sc.scores, n: max_sel as i32, pos0: pos as i32, t: 1, stride: max_pool as i32 });
         }
         let b0 = ((pos / KPOOL) * KPOOL) as u32;
         let p = pos as u32;
         let tail = [b0, (b0 + 1).min(p), (b0 + 2).min(p), (b0 + 3).min(p)];
         s.copy_h2d(sc.tail, tail.as_ptr() as _, 16);
         s.launch(k.d_indexer_topk, (1, 1), 256, &TopkArgs { scores: sc.scores, pools: sc.pool_cells, tail: sc.tail, out: sc.selected, n: max_sel as i32, pos0: pos as i32, t: 1, stride: max_pool as i32 });
-        s.launch(k.p_attn_sparse, (HEADS_SPARSE as u32, 1), 256, &PAttnSparseArgs { q: sc.dl_qcur, cache: sc.n_sparse, cells: sc.selected, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.dl_attn_lat, n_cells: TOP_K as i32, t: 1 });
+        s.launch(k.d_attn_sparse, (HEADS_SPARSE as u32, 1), 256, &AttnSparseArgs { q: sc.dl_qcur, cache: sc.n_sparse, cells: sc.selected, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.dl_attn_lat, n_cells: TOP_K as i32 });
         proj(&att.gate, sc.dl_xn, sc.dl_gate, H, HEADS_SPARSE * VAL_MLA);
         s.launch(k.d_gate_mul, ((HEADS_SPARSE * VAL_MLA).div_ceil(256) as u32, 1), 256, &GateArgs { a: sc.dl_attn_lat, g: sc.dl_gate, n: (HEADS_SPARSE * VAL_MLA) as i32 });
         proj(&att.output, sc.dl_attn_lat, sc.dl_attn_out, HEADS_SPARSE * VAL_MLA, H);
@@ -1024,7 +1040,7 @@ impl Engine {
             s.launch(k.p_rope, (heads as u32, n as u32), 32, &PRopeArgs { x: sc.qraw, turns, pos: sc.chunk_pos, p0: 0, p1: 0, p2: 0, n: heads as i32, stride: KEY_MLA as i32, off: NOPE as i32, mrope, t: n as i32 });
             if att.k_b.fmt == 0 {
                 if n == 1 {
-                    s.launch(k.p_absorb_q, ((heads * (KVR / 8)) as u32, 1), 256, &PAbsorbArgs { qraw: sc.qraw, qcur: sc.qcur, kw: att.k_b.w, ks: att.k_b.s, heads: heads as i32, t: 1 });
+                    s.launch(k.d_absorb_q, ((heads * (KVR / 8)) as u32, 1), 256, &AbsorbArgs { qraw: sc.qraw, qcur: sc.qcur, kw: att.k_b.w, ks: att.k_b.s, heads: heads as i32 });
                 } else {
                     s.launch(k.p_absorb_q_wmma, ((heads * (KVR / 256)) as u32, n.div_ceil(128) as u32), 256, &PAbsorbArgs { qraw: sc.qraw, qcur: sc.qcur, kw: att.k_b.w, ks: att.k_b.s, heads: heads as i32, t: n as i32 });
                 }
@@ -1036,11 +1052,16 @@ impl Engine {
             if !sparse {
                 let base = self.swa_base(b);
                 let long = starts.iter().enumerate().any(|(i, &s)| pos0 + i + 1 - s as usize > model::SWA);
+                let total = (n * KEY_LEN) as u32;
+                let mut stored = false;
                 if att.v_b.fmt == 0 {
                     let args = PAttnSwaArgs { q: sc.qcur, ring: base, fresh: sc.kv_chunk, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, work: sc.swa_work, starts: sc.chunk_start, pos0: pos0 as i32, t: n as i32 };
                     if long { s.launch(k.p_attn_swa_long, (HEADS_SWA as u32, 1), 256, &args); }
-                    else if n == 1 { s.launch(k.p_attn_swa, ((HEADS_SWA / 4) as u32, 1), 256, &args); }
-                    else {
+                    else if n == 1 {
+                        s.launch(k.p_kv_store, (total.div_ceil(256), 1), 256, &PKvStoreArgs { src: sc.kv_chunk, dst: base, pos0: pos0 as i32, n: n as i32, slots: 0 });
+                        stored = true;
+                        s.launch(k.d_attn_swa, (HEADS_SWA as u32, 1), 256, &AttnSwaArgs { q: sc.qcur, ring: base, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, work: sc.swa_work, pos: pos0 as i32, start: starts[0] });
+                    } else {
                         s.launch(k.p_attn_swa_wmma, ((HEADS_SWA / 8) as u32, n as u32), 256, &args);
                         s.launch(k.p_attn_v_wmma, (HEADS_SWA as u32, n.div_ceil(128) as u32), 256, &VProjArgs { lat: sc.qcur, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, heads: HEADS_SWA as i32, t: n as i32 });
                     }
@@ -1049,8 +1070,7 @@ impl Engine {
                     if long { s.launch(k.p_attn_swa_long_any, (HEADS_SWA as u32, 1), 256, &args); }
                     else { s.launch(k.p_attn_swa_any, ((HEADS_SWA / 2) as u32, n as u32), 256, &args); }
                 }
-                let total = (n * KEY_LEN) as u32;
-                s.launch(k.p_kv_store, (total.div_ceil(256), 1), 256, &PKvStoreArgs { src: sc.kv_chunk, dst: base, pos0: pos0 as i32, n: n as i32, slots: 0 });
+                if !stored { s.launch(k.p_kv_store, (total.div_ceil(256), 1), 256, &PKvStoreArgs { src: sc.kv_chunk, dst: base, pos0: pos0 as i32, n: n as i32, slots: 0 }); }
             } else {
                 let ix = att.indexer.as_ref().expect("sparse block has an indexer");
                 let ibase = self.indexer_base(b);
@@ -1059,9 +1079,18 @@ impl Engine {
                 s.launch(k.p_rope, (INDEXER_HEADS as u32, n as u32), 32, &PRopeArgs { x: sc.idx_q, turns, pos: sc.chunk_pos, p0: 0, p1: 0, p2: 0, n: INDEXER_HEADS as i32, stride: INDEXER_KEY as i32, off: (INDEXER_KEY - ROT) as i32, mrope, t: n as i32 });
                 proj(&ix.attn_k, sc.xn, sc.idx_ik_raw, 0, H, INDEXER_KEY, n);
                 s.launch(k.d_rms_norm, (n as u32, 1), 256, &RmsArgs { x: sc.idx_ik_raw, w: ix.k_norm, y: sc.idx_ik, n: INDEXER_KEY as i32, rows: n as i32, eps: NORM_EPS as f32 });
-                s.launch(k.p_indexer_store, ((2 * INDEXER_KEY / 8) as u32, n as u32), 256, &PIdxStoreArgs { ik: sc.idx_ik, vw: ix.comp_value.w, vs: ix.comp_value.s, gw: ix.comp_gate.w, gs: ix.comp_gate.s, vf: ix.comp_value_f32, gf: ix.comp_gate_f32, out: ibase + (pos0 * IDX_BYTES) as Ptr, t: n as i32 });
+                let store_out = ibase + (pos0 * IDX_BYTES) as Ptr;
+                if n == 1 {
+                    s.launch(k.d_indexer_store, ((2 * INDEXER_KEY / 8) as u32, 1), 256, &IdxStoreArgs { ik: sc.idx_ik, vw: ix.comp_value.w, vs: ix.comp_value.s, gw: ix.comp_gate.w, gs: ix.comp_gate.s, vf: ix.comp_value_f32, gf: ix.comp_gate_f32, out: store_out });
+                } else {
+                    s.launch(k.p_indexer_store, ((2 * INDEXER_KEY / 8) as u32, n as u32), 256, &PIdxStoreArgs { ik: sc.idx_ik, vw: ix.comp_value.w, vs: ix.comp_value.s, gw: ix.comp_gate.w, gs: ix.comp_gate.s, vf: ix.comp_value_f32, gf: ix.comp_gate_f32, out: store_out, t: n as i32 });
+                }
                 let iw_scale = 1.0f32 / ((INDEXER_KEY * INDEXER_HEADS) as f32).sqrt();
-                s.launch(k.p_indexer_weights, (1, n as u32), 256, &PIdxWArgs { w: ix.proj, x: sc.xn, out: sc.idx_w, scale: iw_scale, t: n as i32 });
+                if n == 1 {
+                    s.launch(k.d_indexer_weights, (1, 1), 256, &IdxWArgs { w: ix.proj, x: sc.xn, out: sc.idx_w, scale: iw_scale });
+                } else {
+                    s.launch(k.p_indexer_weights, (1, n as u32), 256, &PIdxWArgs { w: ix.proj, x: sc.xn, out: sc.idx_w, scale: iw_scale, t: n as i32 });
+                }
                 let max_sel = (pos0 + n - 1) / KPOOL;
                 let max_pool = sc.ctx.div_ceil(KPOOL).max(1) + 1;
                 let sidx = sparse_index(b).unwrap();
