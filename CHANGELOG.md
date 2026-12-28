@@ -2,6 +2,27 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
+## 0.6.3 - 2026-12-28
+
+Same quality: nothing here uses fewer bits, leaves something out or approximates more than before.
+
+**Faster**
+- **Qwen4** reads 4 to 11% and writes 4 to 8% faster. It now guesses up to five words in a row instead of three, and so does Qwen3.8-Flash-Next.
+- **NemoChonk** writes 2% faster, and more on cards with 12 to 20 GB. It reads 1 to 4% faster.
+- **Muse Glimmer** writes 2 to 7% faster, by [fritanga](https://github.com/fritanga) (#116), and reads up to 4% faster. Two of the ideas for reading, to fetch the next numbers early and to show
+  the draft model a prompt all at once, and a part of the code are [fritanga](https://github.com/fritanga)'s too (#107).
+
+**Much shorter builds**
+- `cargo build --release` finds the graphics card in your PC and builds for that one only, no longer for all 13 chips. Nothing has to be set. After changing the card, or for a program that others are to run, `PYROCLAST_CHIPS=all`
+  builds for every card; a program without code for your card says so and names the setting.
+- The program itself is compiled in parts side by side. On a Ryzen 9 9950X3D a first build now takes under two minutes; the engine measured as fast as before with NemoChonk, Flash-Next and DeepSeek, which calculate on the processor too.
+- `PYROCLAST_KERNELS=muse` builds the GPU code of one model only. By [PzaThief](https://github.com/PzaThief) (#111).
+
+**Fixed**
+- **Experts on the SSD:** while a long prompt was read, Pyroclast could wait for an expert that nobody had asked the drive for, and ended after a minute. It asks again now.
+  By [ciskje](https://github.com/ciskje) (#118, #101).
+- **Muse Glimmer:** calls of tools under a longer name, such as `functions.exec` for `exec`, reach the tool. By [petzlux](https://github.com/petzlux) (#113).
+
 ## 0.6.25 - 2026-12-28
 
 **New**

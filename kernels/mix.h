@@ -198,6 +198,7 @@ KERNEL WG(MIX_WAVES * 32) void d_mix8_ffn(FormatArgs a) { mix_pass_ffn<RDNA4 ? 0
 
 // ================================================================ prompts
 // As `pmul`, but a wave asks for the format of its rows' matrix. `which(wave)`: matrix and first row of a wave's 32 rows of the tile.
+// 227 registers: below 241 a sixth wave fits on a SIMD of an RX 7900. Fetching a step ahead, as there, gains nothing more here.
 template <class Which, class Out> DEV void mix_pmul(const FormatArgs& a, int t0, Which which, Out out) {
     LDS Tile<128, 128, 32> m;
     const int l = tid(), wave = same(l >> 5), n = l & 15, K = a.K, cnt = a.T - t0;
@@ -220,8 +221,10 @@ template <class Which, class Out> DEV void mix_pmul(const FormatArgs& a, int t0,
             m.x[q & 3][t] = v;
         }
         with_format(mat.fmt, [&](auto f) {                 // everything about a block stays in the branch of its format: fewer registers
+            u32 me = (u32)(l & 31);
+            __asm__ volatile("" : "+v"(me));               // or the addresses for all formats are worked out before the loop
             MixRaw r;
-            mix_load<decltype(f)::FMT, false>(r, mat.w, N, tile + (i64)(k0 >> 5) * 128, sup + (i64)(k0 >> 8) * 128, (u32)(l & 31), 0);
+            mix_load<decltype(f)::FMT, false>(r, mat.w, N, tile + (i64)(k0 >> 5) * 128, sup + (i64)(k0 >> 8) * 128, me, 0);
             const MixScale b = mix_scale<decltype(f)::FMT>(r);
             f16x2 w[16];
 #pragma unroll
@@ -256,21 +259,26 @@ template <class Which, class Out> DEV void mix_pmul(const FormatArgs& a, int t0,
         if (tw < cnt)
 #pragma unroll
         for (int st = 0; st < 2; ++st) {
-            Operand fa[4], fb[4];
+            Operand fb[4];
 #if RDNA4
             const int half = (l >> 4) & 1;                 // a lane needs only its 8 of the 16 columns
 #pragma unroll
-            for (int j = 0; j < 4; ++j) { fa[j] = m.x[st * 2 + half][tw + j * 16 + n]; fb[j] = m.w[st * 2 + half][rw + j * 16 + n]; }
+            for (int j = 0; j < 4; ++j) fb[j] = m.w[st * 2 + half][rw + j * 16 + n];
 #else
-#pragma unroll
-            for (int j = 0; j < 4; ++j) { fa[j].lo = m.x[st * 2][tw + j * 16 + n]; fa[j].hi = m.x[st * 2 + 1][tw + j * 16 + n]; }
 #pragma unroll
             for (int j = 0; j < 4; ++j) { fb[j].lo = m.w[st * 2][rw + j * 16 + n]; fb[j].hi = m.w[st * 2 + 1][rw + j * 16 + n]; }
 #endif
 #pragma unroll
-            for (int j = 0; j < 4; ++j)
+            for (int j = 0; j < 4; ++j) {
+                Operand fa;
+#if RDNA4
+                fa = m.x[st * 2 + half][tw + j * 16 + n];
+#else
+                fa.lo = m.x[st * 2][tw + j * 16 + n]; fa.hi = m.x[st * 2 + 1][tw + j * 16 + n];
+#endif
 #pragma unroll
-                for (int i = 0; i < 4; ++i) acc.c[j][i] = mmul(fa[j], fb[i], acc.c[j][i]);
+                for (int i = 0; i < 4; ++i) acc.c[j][i] = mmul(fa, fb[i], acc.c[j][i]);
+            }
         }
 #endif
         barrier();

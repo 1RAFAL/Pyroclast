@@ -15,7 +15,9 @@ Pyroclast was built on one PC with Windows and has been tested on [two with Linu
 | ✅ | **RX 7800 XT**, with NemoChonk and 3-bit Muse Glimmer | 16 GB | RDNA 3, `gfx1101` |
 | ✅ | **RX 9070 XT**, on Linux with NemoChonk and 3-bit Muse Glimmer | 16 GB | RDNA 4, `gfx1201` |
 | ✅ | **RX 9060 XT**, with 3-bit Qwen4 and 3-bit Muse Glimmer | 16 GB | RDNA 4, `gfx1200` |
-| ✅ | **RX 6800 XT**, with NemoChonk, 4-bit Qwen4 and 3-bit Muse Glimmer | 16 GB | RDNA 2, `gfx1030` |
+| ✅ | **RX 6950 XT**, on Linux with NemoChonk | 16 GB | RDNA 2, `gfx1030` |
+| ✅ | **RX 6800 XT**, with NemoChonk, 4-bit Qwen4, 3-bit Muse Glimmer and 3-bit Qwen3.8-Flash-Next | 16 GB | RDNA 2, `gfx1030` |
+| ✅ | **RX 6800M**, in a laptop with Linux, with 2-bit NemoChonk | 12 GB | RDNA 2, `gfx1031` |
 | 🟡 | RX 7900 GRE | 16 GB | RDNA 3, `gfx1100` |
 | 🟡 | Radeon PRO W7900, W7800 | 48, 32 GB | RDNA 3, `gfx1100` |
 | 🟡 | RX 7700 XT, RX 7700, Radeon PRO W7700 | 12, 16, 16 GB | RDNA 3, `gfx1101` |
@@ -24,20 +26,20 @@ Pyroclast was built on one PC with Windows and has been tested on [two with Linu
 | 🧪 | Radeon AI PRO R9700, R9600 | 32 GB | RDNA 4, `gfx1201` |
 | 🧪 | RX 9060, RX 9050 | 8 GB ⚠️ | RDNA 4, `gfx1200` |
 | 🧪 | Graphics inside Ryzen processors, such as Radeon 780M, 890M, 8060S | shared with the PC | RDNA 3 and 3.5, `gfx1103`, `gfx1150` to `gfx1153` |
-| 🧪 | RX 6950 XT, RX 6900 XT, RX 6800, Radeon PRO W6800 | 16, 16, 16, 32 GB | RDNA 2, `gfx1030` |
+| 🧪 | RX 6900 XT, RX 6800, Radeon PRO W6800 | 16, 16, 32 GB | RDNA 2, `gfx1030` |
 | 🧪 | RX 6750 XT, RX 6700 XT, RX 6700 | 12, 12, 10 GB | RDNA 2, `gfx1031` |
 | 🧪 | RX 6650 XT, RX 6600 XT, RX 6600 | 8 GB ⚠️ | RDNA 2, `gfx1032` |
 | ❌ | RX 9050 with 4 GB, RX 6500 XT, RX 6400, RX 5000 and older, RDNA 2 inside processors, NVIDIA, Intel | | |
 
 - ✅ **Tested.** Unless it says otherwise, the speeds on this page were measured on the RX 7900 XTX. On the RX 6800 XT its owner ran `probe`, `check` and
-  `bench`, not the server or pictures; the same goes for the [RX 7800 XT](https://github.com/AlienTekOrigin/Pyroclast/issues/49) and the [RX 9060 XT](https://github.com/AlienTekOrigin/Pyroclast/issues/44). The RX 7900 XT was used with the server and OpenCode; no `check` or pictures were reported.
+  `bench`, not the server or pictures; the same goes for the [RX 7800 XT](https://github.com/AlienTekOrigin/Pyroclast/issues/49) and the [RX 9060 XT](https://github.com/AlienTekOrigin/Pyroclast/issues/44); on the [RX 6950 XT](https://github.com/AlienTekOrigin/Pyroclast/issues/120) and the [RX 6800M](https://github.com/AlienTekOrigin/Pyroclast/issues/122) `check` and `bench` ran. The RX 7900 XT was used with the server and OpenCode; no `check` or pictures were reported.
   On an RX 9070 XT with Linux, [one owner](https://github.com/AlienTekOrigin/Pyroclast/issues/77) ran NemoChonk with the whole server test, pictures and chats of up to 605,000 tokens, and [another](https://github.com/AlienTekOrigin/Pyroclast/issues/81) `check` and `bench` with Muse Glimmer.
   On Windows an RX 9070 XT [once needed `PYROCLAST_LOCK=0`](https://github.com/AlienTekOrigin/Pyroclast/issues/48); since 0.6.25 Pyroclast locks less RAM by itself after such a failed start, which has not been tried on that PC yet.
 - 🟡 **Should work, but nobody has reported trying it on such a card yet.** With NemoChonk, the GPU code for these chips gives bit-identical results on an RX 7900 XTX.
 - 🧪 **Experimental.** RDNA 4 has its own code for its matrix units, tested by imitating them on an RX 7900 XTX and by the owners of an RX 9060 XT and two RX 9070 XT.
   For the graphics inside processors, the RDNA 3 code (`gfx1103`) gave the right results on that card too; the RDNA 3.5 code has only been compiled.
 - 🧪 **RDNA 2 (RX 6000) has no matrix units.** Ordinary instructions do their work, so it reads prompts more slowly. That code
-  [passed all checks on an RX 7900 XTX](bench-results/2026-12-21-rdna2/README.md), and `probe` and `check` on [an RX 6800 XT](bench-results/2026-12-22-rx-6800-xt/README.md) with Windows 10. AMD's [list for Windows](https://rocm.docs.amd.com/projects/install-on-windows/en/latest/reference/system-requirements.html)
+  [passed all checks on an RX 7900 XTX](bench-results/2026-12-21-rdna2/README.md), and `probe` and `check` on [an RX 6800 XT](bench-results/2026-12-22-rx-6800-xt/README.md) with Windows 10, [an RX 6950 XT](https://github.com/AlienTekOrigin/Pyroclast/issues/120) and [an RX 6800M](https://github.com/AlienTekOrigin/Pyroclast/issues/122), the last two with Linux. AMD's [list for Windows](https://rocm.docs.amd.com/projects/install-on-windows/en/latest/reference/system-requirements.html)
   shows these cards as not supported by ROCm.
 - ⚠️ **8 GB is very tight.** It starts only if other programs use hardly any graphics memory, and may need `--reserve 2`.
 

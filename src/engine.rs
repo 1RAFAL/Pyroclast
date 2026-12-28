@@ -491,7 +491,7 @@ impl Engine {
         let mut v = Vram::new();
         let zero = Scratch::fixed(&mut v);
         let sc = zero.sized(&mut |n| v.get(n), VT, opt.ctx.min(m.ctx));
-        main.zero(sc.hist, ABATCH * 2048 * 4);
+        main.zero(sc.hist, ABATCH * 2048 * 4); main.zero(sc.token, 256);
         if VOCAB < LOGITS { // rows past the vocabulary stay impossible
             let none = vec![f32::NEG_INFINITY; LOGITS];
             for t in 0..VT { main.copy_h2d(sc.vocab + (t * LOGITS * 4) as Ptr, none.as_ptr() as _, LOGITS * 4); main.sync(); }
@@ -1283,7 +1283,7 @@ impl Engine {
         self.adjust = [0; VT];
         let mut repeats = if w.begun { w.repeats.take() } else { Repeats::new(sp.penalty, self.usual.clone(), self.tokens.iter().copied().chain(lead).chain([first]).collect()) };
         if repeats.is_some() && self.h_adjust.is_null() { self.h_adjust = hip::host_alloc(VT * PENALIZED * 8, true) as _; }
-        let most = if self.opt.guess == 0 { 0 } else { self.opt.copy.clamp(self.opt.guess.min(DRAFTS), self.widest() - 1) };
+        let most = if self.opt.guess == 0 { 0 } else { self.opt.copy.max(self.opt.guess.min(DRAFTS)).min(self.widest() - 1) }; // small cards: passes of four
         if most > 0 && !w.begun { self.look.start(&self.tokens, lead.unwrap_or(first)); if lead.is_some() { self.look.push(first); } }
         self.service(true);
         let m_draft = self.m.draft.is_some() && most > 0;
@@ -2708,7 +2708,17 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
                 self.flush();
                 if !calculated { calculated = true; self.cpu_share(t, lay, &cold, &start, &tasks); }
                 let t = Instant::now();
-                while part.iter().any(|&e| !self.m.store.has(lay + e)) { ssd.pump(c, &self.m.store, &svc.fetch, lay); self.drive(t); }
+                while part.iter().any(|&e| !self.m.store.has(lay + e)) {
+                    // An expert classified at the start of the layer may have lost its place since (making room evicts RAM experts):
+                    // it is then in no list pump() asks from, and nothing would ever fetch it. Put it back in wait.
+                    for &e in part.iter() {
+                        let e = lay + e;
+                        let (has, coming) = self.m.store.state(e);
+                        if !has && !coming && !ssd.wait.contains(&e) { ssd.wait.push_back(e); }
+                    }
+                    ssd.pump(c, &self.m.store, &svc.fetch, lay);
+                    self.drive(t);
+                }
             }
             for (j, &e) in part.iter().enumerate() { c.staged[h][j] = (lay + e) as i32; }
             if i >= sent {
@@ -3047,7 +3057,7 @@ impl Lookup {
         self.class = Self::class_of(ready, len);
         // each further token only as long as the chance that all before it are right pays for its work
         let (mut n, mut all) = (0, self.rate[self.class]);
-        while n < most && (n < DRAFTS || all > 0.35) { n += 1; all *= self.rate[self.class]; }
+        while n < most && (n < 3 || all > 0.35) { n += 1; all *= self.rate[self.class]; }
         let from = if ready { &self.ready.text } else { &self.said.text };
         from[at..(at + n).min(from.len())].iter().copied().take_while(|&t| word(t) == t).collect()
     }
