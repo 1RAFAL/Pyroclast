@@ -356,25 +356,40 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
         }
         barrier();
         if constexpr (FEW) {
-            static_assert(FMT != BF16P && !RDNA2 && !RDNA4);
+            static_assert(FMT != BF16P);
             const int live = __builtin_amdgcn_readfirstlane(cnt - t0);
             if (live > 0)
 #pragma unroll
             for (int st = 0; st < KS / 16; ++st) {
                 Operand fb[Q];
+#if RDNA4
+                const int half = (l >> 4) & 1;             // a lane needs only its 8 of the 16 columns
+#endif
 #pragma unroll
                 for (int i = 0; i < Q; ++i) {
+#if RDNA4
+                    fb[i] = m.w[st * 2 + half][n0 + i * 16 + n];
+#else
                     fb[i].lo = m.w[st * 2][n0 + i * 16 + n];
                     fb[i].hi = m.w[st * 2 + 1][n0 + i * 16 + n];
+#endif
                 }
 #pragma unroll
                 for (int j = 0; j < P; ++j)
                     if (live > j * 16) {
                         Operand fa;
+#if RDNA4
+                        fa = m.x[st * 2 + half][t0 + j * 16 + n];
+#else
                         fa.lo = m.x[st * 2][t0 + j * 16 + n];
                         fa.hi = m.x[st * 2 + 1][t0 + j * 16 + n];
+#endif
+#if RDNA2
+                        mmuls<false, Q>(__builtin_bit_cast(Row16, fa), (const Row16 (&)[Q])fb, acc.c[j]);
+#else
 #pragma unroll
                         for (int i = 0; i < Q; ++i) acc.c[j][i] = mmul(fa, fb[i], acc.c[j][i]);
+#endif
                     }
             }
         } else

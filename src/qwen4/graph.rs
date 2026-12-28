@@ -401,6 +401,8 @@ fn old_gdn() -> bool {
     static P: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *P.get_or_init(|| std::env::var("PYROCLAST_PROMPT_GDN").is_ok_and(|v| v == "fp32") && { eprintln!("linear attention of prompts: FP32 kernels"); true })
 }
+/// Threads in a group of p_flash and its like: FL_W in kernels/qwen4.cpp.
+fn flash_group(kv: Kv) -> u32 { if kv == Kv::F16 { 64 } else { 128 } }
 pub fn attn_test(pos: usize, t: usize, chosen: bool, kind: Kv) -> Result<(), String> {
     use crate::gguf::{f16_to_f32, f32_to_f16};
     const AD: usize = 256;
@@ -464,7 +466,7 @@ pub fn attn_test(pos: usize, t: usize, chosen: bool, kind: Kv) -> Result<(), Str
     let a = AttnA { x: dx, kv: block + kvb as Ptr, q: dq, iq: 0, nq: 0, nk: 0, niq: 0, nik: 0, rot: 0, y: dy, score: 0, blocks: 0, list: if chosen { dl } else { 0 }, dots, part, placed: 0, shift: 0, place: 0,
         layer: 0, pos: pos as i32, t: t as i32, chunk: 64, stride: 1, eps: 0.0 };
     let most = keys.iter().map(|l| l.len()).max().unwrap();
-    let flash = || { s.launch(k[0], (N_FLASH, t as u32), 128, &a); s.launch(k[5], (NA, t as u32), 256, &a); };
+    let flash = || { s.launch(k[0], (N_FLASH, t as u32), flash_group(kind), &a); s.launch(k[5], (NA, t as u32), 256, &a); };
     let old = || {
         let b = AttnA { y: dy2, dots: dots2, part: part2, ..a };
         s.launch(k[1], (groups(most, 64), t as u32), 32, &b);
@@ -485,7 +487,7 @@ pub fn attn_test(pos: usize, t: usize, chosen: bool, kind: Kv) -> Result<(), Str
     // kernels' chunks of weights x values
     let chunks = KEYS / 64;
     let (mut ml, mut parts, mut old_parts) = (vec![0f32; t * FA_SPLIT as usize * AH * 2], vec![0f32; t * FA_SPLIT as usize * AH * AD], vec![0f32; t * chunks * AH * AD]);
-    s.launch(k[0], (N_FLASH, t as u32), 128, &a);
+    s.launch(k[0], (N_FLASH, t as u32), flash_group(kind), &a);
     s.copy_d2h(ml.as_mut_ptr() as _, dots, ml.len() * 4);
     s.copy_d2h(parts.as_mut_ptr() as _, part, parts.len() * 4);
     { let b = AttnA { y: dy2, dots: dots2, part: part2, ..a }; s.launch(k[1], (groups(most, 64), t as u32), 32, &b); s.launch(k[2], (NA, t as u32), 256, &b); s.launch(k[3], (groups(most, 64), t as u32), 32, &b); }
@@ -2125,10 +2127,10 @@ impl Engine {
         let (lk, s, c) = (self.look(), self.main, t.t as u32);
         if let Some(sl) = self.sk.map(|sk| sk.look(self.opt.kv)) {
             let ts = self.spill_args(*t);
-            s.launch(if t.list != 0 { sl.flash_list } else { sl.flash }, (N_FLASH, c), 128, &ts);
+            s.launch(if t.list != 0 { sl.flash_list } else { sl.flash }, (N_FLASH, c), flash_group(self.opt.kv), &ts);
             s.launch(sl.flash_sum, (NA, c), 256, t);
         } else {
-            s.launch(if t.list != 0 { lk.flash_list } else { lk.flash }, (N_FLASH, c), 128, t);
+            s.launch(if t.list != 0 { lk.flash_list } else { lk.flash }, (N_FLASH, c), flash_group(self.opt.kv), t);
             s.launch(lk.flash_sum, (NA, c), 256, t);
         }
     }
