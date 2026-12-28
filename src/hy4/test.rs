@@ -1481,11 +1481,12 @@ fn prompt_parity(l: &mut Lab) {
     let s2 = q8_make(l, rows, k);
     let (pw1, ps1) = q8_upload(l, &s1, rows, k);
     let (pw2, ps2) = q8_upload(l, &s2, rows, k);
-    let x: Vec<f32> = (0..VT * k).map(|_| l.num()).collect();
+    let tokens = 33usize;
+    let x: Vec<f32> = (0..tokens * k).map(|_| l.num()).collect();
     let px = l.up(&x);
     let pd = l.room(rows * 4);
-    let pp = l.room(VT * rows * 4);
-    for t in [1usize, 2, 5, 16] {
+    let pp = l.room(tokens * rows * 4);
+    for t in [1usize, 2, 5, 16, 32, 33] {
         let mut want = vec![];
         for i in 0..t {
             l.run("d_q8", (rows / 8, 1), 256, &Q8Args { w: pw1, s: ps1, x: px + (i * k * 4) as Ptr, y: pd, k: k as i32, rows: rows as i32, scale: 1.25, bias: 0 });
@@ -1569,7 +1570,7 @@ fn prompt_parity(l: &mut Lab) {
     let mut copy_ok = true;
     for t in 0..16 { let slot = (508 + t) % 512; copy_ok &= (0..KEY_LEN).all(|i| got[slot * KEY_LEN + i] == src[t * KEY_LEN + i]); }
     ok &= copy_ok;
-    l.told("prompt p_* kernels match decode d_* bit for bit (1..16 tokens)", ok, "q8, q8_glu, f32_rows, head, ihc_post, rope, kv_store".into());
+    l.told("prompt p_* kernels match decode d_* bit for bit (1..33 tokens)", ok, "q8, q8_glu, f32_rows, head, ihc_post, rope, kv_store".into());
     for p in [pw1, pw2, px, pd, pp, gd, gp, pfw, fd, fp, phw, hd, hp, pst0, pcur0, pmix0, st_d, st_p, turns, ppos, rd, rp, psrc, pdst] { hip::free(p); }
 }
 

@@ -1841,8 +1841,8 @@ KERNEL WG(256) void d_add(AddArgs a) {
 
 // ================================================================ prompt chunks (2 to 128 tokens)
 // Each token keeps the accumulation order of its decode kernel, so prompt and decode logits agree bit for bit.
-// Sixteen tokens share one weight read per row; two rows share each activation load and keep the exact block order.
-constexpr int PT = 32, QPT = 16;
+// Thirty-two tokens share one weight read per row; two rows share each activation load and keep the exact block order.
+constexpr int PT = 32, QPT = 32;
 struct P8Args { const u8* w; const u8* s; const f32* x; f32* y; const f32* bias; i32 k, rows, T; f32 scale; };
 KERNEL WG(256) void p_q8(P8Args a) {
     const int l = tid(), wave = l >> 5, lane = l & 31;
