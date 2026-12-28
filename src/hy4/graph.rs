@@ -74,7 +74,7 @@ kernels! {
     d_table d_token d_copy d_flag d_stamp s_adjust s_max s_gum s_sum s_pick t_hist t_pick t_count t_emit m_sum m_pick
     d_rms_norm d_q8 p_q8 p_q8_wmma d_rope p_rope d_add d_ihc_pre d_ihc_post d_ihc_head d_sandwich p_sandwich
     d_q8_glu p_q8_glu p_q8_glu_up_wmma p_q8_glu_wmma d_routed_up d_routed_down d_f32_rows p_f32_rows p_f32_rows_wmma d_gate_mul
-    d_absorb_q p_absorb_q p_absorb_q_wmma d_mla_kv d_attn_swa p_attn_swa p_attn_swa_wmma p_attn_swa_long d_attn_sparse p_attn_sparse p_attn_sparse_wmma p_attn_v_wmma
+    d_absorb_q p_absorb_q p_absorb_q_wmma d_mla_kv d_attn_swa d_attn_swa_ref p_attn_swa p_attn_swa_wmma p_attn_swa_long d_attn_sparse p_attn_sparse p_attn_sparse_wmma p_attn_v_wmma
     d_indexer_store p_indexer_store d_indexer_pool d_pool_norm d_indexer_weights p_indexer_weights d_indexer_score d_indexer_topk
     d_put4 d_embed p_embed d_engram_norm d_engram_kv d_engram_delta d_head_bf16 p_head_bf16 p_kv_store
     d_route_shared d_route_share d_experts_shared1 d_experts_shared2 d_merge_shared
@@ -163,12 +163,13 @@ impl Scratch {
         // Buffers whose lifetimes do not overlap share one allocation: ffn_io holds attn_out, ffn_out, shared_out, pic_buf and eng_norm; ffn_mid uses part; expert_mid and part use the attention buffers.
         // Attention-half buffers hold a slice of `a` tokens (ASLICE at most); the FFN half and Engram keep chunk-sized buffers.
         let ffn_io = g(get, n * H);
-        let attn_region = g(get, (a * (HEADS_SWA * KEY_LEN + HEADS_SWA * VAL_MLA)).max(n * KX * (M + LATENT)));
+        // expert_mid holds the first expert kernel's rows as f16 (the second rounded them to f16 on load anyway): half a word each.
+        let attn_region = g(get, (a * (HEADS_SWA * KEY_LEN + HEADS_SWA * VAL_MLA)).max(n * KX * (M / 2 + LATENT)));
         let qcur = attn_region;
         let attn_lat = attn_region + (a * HEADS_SWA * KEY_LEN * 4) as Ptr;
         let qraw = g(get, a * HEADS_SWA * KEY_MLA);
         let expert_mid = attn_region;
-        let part = attn_region + (n * KX * M * 4) as Ptr;
+        let part = attn_region + (n * KX * M * 2) as Ptr;
         let s = Scratch {
             hist, meta, cnt, red, vocab, token, list, groups, tasks, xa: g(get, n * H), lat: latf,
             ctx: if init { ctx } else { self.ctx }, swa, sparse, indexer, n_sparse, n_indexer, turns_sparse, turns_swa,
@@ -1380,6 +1381,7 @@ impl Engine {
                 s.launch(k.d_engram_norm, (n as u32, 1), 256, &EngramNormArgs { rows: rows_ptr, norm: eng.lookup_norm, valid: sc.valid, y: sc.eng_norm, t: n as i32, row_stride: near_bytes as i32, row_bytes: row_bytes as i32, kind: engram_kind });
                 proj(&eng.kv, sc.eng_norm, sc.eng_kv, eng.kv_b, eng.kv.k, eng.kv.n, n);
                 s.launch(k.d_engram_delta, (n as u32, 1), 256, &EngramDeltaArgs { st: sc.st, kv: sc.eng_kv, gate: eng.gate, pre_gamma: eng.pre_gamma, hc_scale: eng.hc_scale, valid: sc.valid, t: n as i32 });
+                if !decode { self.stamp("engram"); }
             }
             let hc = &blk.hc_attn;
             let att = &blk.attn;
@@ -1508,6 +1510,7 @@ impl Engine {
                 s.launch(k.d_gate_mul, (flat.div_ceil(256) as u32, 1), 256, &GateArgs { a: sc.attn_lat, g: sc.gate_logits, n: flat as i32 });
                 pproj(&att.output, sc.attn_lat, sc.attn_out, 0, vdim, H);
                 s.launch(k.p_sandwich, (sn as u32, 1), 256, &PSandwichArgs { x: sc.attn_out, w: att.post_norm, st: st_s, mix: mix_s, n: H as i32, t: sn as i32 });
+                if !decode { self.stamp("attention"); }
             }
             let hf = &blk.hc_ffn;
             s.launch(k.d_ihc_pre, (n as u32, 1), 256, &IhcPreArgs { h: sc.st, f: hf.func, scale: hf.scale, base: hf.base, cur: sc.cur2, mix: sc.mix2, n: H as i32, t: n as i32 });
@@ -1518,6 +1521,7 @@ impl Engine {
                     glu(gate, up, sc.xn, sc.ffn_mid, H, DENSE_FFN, n);
                     proj(down, sc.ffn_mid, sc.ffn_out, 0, DENSE_FFN, H, n);
                     ffn_src = sc.ffn_out;
+                    if !decode { self.stamp("dense ffn"); }
                 }
                 Ffn::Moe(moe) => {
                     if n == 1 {
@@ -1555,9 +1559,12 @@ impl Engine {
                         self.lat_to_ram(n);
                         let seq = self.signal();
                         self.flush();
+                        self.stamp("router, route");
                         glu(&moe.shared_gate, &moe.shared_up, sc.xn, sc.shared_mid, H, M, n);
                         proj(&moe.shared_down, sc.shared_mid, sc.shared_out, 0, M, H, n);
+                        self.stamp("shared expert");
                         let cpu = self.experts(mi, n, seq);
+                        self.stamp("waiting for the CPU's experts");
                         s.launch(k.p_merge_shared, (LATENT.div_ceil(256) as u32, n as u32), 256, &PMergeSArgs { wts: self.h_wts as Ptr, on: self.h_on as Ptr, part: sc.part, cpu: if cpu { self.h_cpu as Ptr } else { 0 }, y: sc.lat_out });
                     }
                     proj(&moe.routed_up, sc.lat_out, sc.routed_full, 0, LATENT, H, n);
@@ -1567,6 +1574,7 @@ impl Engine {
                 }
             }
             s.launch(k.p_sandwich, (n as u32, 1), 256, &PSandwichArgs { x: ffn_src, w: blk.post_ffw_norm, st: sc.st, mix: sc.mix2, n: H as i32, t: n as i32 });
+            if !decode { self.stamp("ffn end"); }
         }
         if decode {
             let hm = &model.head_hc;
@@ -1582,7 +1590,13 @@ impl Engine {
     }
     fn chunk(&mut self, ids: &[u32]) {
         let pos = self.tokens.len();
+        let host0 = Instant::now();
         self.eval_batch(ids, pos, false);
+        // With PYROCLAST_STAMPS: the GPU's time per step of the chunk, read once the queue is empty (the stamps of `experts` included).
+        if stamps().is_some() {
+            self.main.sync();
+            self.report_stamps(ids.len(), host0.elapsed().as_secs_f64());
+        }
     }
 }
 

@@ -588,7 +588,8 @@ fn experts_batched(l: &mut Lab) {
         l.run("p_groups2", (LAT / 64, 2), 192, &PGroups2Args { groups: pg, dsts: pd, mid: pgm, y: pgy, kind: kkind(kind) });
         let gout = l.get::<f32>(pgy, VT * KX * LAT);
         for (j, &t) in toks.iter().enumerate() { l.same_bits(&format!("kind {kind}: p_groups token {t} equals p_experts"), &gout[dsts[j] * LAT..(dsts[j] + 1) * LAT], &poutv[dsts[j] * LAT..(dsts[j] + 1) * LAT]); }
-        let (pgm3, pgy3) = (l.room(7 * XM * 4), l.room(VT * KX * LAT * 4));
+        // the wmma first kernel stores its rows as f16
+        let (pgm3, pgy3) = (l.room(7 * XM * 2), l.room(VT * KX * LAT * 4));
         let gtasks: Vec<i32> = gtoks.iter().map(|&t| t * KX as i32).collect();
         let pat = l.up(&gtasks);
         l.run("p_groups_s1_wmma", (XM.div_ceil(128), 2), 256, &PGroups1Args { groups: pg, toks: pat, x: px, mid: pgm3, kind: kkind(kind) });
@@ -897,12 +898,15 @@ fn attention(l: &mut Lab) {
     let v_slot = tiled_q8_make(l, HEADS_SWA, VAL_MLA, KVR);
     let v_total = HEADS_SWA * VAL_MLA * KVR;
     let pv = l.up(&v_slot);
-    let pout = l.room(HEADS_SWA * VAL_MLA * 4);
+    let (pout, pout2) = (l.room(HEADS_SWA * VAL_MLA * 4), l.room(HEADS_SWA * VAL_MLA * 4));
     for pos in [0usize, 510, 511, 512] {
         let n = (pos + 1).min(SWA);
         let start = pos + 1 - n;
         l.run("d_attn_swa", (HEADS_SWA, 1), 256, &AttnSwaArgs { q: pq, ring: pcache, sinks: psinks, vw: pv, vs: pv + v_total as Ptr, out: pout, work: pwork, pos: pos as i32, start: start as i32 });
         let got = l.get::<f32>(pout, HEADS_SWA * VAL_MLA);
+        l.run("d_attn_swa_ref", (HEADS_SWA, 1), 256, &AttnSwaArgs { q: pq, ring: pcache, sinks: psinks, vw: pv, vs: pv + v_total as Ptr, out: pout2, work: pwork, pos: pos as i32, start: start as i32 });
+        let old = l.get::<f32>(pout2, HEADS_SWA * VAL_MLA);
+        l.same_bits(&format!("d_attn_swa pos {pos} equals d_attn_swa_ref bit for bit"), &got, &old);
         let mut keys = Vec::with_capacity(n);
         let mut vals = Vec::with_capacity(n);
         for i in 0..n {
@@ -934,6 +938,36 @@ fn attention(l: &mut Lab) {
     let psout = l.room(HEADS_SPARSE * VAL_MLA * 4);
     l.run("d_attn_sparse", (HEADS_SPARSE, 1), 256, &AttnSparseArgs { q: pqs, cache: psparse, cells: pcells, sinks: pssinks, vw: psv, vs: psv + sv_total as Ptr, out: psout, n_cells: TOP_K as i32 });
     let got_s = l.get::<f32>(psout, HEADS_SPARSE * VAL_MLA);
+    // sentinels between the selected cells
+    let mut mixed = vec![u32::MAX; TOP_K];
+    for (i, &c) in [5u32, 0, 7, 2].iter().enumerate() { mixed[i * 5 + (i % 3)] = c; }
+    let pmixed = l.up(&mixed);
+    l.run("d_attn_sparse", (HEADS_SPARSE, 1), 256, &AttnSparseArgs { q: pqs, cache: psparse, cells: pmixed, sinks: pssinks, vw: psv, vs: psv + sv_total as Ptr, out: psout, n_cells: TOP_K as i32 });
+    let got_m = l.get::<f32>(psout, HEADS_SPARSE * VAL_MLA);
+    let (mut mkeys, mut mvals) = (Vec::new(), Vec::new());
+    for &cell in mixed.iter().filter(|&&c| c != u32::MAX) {
+        let row = &sparse_bits[cell as usize * KEY_LEN..(cell as usize + 1) * KEY_LEN];
+        let k64: Vec<f64> = row.iter().map(|&b| f16_to_f32(b) as f64).collect();
+        mvals.push(k64[..KVR].to_vec());
+        mkeys.push(k64);
+    }
+    let want_m = attn_ref(&qs, HEADS_SPARSE, &mkeys, &mvals, &ssinks, &sv_slot);
+    l.near("d_attn_sparse with sentinels between the cells", &got_m, &want_m, 5e-5);
+    hip::free(pmixed);
+    // Kernel time back to back, as `profile` times it with the model: 300 launches, so launch and barrier overhead counts once each.
+    fn timed<A: Copy>(l: &Lab, name: &str, grid: (usize, usize), args: &A, bytes: usize) {
+        l.s.launch(l.m.get(name), (grid.0 as u32, grid.1 as u32), 256, args);
+        l.s.sync();
+        let t0 = std::time::Instant::now();
+        for _ in 0..300 { l.s.launch(l.m.get(name), (grid.0 as u32, grid.1 as u32), 256, args); }
+        l.s.sync();
+        let us = t0.elapsed().as_secs_f64() * 1e6 / 300.0;
+        println!("  {name:20} {us:7.1} us per launch, {:5.0} GB/s of rows", bytes as f64 / us / 1000.0);
+    }
+    let swa_args = AttnSwaArgs { q: pq, ring: pcache, sinks: psinks, vw: pv, vs: pv + v_total as Ptr, out: pout, work: pwork, pos: 511, start: 0 };
+    let sparse_args = AttnSparseArgs { q: pqs, cache: psparse, cells: pcells, sinks: pssinks, vw: psv, vs: psv + sv_total as Ptr, out: psout, n_cells: TOP_K as i32 };
+    for name in ["d_attn_swa", "d_attn_swa_ref"] { timed(l, name, (HEADS_SWA, 1), &swa_args, SWA * KEY_LEN * 2); }
+    timed(l, "d_attn_sparse", (HEADS_SPARSE, 1), &sparse_args, TOP_K * KEY_LEN * 2);
     let mut skeys = Vec::new();
     let mut svals = Vec::new();
     for &c in &cells_sel {
@@ -971,7 +1005,7 @@ fn attention(l: &mut Lab) {
     let want_norm = plain::norm(&out_ref, &wide(&post_norm), NORM_EPS);
     let got_norm = l.get::<f32>(pnormed, H);
     l.near("d_gate_mul + output Q8 + post_attention_norm", &got_norm, &want_norm, 3e-5);
-    for p in [pcache, pq, psinks, pv, pout, psparse, pqs, pcells, pssinks, psv, psout, pattn, pcur, pgate, poutw, ppost, pgate_logits, poutv, pnormed] { hip::free(p); }
+    for p in [pcache, pq, psinks, pv, pout, pout2, psparse, pqs, pcells, pssinks, psv, psout, pattn, pcur, pgate, poutw, ppost, pgate_logits, poutv, pnormed] { hip::free(p); }
 }
 
 fn indexer(l: &mut Lab) {
