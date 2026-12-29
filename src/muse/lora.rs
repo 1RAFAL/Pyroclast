@@ -109,7 +109,7 @@ impl Lora {
 }
 
 /// A [16][K] -> [K / TILE][16][TILE]: one column block of all 16 rows lies together.
-fn tile_a(buf: &mut [u8], at: usize, k: usize) {
+pub fn tile_a(buf: &mut [u8], at: usize, k: usize) {
     let a = &mut buf[at..at + k * RANK * 2];
     let mut tmp = vec![0u8; a.len()];
     for s in 0..k / TILE {

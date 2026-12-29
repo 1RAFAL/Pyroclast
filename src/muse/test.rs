@@ -125,7 +125,54 @@ pub fn run(file: Option<&str>) -> Result<(), String> {
         if !ok { wrong += 1; }
         println!("words in format {ty:2}: {:.0e}, normed {:.0e} {}", worst[1], worst[0], if ok { "ok" } else { "WRONG" });
     }
-    if wrong > 0 { Err(format!("{wrong} formats are wrong")) } else { println!("all right"); Ok(()) }
+    for k in [ATT, MIDDLE] { if !lora(&m, &s, k, &mut next) { wrong += 1; } }
+    if wrong > 0 { Err(format!("{wrong} tests are wrong")) } else { println!("all right"); Ok(()) }
+}
+
+/// A LoRA adapter for a matrix of `k` columns, against the same sums in f64: first what lies between its two halves, then what is added.
+fn lora(m: &Module, s: &Stream, k: usize, next: &mut impl FnMut() -> u32) -> bool {
+    use super::lora::{tile_a, RANK};
+    #[repr(C)] #[derive(Clone, Copy)] struct A { x: Ptr, a: Ptr, z: Ptr, t: i32, k: i32 }
+    #[repr(C)] #[derive(Clone, Copy)] struct B { z: Ptr, b: Ptr, y: Ptr, scale: f32, t: i32, n: i32, stride: i32 }
+    const SCALE: f32 = 0.75;
+    let up = |b: &[u8]| { let p = hip::malloc(b.len()); s.copy_h2d(p, b.as_ptr(), b.len()); s.sync(); p };
+    let mut worst = [0f64; 2];
+    let mut stray = 0;
+    for t in [1, 16, 37] {
+        let mut made = |n: usize, top: f64| -> (Vec<u8>, Vec<f64>) {
+            let v: Vec<u16> = (0..n).map(|_| f32_to_f16(((next() as f64 / u32::MAX as f64 * 2.0 - 1.0) * top) as f32)).collect();
+            (v.iter().flat_map(|x| x.to_le_bytes()).collect(), v.iter().map(|&x| f16_to_f32(x) as f64).collect())
+        };
+        let ((x, xv), (mut a, av), (b, bv)) = (made(t * k, 1.0), made(RANK * k, 0.1), made(H * RANK, 0.1));
+        tile_a(&mut a, 0, k);
+        // one row more than there are tokens: nothing may be written there
+        let old: Vec<f32> = (0..(t + 1) * H).map(|i| (i % 7) as f32 - 3.0).collect();
+        let (gx, ga, gb, gz) = (up(&x), up(&a), up(&b), up(&vec![0u8; t * RANK * 2]));
+        let gy = up(&old.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>());
+        s.launch(m.get("m_lora_a"), (t.div_ceil(16) as u32, 1), 128, &A { x: gx, a: ga, z: gz, t: t as i32, k: k as i32 });
+        s.launch(m.get("m_lora_b"), (H.div_ceil(64) as u32, t.div_ceil(16) as u32), 128, &B { z: gz, b: gb, y: gy, scale: SCALE, t: t as i32, n: H as i32, stride: H as i32 });
+        let (mut z, mut y) = (vec![0u16; t * RANK], vec![0f32; old.len()]);
+        s.copy_d2h(z.as_mut_ptr() as _, gz, z.len() * 2);
+        s.copy_d2h(y.as_mut_ptr() as _, gy, y.len() * 4);
+        s.sync();
+        for p in [gx, ga, gb, gz, gy] { hip::free(p); }
+        let sum = |l: &[f64], r: &[f64]| l.iter().zip(r).fold((0f64, 0f64), |(a, b), (x, w)| (a + x * w, b + (x * w).abs()));
+        let z: Vec<f64> = z.into_iter().map(|x| f16_to_f32(x) as f64).collect();
+        for i in 0..t {
+            for r in 0..RANK {
+                let (want, all) = sum(&xv[i * k..][..k], &av[r * k..][..k]);
+                worst[0] = worst[0].max(((z[i * RANK + r] - want).abs() - want.abs() * 0.0005).max(0.0) / all); // an f16 holds it
+            }
+            for n in 0..H {
+                let ((want, all), was) = (sum(&z[i * RANK..][..RANK], &bv[n * RANK..][..RANK]), old[i * H + n] as f64);
+                worst[1] = worst[1].max((y[i * H + n] as f64 - was - want * SCALE as f64).abs() / (all + was.abs()));
+            }
+        }
+        stray += (t * H..(t + 1) * H).filter(|&i| y[i] != old[i]).count();
+    }
+    let ok = worst.iter().all(|&e| e < 1e-6) && stray == 0;
+    println!("LoRA adapter, {k} columns: {:.0e} and {:.0e}, {stray} numbers written where no token is {}", worst[0], worst[1], if ok { "ok" } else { "WRONG" });
+    ok
 }
 
 /// `pyroclast mix-test speed [FILE.co]`: how fast the kernels for writing (16 tokens) and for prompts (1024) get through matrices of each
