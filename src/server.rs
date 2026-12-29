@@ -52,13 +52,13 @@ pub struct Shared {
     lanes: [Lane; MOST_SLOTS],
     front: AtomicUsize, // the slot whose prompt is being read, or was last
     tokens: AtomicU64,
-    pp_tokens: AtomicU64,
-    pp_us: AtomicU64,
-    tg_tokens: AtomicU64,
-    tg_us: AtomicU64,
+    read_tokens: AtomicU64,
+    read_us: AtomicU64,
+    wrote_tokens: AtomicU64,
+    wrote_us: AtomicU64,
     cached: AtomicU64,
-    last_prompt: AtomicU64,
-    last_gen: AtomicU64,
+    just_read: AtomicU64,
+    just_wrote: AtomicU64,
     last: Mutex<String>,
     read: Mutex<(u64, f64)>, // tokens read and the milliseconds that took, counted after every portion of a prompt
     connections: AtomicUsize,
@@ -80,7 +80,7 @@ pub struct Shared {
 }
 impl Shared {
     fn new(name: String, kind: usize, hosts: Vec<String>, https_host: Option<String>, ports: Vec<u16>, open: bool) -> Shared {
-        Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), reading: AtomicUsize::new(0), slots: AtomicUsize::new(1), lanes: Default::default(), front: AtomicUsize::new(0), tokens: AtomicU64::new(0), pp_tokens: AtomicU64::new(0), pp_us: AtomicU64::new(0), tg_tokens: AtomicU64::new(0), tg_us: AtomicU64::new(0), cached: AtomicU64::new(0), last_prompt: AtomicU64::new(0), last_gen: AtomicU64::new(0), last: Mutex::new("null".into()), read: Mutex::default(), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind), name, album: Album::default(), words: OnceLock::new(), asks: Mutex::default(), files: AtomicBool::new(false), hosts, https_host, ports, open: AtomicBool::new(open), lan: (!open).then(Mutex::default) }
+        Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), reading: AtomicUsize::new(0), slots: AtomicUsize::new(1), lanes: Default::default(), front: AtomicUsize::new(0), tokens: AtomicU64::new(0), read_tokens: AtomicU64::new(0), read_us: AtomicU64::new(0), wrote_tokens: AtomicU64::new(0), wrote_us: AtomicU64::new(0), cached: AtomicU64::new(0), just_read: AtomicU64::new(0), just_wrote: AtomicU64::new(0), last: Mutex::new("null".into()), read: Mutex::default(), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind), name, album: Album::default(), words: OnceLock::new(), asks: Mutex::default(), files: AtomicBool::new(false), hosts, https_host, ports, open: AtomicBool::new(open), lan: (!open).then(Mutex::default) }
     }
     /// The slots as JSON; none with one slot, where the other numbers say it all.
     fn agents(&self) -> String {
@@ -169,11 +169,12 @@ impl Server {
     /// Takes the ports. Requests that come in while the model is loading wait for it.
     pub fn open(ports: &[u16], family: Family, name: String, hosts: Vec<String>, https_host: Option<String>, bind: &str, lan: bool) -> Result<Server, String> {
         // By default this PC only: nothing is reachable from the network. --bind and --lan lift that, and there is no password.
-        let ip: std::net::IpAddr = bind.parse().map_err(|e| format!("bind {bind}: {e}"))?;
+        let ip = bind.parse::<std::net::IpAddr>().map_err(|_| format!("--bind {bind}: this is not an IP address"))?;
         if !ip.is_loopback() { eprintln!("  warning: --bind {ip}: every device that reaches this address can use the model and read its answers; there is no password and no encryption"); }
         let shared = Arc::new(Shared::new(name, kind(family), hosts, https_host, ports.to_vec(), !ip.is_loopback()));
         let (tx, jobs) = channel();
-        let open = ports.iter().map(|&p| TcpListener::bind((ip, p)).map_err(|e| format!("port {p}: {e}"))).collect::<Result<Vec<_>, _>>()?;
+        let mut open = vec![]; // all of them, before the first one answers
+        for &p in ports { open.push(TcpListener::bind((ip, p)).map_err(|e| format!("port {p}: {e}"))?); }
         for l in open { listen(l, shared.clone(), tx.clone(), None)?; }
         if lan { if let Err(why) = switch_lan(&shared, &tx, true) { eprintln!("  no LAN access: {why}"); } } // the model starts all the same
         Ok(Server { shared, jobs })
@@ -448,13 +449,13 @@ impl Talk {
         let finish = if told.fault.is_some() { "broken off" } else if !self.over { "length" } else if self.a.calls > 0 { "tool_calls" } else { "stop" };
         let r = Report { finish, prompt: job.ids.len(), cached: self.cached, written: n, thought: self.thought, drafted: told.guesses as usize, accepted: told.right as usize, experts: told.lookups, there: told.lookups.saturating_sub(told.cold), read_ms: self.read_ms, write_ms: self.first.elapsed().as_secs_f64() * 1000.0 };
         *sh.last.lock().unwrap() = r.timings();
-        sh.pp_tokens.fetch_add((r.prompt - r.cached) as u64, Relaxed);
-        sh.pp_us.fetch_add((r.read_ms * 1000.0) as u64, Relaxed);
-        sh.tg_tokens.fetch_add(r.written as u64, Relaxed); // together with their time, or a rate made of both would jump
-        sh.tg_us.fetch_add((r.write_ms * 1000.0) as u64, Relaxed);
+        sh.read_tokens.fetch_add((r.prompt - r.cached) as u64, Relaxed);
+        sh.read_us.fetch_add((r.read_ms * 1000.0) as u64, Relaxed);
+        sh.wrote_tokens.fetch_add(r.written as u64, Relaxed); // together with their time, or a rate made of both would jump
+        sh.wrote_us.fetch_add((r.write_ms * 1000.0) as u64, Relaxed);
         sh.cached.fetch_add(r.cached as u64, Relaxed);
-        sh.last_prompt.store((r.prompt - r.cached) as u64, Relaxed);
-        sh.last_gen.store(r.written as u64, Relaxed);
+        sh.just_read.store((r.prompt - r.cached) as u64, Relaxed);
+        sh.just_wrote.store(r.written as u64, Relaxed);
         println!("{} {}read {} of {} tokens in {:.2} s{}{} | wrote {n} at {:.1} tok/s, {:.2} per pass{}{}{} | {}", clock(), self.slot.map_or(String::new(), |s| format!("[{s}] ")), r.prompt - r.cached, r.prompt, r.read_ms / 1000.0,
             if self.pace.every.is_some() && r.prompt > r.cached { format!(" ({:.0} tok/s)", (r.prompt - r.cached) as f64 / (r.read_ms / 1000.0).max(1e-9)) } else { String::new() },
             if self.swapped { " (conversation restored)" } else { "" }, n.saturating_sub(1) as f64 / (r.write_ms / 1000.0).max(1e-9), n as f64 / told.passes.max(1) as f64,
@@ -641,20 +642,11 @@ fn serve(mut s: TcpStream, sh: &Arc<Shared>, jobs: &Sender<Job>) -> std::io::Res
                 let b = format!("{{\"active\":{},\"decoding\":{},\"slots\":{},\"queued\":{},\"agents\":[{}],\"prompt\":{},\"tokens_total\":{},\"read\":[{},{:.1}],\"last\":{},\"learnt\":{},\"now\":{:.3}}}", sh.active.load(SeqCst), sh.decoding.load(SeqCst), sh.slots.load(SeqCst), sh.queued(), sh.agents(), sh.prompt(), sh.tokens.load(SeqCst), r.0, r.1, sh.last.lock().unwrap(), Some(crate::habit::SHOWN.lock().unwrap().as_str()).filter(|x| !x.is_empty()).unwrap_or("null"), now());
                 reply(&mut s, Some(&rq), 200, &b)?
             }
-            ("GET", "/status") => {
-                // Strata-shaped liveness+activity for watchers like the hub tracker: busy/phase plus the last request sizes.
-                let (act, dec) = (sh.active.load(SeqCst), sh.decoding.load(SeqCst));
-                let phase = if dec > 0 { "decode" } else if act > 0 { "prefill" } else { "idle" };
-                let b = format!("{{\"busy\":{},\"queued\":{},\"running\":{},\"slots\":{},\"phase\":\"{phase}\",\"prompt_tokens\":{},\"generated\":{},\"model\":\"{}\"}}",
-                    act > 0, sh.queued(), act - sh.queued().min(act), sh.slots.load(SeqCst), sh.last_prompt.load(SeqCst), sh.last_gen.load(SeqCst), model(sh).0);
-                reply(&mut s, Some(&rq), 200, &b)?
-            }
+            ("GET", "/status") => reply(&mut s, Some(&rq), 200, &status(sh))?,
             ("GET", "/metrics") => {
-                // Prometheus text under the llama.cpp counter names: the hub tracker turns deltas into pp/tg rates.
-                let (pp_t, pp_us, tg_us, ca, tk, act) = (sh.pp_tokens.load(SeqCst), sh.pp_us.load(SeqCst), sh.tg_us.load(SeqCst), sh.cached.load(SeqCst), sh.tg_tokens.load(SeqCst), sh.active.load(SeqCst));
-                let b = format!("# HELP llamacpp:prompt_tokens_total Prompt tokens processed.\n# TYPE llamacpp:prompt_tokens_total counter\nllamacpp:prompt_tokens_total {pp_t}\n# HELP llamacpp:prompt_seconds_total Seconds spent processing prompts.\n# TYPE llamacpp:prompt_seconds_total counter\nllamacpp:prompt_seconds_total {:.3}\n# HELP llamacpp:tokens_predicted_total Tokens generated.\n# TYPE llamacpp:tokens_predicted_total counter\nllamacpp:tokens_predicted_total {tk}\n# HELP llamacpp:tokens_predicted_seconds_total Seconds spent generating.\n# TYPE llamacpp:tokens_predicted_seconds_total counter\nllamacpp:tokens_predicted_seconds_total {:.3}\n# HELP llamacpp:prompt_tokens_cached_total Prompt tokens served from cache.\n# TYPE llamacpp:prompt_tokens_cached_total counter\nllamacpp:prompt_tokens_cached_total {ca}\n# HELP llamacpp:requests_processing Requests in flight.\n# TYPE llamacpp:requests_processing gauge\nllamacpp:requests_processing {}\n# HELP llamacpp:requests_deferred Requests waiting for a slot.\n# TYPE llamacpp:requests_deferred gauge\nllamacpp:requests_deferred {}\n", pp_us as f64 / 1e6, tg_us as f64 / 1e6, act - sh.queued().min(act), sh.queued());
-                let keep = rq.keep;
-                s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n{b}", b.len(), if keep { "keep-alive" } else { "close" }).as_bytes())?
+                let b = metrics(sh);
+                let after = if rq.keep { "keep-alive" } else { "close" };
+                write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: {after}\r\n\r\n{b}", b.len())?
             }
             ("GET", "/models") => {
                 reply(&mut s, Some(&rq), 200, &format!("{{\"object\":\"list\",\"data\":[{}]}}", model_details(sh)))?
@@ -709,6 +701,27 @@ fn form(b: &J) -> Result<Option<Option<J>>, String> {
     }
 }
 
+/// For programs that watch the server, in the form that Strata has: whether it works, on what, and how long the last request was.
+fn status(sh: &Shared) -> String {
+    let (busy, waiting) = (sh.active.load(SeqCst), sh.queued());
+    let phase = match (busy, sh.decoding.load(SeqCst)) { (0, 0) => "idle", (_, 0) => "prefill", _ => "decode" };
+    format!("{{\"busy\":{},\"queued\":{waiting},\"running\":{},\"slots\":{},\"phase\":\"{phase}\",\"prompt_tokens\":{},\"generated\":{},\"model\":\"{}\"}}",
+        busy > 0, busy.saturating_sub(waiting), sh.slots.load(SeqCst), sh.just_read.load(SeqCst), sh.just_wrote.load(SeqCst), model(sh).0)
+}
+/// The counters for Prometheus, under llama.cpp's names, because dashboards know those.
+fn metrics(sh: &Shared) -> String {
+    let count = |n: &AtomicU64| n.load(SeqCst).to_string();
+    let seconds = |us: &AtomicU64| format!("{:.3}", us.load(SeqCst) as f64 / 1e6);
+    let (busy, waiting) = (sh.active.load(SeqCst), sh.queued());
+    [("prompt_tokens_total", "counter", "Tokens read from prompts.", count(&sh.read_tokens)),
+     ("prompt_seconds_total", "counter", "Time spent reading them.", seconds(&sh.read_us)),
+     ("tokens_predicted_total", "counter", "Tokens written.", count(&sh.wrote_tokens)),
+     ("tokens_predicted_seconds_total", "counter", "Time spent writing them.", seconds(&sh.wrote_us)),
+     ("prompt_tokens_cached_total", "counter", "Tokens of prompts that were still known from before.", count(&sh.cached)),
+     ("requests_processing", "gauge", "Requests being worked on.", busy.saturating_sub(waiting).to_string()),
+     ("requests_deferred", "gauge", "Requests that wait for their turn.", waiting.to_string())]
+        .iter().map(|(name, kind, what, value)| format!("# HELP llamacpp:{name} {what}\n# TYPE llamacpp:{name} {kind}\nllamacpp:{name} {value}\n")).collect()
+}
 /// How words are drawn: as the client says, and what it leaves out as `prompt::advised` has it.
 fn sampling(b: &J, family: Family, thinks: bool) -> Result<Sampling, String> {
     // `repeat_penalty` is llama.cpp's name and looks back 64 tokens, `repetition_penalty` is vLLM's and looks at everything
