@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -147,8 +147,8 @@ impl Report {
     }
 }
 
-/// What the server does besides answering. `turns`: how prompts and answers share the time with --slots. `keeper`: chats on the SSD.
-pub struct Extras { pub turns: Turns, pub keeper: Option<Keeper>, pub files: bool }
+/// What the server does besides answering. `turns`: how prompts and answers share the time with --slots. `keeper`: chats on the SSD. `progress`: how often it says how fast it is.
+pub struct Extras { pub turns: Turns, pub keeper: Option<Keeper>, pub files: bool, pub progress: Option<Duration> }
 /// While a prompt is read in portions, the others write on in between (--turns). Today's way favours the prompt.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Turns { Reading, Even, Writing }
@@ -204,7 +204,18 @@ impl Server {
             // what the answer may copy is made ready meanwhile, so that it does not hold up the first word
             self.shared.takes(0, job.ids.len());
             e.set_progress(Some(progress_callback(self.shared.clone(), 0, job.return_progress.then(|| job.to.clone()), job.ids.len(), None, 0.0, t)));
-            let ((cached, _), texts) = std::thread::scope(|s| { let texts = s.spawn(|| sources.of(&tk, &job.ids)); (e.prepare(&job.ids), texts.join().unwrap_or_default()) });
+            let ((cached, _), texts) = std::thread::scope(|s| {
+                let texts = s.spawn(|| sources.of(&tk, &job.ids));
+                let _over = x.progress.map(|every| {         // the thread ends when this is dropped
+                    let (over, end) = sync_channel::<()>(0);
+                    let (n, pictures) = (job.ids.len(), job.seen);
+                    s.spawn(move || while end.recv_timeout(every) == Err(RecvTimeoutError::Timeout) {
+                        println!("{}   reading {n} tokens{}: {:.1} s", clock(), if pictures > 0 { format!(", {pictures} picture(s)") } else { String::new() }, t.elapsed().as_secs_f64());
+                    });
+                    over
+                });
+                (e.prepare(&job.ids), texts.join().unwrap_or_default())
+            });
             e.set_progress(None);
             self.shared.lanes[0].doing.store(IDLE, SeqCst); // with one slot this only says whether a prompt is being read
             e.sources(texts);
@@ -216,7 +227,7 @@ impl Server {
             let before = e.stats();
             let (first, max, sp) = (*job.ids.last().unwrap(), job.max, job.sp);
             let mut rules = job.rules.take();
-            let mut talk = Talk::new(job, &tk, cached, swapped, read_ms);
+            let mut talk = Talk::new(job, &tk, cached, swapped, read_ms, x.progress);
             {
                 let _d = Count::new(&self.shared.decoding);
                 e.generate(first, max, &sp, rules.as_mut(), &mut |id| talk.token(id, &tk, &self.shared));
@@ -328,7 +339,7 @@ impl Server {
                     if p.job.return_progress { send_progress(&p.job.to, p.job.ids.len(), p.read_ms, p.cached.unwrap_or(cached), p.job.ids.len()); }
                     let p = reading.pop().unwrap();
                     e.begin(*p.job.ids.last().unwrap(), p.job.max, &p.job.sp);
-                    talks.push(Talking { talk: Talk::new(p.job, &tk, p.cached.unwrap(), p.swapped, p.read_ms), slot: p.slot, rules: p.rules, serial: p.serial, _d: Count::new(&sh.decoding) });
+                    talks.push(Talking { talk: Talk::new(p.job, &tk, p.cached.unwrap(), p.swapped, p.read_ms, x.progress), slot: p.slot, rules: p.rules, serial: p.serial, _d: Count::new(&sh.decoding) });
                     talks.last_mut().unwrap().talk.slot = Some(p.slot);
                     sh.lanes[p.slot].read.store(sh.lanes[p.slot].prompt.load(SeqCst), SeqCst);
                     sh.lanes[p.slot].doing.store(WRITES, SeqCst);
@@ -385,10 +396,26 @@ impl Job {
     /// NemoChonk without thoughts: the empty thought that starts this answer is not part of the chat afterwards.
     fn passing(&self, tk: &Tokenizer) -> usize { if tk.family == Family::Tekken && self.ids.ends_with(&[tk.c.think, tk.c.think_end]) { 2 } else { 0 } }
 }
+/// The lines of `--progress` while an answer is written: the speed since the last one, and since the first token.
+struct Pace { every: Option<Duration>, first: Instant, last: Instant, had: usize }
+impl Pace {
+    fn new(every: Option<Duration>, now: Instant) -> Pace { Pace { every, first: now, last: now, had: 1 } }
+    /// `n`: tokens so far. The first one starts the clock.
+    fn tick(&mut self, now: Instant, n: usize, thinking: bool) -> Option<String> {
+        let every = self.every?;
+        if n <= 1 { *self = Pace::new(self.every, now); return None; }
+        let t = now.saturating_duration_since(self.last);
+        if t < every { return None; }
+        let all = now.saturating_duration_since(self.first).as_secs_f64();
+        let line = format!("wrote {n:>5} tokens | {:5.1} tok/s (avg {:5.1}) | {all:5.1} s{}", (n - self.had) as f64 / t.as_secs_f64(), (n - 1) as f64 / all, if thinking { " (thinking)" } else { "" });
+        (self.last, self.had) = (now, n);
+        Some(line)
+    }
+}
 /// An answer that is being written, as its reader sees it.
-struct Talk { job: Job, a: Answer, muse: bool, slot: Option<usize>, cached: usize, swapped: bool, pictures: usize, read_ms: f64, n: usize, over: bool, first: Instant, thinking: bool, thought: usize, out: Vec<Piece>, wrote: Vec<u32>, said: (String, String, Vec<(String, String)>) }
+struct Talk { pace: Pace, job: Job, a: Answer, muse: bool, slot: Option<usize>, cached: usize, swapped: bool, pictures: usize, read_ms: f64, n: usize, over: bool, first: Instant, thinking: bool, thought: usize, out: Vec<Piece>, wrote: Vec<u32>, said: (String, String, Vec<(String, String)>) }
 impl Talk {
-    fn new(mut job: Job, tk: &Tokenizer, cached: usize, swapped: bool, read_ms: f64) -> Talk {
+    fn new(mut job: Job, tk: &Tokenizer, cached: usize, swapped: bool, read_ms: f64, progress: Option<Duration>) -> Talk {
         let (stops, tools, schemas) = (std::mem::take(&mut job.stops), std::mem::take(&mut job.tools), std::mem::take(&mut job.schemas));
         let a = match tk.family {
             Family::Qwen => Answer::qwen(&job.start, stops, job.one_call, tools, schemas, job.begun.contains(&tk.c.think) && !job.begun.contains(&tk.c.think_end)),
@@ -396,7 +423,7 @@ impl Talk {
             Family::DeepSeek => Answer::deepseek(&job.start, stops, job.one_call, tools, schemas, job.ids.last() == Some(&tk.c.think)),
             Family::Tekken => Answer::new(&job.start, stops, job.one_call, tools),
         };
-        Talk { a, muse: tk.family == Family::Muse, slot: None, cached, swapped, pictures: job.seen, read_ms, n: 0, over: false, first: Instant::now(), thinking: within_thought(&job.ids, &job.begun, tk), thought: 0, out: vec![], wrote: std::mem::take(&mut job.begun), said: Default::default(), job }
+        Talk { pace: Pace::new(progress, Instant::now()), a, muse: tk.family == Family::Muse, slot: None, cached, swapped, pictures: job.seen, read_ms, n: 0, over: false, first: Instant::now(), thinking: within_thought(&job.ids, &job.begun, tk), thought: 0, out: vec![], wrote: std::mem::take(&mut job.begun), said: Default::default(), job }
     }
     /// Takes the next token. Whether the answer goes on.
     fn token(&mut self, id: u32, tk: &Tokenizer, sh: &Shared) -> bool {
@@ -408,6 +435,7 @@ impl Talk {
         self.over = !self.a.token(id, tk.bytes(id), tk.is_special(id), &mut self.out);
         if id != tk.c.eos { self.wrote.push(id); }
         if self.muse { match self.out.last() { Some(Piece::Think(_)) => self.thinking = true, Some(_) => self.thinking = false, None => {} } if self.thinking { self.thought += 1; } } // it has no marks around its thoughts
+        if self.pace.every.is_some() { if let Some(line) = self.pace.tick(Instant::now(), self.n, self.thinking) { println!("{}   {}{line}", clock(), self.slot.map_or(String::new(), |s| format!("[{s}] "))); } }
         for p in &self.out { match p { Piece::Think(t) => self.said.0 += t, Piece::Text(t) => self.said.1 += t, Piece::Call { name, args } => self.said.2.push((name.clone(), args.clone())) } }
         for p in self.out.drain(..) { if self.job.to.send(Event::Piece(p)).is_err() { self.job.cancel.store(true, SeqCst); } }
         !self.over && !self.job.cancel.load(Relaxed)
@@ -427,7 +455,8 @@ impl Talk {
         sh.cached.fetch_add(r.cached as u64, Relaxed);
         sh.last_prompt.store((r.prompt - r.cached) as u64, Relaxed);
         sh.last_gen.store(r.written as u64, Relaxed);
-        println!("{} {}read {} of {} tokens in {:.2} s{} | wrote {n} at {:.1} tok/s, {:.2} per pass{}{}{} | {}", clock(), self.slot.map_or(String::new(), |s| format!("[{s}] ")), r.prompt - r.cached, r.prompt, r.read_ms / 1000.0,
+        println!("{} {}read {} of {} tokens in {:.2} s{}{} | wrote {n} at {:.1} tok/s, {:.2} per pass{}{}{} | {}", clock(), self.slot.map_or(String::new(), |s| format!("[{s}] ")), r.prompt - r.cached, r.prompt, r.read_ms / 1000.0,
+            if self.pace.every.is_some() && r.prompt > r.cached { format!(" ({:.0} tok/s)", (r.prompt - r.cached) as f64 / (r.read_ms / 1000.0).max(1e-9)) } else { String::new() },
             if self.swapped { " (conversation restored)" } else { "" }, n.saturating_sub(1) as f64 / (r.write_ms / 1000.0).max(1e-9), n as f64 / told.passes.max(1) as f64,
             if experts { format!(", {:.0}% of experts in VRAM", 100.0 * (1.0 - told.cold as f64 / told.lookups.max(1) as f64)) } else { String::new() },
             if self.pictures > 0 { format!(" | {} picture(s)", self.pictures) } else { String::new() }, rules.map_or(String::new(), |r| r.told()), if job.cancel.load(SeqCst) { "cancelled" } else { finish });
@@ -910,14 +939,28 @@ fn whole(s: &mut TcpStream, rq: &Request, ev: &Receiver<Event>, id: &str, made: 
 
 #[cfg(test)]
 mod tests {
-    use super::{progress_advances, progress_callback, progress_chunk, welcome, Event, Progress, Report, Shared};
+    use super::{progress_advances, progress_callback, progress_chunk, welcome, Event, Pace, Progress, Report, Shared};
     use std::sync::{mpsc::channel, Arc};
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
+    #[test]
+    fn progress_tells_the_last_and_the_average_speed() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut p = Pace::new(Some(Duration::from_secs(2)), t0);
+        assert!(p.tick(at(10), 1, true).is_none()); // reading took 10 s, which are not counted
+        assert!(p.tick(at(11), 100, true).is_none());
+        let line = p.tick(at(12), 301, true).unwrap();
+        assert!(line.contains("301 tokens") && line.contains("150.0 tok/s (avg 150.0)") && line.contains("(thinking)"), "{line}");
+        assert!(p.tick(at(13), 380, false).is_none());
+        let line = p.tick(at(14), 461, false).unwrap();
+        assert!(line.contains("461 tokens") && line.contains(" 80.0 tok/s (avg 115.0)") && !line.contains("(thinking)"), "{line}");
+        assert!(Pace::new(None, t0).tick(at(9), 500, false).is_none());
+    }
 
     #[test]
     fn turns_share_the_time() {
-        use super::{Duration, Turns, WRITING};
+        use super::{Turns, WRITING};
         assert_eq!(Turns::Reading.writes(600.0), WRITING);
         assert_eq!((Turns::Even.writes(600.0), Turns::Writing.writes(600.0)), (Duration::from_millis(600), Duration::from_millis(1200)));
         assert_eq!(Turns::Writing.writes(0.0), WRITING);
@@ -947,7 +990,7 @@ mod tests {
 
     #[test]
     fn idle_stream_comments_restart_after_each_write() {
-        use super::{write_sse, Instant, KEEPALIVE};
+        use super::{write_sse, KEEPALIVE};
         let start = Instant::now();
         let mut sent = Some(start);
         let mut out = vec![];
@@ -962,7 +1005,7 @@ mod tests {
 
     #[test]
     fn no_comments_for_json_and_failed_writes_do_not_reset_the_timer() {
-        use super::{write_sse, Instant, KEEPALIVE};
+        use super::{write_sse, KEEPALIVE};
         let start = Instant::now();
         let mut full: &mut [u8] = &mut [];
         write_sse(&mut full, &mut None, b"", start + KEEPALIVE).unwrap();
