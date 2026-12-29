@@ -259,8 +259,12 @@ template <class Which, class Out> DEV void mix_pmul(const FormatArgs& a, int t0,
 #else
                 fa.lo = m.x[st * 2][tw + j * 16 + n]; fa.hi = m.x[st * 2 + 1][tw + j * 16 + n];
 #endif
+#if RDNA2
+                mmuls<false, 4>(__builtin_bit_cast(Row16, fa), (const Row16 (&)[4])fb, acc.c[j]);   // the rows go round the wave once for all four
+#else
 #pragma unroll
                 for (int i = 0; i < 4; ++i) acc.c[j][i] = mmul(fa, fb[i], acc.c[j][i]);
+#endif
             }
         }
         barrier();
