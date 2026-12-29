@@ -576,8 +576,12 @@ impl Engine {
                 let asked = (opt.ctx_asked && opt.ctx > WISHES[0].0).then(|| found(&[(opt.ctx, SUB)]));
                 if asked == Some(None) { eprintln!("  --ctx {}: there is no room for a chat that long beside the experts; the longest that fits is named below", opt.ctx); }
                 let Some((c, n, h)) = asked.flatten().or_else(|| found(&WISHES)) else {
-                    let more = alone_at(SUB).saturating_sub(slots(SUB, 8192)) * size;
-                    return Err(format!("not enough RAM: {:.1} GiB is free, and with the VRAM this graphics card has left {:.1} more is needed.\nClose other programs, or use a smaller model file.", ram as f64 / g, more as f64 / g + 0.1));
+                    let all = alone_at(SUB).saturating_sub(slots(SUB, 8192)) * size;
+                    // with the SSD only a part has to fit, beside the smallest buffers it can do with; on very small cards there is no room for those
+                    let part = cuts(SUB).filter(|&c| allow_ssd_chunk(c, opt.chunk_asked)).last()
+                        .map_or(all, |c| ((HELD * m.all() as f64) as usize + sizes.spare()).saturating_sub(slots(c, 8192) + fit(c)) * size);
+                    let (more, how) = if opt.ssd == Some(false) || part >= all || part == 0 { (all, "") } else { (part, ", even with the rarest experts on the SSD") };
+                    return Err(format!("not enough RAM: {:.1} GiB is free, and with the VRAM this graphics card has left about {:.1} more is needed{how}.\nClose other programs, or use a smaller model file.", ram as f64 / g, more as f64 / g + 0.1));
                 };
                 (alone, held, places, seats) = (n, h, fit(c), seats_at(c));
                 opt.chunk = c;
