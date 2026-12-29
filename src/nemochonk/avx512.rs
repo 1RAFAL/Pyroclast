@@ -61,25 +61,20 @@ pub unsafe fn gemv<const KB: usize>(w: *const u8, s: *const u8, x: *const f32, r
     }
 }
 
-/// The columns of `inter` that are not zero, in order, into `list`. `list` has room for `I + 16` numbers; only the first return value are filled.
+/// Piece `q` of the second layer: rows q * 128 .. + 128. Reads only the columns whose input is not zero.
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-pub unsafe fn columns(inter: *const f32, list: *mut i32) -> usize {
+pub unsafe fn layer2(e: *const u8, inter: *const f32, q: usize, out: *mut f32) {
+    let w = e.add(W_NIB + W_SCL + q * I * 64);
+    let s = e.add(2 * W_NIB + W_SCL + q * I / 32 * ROWS);
+    let mut list = [0i32; I + 16];
     let mut n = 0;
     let mut c = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
     for i in (0..I).step_by(16) {
         let k = _mm512_cmp_ps_mask::<_CMP_NEQ_UQ>(_mm512_loadu_ps(inter.add(i)), _mm512_setzero_ps());
-        _mm512_storeu_si512(list.add(n) as _, _mm512_maskz_compress_epi32(k, c));
+        _mm512_storeu_si512(list.as_mut_ptr().add(n) as _, _mm512_maskz_compress_epi32(k, c));
         n += k.count_ones() as usize;
         c = _mm512_add_epi32(c, _mm512_set1_epi32(16));
     }
-    n
-}
-/// Piece `q` of the second layer: rows q * 128 .. + 128, with the columns `list[..n]` built by `columns`.
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-pub unsafe fn layer2_cols(e: *const u8, inter: *const f32, list: *const i32, n: usize, q: usize, out: *mut f32) {
-    let w = e.add(W_NIB + W_SCL + q * I * 64);
-    let s = e.add(2 * W_NIB + W_SCL + q * I / 32 * ROWS);
-    let list = std::slice::from_raw_parts(list, n);
     const AHEAD: usize = 40; // columns
     for &c in &list[..n.min(AHEAD)] { _mm_prefetch::<_MM_HINT_T0>(w.add(c as usize * 64) as _); }
     let lut = _mm512_loadu_ps(LUT.as_ptr());
@@ -114,14 +109,6 @@ pub unsafe fn layer2_cols(e: *const u8, inter: *const f32, list: *const i32, n: 
     for j in 0..8 {
         _mm512_storeu_ps(out.add(q * ROWS + j * 16), _mm512_add_ps(_mm512_add_ps(acc[0][j], acc[1][j]), _mm512_add_ps(acc[2][j], acc[3][j])));
     }
-}
-/// Piece `q` of the second layer: rows q * 128 .. + 128. Reads only the columns whose input is not zero.
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-pub unsafe fn layer2(e: *const u8, inter: *const f32, q: usize, out: *mut f32) {
-    let mut list = std::mem::MaybeUninit::<[i32; I + 16]>::uninit();
-    let list = list.as_mut_ptr() as *mut i32;
-    let n = columns(inter, list);
-    layer2_cols(e, inter, list, n, q, out);
 }
 
 /// The products of four rows with T tokens. Every product is the sum of 64 running sums; they take turns by sixteen, so that all fit
@@ -234,9 +221,15 @@ pub unsafe fn second<const TY: u32>(m: *const u8, inter: *const f32, q: usize, o
     let sc = m.add(kq::sc_at(N) + q * (I / 32) * 256);
     let sup = m.add(kq::sup_at(N) + q * (I / 256) * 512);
     let ext = m.add(kq::ext_at(N) + q * I * extra);
-    let mut list = std::mem::MaybeUninit::<[i32; I + 16]>::uninit();
-    let n = columns(inter, list.as_mut_ptr() as *mut i32);
-    let list = std::slice::from_raw_parts(list.as_mut_ptr() as *const i32, n);
+    let mut list = [0i32; I + 16];
+    let mut n = 0;
+    let mut c = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    for i in (0..I).step_by(16) {
+        let k = _mm512_cmp_ps_mask::<_CMP_NEQ_UQ>(_mm512_loadu_ps(inter.add(i)), _mm512_setzero_ps());
+        _mm512_storeu_si512(list.as_mut_ptr().add(n) as _, _mm512_maskz_compress_epi32(k, c));
+        n += k.count_ones() as usize;
+        c = _mm512_add_epi32(c, _mm512_set1_epi32(16));
+    }
     const AHEAD: usize = 40; // columns
     let ahead = |c: i32| { _mm_prefetch::<_MM_HINT_T0>(w.add(c as usize * 64) as _); if extra > 0 { _mm_prefetch::<_MM_HINT_T0>(ext.add(c as usize * extra) as _); } };
     for &c in &list[..n.min(AHEAD)] { ahead(c); }
