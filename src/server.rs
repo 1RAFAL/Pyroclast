@@ -1049,4 +1049,18 @@ mod tests {
         assert!(super::switch_lan(&bound, &tx, false).is_err() && bound.open.load(SeqCst));
 
     }
+    /// What compose.yaml's healthcheck asks, word for word: it reads the number in the first line.
+    #[test]
+    fn not_healthy_while_the_model_loads() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap();
+        let (tx, _rx) = channel();
+        super::listen(l, Arc::new(Shared::new("x".into(), 0, vec![], None, vec![at.port()], false)), tx, None).unwrap();
+        let mut s = std::net::TcpStream::connect(at).unwrap();
+        s.write_all(b"GET /health HTTP/1.0\r\nHost: localhost\r\n\r\n").unwrap();
+        let mut all = String::new();
+        s.read_to_string(&mut all).unwrap(); // ends, because the server closes after HTTP/1.0
+        assert_eq!(all.split_whitespace().nth(1), Some("503"), "{all}");
+    }
 }
