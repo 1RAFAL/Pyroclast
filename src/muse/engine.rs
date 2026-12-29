@@ -28,6 +28,7 @@ const CHUNK: usize = 1024; // prompt tokens per pass
 const LONG_CHUNK: usize = 1536; // reads 2% faster, but its buffers take the room of 7000 tokens of context: only if ROOMY are left. 2048: 1% more, for as much again
 const ROOMY: usize = 262144;
 const TALL: usize = 768; // tokens in a chunk from which groups of 256 rows are faster than those of 128
+const SHORT: usize = 48; // tokens of a prompt up to which its short kernels do
 const BATCH: usize = 128; // of them per attention launch
 const PARTS: usize = 8; // FA_SPLIT in kernels/muse.cpp
 const PROMPT_BATCH: usize = 512; // the same two for prompts: PA_SPLIT, and tokens
@@ -36,6 +37,8 @@ const LOGITS: usize = 262144; // floats per row of logits; those past the vocabu
 const DRAWN: usize = 8; // rows per launch of the drawing kernels
 const PENALIZED: usize = 1 << 16; // ENTRIES in kernels/sample.h
 const DOWN_PARTS: usize = 3; // groups that share the columns of `down`; its 208 groups of rows alone would leave the GPU half idle
+const OUT_PARTS: usize = 2; // the same for `out`
+const _: () = assert!((ATT / 32) % (16 * OUT_PARTS) == 0);
 const MIX_ROWS: usize = 32; // 16 MIX_Q in kernels/mix.h
 const UNITS: usize = 64; // most units of a chat in attention: BATCH * PARTS results have room for 16 tokens
 const NARROW: usize = 8; // tokens for which its faster kernels do
@@ -83,7 +86,7 @@ fn full_index(layer: usize) -> usize { layer / 4 }
 static STAMPS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
 static STAMPED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(vec![]);
 macro_rules! kernels { ($($n:ident)*) => { struct Kernels { $($n: Kernel,)* } impl Kernels { fn new(m: &Module) -> Kernels { Kernels { $($n: m.get(stringify!($n)),)* } } } } }
-kernels! { d_stamp d_mul_q8 d_mul_k4 d_mul_k4_p d_mul_k6 d_head d_head_k4 d_ffn1 p_mul_q8 p_mul_k4 p_mul_k6 p_mul_z4 p_ffn1 p_mul_q8_tall p_mul_k4_tall p_mul_k6_tall p_ffn1_tall d_mix d_mix_ffn d_mix8 d_mix8_ffn p_mix p_mix_ffn m_embed_bf16 m_embed_mix p_turn p_attn p_attn_s p_sum m_embed m_embed_k4 m_sums m_turn a_prep a_flash a_flash_s a_sum a_long a_long_sum m_move t_hist t_pick t_count t_emit s_adjust s_max s_gum s_sum s_pick f_mul f_mul_wide f_ffn f_mul_k4 f_mul_wide_k4 f_ffn_k4 f_head f_head_k4 f_mul_bf16 f_conv f_turn f_prep f_attn f_join f_top f_pick f_score f_score_bf16 d_flag v_put }
+kernels! { d_stamp d_mul_q8 d_mul_k4 d_mul_k4_p d_mul_k6 d_head d_head_k4 d_ffn1 p_mul_q8 p_mul_k4 p_mul_k6 p_mul_z4 p_ffn1 p_mul_q8_tall p_mul_k4_tall p_mul_k6_tall p_ffn1_tall p_mul_q8_short p_mul_k4_short p_mul_k6_short p_ffn1_short d_mix d_mix_ffn d_mix8 d_mix8_ffn p_mix p_mix_ffn m_embed_bf16 m_embed_mix p_turn p_attn p_attn_s p_sum m_embed m_embed_k4 m_sums m_turn a_prep a_flash a_flash_s a_sum a_long a_long_sum m_move t_hist t_pick t_count t_emit s_adjust s_max s_gum s_sum s_pick f_mul f_mul_wide f_ffn f_mul_k4 f_mul_wide_k4 f_ffn_k4 f_head f_head_k4 f_mul_bf16 f_conv f_turn f_prep f_attn f_join f_top f_pick f_score f_score_bf16 d_flag v_put }
 
 /// The kernels for keys and values with fewer bits, in the blocks that see everything.
 struct Less { prep: Kernel, long: Kernel, long_sum: Kernel, prompt: Kernel, prompt_sum: Kernel, flash_s: Kernel, sum: Kernel, prompt_s: Kernel, moves: Kernel }
@@ -423,10 +426,10 @@ impl Engine {
     fn mul(&self, m: &Mat, x: Ptr, sx: Ptr, y: Ptr, n: usize, scale: f32, prompt: bool) {
         use crate::gguf::{Q4_K, Q8_0};
         let k = &self.k;
-        let [q8, k4, k6] = if !prompt { [k.d_mul_q8, if m.rows == QKGV { k.d_mul_k4_p } else { k.d_mul_k4 }, k.d_mul_k6] } else if self.tall(n) { [k.p_mul_q8_tall, k.p_mul_k4_tall, k.p_mul_k6_tall] } else { [k.p_mul_q8, k.p_mul_k4, k.p_mul_k6] };
+        let [q8, k4, k6] = if !prompt { [k.d_mul_q8, if m.rows == QKGV { k.d_mul_k4_p } else { k.d_mul_k4 }, k.d_mul_k6] } else if self.tall(n) { [k.p_mul_q8_tall, k.p_mul_k4_tall, k.p_mul_k6_tall] } else if n <= SHORT { [k.p_mul_q8_short, k.p_mul_k4_short, k.p_mul_k6_short] } else { [k.p_mul_q8, k.p_mul_k4, k.p_mul_k6] };
         let k = match m.ty { Q8_0 => q8, Q4_K => k4, _ => k6 };
         let sx = if !prompt && m.ty == Q4_K && sx == 0 { self.sums(x, m.k, n); self.sc.sx } else { sx };
-        self.launch_mul(k, m, Mul { w: m.w, s: m.s, x, sx, y, sy: 0, t: n as i32, k: m.k as i32, n: m.n as i32, stride: m.rows as i32, scale, parts: if m.k == MIDDLE && !prompt { DOWN_PARTS as i32 } else { 1 } }, prompt);
+        self.launch_mul(k, m, Mul { w: m.w, s: m.s, x, sx, y, sy: 0, t: n as i32, k: m.k as i32, n: m.n as i32, stride: m.rows as i32, scale, parts: if prompt { 1 } else if m.k == MIDDLE { DOWN_PARTS as i32 } else if m.k == ATT { OUT_PARTS as i32 } else { 1 } }, prompt);
     }
     /// y = W x with matrices of any formats, up to three one under the other. `bend`: for the output head.
     #[allow(clippy::too_many_arguments)]
@@ -464,7 +467,7 @@ impl Engine {
     fn mul_pair(&self, b: &Block, n: usize, prompt: bool) {
         let sc = &self.sc;
         match &b.mats {
-            Mats::Same { pair, .. } => self.launch_mul(if !prompt { self.k.d_ffn1 } else if self.tall(n) { self.k.p_ffn1_tall } else { self.k.p_ffn1 }, pair, Mul { w: pair.w, s: 0, x: sc.x, sx: sc.sx, y: sc.mid, sy: sc.sums, t: n as i32, k: H as i32, n: pair.n as i32, stride: MIDDLE as i32, scale: 1.0, parts: 1 }, prompt),
+            Mats::Same { pair, .. } => self.launch_mul(if !prompt { self.k.d_ffn1 } else if self.tall(n) { self.k.p_ffn1_tall } else if n <= SHORT { self.k.p_ffn1_short } else { self.k.p_ffn1 }, pair, Mul { w: pair.w, s: 0, x: sc.x, sx: sc.sx, y: sc.mid, sy: sc.sums, t: n as i32, k: H as i32, n: pair.n as i32, stride: MIDDLE as i32, scale: 1.0, parts: 1 }, prompt),
             Mats::Mixed { pair, .. } => self.mix_ffn(pair, sc.x, sc.mid, n, prompt),
         }
     }
@@ -532,7 +535,7 @@ impl Engine {
             }
             self.mul_out(b, !prompt, n, prompt);
             mark!("4 attention output");
-            turn(sc.y, b.post, b.ffn_norm, !b.mats.mixed(), 1, 0);
+            turn(sc.y, b.post, b.ffn_norm, !b.mats.mixed(), if b.mats.mixed() { 1 } else { OUT_PARTS }, 0);
             mark!("7 norms");
             self.mul_pair(b, n, prompt);
             mark!("5 feed-forward, up");

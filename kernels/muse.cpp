@@ -219,15 +219,13 @@ template <int FMT> DEV void decoded(const Coded& c, f16x8 (&e)[4]) {
             }
     }
 }
-template <int FMT, int ROWS, class Out> DEV void pmul(const MulArgs& a, Out out) {
-    LDS Tile<128, ROWS, 32> m;
+template <int FMT, int ROWS, int N, class Out> DEV void pmul_body(const MulArgs& a, Tile<128, ROWS, 32>& m, int t0, int r0, int cnt, Out out) {
     const int l = tid(), wave = l >> 5, n = l & 15, K = a.K;
-    const int t0 = (a.parts > 1 ? gidy() : gid()) * 128, r0 = (a.parts > 1 ? gid() : gidy()) * ROWS, cnt = a.T - t0; // see `launch_mul`
     const int tw = (wave & 1) * 64, rw = (wave >> 1) * 64; // the first token and row of this wave
     const KParts parts = kq_parts(a.w, (i64)a.N * K);
-    Acc<4, 4> acc;
+    Acc<N, 4> acc;
 #pragma unroll
-    for (int j = 0; j < 4; ++j)
+    for (int j = 0; j < N; ++j)
 #pragma unroll
         for (int i = 0; i < 4; ++i) acc.c[j][i] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
     f16x8 v[512 / ROWS]; Coded c;                          // a lane fetches 8 columns of a few tokens and 32 of one row
@@ -261,16 +259,16 @@ template <int FMT, int ROWS, class Out> DEV void pmul(const MulArgs& a, Out out)
             const int half = (l >> 4) & 1;                 // a lane needs only its 8 of the 16 columns
 #endif
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const int at = rw + j * 16 + n;
+            for (int i = 0; i < 4; ++i) {
+                const int at = rw + i * 16 + n;
 #if RDNA4
-                fb[j] = m.w[st * 2 + half][at];
+                fb[i] = m.w[st * 2 + half][at];
 #else
-                fb[j].lo = m.w[st * 2][at]; fb[j].hi = m.w[st * 2 + 1][at];
+                fb[i].lo = m.w[st * 2][at]; fb[i].hi = m.w[st * 2 + 1][at];
 #endif
             }
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {                  // the inputs one after the other: fewer registers
+            for (int j = 0; j < N; ++j) {                  // the inputs one after the other: fewer registers
                 const int at = tw + j * 16 + n;
                 Operand fa;
 #if RDNA4
@@ -286,33 +284,58 @@ template <int FMT, int ROWS, class Out> DEV void pmul(const MulArgs& a, Out out)
     }
     out(t0, r0, acc);
 }
-template <int FMT, int ROWS> DEV void pmul_plain(const MulArgs& a) {
-    pmul<FMT, ROWS>(a, [&](int t0, int r0, const Acc<4, 4>& c) {
-        gemm_out<2, 4, 4>(c, [&](int t, int r, f32 v) { if (t0 + t < a.T && r0 + r < a.stride) a.y[(i64)(t0 + t) * a.stride + r0 + r] = v * a.scale; });
+// SHORT: for prompts of up to 48 tokens, as when a chat goes on with a short question. Only the pieces of 16 tokens that exist are
+// worked out, which more than halves the time. Kernels of their own, so that nothing changes for long prompts.
+template <int FMT, int ROWS, bool SHORT = false, class Out> DEV void pmul(const MulArgs& a, Out out) {
+    LDS Tile<128, ROWS, 32> m;
+    const int t0 = (a.parts > 1 ? gidy() : gid()) * 128, r0 = (a.parts > 1 ? gid() : gidy()) * ROWS, cnt = a.T - t0; // see `launch_mul`
+    if constexpr (!SHORT) pmul_body<FMT, ROWS, 4>(a, m, t0, r0, cnt, out);
+    else if (cnt <= 16) pmul_body<FMT, ROWS, 1>(a, m, t0, r0, cnt, out);
+    else if (cnt <= 32) pmul_body<FMT, ROWS, 2>(a, m, t0, r0, cnt, out);
+    else pmul_body<FMT, ROWS, 3>(a, m, t0, r0, cnt, out);
+}
+// The output follows the 64-token waves of `pmul_body`, including its inactive second token wave.
+template <int P, int Q, class Store> DEV void pmul_out(const Acc<P, Q>& c, Store store) {
+    const int l = tid(), wave = l >> 5, n = l & 31;
+#pragma unroll
+    for (int j = 0; j < P; ++j)
+#pragma unroll
+        for (int i = 0; i < Q; ++i)
+#pragma unroll
+            for (int q = 0; q < 8; ++q) store(mm_token((wave & 1) * 64 + j * 16, n, q), (wave >> 1) * 64 + i * 16 + (n & 15), c.c[j][i][q]);
+}
+template <int FMT, int ROWS, bool SHORT = false> DEV void pmul_plain(const MulArgs& a) {
+    pmul<FMT, ROWS, SHORT>(a, [&](int t0, int r0, const auto& c) {
+        pmul_out(c, [&](int t, int r, f32 v) { if (t0 + t < a.T && r0 + r < a.stride) a.y[(i64)(t0 + t) * a.stride + r0 + r] = v * a.scale; });
     });
 }
 KERNEL WG(128) void p_mul_q8(MulArgs a) { pmul_plain<Q8T, 128>(a); }
 KERNEL WG(128) void p_mul_k4(MulArgs a) { pmul_plain<K4T, 128>(a); }
 KERNEL WG(128) void p_mul_k6(MulArgs a) { pmul_plain<K6T, 128>(a); }
 KERNEL WG(128) void p_mul_z4(MulArgs a) { pmul_plain<Z4T, 128>(a); }        // the draft model's intake
+KERNEL WG(128) void p_mul_q8_short(MulArgs a) { pmul_plain<Q8T, 128, true>(a); }
+KERNEL WG(128) void p_mul_k4_short(MulArgs a) { pmul_plain<K4T, 128, true>(a); }
+KERNEL WG(128) void p_mul_k6_short(MulArgs a) { pmul_plain<K6T, 128, true>(a); }
 KERNEL WG(256) void p_mul_q8_tall(MulArgs a) { pmul_plain<Q8T, 256>(a); }
 KERNEL WG(256) void p_mul_k4_tall(MulArgs a) { pmul_plain<K4T, 256>(a); }
 KERNEL WG(256) void p_mul_k6_tall(MulArgs a) { pmul_plain<K6T, 256>(a); }
-template <int ROWS> DEV void pmul_ffn(const MulArgs& a) {
-    pmul<K4T, ROWS>(a, [&](int t0, int r0, const Acc<4, 4>& c) {
-        const int l = tid(), wave = l >> 5, n = l & 31, at = r0 / 2 + (wave >> 1) * 32 + (n & 15);
+template <int P> DEV void ffn1_out(const MulArgs& a, int t0, int r0, const Acc<P, 4>& c) {
+    const int l = tid(), wave = l >> 5, n = l & 31, at = r0 / 2 + (wave >> 1) * 32 + (n & 15);
 #pragma unroll
-        for (int j = 0; j < 4; ++j)
+    for (int j = 0; j < P; ++j)
 #pragma unroll
-            for (int q = 0; q < 2; ++q)
+        for (int q = 0; q < 2; ++q)
 #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    const i64 t = t0 + mm_token((wave & 1) * 64 + j * 16, n, i);
-                    if (t < a.T) ((f16*)a.y)[t * a.stride + at + q * 16] = (f16)(silu(c.c[j][q][i]) * c.c[j][q + 2][i] * MID);
-                }
-    });
+            for (int i = 0; i < 8; ++i) {
+                const i64 t = t0 + mm_token((wave & 1) * 64 + j * 16, n, i);
+                if (t < a.T) ((f16*)a.y)[t * a.stride + at + q * 16] = (f16)(silu(c.c[j][q][i]) * c.c[j][q + 2][i] * MID);
+            }
+}
+template <int ROWS, bool SHORT = false> DEV void pmul_ffn(const MulArgs& a) {
+    pmul<K4T, ROWS, SHORT>(a, [&](int t0, int r0, const auto& c) { ffn1_out(a, t0, r0, c); });
 }
 KERNEL WG(128) void p_ffn1(MulArgs a) { pmul_ffn<128>(a); }
+KERNEL WG(128) void p_ffn1_short(MulArgs a) { pmul_ffn<128, true>(a); }
 KERNEL WG(256) void p_ffn1_tall(MulArgs a) { pmul_ffn<256>(a); }
 
 // ================================================================ the stream between the blocks
