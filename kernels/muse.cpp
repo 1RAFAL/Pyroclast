@@ -1454,5 +1454,6 @@ KERNEL WG(128) void p_sum_back(AttnArgs a) { join<true>(a, PA_SPLIT); }
 
 #include "musejoint.h"
 #include "dflash.h"
+#define MIX_TALL                                           // also groups of 256 rows for prompts, on RDNA 4
 #include "mix.h"
 #include "museeyes.h"

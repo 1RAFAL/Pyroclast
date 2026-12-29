@@ -286,8 +286,10 @@ pub fn free(p: Ptr) { ck(unsafe { (api().hipFree)(p as H) }, "hipFree"); }
 
 /// The groups (tokens, weight rows) of a prompt's multiplication, and whether neighbouring groups go along the rows: then they share the
 /// tokens they read, otherwise the weights. The shorter side goes first, so that the groups that run at once share both.
-pub fn tiles(tokens: usize, rows: usize) -> ((u32, u32), bool) {
-    let (t, r) = (tokens.div_ceil(128) as u32, rows.div_ceil(128) as u32);
+pub fn tiles(tokens: usize, rows: usize) -> ((u32, u32), bool) { tiles_of(tokens, rows, 128, 128) }
+/// The same for groups of `tt` tokens x `rr` rows.
+pub fn tiles_of(tokens: usize, rows: usize, tt: usize, rr: usize) -> ((u32, u32), bool) {
+    let (t, r) = (tokens.div_ceil(tt) as u32, rows.div_ceil(rr) as u32);
     if r <= 2 * t { ((r, t), true) } else { ((t, r), false) }
 }
 
