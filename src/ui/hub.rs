@@ -166,7 +166,31 @@ struct Remote { path: String, bytes: u64, sha: String }
 #[derive(Clone)]
 pub struct Plan { pub title: String, pub kind: Kind, pub items: Vec<Item>, roles: Vec<Role>, repo: String, pub first: PathBuf, verdict: Verdict, fit: (Level, String), folder: PathBuf }
 #[derive(Default)]
-pub struct Hub { lists: Mutex<HashMap<String, (Instant, Vec<Remote>)>>, judged: Mutex<HashMap<String, (Verdict, bool)>>, plans: Mutex<Vec<(u64, Plan)>>, count: Mutex<u64> }
+pub struct Hub { lists: Mutex<HashMap<String, (Instant, Vec<Remote>)>>, judged: Mutex<HashMap<String, (Verdict, bool)>>, plans: Mutex<Vec<(u64, Plan)>>, count: Mutex<u64>, avatars: Mutex<HashMap<String, (Instant, Option<(&'static str, Vec<u8>)>)>> }
+
+/// Whether an organization or user name from Hugging Face is plain and safe for API/cache lookups.
+pub fn valid_owner(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 64 && !s.starts_with(['.', '-']) && !s.contains("..")
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+/// Sniff raster image format from magic bytes so we never serve arbitrary HTML/SVG/text.
+fn image_type(b: &[u8]) -> Option<&'static str> {
+    if b.starts_with(b"\x89PNG\r\n\x1a\n") { Some("image/png") }
+    else if b.starts_with(&[0xff, 0xd8, 0xff]) { Some("image/jpeg") }
+    else if b.len() >= 12 && &b[..4] == b"RIFF" && &b[8..12] == b"WEBP" { Some("image/webp") }
+    else if b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a") { Some("image/gif") }
+    else { None }
+}
+/// Allow only Hugging Face avatar URLs (or the local test stub in `PYROCLAST_HUB`).
+fn avatar_url(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.contains("..") || raw.chars().any(char::is_control) { return None; }
+    let base = site();
+    if raw.starts_with('/') { return Some(format!("{base}{raw}")); }
+    let allowed_cdn = raw.starts_with("https://cdn-avatars.huggingface.co/") || raw.starts_with("https://huggingface.co/");
+    let allowed_local = base.starts_with("http://127.0.0.1:") && raw.starts_with(&base);
+    (allowed_cdn || allowed_local).then(|| raw.to_string())
+}
 
 /// "owner/name", from that or from an address that was pasted.
 fn repo_name(s: &str) -> Option<String> {
@@ -208,6 +232,29 @@ impl Hub {
         let l = listing(&fetch::text(&format!("{}/api/models/{repo}/tree/main?recursive=true", site()))?)?;
         self.lists.lock().unwrap().insert(repo.into(), (Instant::now(), l.clone()));
         Ok(l)
+    }
+    /// Fetch and cache a Hugging Face organization/user avatar in memory so the page keeps `img-src 'self' data:;`.
+    pub fn avatar(&self, owner: &str) -> Option<(&'static str, Vec<u8>)> {
+        if !valid_owner(owner) { return None; }
+        if let Some((t, cached)) = self.avatars.lock().unwrap().get(owner) {
+            let ttl = if cached.is_some() { Duration::from_secs(86400) } else { Duration::from_secs(300) };
+            if t.elapsed() < ttl { return cached.clone(); }
+        }
+        let base = site();
+        let look = |kind: &str| {
+            let text = fetch::text(&format!("{base}/api/{kind}/{owner}/overview")).ok()?;
+            let j = J::parse(&text).ok()?;
+            avatar_url(j.get("avatarUrl")?.str()?)
+        };
+        let found = look("organizations").or_else(|| look("users")).and_then(|url| {
+            let bytes = fetch::image(&url).ok()?;
+            let kind = image_type(&bytes)?;
+            Some((kind, bytes))
+        });
+        let mut cache = self.avatars.lock().unwrap();
+        if cache.len() >= 128 { cache.clear(); }
+        cache.insert(owner.to_string(), (Instant::now(), found.clone()));
+        found
     }
     /// The files that a Take means, each with its place in the folder `to`.
     fn take(&self, k: &Take, to: &Path) -> Result<Vec<(Item, Role)>, String> {
@@ -564,5 +611,19 @@ mod tests {
         assert_eq!(fit(Kind::FlashNext, g(103.7), g(2.6), 24.0, 94.0).0, Level::Good);
         assert_eq!(fit(Kind::FlashNext, g(178.4), g(2.6), 24.0, 94.0).0, Level::Slow);
         assert_eq!(fit(Kind::Qwen4, g(33.7), 0, 0.0, 64.0).0, Level::Unknown);
+    }
+    #[test] fn avatars_validation() {
+        for ok in ["Qwen", "meta-models", "deepseek-ai", "nvidia", "unsloth", "ISTA-DASLab", "org.v2"] { assert!(valid_owner(ok), "{ok}"); }
+        for bad in ["", "../etc", "a/b", ".hidden", "-flag", "a..b", "a b"] { assert!(!valid_owner(bad), "{bad}"); }
+        assert_eq!(image_type(b"\x89PNG\r\n\x1a\n1234"), Some("image/png"));
+        assert_eq!(image_type(&[0xff, 0xd8, 0xff, 0xe0]), Some("image/jpeg"));
+        assert_eq!(image_type(b"RIFF\x10\x00\x00\x00WEBP"), Some("image/webp"));
+        assert_eq!(image_type(b"GIF89a\x01\x00"), Some("image/gif"));
+        assert_eq!(image_type(b"<svg xmlns='http://www.w3.org/2000/svg'></svg>"), None);
+        assert!(avatar_url("https://cdn-avatars.huggingface.co/v1/abc.png").is_some());
+        assert!(avatar_url("/avatars/x.png").is_some());
+        assert!(avatar_url("https://evil.example/a.png").is_none());
+        assert!(avatar_url("http://127.0.0.1:9999/secret").is_none());
+        assert!(avatar_url("https://cdn-avatars.huggingface.co/../bad").is_none());
     }
 }
