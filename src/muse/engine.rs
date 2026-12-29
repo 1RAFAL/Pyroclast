@@ -1208,25 +1208,25 @@ impl Engine {
     fn report_progress(&mut self, under_way: usize) {
         if let Some(f) = self.progress.as_mut() { f(self.progress_cache, self.tokens.len() - under_way, true); }
     }
-    fn prepare(&mut self, ids: &[u32]) -> (usize, usize) { self.fit(ids.len()); let (reused, read, _) = self.prepare_part(ids, usize::MAX); (reused, read) }
+    fn prepare(&mut self, ids: &[u32]) -> Result<(usize, usize), String> { self.fit(ids.len()); let (reused, read, _) = self.prepare_part(ids, usize::MAX)?; Ok((reused, read)) }
     /// The same for about `most` tokens at a time. The last value: whether that was all.
-    fn prepare_part(&mut self, ids: &[u32], most: usize) -> (usize, usize, bool) {
+    fn prepare_part(&mut self, ids: &[u32], most: usize) -> Result<(usize, usize, bool), String> {
         let want = (ids.len() - 1).min(self.ctx - WIDEST);
         let same = self.tokens.iter().zip(ids).take_while(|(a, b)| a == b).count().min(want);
         if self.tokens.len() > same { self.back_to(same); }
         let reused = self.tokens.len();
         self.progress_cache = reused;
         self.report_progress(0);
-        for (at, p) in self.pictures.clone() { if at < want && at + p.tokens() > reused && p.seen().is_none() && !self.cancel.load(Relaxed) { self.read_picture(&p); } }
+        for (at, p) in self.pictures.clone() { if at < want && at + p.tokens() > reused && p.seen().is_none() && !self.cancel.load(Relaxed) { self.read_picture(&p)?; } }
         let all = want - reused;
         let now = if all > most.saturating_add(most / 4) { most } else { all };
         self.after = all - now;
         self.prefill(&ids[reused..reused + now], None);
         self.after = 0;
-        if now < all { return (reused, now, false); }
+        if now < all { return Ok((reused, now, false)); }
         self.splits.clear();
         self.mark(false);
-        (reused, all, true)
+        Ok((reused, all, true))
     }
     /// Loads the picture reader into RAM if it is not there yet. Needed before a prompt with these pictures.
     fn open_eyes(&mut self, file: Option<&std::path::Path>, pictures: &[(usize, Arc<Picture>)]) -> Result<(), String> {
@@ -1237,17 +1237,18 @@ impl Engine {
     /// The picture is read where the first weights lie, which come back from RAM afterwards. They were the first on the card, so Windows has
     /// not moved them to system RAM, as it does with the context when VRAM is short: there a picture took ten times as long. And no
     /// picture is too large for a short context.
-    fn read_picture(&mut self, p: &Picture) {
-        let (eyes, copy, ferry) = self.eyes.as_ref().expect("open_eyes comes first");
+    fn read_picture(&mut self, p: &Picture) -> Result<(), String> {
+        let (eyes, copy, ferry) = self.eyes.as_mut().expect("open_eyes comes first");
         self.main.sync();
         if self.weights_copy.is_null() {
             self.weights_copy = hip::try_host_alloc(MOST, false).unwrap_or_else(|_| Box::leak(vec![0u8; MOST].into_boxed_slice()).as_mut_ptr());
             self.main.copy_d2h(self.weights_copy, self.m.desk, MOST);
             self.main.sync();
         }
-        eyes.read(p, self.m.desk, self.main, *copy, ferry);
+        eyes.read(p, self.m.desk, self.main, *copy, ferry)?;
         self.main.copy_h2d(self.m.desk, self.weights_copy, MOST);
         self.main.sync();
+        Ok(())
     }
     /// Drops everything after the first `same` tokens, and as much more as it must: to the newest checkpoint before them if the
     /// rings no longer reach back far enough.
@@ -1449,7 +1450,7 @@ impl Engine {
 }
 
 impl crate::run::Engine for Engine {
-    fn prepare(&mut self, ids: &[u32]) -> (usize, usize) { Engine::prepare(self, ids) }
+    fn prepare(&mut self, ids: &[u32]) -> Result<(usize, usize), String> { Engine::prepare(self, ids) }
     fn generate(&mut self, first: u32, max: usize, sp: &Sampling, rules: Option<&mut Rules>, f: &mut dyn FnMut(u32) -> bool) { Engine::generate(self, first, max, sp, rules, f) }
     fn feed(&mut self, ids: &[u32], n: usize, logits: Option<&mut dyn FnMut(&[f32])>) { Engine::feed(self, ids, n, logits) }
     fn prefill(&mut self, ids: &[u32]) { Engine::prefill(self, ids, None) }
@@ -1494,7 +1495,7 @@ impl crate::run::Engine for Engine {
     fn settle(&mut self, busy: &[usize]) -> Vec<usize> { self.settle_chats(busy) }
     fn select(&mut self, slot: usize) { Engine::select(self, slot) }
     /// A chunk takes this model most of a second, so the portions are small: one chunk while others write, two otherwise.
-    fn read(&mut self, ids: &[u32], most: usize) -> (usize, usize, bool) { let n = self.opt.chunk; self.prepare_part(ids, most.min(if most <= 2 * CHUNK { n } else { 2 * n })) }
+    fn read(&mut self, ids: &[u32], most: usize) -> Result<(usize, usize, bool), String> { let n = self.opt.chunk; self.prepare_part(ids, most.min(if most <= 2 * CHUNK { n } else { 2 * n })) }
     fn begin(&mut self, first: u32, max: usize, sp: &Sampling) { self.begin_answer(first, max, sp) }
     fn write(&mut self, pens: &mut [crate::run::Pen]) { self.write_all(pens) }
     fn finish(&mut self, slot: usize) -> crate::run::Told { self.finish_answer(slot) }

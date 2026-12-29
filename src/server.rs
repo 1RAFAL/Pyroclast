@@ -205,7 +205,7 @@ impl Server {
             // what the answer may copy is made ready meanwhile, so that it does not hold up the first word
             self.shared.takes(0, job.ids.len());
             e.set_progress(Some(progress_callback(self.shared.clone(), 0, job.return_progress.then(|| job.to.clone()), job.ids.len(), None, 0.0, t)));
-            let ((cached, _), texts) = std::thread::scope(|s| {
+            let (prepared, texts) = std::thread::scope(|s| {
                 let texts = s.spawn(|| sources.of(&tk, &job.ids));
                 let _over = x.progress.map(|every| {         // the thread ends when this is dropped
                     let (over, end) = sync_channel::<()>(0);
@@ -219,6 +219,7 @@ impl Server {
             });
             e.set_progress(None);
             self.shared.lanes[0].doing.store(IDLE, SeqCst); // with one slot this only says whether a prompt is being read
+            let (cached, _) = match prepared { Ok(x) => x, Err(x) => { println!("{} {x}", clock()); let _ = job.to.send(Event::Failed(x)); continue; } };
             e.sources(texts);
             let read_ms = t.elapsed().as_secs_f64() * 1000.0;
             // The engine leaves the last token for generation; close the bar at the full prompt length.
@@ -322,32 +323,47 @@ impl Server {
             for p in reading.iter().filter(|p| go.contains(&p.slot)) { sh.lanes[p.slot].doing.store(READS, SeqCst); }
             // a portion of the newest prompt
             let mut portion = 0.0;
+            let mut failure = None;
             if let Some(p) = reading.last_mut().filter(|p| go.contains(&p.slot)) {
                 e.select(p.slot);
                 let (t, had) = (Instant::now(), e.tokens().len());
                 e.set_progress(Some(progress_callback(sh.clone(), p.slot, p.job.return_progress.then(|| p.job.to.clone()), p.job.ids.len(), p.cached, p.read_ms, t)));
-                let (cached, _, done) = e.read(&p.job.ids, if talks.is_empty() { ALONE } else { PORTION });
+                let read = e.read(&p.job.ids, if talks.is_empty() { ALONE } else { PORTION });
                 e.set_progress(None);
-                let from = if p.cached.is_none() { cached } else { had };
-                p.cached.get_or_insert(cached);
-                let now = e.tokens().len().min(p.job.ids.len());
-                sh.lanes[p.slot].read.store(now, SeqCst);
-                let read_ms = t.elapsed().as_secs_f64() * 1000.0;
-                p.read_ms += read_ms;
-                portion = read_ms;
-                sh.did_read(if done { p.job.ids.len() } else { now }.saturating_sub(from), read_ms);
-                if done && !p.job.cancel.load(SeqCst) {
-                    if p.job.return_progress { send_progress(&p.job.to, p.job.ids.len(), p.read_ms, p.cached.unwrap_or(cached), p.job.ids.len()); }
-                    let p = reading.pop().unwrap();
-                    e.begin(*p.job.ids.last().unwrap(), p.job.max, &p.job.sp);
-                    talks.push(Talking { talk: Talk::new(p.job, &tk, p.cached.unwrap(), p.swapped, p.read_ms, x.progress), slot: p.slot, rules: p.rules, serial: p.serial, _d: Count::new(&sh.decoding) });
-                    talks.last_mut().unwrap().talk.slot = Some(p.slot);
-                    sh.lanes[p.slot].read.store(sh.lanes[p.slot].prompt.load(SeqCst), SeqCst);
-                    sh.lanes[p.slot].doing.store(WRITES, SeqCst);
-                    sh.reading.store(reading.len(), SeqCst);
-                    // whoever is waiting is read before all others write on: the next prompt may share this one's beginning
-                    if !waiting.is_empty() && talks.len() + reading.len() < e.slots() { pause.store(true, SeqCst); }
+                match read {
+                    Err(x) => failure = Some((x, p.slot)),
+                    Ok((cached, _, done)) => {
+                        let from = if p.cached.is_none() { cached } else { had };
+                        p.cached.get_or_insert(cached);
+                        let now = e.tokens().len().min(p.job.ids.len());
+                        sh.lanes[p.slot].read.store(now, SeqCst);
+                        let read_ms = t.elapsed().as_secs_f64() * 1000.0;
+                        p.read_ms += read_ms;
+                        portion = read_ms;
+                        sh.did_read(if done { p.job.ids.len() } else { now }.saturating_sub(from), read_ms);
+                        if done && !p.job.cancel.load(SeqCst) {
+                            if p.job.return_progress { send_progress(&p.job.to, p.job.ids.len(), p.read_ms, p.cached.unwrap_or(cached), p.job.ids.len()); }
+                            let p = reading.pop().unwrap();
+                            e.begin(*p.job.ids.last().unwrap(), p.job.max, &p.job.sp);
+                            talks.push(Talking { talk: Talk::new(p.job, &tk, p.cached.unwrap(), p.swapped, p.read_ms, x.progress), slot: p.slot, rules: p.rules, serial: p.serial, _d: Count::new(&sh.decoding) });
+                            talks.last_mut().unwrap().talk.slot = Some(p.slot);
+                            sh.lanes[p.slot].read.store(sh.lanes[p.slot].prompt.load(SeqCst), SeqCst);
+                            sh.lanes[p.slot].doing.store(WRITES, SeqCst);
+                            sh.reading.store(reading.len(), SeqCst);
+                            // whoever is waiting is read before all others write on: the next prompt may share this one's beginning
+                            if !waiting.is_empty() && talks.len() + reading.len() < e.slots() { pause.store(true, SeqCst); }
+                        }
+                    }
                 }
+                }
+            }
+            if let Some((x, slot)) = failure {
+                println!("{} {x}", clock());
+                let p = reading.pop().unwrap();
+                let _ = e.finish(slot);
+                sh.lanes[slot].doing.store(IDLE, SeqCst);
+                sh.reading.store(reading.len(), SeqCst);
+                let _ = p.job.to.send(Event::Failed(x));
             }
 
             // the answers

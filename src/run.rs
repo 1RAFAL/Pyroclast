@@ -87,7 +87,7 @@ pub struct Told { pub passes: u64, pub guesses: u64, pub right: u64, pub lookups
 
 /// One model on one GPU, with one conversation at a time or, with --slots, several. src/engine.rs implements it once per model.
 pub trait Engine: Send {
-    fn prepare(&mut self, ids: &[u32]) -> (usize, usize);
+    fn prepare(&mut self, ids: &[u32]) -> Result<(usize, usize), String>;
     fn generate(&mut self, first: u32, max: usize, sp: &Sampling, rules: Option<&mut Rules>, f: &mut dyn FnMut(u32) -> bool);
     fn feed(&mut self, ids: &[u32], n: usize, logits: Option<&mut dyn FnMut(&[f32])>);
     fn prefill(&mut self, ids: &[u32]);
@@ -156,7 +156,7 @@ pub trait Engine: Send {
     fn settle(&mut self, _busy: &[usize]) -> Vec<usize> { vec![] }
     fn select(&mut self, _slot: usize) {}
     /// `prepare` for the present slot, but at most about `most` tokens: (tokens known already, tokens read, whether that was all).
-    fn read(&mut self, _ids: &[u32], _most: usize) -> (usize, usize, bool) { unreachable!() }
+    fn read(&mut self, _ids: &[u32], _most: usize) -> Result<(usize, usize, bool), String> { unreachable!() }
     fn begin(&mut self, _first: u32, _max: usize, _sp: &Sampling) {}
     /// Goes on with these answers, until one is over or `pause` is set, or for a while.
     fn write(&mut self, _pens: &mut [Pen]) {}

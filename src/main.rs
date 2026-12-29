@@ -478,7 +478,7 @@ fn chat(a: &Args) -> Result<(), String> {
         ids
     };
     let t = Instant::now();
-    e.prepare(&ids);
+    e.prepare(&ids)?;
     let tp = t.elapsed().as_secs_f64();
     let before = e.stats();
     let (mut n, mut first) = (0usize, 0.0);
@@ -497,7 +497,7 @@ fn chat(a: &Args) -> Result<(), String> {
     if a.str("verify").is_some() {
         let mut all = ids.clone();
         all.extend(e.tokens()[ids.len()..].iter().take(12));
-        println!("\n\n{}", both_paths(&mut *e, &all, ids.len() - 1));
+        println!("\n\n{}", both_paths(&mut *e, &all, ids.len() - 1)?);
     }
     if let Some(f) = a.str("save-ids") {
         let all: Vec<String> = ids.iter().chain(&e.tokens()[ids.len().min(e.tokens().len())..]).map(|x| x.to_string()).collect();
@@ -526,7 +526,7 @@ fn bench(a: &Args) -> Result<(), String> {
         e.reset();
         *e.times() = [0.0; 6];
         let t = Instant::now();
-        e.prepare(&p);
+        e.prepare(&p)?;
         let s = t.elapsed().as_secs_f64();
         let x = *e.times();
         println!("round {}: read {pp} tokens in {s:.3} s = {:.0} tok/s  (waiting {:.2}, planning {:.2}, CPU {:.2}, end {:.2} s)", r + 1, pp as f64 / s, x[0], x[1], x[2], x[4]);
@@ -557,7 +557,7 @@ fn with_picture(a: &Args, e: &mut dyn run::Engine, tk: &tok::Tokenizer, ids: &mu
     let all = vec![(at, p.clone())];
     e.open_eyes(eyes_file(a).as_deref(), &all)?;
     e.set_pictures(all);
-    e.prepare(&ids[..(at + p.tokens() + 1).min(ids.len())]); // reads the picture
+    e.prepare(&ids[..(at + p.tokens() + 1).min(ids.len())])?; // reads the picture
     e.reset();
     eprintln!("picture: tokens {at} to {}", at + p.tokens() - 1);
     Ok(())
@@ -608,24 +608,24 @@ fn kl(a: &[f32], b: &[f32]) -> (f64, bool) {
 }
 
 /// Runs ids[from..] through both paths from the same checkpoint: decode (one by one) and prefill (as a block).
-fn both_paths(e: &mut dyn Engine, ids: &[u32], from: usize) -> String {
+fn both_paths(e: &mut dyn Engine, ids: &[u32], from: usize) -> Result<String, String> {
     let (mut x, mut y) = (vec![], vec![]);
     let n = ids.len() - from;
-    e.prepare(&ids[..from + 1]);
+    e.prepare(&ids[..from + 1])?;
     e.feed(&ids[from..], 1, Some(&mut |l| y.push(l.to_vec())));
     let mut sizes = vec![];
     for t in 2..=e.widest() {
         let mut z = vec![];
-        e.prepare(&ids[..from + 1]);
+        e.prepare(&ids[..from + 1])?;
         e.feed(&ids[from..], t, Some(&mut |l| z.push(l.to_vec())));
         let same = y.iter().zip(&z).filter(|(a, b)| a == b).count();
         sizes.push(if same == n { format!("{t}: yes") } else { format!("{t}: NO, {same}/{n}, worst KL {:.1e}", y.iter().zip(&z).map(|(a, b)| kl(a, b).0).fold(0.0, f64::max)) });
     }
     let ix = e.verify_indexer().unwrap_or_else(|x| format!("WRONG: {x}"));
-    e.prepare(&ids[..from + 1]);
+    e.prepare(&ids[..from + 1])?;
     e.prefill_logits(&ids[from..], 0, &mut |l| x.push(l.to_vec()));
     let r: Vec<(f64, bool)> = x.iter().zip(&y).map(|(a, b)| kl(a, b)).collect();
-    format!("position {from:6}: mean KL {:.6}, worst {:.6}, same best token {}/{n}\n  identical to the last bit, by tokens per pass: {}\n  indexer: {ix}", r.iter().map(|x| x.0).sum::<f64>() / n as f64, r.iter().map(|x| x.0).fold(0.0, f64::max), r.iter().filter(|x| x.1).count(), sizes.join(", "))
+    Ok(format!("position {from:6}: mean KL {:.6}, worst {:.6}, same best token {}/{n}\n  identical to the last bit, by tokens per pass: {}\n  indexer: {ix}", r.iter().map(|x| x.0).sum::<f64>() / n as f64, r.iter().map(|x| x.0).fold(0.0, f64::max), r.iter().filter(|x| x.1).count(), sizes.join(", ")))
 }
 fn check(a: &Args) -> Result<(), String> {
     let text = match a.str("text") { Some(f) => std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?, None => SAMPLE.concat() };
@@ -639,7 +639,7 @@ fn check(a: &Args) -> Result<(), String> {
         let from: usize = f.trim().parse().map_err(|_| format!("--at: '{f}' is not a position"))?;
         while ids.len() < from + n { ids.extend_from_within(1..); }
         e.reset();
-        println!("{}", both_paths(&mut *e, &ids[..from + n], from));
+        println!("{}", both_paths(&mut *e, &ids[..from + n], from)?);
     }
     e.reset();
     println!("drawing: {}", e.verify_sampler().unwrap_or_else(|x| format!("WRONG: {x}")));
@@ -667,7 +667,7 @@ fn same_chats(e: &mut dyn run::Engine, ids: &[u32], start: u32, n: usize) -> Res
     let draws: Vec<Sampling> = (0..k).map(|i| { let (temp, top_p, top_k, repeat) = [(0.0, 1.0, 0, 1.0), (0.7, 0.95, 0, 1.0), (1.0, 1.0, 0, 1.0), (0.8, 0.9, 40, 1.1)][i % 4]; Sampling { temp, top_p, min_p: 0.0, top_k, seed: 7 + i as u64, penalty: run::Penalty { repeat, ..Default::default() } } }).collect();
     let read = |e: &mut dyn run::Engine, i: usize, busy: &[usize]| -> Result<usize, String> {
         let (slot, _) = e.seat(&prompts[i], &[], busy).ok_or("no room for all these chats at once")?;
-        while !e.read(&prompts[i], 2048).2 { if !e.settle(&[busy, &[slot]].concat()).contains(&slot) { return Err("no room for all these chats at once".into()); } e.select(slot); }
+        while !e.read(&prompts[i], 2048)?.2 { if !e.settle(&[busy, &[slot]].concat()).contains(&slot) { return Err("no room for all these chats at once".into()); } e.select(slot); }
         Ok(slot)
     };
     // the first time only fills the slots, so that every later run begins in the same way
@@ -718,14 +718,14 @@ fn same(a: &Args) -> Result<(), String> {
         let mut p = vec![start];
         p.extend(&ids[from..2 * from]);
         e.reset();
-        e.prepare(&p);
+        e.prepare(&p)?;
         for temp in [0.0, 0.7, 1.0] {
             let sp = Sampling { temp, top_p: if temp == 1.0 { 1.0 } else { 0.95 }, min_p: 0.005, top_k: 0, seed: 7, penalty: a.sampling()?.penalty };
             let mut runs: Vec<(Vec<u32>, f64, Stats)> = vec![];
             for guess in [0, 0, 3] {
                 e.opt().guess = guess;
                 e.opt().swaps = swaps;
-                e.prepare(&p);
+                e.prepare(&p)?;
                 let mut rules = words.as_ref().map(|w| grammar::Rules::new(None, w.clone(), false, false)).transpose()?;
                 let before = e.stats();
                 let mut out = vec![];
@@ -770,7 +770,7 @@ fn tune(a: &Args) -> Result<(), String> {
                 ids
             };
             e.reset();
-            e.prepare(&ids);
+            e.prepare(&ids)?;
             let (t, mut k) = (Instant::now(), 0);
             e.generate(*ids.last().unwrap(), n, &Sampling { temp: 0.7, top_p: 0.95, min_p: 0.005, top_k: 0, seed: 11 + i as u64, penalty: Penalty::default() }, None, &mut |t| { k += 1; t != tk.c.eos });
             let s = t.elapsed().as_secs_f64();
