@@ -1320,7 +1320,7 @@ impl Engine {
         let end = |e: &Engine| e.tokens.len() + VT >= e.max_ctx();
         if max == 0 { w.over = w.left == 0 || end(self); return; }
         let mut stopped = false;
-        let f = &mut |t: u32| { let go = f(t); stopped = !go; go };
+        let f = &mut |t: u32| { crate::pins::proved(); let go = f(t); stopped = !go; go };
         let (stamped, host0) = (self.svc.cache.lock().unwrap().1.passes, Instant::now());
         let lead = self.lead.take();
         self.adjust = [0; VT];
@@ -1543,6 +1543,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
                 if let Some(f) = &mut logits { for t in 0..g.len() { let l = self.read_logits(self.logits_at(step, g.len(), t)); f(&l); } }
             }
             self.main.sync();
+            crate::pins::proved();
         }
         self.wait_service();
         self.service(false);
@@ -2442,6 +2443,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         self.main.sync();
         self.copy.sync();
         self.back.sync();
+        crate::pins::proved();
         if !self.complete() { self.go_back(self.tokens.len()); } // stopped in the middle
         self.ssd_over();
         self.sc = self.small;

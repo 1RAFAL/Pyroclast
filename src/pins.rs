@@ -13,7 +13,7 @@ const GIB: f64 = (1u64 << 30) as f64;
 const MUCH: usize = 8 << 30;
 /// Bytes that this program has page-locked for the model.
 pub static LOCKED: AtomicUsize = AtomicUsize::new(0);
-/// A start that locks much is under way.
+/// A start that locks much is under way, or the first calculation after it.
 static STARTING: AtomicBool = AtomicBool::new(false);
 /// This PC gets less than it could have.
 pub static LESS: AtomicBool = AtomicBool::new(false);
@@ -86,8 +86,10 @@ pub fn gave_up() -> Option<(f64, f64)> {
     write(&n);
     n.most.map(|m| (had, m))
 }
-/// The model is ready.
-pub fn ready() { if STARTING.swap(false, SeqCst) { let mut n = read(); n.trying = None; write(&n); } }
+/// The model is ready. From here on closing the program or the PC says nothing, but the driver can still give up at the first calculation.
+pub fn ready() { if STARTING.load(SeqCst) { let mut n = read(); n.trying = None; write(&n); } }
+/// The GPU has calculated with all of it: whatever goes wrong later has another cause.
+#[inline] pub fn proved() { if STARTING.load(Relaxed) { STARTING.store(false, SeqCst); } }
 
 #[cfg(test)]
 mod tests {
