@@ -39,7 +39,9 @@ const PENALIZED: usize = 1 << 16; // ENTRIES in kernels/sample.h
 const DOWN_PARTS: usize = 3; // groups that share the columns of `down`; its 208 groups of rows alone would leave the GPU half idle
 const OUT_PARTS: usize = 2; // the same for `out`
 const _: () = assert!((ATT / 32) % (16 * OUT_PARTS) == 0);
-const MIX_ROWS: usize = 32; // 16 MIX_Q in kernels/mix.h
+/// Rows per group, waves that share the columns, lanes: InDown and InPair in kernels/muse.cpp.
+pub(super) fn q4_shapes() -> [(usize, usize, u32); 2] { if hip::gpu().rdna2() { [(64, 8, 256); 2] } else { [(32, 16, 512), (64, 16, 512)] } }
+pub(super) fn mix_rows() -> usize { if hip::gpu().rdna2() { 64 } else { 32 } } // 16 MIX_Q in kernels/mix.h
 const UNITS: usize = 64; // most units of a chat in attention: BATCH * PARTS results have room for 16 tokens
 const NARROW: usize = 8; // tokens for which its faster kernels do
 const MIDDLE_SCALE: f32 = 16.0; // 1 / MID in kernels/muse.cpp
@@ -439,7 +441,7 @@ impl Engine {
         let rows = m.iter().map(|m| m.n).sum();
         assert_eq!(m[0].k / 32 % (8 * parts), 0, "columns would be left out");
         if prompt { let (g, first) = hip::tiles(n, rows); return self.main.launch(self.k.p_mix, g, 128, &Formats { parts: 1 + first as i32, ..a }); }
-        self.main.launch(if n <= NARROW { self.k.d_mix8 } else { self.k.d_mix }, (groups(rows, MIX_ROWS), parts as u32), 256, &a);
+        self.main.launch(if n <= NARROW { self.k.d_mix8 } else { self.k.d_mix }, (groups(rows, mix_rows()), parts as u32), 256, &a);
     }
     #[allow(clippy::too_many_arguments)]
     fn mix_args(&self, m: &[Mat], x: Ptr, y: Ptr, stride: usize, n: usize, scale: f32, parts: usize, bend: bool) -> Formats {
@@ -450,7 +452,7 @@ impl Engine {
     fn mix_ffn(&self, pair: &[Mat; 2], x: Ptr, y: Ptr, n: usize, prompt: bool) {
         let a = self.mix_args(pair, x, y, MIDDLE, n, 1.0, 1, false);
         if prompt { let (g, first) = hip::tiles(n, 2 * MIDDLE); return self.main.launch(self.k.p_mix_ffn, g, 128, &Formats { parts: 1 + first as i32, ..a }); }
-        self.main.launch(if n <= NARROW { self.k.d_mix8_ffn } else { self.k.d_mix_ffn }, (groups(MIDDLE, MIX_ROWS), 1), 256, &a);
+        self.main.launch(if n <= NARROW { self.k.d_mix8_ffn } else { self.k.d_mix_ffn }, (groups(MIDDLE, mix_rows()), 1), 256, &a);
     }
     // the four products of a block; those of the feed-forward's middle and `down` go by sc.mid
     fn mul_qkgv(&self, b: &Block, sums: bool, n: usize, prompt: bool) {
@@ -482,7 +484,8 @@ impl Engine {
             return self.main.launch(k, g, if high { 256 } else { 128 }, &Mul { parts: 1 + rows as i32, ..a });
         }
         // rows per group, waves that share the columns, lanes: the shapes in kernels/muse.cpp
-        let (rows, shares, lanes) = if m.k == MIDDLE { (32, 16, 512) } else if m.ty != crate::gguf::Q8_0 && (m.rows == 2 * MIDDLE || m.rows == QKGV) { (64, 16, 512) } else if m.ty != crate::gguf::Q8_0 { (32, 16, 512) } else if m.rows == VOCAB { (128, 4, 256) } else { (32, 4, 128) };
+        let [down, pair] = q4_shapes();
+        let (rows, shares, lanes) = if m.k == MIDDLE { down } else if m.ty != crate::gguf::Q8_0 && (m.rows == 2 * MIDDLE || m.rows == QKGV) { pair } else if m.ty != crate::gguf::Q8_0 { down } else if m.rows == VOCAB { (128, 4, 256) } else { (32, 4, 128) };
         assert_eq!(m.k / 32 % (shares * a.parts as usize), 0, "columns would be left out");
         self.main.launch(k, (groups(m.n, rows), a.parts as u32), lanes, &a);
     }
@@ -754,8 +757,9 @@ impl Engine {
         let wide = m.k > H || (m.ty == Q4_K && (m.k / 32) % (16 * parts) == 0);
         assert_eq!(m.k / 32 % (if wide { 16 } else { 4 } * parts), 0, "columns would be left out");
         let sx = if m.ty == Q4_K && sx == 0 { self.sums(x, m.k, n); self.sc.sx } else { sx };
-        let (k, lanes) = match (m.ty, wide) { (Q4_K, true) => (self.k.f_mul_wide_k4, 512), (Q4_K, false) => (self.k.f_mul_k4, 128), (Q4_0, true) => (self.k.f_mul_wide, 512), (_, false) => (self.k.f_mul, 128), _ => (self.k.f_mul_wide, 512) };
-        self.main.launch(k, (groups(m.n, 32), parts as u32), lanes, &Mul { w: m.w, s: m.s, x, sx, y, sy: 0, t: n as i32, k: m.k as i32, n: m.n as i32, stride: m.rows as i32, scale, parts: parts as i32 });
+        let (rows, _, across) = q4_shapes()[0];
+        let (k, lanes) = match (m.ty, wide) { (Q4_K, true) => (self.k.f_mul_wide_k4, across), (Q4_K, false) => (self.k.f_mul_k4, 128), (Q4_0, true) => (self.k.f_mul_wide, across), (_, false) => (self.k.f_mul, 128), _ => (self.k.f_mul_wide, across) };
+        self.main.launch(k, (groups(m.n, if wide { rows } else { 32 }), parts as u32), lanes, &Mul { w: m.w, s: m.s, x, sx, y, sy: 0, t: n as i32, k: m.k as i32, n: m.n as i32, stride: m.rows as i32, scale, parts: parts as i32 });
         parts as i32
     }
     /// A BF16 matrix of the draft model: y = W x, up to 16 tokens.
@@ -770,7 +774,8 @@ impl Engine {
     fn draft_ffn(&self, pair: &Mat, x: Ptr, sx: Ptr, y: Ptr) {
         let q4 = pair.ty == crate::gguf::Q4_K;
         let sx = if q4 && sx == 0 { self.sums(x, H, BLOCK); self.sc.sx } else if q4 { sx } else { 0 };
-        self.main.launch(if q4 { self.k.f_ffn_k4 } else { self.k.f_ffn }, (groups(pair.n, 64), 1), 512, &Mul { w: pair.w, s: pair.s, x, sx, y, sy: if q4 { self.sc.sums } else { 0 }, t: BLOCK as i32, k: H as i32, n: pair.n as i32, stride: MIDDLE as i32, scale: 1.0, parts: 1 });
+        let (rows, _, lanes) = q4_shapes()[1];
+        self.main.launch(if q4 { self.k.f_ffn_k4 } else { self.k.f_ffn }, (groups(pair.n, rows), 1), lanes, &Mul { w: pair.w, s: pair.s, x, sx, y, sy: if q4 { self.sc.sums } else { 0 }, t: BLOCK as i32, k: H as i32, n: pair.n as i32, stride: MIDDLE as i32, scale: 1.0, parts: 1 });
     }
     fn look_args(&self, f: &Flash, layer: usize, pos: usize, from: usize) -> Look {
         let (l, sc) = (&f.d.layers[layer], &self.sc);

@@ -28,6 +28,7 @@ pub fn run(file: Option<&str>) -> Result<(), String> {
     let mut next = move || { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; seed };
     let up = |b: &[u8]| { let p = hip::malloc(b.len()); s.copy_h2d(p, b.as_ptr(), b.len()); s.sync(); p };
     let mut wrong = 0;
+    let groups = |n: usize| (n / super::engine::mix_rows()) as u32;
     // three matrices one under the other, as queries, gates and keys with values; `parts`, as `down`; both halves of the feed-forward
     for (at, &ty) in mixed::ALL.iter().enumerate() {
         let (ty2, ty3) = (mixed::ALL[(at + 4) % 15], mixed::ALL[(at + 9) % 15]);
@@ -46,14 +47,14 @@ pub fn run(file: Option<&str>) -> Result<(), String> {
             let mats = std::array::from_fn(|i| rows.get(i).map_or(Mat { w: 0, rows: 1 << 30, fmt: 0 }, |r| Mat { w: gpu[i], rows: r.1 as i32, fmt: mixed::kernel_format(r.0) as i32 }));
             let a = Args { m: mats, x: gx, y: gy, t: t as i32, k: k as i32, stride: n as i32, limit: limit as i32, scale: 1.0, parts: parts as i32, bend: 0, pad: 0 };
             let name = match (prompt, ffn) { (false, false) => "d_mix", (true, false) => "p_mix", (false, true) => "d_mix_ffn", _ => "p_mix_ffn" };
-            if prompt { let (g, first) = hip::tiles(t, if ffn { 2 * n } else { n }); s.launch(m.get(name), g, 128, &Args { parts: 1 + first as i32, ..a }); } else { s.launch(m.get(name), ((n / 32) as u32, parts as u32), 256, &a); }
+            if prompt { let (g, first) = hip::tiles(t, if ffn { 2 * n } else { n }); s.launch(m.get(name), g, 128, &Args { parts: 1 + first as i32, ..a }); } else { s.launch(m.get(name), (groups(n), parts as u32), 256, &a); }
             let mut raw = vec![0u8; size];
             s.copy_d2h(raw.as_mut_ptr(), gy, size);
             s.sync();
             if !prompt { // the kernels for up to 8 tokens have to give the same bits
                 let both: Vec<Vec<u8>> = [name.to_string(), name.replace("mix", "mix8")].iter().map(|name| {
                     s.zero(gy, size);
-                    s.launch(m.get(name), ((n / 32) as u32, parts as u32), 256, &Args { t: 7, ..a });
+                    s.launch(m.get(name), (groups(n), parts as u32), 256, &Args { t: 7, ..a });
                     let mut raw = vec![0u8; size];
                     s.copy_d2h(raw.as_mut_ptr(), gy, size);
                     s.sync();
@@ -134,7 +135,7 @@ pub fn speed(file: Option<&str>) -> Result<(), String> {
     let (m, s) = (Module::load(code.as_deref().unwrap_or(hip::gpu().muse()))?, Stream::new());
     let few = std::env::var("MIX_NARROW").is_ok(); // the kernels for up to 8 tokens
     let join: usize = std::env::var("MIX_JOIN").map_or(1, |v| v.parse().unwrap()); // matrices worked on in one go
-    let shape: Vec<u32> = std::env::var("MIX_SHAPE").map_or(vec![32, 256], |v| v.split(',').map(|x| x.parse().unwrap()).collect());
+    let shape: Vec<u32> = std::env::var("MIX_SHAPE").map_or(vec![super::engine::mix_rows() as u32, 256], |v| v.split(',').map(|x| x.parse().unwrap()).collect());
     const COPIES: usize = 12; // more than the card's caches hold
     let mut seed = 2463534242u32;
     let bytes: Vec<u32> = (0..COPIES * MIDDLE * H / 4 + 4096).map(|_| { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; seed }).collect();
@@ -152,12 +153,13 @@ pub fn speed(file: Option<&str>) -> Result<(), String> {
         struct Tuned { w: Ptr, s: Ptr, x: Ptr, sx: Ptr, y: Ptr, sy: Ptr, t: i32, k: i32, n: i32, stride: i32, scale: f32, parts: i32 }
         let size = mixed::size(crate::gguf::Q4_K, MIDDLE * H);
         let copies = COPIES * MIDDLE * H / size;
+        let [q4_down, q4_pair] = super::engine::q4_shapes();
         let per = |down: bool| {
             let count = if down { copies } else { copies / 2 };
             let go = || for i in 0..count {
                 let (n, k, stride) = if down { (H, MIDDLE, H) } else { (2 * MIDDLE, H, MIDDLE) };
                 let a = Tuned { w: w + (i * size * if down { 1 } else { 2 }) as Ptr, s: 0, x, sx: x, y, sy: 0, t: 16, k: k as i32, n: n as i32, stride: stride as i32, scale: 1.0, parts: if down { 3 } else { 1 } };
-                s.launch(m.get(if down { "d_mul_k4" } else { "d_ffn1" }), if down { (n as u32 / 32, 3) } else { (n as u32 / 64, 1) }, 512, &a);
+                s.launch(m.get(if down { "d_mul_k4" } else { "d_ffn1" }), if down { ((n / q4_down.0) as u32, 3) } else { ((n / q4_pair.0) as u32, 1) }, if down { q4_down.2 } else { q4_pair.2 }, &a);
             };
             go();
             s.sync();
