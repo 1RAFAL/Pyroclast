@@ -5,6 +5,7 @@ mod deepseek;
 mod fetch;
 mod gguf;
 mod grammar;
+mod habit;
 mod hip;
 mod json;
 mod keep;
@@ -42,6 +43,7 @@ const USAGE: &str = "Pyroclast - NemoChonk Nano 95B, Qwen4 35B-A3B or Muse Glimm
                  [--slots 1]                                        chats at once; more requests than that wait in line
                   [--turns reading|even|writing]                     with --slots, who comes first while a long prompt is read
                   [--keep-chats GIB]                                 long chats stay on the SSD, in the folder saved-chats, and outlast a restart
+                  [--learn on|off]                                   with experts on the SSD: note which ones the chats use, for the next start
                   [--slot-save-path DIR]                             POST /slots/0?action=save|restore with {\"filename\":\"chat1.bin\"}
                   [--tailscale on|off]                               discover this machine's Tailscale Serve name (default off)
                   [--hosts NAME,NAME]                                names under which a proxy on this PC is reached
@@ -748,6 +750,7 @@ fn serve(a: &Args) -> Result<(), String> {
     std::panic::set_hook(Box::new(move |i| { old(i); if !std::thread::current().name().is_some_and(|n| n.starts_with("http")) { std::process::exit(3); } }));
     let turns = server::Turns::parse(a.str("turns").unwrap_or("reading"))?;
     let (keep, files) = (a.num("keep-chats", 0.0f64)?, a.str("slot-save-path").map(PathBuf::from));
+    match a.str("learn").unwrap_or("on") { "on" => habit::ON.store(true, std::sync::atomic::Ordering::Relaxed), "off" => {} x => return Err(format!("--learn {x}: it is on or off")) }
     let (mut e, tk) = load(a)?;
     let x = server::Extras { turns, files: files.is_some(), keeper: keep::Keeper::open(&mut *e, keep, files)? };
     println!("listening on http://127.0.0.1:{}/v1", ports[0]);

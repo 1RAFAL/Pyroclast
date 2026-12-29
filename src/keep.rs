@@ -58,7 +58,7 @@ impl Sum {
 }
 
 /// Which model these files are: their sizes, beginnings and ends.
-fn model_of(files: &[PathBuf]) -> Result<String, String> {
+pub fn model_of(files: &[PathBuf]) -> Result<String, String> {
     use std::io::{Seek, SeekFrom};
     let mut s = Sum::new();
     let mut b = vec![0u8; 1 << 20];

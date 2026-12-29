@@ -547,7 +547,8 @@ fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, store: 
                 for (i, x) in d.chunks_exact(t.bytes_of(256)).enumerate() {
                     let (e, i) = (e0 + i * 256 / n, i * 256 % n);
                     let block = if any::own(t.ty) == ty { kq::read(t.ty, x) } else { kq::round(ty, numbers(t, x)[..].try_into().unwrap()) };
-                    unsafe { kq::store(ty, &block, any::parts_of(store.load_to(b * EXPERTS + e), kind, *which), i / 256, |j| any::seat(*which, i + j * 32)) };
+                    let at = any::seats(*which, i);
+                    unsafe { kq::store(ty, &block, any::parts_of(store.load_to(b * EXPERTS + e), kind, *which), i / 256, |j| at[j]) };
                 }
                 for e in *e0..*e1 { store.loaded(b * EXPERTS + e, any::used(kind), stage, s); }
                 return Ok(());

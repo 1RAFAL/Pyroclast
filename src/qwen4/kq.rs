@@ -100,7 +100,6 @@ pub static LOOK: [[u8; 16]; 4] = { let (mut t, mut i) = ([[0; 16]; 4], 0); while
 pub static FOUR: [[f32; 16]; 4] = { let (mut t, mut i) = ([[0.0; 16]; 4], 0); while i < 64 { t[i / 16][i % 16] = LOOK[i / 16][i % 16] as f32; i += 1; } t };
 /// What a look-up number is multiplied by besides scale and f16.
 const fn part(ty: u32) -> f32 { match ty { IQ3_XXS => 0.25, IQ2_S => 0.125, _ => 1.0 } }
-pub static NL: [u8; 16] = { let (mut t, mut i) = ([0; 16], 0); while i < 16 { t[i] = (STEPS[i] as i32 + 128) as u8; i += 1; } t };
 /// The groups of four that IQ3_S can have, (|v| - 1) / 2 in 3 bits each. From ggml (iq3s_grid), MIT License, Copyright (c) 2023-2026 The ggml authors.
 #[rustfmt::skip]
 const FOURS: [u16; 512] = [
@@ -159,6 +158,137 @@ fn looked(ty: u32, b: &[u8]) -> Block {
     r
 }
 pub fn read(ty: u32, b: &[u8]) -> Block {
+    if ty == Q2_0 { return read_slowly(ty, b); }
+    assert!(b.len() >= bytes(ty));
+    if matches!(ty, IQ1_S | IQ1_M | IQ2_XXS | IQ2_XS | IQ2_S | IQ3_XXS) { return unsafe { looked_fast(ty, b) }; }
+    unsafe { read_fast(ty, b) }
+}
+/// The codebooks with the numbers that `looked` finds, a byte per weight, still without their signs: IQ3_XXS's entries, then those of `iq::tables().eight`.
+fn picks() -> &'static (Vec<u32>, Vec<u64>) {
+    use crate::qwen4::grids::{M_AT, X3_AT};
+    static P: std::sync::OnceLock<(Vec<u32>, Vec<u64>)> = std::sync::OnceLock::new();
+    P.get_or_init(|| {
+        let g = iq::tables();
+        let of = |i: usize, size: u8| if i >= M_AT { match size as i8 { -9 => 8, -7 => 9, -1 => 10, 1 => 11, 7 => 12, _ => 13 } } else { size.saturating_sub(8) / 17 };
+        (g.four[X3_AT..X3_AT + 256].iter().map(|x| u32::from_le_bytes(x.to_le_bytes().map(|s| (s - 4) / 8))).collect(),
+            g.eight.iter().enumerate().map(|(i, x)| u64::from_le_bytes(x.to_le_bytes().map(|s| of(i, s)))).collect())
+    })
+}
+/// The same as `looked`, whole groups at a time.
+#[target_feature(enable = "avx2")]
+unsafe fn looked_fast(ty: u32, b: &[u8]) -> Block {
+    let mut r = Block { q: [0; 256], sc: [[0; 2]; 8], sup: [0; 4], low: [[0; 2]; 8] };
+    let (four, eight) = picks();
+    let two = |i: usize| u16::from_le_bytes([b[i], b[i + 1]]);
+    let half = if ty == IQ1_M { two(48) >> 12 | two(50) >> 8 & 0xF0 | two(52) >> 4 & 0xF00 | two(54) & 0xF000 } else { two(0) }; // see iq::read
+    r.sup[..2].copy_from_slice(&half.to_le_bytes());
+    if matches!(ty, IQ2_S | IQ3_XXS) { // the two that whole layers of many files have, straight from their bytes: see iq::read
+        let word = |i: usize| (b.as_ptr().add(i) as *const u32).read_unaligned();
+        for c in 0..8 {
+            let q = if ty == IQ2_S {
+                let e = |l: usize| eight[crate::qwen4::grids::S_AT + (b[2 + c * 4 + l] as usize | (b[66 + c] as usize) << (8 - 2 * l) & 0x300)] as i64;
+                r.sc[c] = [(b[74 + c] & 15) * 2 + 1, (b[74 + c] >> 4) * 2 + 1];
+                _mm256_or_si256(_mm256_set_epi64x(e(3), e(2), e(1), e(0)), _mm256_and_si256(spread(word(34 + c * 4)), _mm256_set1_epi8(4)))
+            } else {
+                let e = |l: usize| four[b[2 + c * 8 + l] as usize] as i32;
+                let aux = word(66 + c * 4);
+                // four times seven signs; the eighth makes their number even
+                let s = aux & 0x7F | (aux & 0x3F80) << 1 | (aux & 0x1F_C000) << 2 | (aux & 0xFE0_0000) << 3;
+                let odd = s ^ s >> 4 & 0x0F0F0F0F;
+                let odd = odd ^ odd >> 2 & 0x33333333;
+                let odd = (odd ^ odd >> 1) & 0x01010101;
+                r.sc[c] = [(aux >> 28) as u8 * 2 + 1; 2];
+                _mm256_or_si256(_mm256_set_epi32(e(7), e(6), e(5), e(4), e(3), e(2), e(1), e(0)), _mm256_and_si256(spread(s | odd << 7), _mm256_set1_epi8(8)))
+            };
+            _mm256_storeu_si256(r.q.as_mut_ptr().add(c * 32) as _, q);
+        }
+        return r;
+    }
+    let k = if ty == IQ1_S { one_s(b) } else { iq::read(ty, b) };
+    let minus = _mm256_set1_epi8(4); // IQ1's numbers have their signs, and `sgn` is 0
+    for c in 0..8 {
+        r.sc[c] = [(k.meta[c] & 15) as u8 * 2 + 1, (k.meta[c] >> 4 & 15) as u8 * 2 + 1];
+        let i = &k.idx[c];
+        let e = |l: usize| eight[u16::from_le_bytes([i[l * 2], i[l * 2 + 1]]) as usize] as i64;
+        _mm256_storeu_si256(r.q.as_mut_ptr().add(c * 32) as _, _mm256_or_si256(_mm256_set_epi64x(e(3), e(2), e(1), e(0)), _mm256_and_si256(spread(k.sgn[c]), minus)));
+    }
+    r
+}
+/// 0xFF for every bit that is set.
+#[inline] #[target_feature(enable = "avx2")]
+unsafe fn spread(m: u32) -> __m256i {
+    let x = _mm256_shuffle_epi8(_mm256_set1_epi32(m as i32), _mm256_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3));
+    let one = _mm256_set1_epi64x(0x8040201008040201u64 as i64);
+    _mm256_cmpeq_epi8(_mm256_and_si256(x, one), one)
+}
+/// The same as `read_slowly`, 32 weights at a time. An expert from the SSD waits for this.
+#[target_feature(enable = "avx2")]
+unsafe fn read_fast(ty: u32, b: &[u8]) -> Block {
+    let mut r = Block { q: [0; 256], sc: [[0; 2]; 8], sup: [0; 4], low: [[0; 2]; 8] };
+    let p = b.as_ptr();
+    let all = |x: u8| _mm256_set1_epi8(x as i8);
+    let load = |at: usize| _mm256_loadu_si256(p.add(at) as _);
+    // 16 bytes with weight j and j + 16
+    let nibbles = |at: usize| { let x = _mm_loadu_si128(p.add(at) as _); _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16::<4>(x), x), all(15)) };
+    // bits `n` and up of every byte, those of `mask`
+    let bits = |x: __m256i, n: usize, mask: u8| _mm256_and_si256(_mm256_srl_epi16(x, _mm_cvtsi32_si128(n as i32)), all(mask));
+    let word = |at: usize| (p.add(at) as *const u32).read_unaligned();
+    let two = |at: usize| [b[at], b[at + 1]];
+    match ty {
+        Q4_K | Q5_K => {
+            r.sup.copy_from_slice(&b[..4]);
+            let s = &b[4..16];
+            for j in 0..4 {
+                r.sc[j] = [s[j] & 63, s[j + 4] & 63];
+                r.sc[j + 4] = [s[j + 8] & 15 | s[j] >> 6 << 4, s[j + 8] >> 4 | s[j + 4] >> 6 << 4];
+            }
+        }
+        IQ4_XS => {
+            r.sup[..2].copy_from_slice(&b[..2]);
+            let high = u16::from_le_bytes(two(2));
+            for c in 0..8 { r.sc[c] = [((b[4 + c / 2] >> (c % 2 * 4) & 15) as i8 + (high >> (2 * c) & 3) as i8 * 16 - 32) as u8, 0]; }
+        }
+        IQ3_S => {
+            r.sup[..2].copy_from_slice(&b[..2]);
+            for c in 0..8 { r.sc[c] = [(b[106 + c / 2] >> (c % 2 * 4) & 15) * 2 + 1, 0]; }
+        }
+        Q3_K => {
+            r.sup[..2].copy_from_slice(&b[108..110]);
+            for j in 0..16 { r.sc[j / 2][j % 2] = ((b[96 + j % 8] >> (j / 8 * 4) & 15 | (b[104 + j % 4] >> (j / 4 * 2) & 3) << 4) as i8 - 32) as u8; }
+        }
+        Q2_K => { r.sup.copy_from_slice(&b[80..84]); for c in 0..8 { r.sc[c] = two(c * 2); } }
+        Q6_K => { r.sup[..2].copy_from_slice(&b[208..210]); for c in 0..8 { r.sc[c] = two(192 + c * 2); } }
+        _ => { let n = bytes(ty) / 8; for c in 0..8 { r.sc[c] = two(c * n); if adds(ty) { r.low[c] = two(c * n + 2); } } }
+    }
+    for c in 0..8 {
+        let (half, l) = (c / 4, c % 4); // Q2_K, Q3_K and Q6_K have two halves of 128
+        let q = match ty {
+            Q4_K => bits(load(16 + c / 2 * 32), c % 2 * 4, 15),
+            Q5_K => _mm256_or_si256(bits(load(48 + c / 2 * 32), c % 2 * 4, 15), _mm256_slli_epi16::<4>(bits(load(16), c, 1))),
+            Q6_K => _mm256_or_si256(bits(load(half * 64 + l % 2 * 32), l / 2 * 4, 15), _mm256_slli_epi16::<4>(bits(load(128 + half * 32), l * 2, 3))),
+            Q3_K => _mm256_or_si256(bits(load(32 + half * 32), l * 2, 3), _mm256_slli_epi16::<2>(bits(load(0), c, 1))),
+            Q2_K => bits(load(16 + half * 32), l * 2, 3),
+            IQ4_XS => nibbles(8 + c * 16),
+            IQ3_S => {
+                let nine = b[66 + c] as usize;
+                let e = |i: usize| FOURS_APART[b[2 + c * 8 + i] as usize | (nine >> i & 1) << 8] as i32;
+                // 8 + v, or 7 - v for a negative one
+                _mm256_xor_si256(_mm256_xor_si256(_mm256_set_epi32(e(7), e(6), e(5), e(4), e(3), e(2), e(1), e(0)), all(8)), _mm256_and_si256(spread(word(74 + c * 4)), all(15)))
+            }
+            Q8_0 => load(c * 34 + 2),
+            Q4_1 => nibbles(c * 20 + 4),
+            Q5_0 => _mm256_or_si256(nibbles(c * 22 + 6), _mm256_and_si256(spread(word(c * 22 + 2)), all(16))),
+            Q5_1 => _mm256_or_si256(nibbles(c * 24 + 8), _mm256_and_si256(spread(word(c * 24 + 4)), all(16))),
+            _ => nibbles(c * 18 + 2), // Q4_0, IQ4_NL
+        };
+        _mm256_storeu_si256(r.q.as_mut_ptr().add(c * 32) as _, q);
+    }
+    r
+}
+/// FOURS with a byte per number.
+static FOURS_APART: [u32; 512] = { let (mut t, mut i) = ([0; 512], 0); while i < 512 { let x = FOURS[i] as u32; t[i] = x & 7 | (x >> 3 & 7) << 8 | (x >> 6 & 7) << 16 | (x >> 9 & 7) << 24; i += 1; } t };
+/// The formats by their definition, one weight at a time.
+pub fn read_slowly(ty: u32, b: &[u8]) -> Block {
     if matches!(ty, IQ1_S | IQ1_M | IQ2_XXS | IQ2_XS | IQ2_S | IQ3_XXS) { return looked(ty, b); }
     let mut r = Block { q: [0; 256], sc: [[0; 2]; 8], sup: [0; 4], low: [[0; 2]; 8] };
     if ty == Q4_1 {
@@ -324,7 +454,35 @@ pub fn round(ty: u32, w: &[f32; 256]) -> Block {
 }
 /// Puts block `c` / 8 of matrix row `q` in its place. `at(c)`: the number of the row's block of 32 weights `c`.
 /// Low bits, scales, f16 pairs and upper bits may lie in different memory: `to` has the four beginnings.
-pub unsafe fn store(ty: u32, b: &Block, to: [*mut u8; 4], sup: usize, at: impl Fn(usize) -> usize) {
+pub unsafe fn store(ty: u32, b: &Block, to: [*mut u8; 4], sup: usize, at: impl Fn(usize) -> usize) { store_fast(ty, b, to, sup, &std::array::from_fn(at)) }
+/// The same as `store_slowly`, 32 weights at a time.
+#[target_feature(enable = "avx2")]
+unsafe fn store_fast(ty: u32, b: &Block, to: [*mut u8; 4], sup: usize, at: &[usize; 8]) {
+    if !adds(ty) && !to[2].is_null() { (to[2].add(sup * 4) as *mut [u8; 4]).write_unaligned(b.sup); }
+    let low = _mm_set1_epi8(15);
+    for (c, &k) in at.iter().enumerate() {
+        let w = _mm256_loadu_si256(b.q.as_ptr().add(c * 32) as _);
+        let (x, y) = (_mm256_castsi256_si128(w), _mm256_extracti128_si256::<1>(w));
+        _mm_storeu_si128(to[0].add(k * 16) as _, _mm_or_si128(_mm_and_si128(x, low), _mm_slli_epi16::<4>(_mm_and_si128(y, low))));
+        (to[1].add(k * 2) as *mut [u8; 2]).write_unaligned(b.sc[c]);
+        if adds(ty) { (to[2].add(k * 2) as *mut [u8; 2]).write_unaligned(b.low[c]); }
+        match ty {
+            Q8_0 => _mm_storeu_si128(to[3].add(k * 16) as _, _mm_or_si128(_mm_and_si128(_mm_srli_epi16::<4>(x), low), _mm_andnot_si128(low, y))),
+            Q5_K | Q5_1 | Q5_0 | Q6_K => {
+                // weight i goes to bit 8 (i % 4) + i % 16 / 4 + i / 16 * 4
+                let rows = _mm256_shuffle_epi8(w, _mm256_broadcastsi128_si256(_mm_setr_epi8(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15)));
+                let o = _mm256_permutevar8x32_epi32(rows, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
+                let four = _mm256_movemask_epi8(_mm256_slli_epi16::<3>(o)) as u32;
+                if ty == Q6_K { (to[3].add(k * 8) as *mut [u32; 2]).write_unaligned([four, _mm256_movemask_epi8(_mm256_slli_epi16::<2>(o)) as u32]); }
+                else { (to[3].add(k * 4) as *mut u32).write_unaligned(four); }
+            }
+            _ => {}
+        }
+    }
+}
+/// `store` by its definition, one weight at a time.
+#[cfg(test)]
+pub unsafe fn store_slowly(ty: u32, b: &Block, to: [*mut u8; 4], sup: usize, at: impl Fn(usize) -> usize) {
     if !adds(ty) && !to[2].is_null() { std::ptr::copy_nonoverlapping(b.sup.as_ptr(), to[2].add(sup * 4), 4); }
     for c in 0..8 {
         let (w, k) = (&b.q[c * 32..c * 32 + 32], at(c));
@@ -681,6 +839,39 @@ pub mod tests {
         }
         let b = round(Q4_K, &[0.0; 256]);
         assert!(b.q.iter().all(|&q| q == 0) && b.sup == [0; 4]);
+    }
+    /// The fast ways to read and to store a block: the same bytes as the slow ones, and nothing else is written.
+    #[test] fn fast_and_slow_are_the_same() {
+        let mut x = 88172645463325252u64;
+        let mut next = move || { x ^= x << 13; x ^= x >> 7; x ^= x << 17; (x >> 24) as u8 };
+        const N: usize = 1024;
+        for ty in [Q4_K, Q5_K, Q6_K, Q8_0, Q4_0, IQ4_XS, IQ3_S, Q3_K, Q2_K, Q5_0, Q4_1, Q5_1, IQ4_NL, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M, IQ1_S, Q2_0] {
+            for round in 0..500 {
+                let b: Vec<u8> = (0..bytes(ty)).map(|_| next()).collect();
+                let ty = if matches!(ty, IQ1_S | IQ1_M | IQ2_XXS | IQ2_XS) { // held as IQ2_S
+                    let (fast, slow) = (read(ty, &b), read_slowly(ty, &b));
+                    assert!(fast.q == slow.q && fast.sc == slow.sc && fast.sup == slow.sup, "type {ty}");
+                    continue;
+                } else { ty };
+                let (fast, slow) = (read(ty, &b), read_slowly(ty, &b));
+                assert!(fast.q == slow.q && fast.sc == slow.sc && fast.sup == slow.sup && fast.low == slow.low, "type {ty}");
+                let was: Vec<u8> = (0..size(Q8_0, N).max(size(Q5_1, N))).map(|_| next()).collect();
+                let (mut one, mut other) = (was.clone(), was);
+                let at = |c: usize| (c * 5 + round) % 32;
+                unsafe { store(ty, &fast, parts_in(ty, one.as_mut_ptr(), N), round % 4, at); store_slowly(ty, &slow, parts_in(ty, other.as_mut_ptr(), N), round % 4, at); }
+                assert!(one == other, "type {ty}, stored");
+            }
+        }
+    }
+    /// `cargo test pace_of_the_formats -- --ignored --nocapture`
+    #[test] #[ignore] fn pace_of_the_formats() {
+        for ty in [Q4_K, Q5_K, Q6_K, Q8_0, Q4_0, IQ4_XS, IQ3_S, Q3_K, Q2_K, Q5_0, Q4_1, Q5_1, IQ4_NL, IQ3_XXS, IQ2_S] {
+            let n = 1 << 20;
+            let (b, mut m) = ((0..bytes(ty) * n / 256).map(|i| (i * i * 31 >> 7) as u8).collect::<Vec<u8>>(), vec![1u8; size(Q8_0, n).max(size(Q5_1, n))]);
+            let to = parts_in(ty, m.as_mut_ptr(), n);
+            let pace = |fast: bool| (0..5).map(|_| { let t = std::time::Instant::now(); for (i, b) in b.chunks_exact(bytes(ty)).enumerate() { unsafe { if fast { store(ty, &read(ty, b), to, i, |c| i * 8 + c) } else { store_slowly(ty, &read_slowly(ty, b), to, i, |c| i * 8 + c) } } } t.elapsed().as_secs_f64() * 1e9 / (n / 256) as f64 }).fold(f64::MAX, f64::min);
+            println!("type {ty:2}: {:.0} ns per 256 weights, slowly {:.0}", pace(true), pace(false));
+        }
     }
     #[test] fn experts_of_all_kinds() {
         let mut seed = 7u32;

@@ -1196,7 +1196,19 @@ KERNEL WG(32) void p_gdn_norm(PGdnArgs a) {
 
 // ================================================================ MoE, decode
 // The router, the shared expert's first half and its own gate side by side.
-struct FfnAArgs { const u8* router; const u8* sh; const f32* gate; const f32* x; f32* logits; f32* sy; f32* sg; f32 rscale, sscale; };
+struct FfnAArgs { const u8* router; const u8* sh; const f32* gate; const f32* x; f32* logits; f32* sy; f32* sg; f32 rscale, sscale; u8* mail; };
+// The experts' input of token t goes to the processor while the router still calculates: the letter with the choice then has little left to carry.
+// The wave waits until its numbers have arrived, so whoever sees the letter, which a later kernel sends, finds them.
+DEV void tell(u8* mail, const f32* x, int t, int per) {
+    f32x4 v[H / 4 / HG];
+    const f32x4* from = (const f32x4*)(x + (i64)t * H);
+    f32x4* to = (f32x4*)((Mail*)(mail + (i64)t * per))->x;
+#pragma unroll
+    for (int i = 0; i < H / 4 / HG; ++i) v[i] = from[i * HG + tid()];
+#pragma unroll
+    for (int i = 0; i < H / 4 / HG; ++i) to[i * HG + tid()] = v[i];
+    __builtin_amdgcn_fence(__ATOMIC_SEQ_CST, "");
+}
 template <int T> DEV void ffn_a(const FfnAArgs& a) {
     const int g = gid(), l = tid();
     if (g < EXPERTS / 4) mulv<F16P, T, HL, HN, HR(4)>(a.x, H, [&](int q) { return Row{a.router + (i64)(g * 4 + q) * H * 2, 0}; }, [&](auto sum) { if (l < 4 * T) a.logits[(l % T) * EXPERTS + g * 4 + l / T] = sum(l / T, l % T) * a.rscale; });
@@ -1212,7 +1224,8 @@ template <int T> DEV void ffn_a(const FfnAArgs& a) {
         mulv<SHARED, T, HL, HN, HR(8)>(a.x, H, [&](int q) { return shared_row(a.sh, 2 * XM, H, pair_row(q >> 2, r0 + (q & 3))); }, [&](auto sum) {
             if (l < 4 * T) { const int r = l / T, t = l % T; a.sy[t * XM + r0 + r] = silu(sum(r, t) * a.sscale) * (sum(4 + r, t) * a.sscale); }
         });
-    } else {
+    } else if (g >= EXPERTS / 4 + XM / 4 + T) tell(a.mail, a.x, g - (EXPERTS / 4 + XM / 4 + T), 16384);
+    else {
         LDS f32 part[HN];
         const int t = g - (EXPERTS / 4 + XM / 4);
         f32 v = 0;
@@ -1271,7 +1284,7 @@ KERNEL WG(32) void d_route(RouteArgs a) {
     i32 slots[KX];
 #pragma unroll
     for (int k = 0; k < KX; ++k) { slots[k] = a.table[ids[k]]; cold += slots[k] < 0; }
-    if (cold)
+    if (cold && a.x)
 #pragma unroll 1
         for (int b = 0; b < H / 512; ++b) {
             f32x4 v[4];
@@ -1320,7 +1333,7 @@ KERNEL WG(32) void d_route_share(RouteShareArgs a) {
     cold -= take;
 #pragma unroll
     for (int k = 0; k < KX; ++k) if (take && slots[k] < -1) { slots[k] = FROM_RAM | (-2 - slots[k]); --take; }
-    if (cold)
+    if (cold && a.x)
 #pragma unroll 1
         for (int b = 0; b < H / 512; ++b) {
             f32x4 v[4];

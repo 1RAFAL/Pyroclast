@@ -45,9 +45,10 @@ fn bytes(ty: u32) -> usize { if ty == MXFP4 { W_NIB + W_SCL } else { mixed::size
 /// Where the second matrix begins, and the bytes of an expert.
 pub fn second_at(kind: usize) -> usize { bytes(types(kind)[0]) }
 pub fn used(kind: usize) -> usize { second_at(kind) + bytes(types(kind)[1]) }
-/// Matrix `which` of an expert as the file has it, to its place.
-pub unsafe fn pack(which: usize, ty: u32, file: &[u8], to: *mut u8) {
-    if ty != MXFP4 { mixed::words(ty, file, 0, I, L, to) } else if which == 0 { super::model::pack1(file, to, 0..W_SCL) } else { experts::pack2(file.as_ptr(), to, 0..PIECES) }
+/// The thirds `t` of matrix `which` of an expert as the file has it, to their place; `file` begins with the first of them, `to` is the whole matrix.
+pub unsafe fn pack(which: usize, ty: u32, file: &[u8], to: *mut u8, t: std::ops::Range<usize>) {
+    if ty != MXFP4 { mixed::words(ty, file, t.start * L / 3, L, I, to) } // block after block, however long the rows are
+    else if which == 0 { super::model::pack1(file, to, t.start * W_SCL / 3..t.end * W_SCL / 3) } else { experts::pack2(file.as_ptr(), to, t.start * PIECES / 3..t.end * PIECES / 3) }
 }
 /// The format of one of the two, where it begins, and what `few` and `many` need.
 unsafe fn part(e: *const u8, kind: usize, which: usize) -> (u32, *const u8) { (types(kind)[which], if which == 0 { e } else { e.add(second_at(kind)) }) }
@@ -369,7 +370,11 @@ pub mod tests {
         for (i, (ty, at)) in [(types(k)[0], 0), (types(k)[1], second_at(k))].into_iter().enumerate() {
             let file;
             (file, w[i]) = made_up(ty, next);
-            unsafe { pack(i, ty, &file, e.as_mut_ptr().add(at)) };
+            // third by third: the same bytes
+            let mut thirds = vec![0u8; used(k) + 4096];
+            unsafe { pack(i, ty, &file, e.as_mut_ptr().add(at), 0..3); for j in 0..3 { pack(i, ty, &file[file.len() / 3 * j..][..file.len() / 3], thirds.as_mut_ptr().add(at), j..j + 1); } }
+            let end = if i == 0 { second_at(k) } else { used(k) };
+            assert!(e[at..end] == thirds[at..end], "type {ty} in thirds");
         }
         (e, w)
     }
@@ -420,7 +425,7 @@ pub mod tests {
         let mut w = [vec![], vec![]];
         for (i, (ty, at)) in [(types(k)[0], 0), (types(k)[1], second_at(k))].into_iter().enumerate() {
             let (file, weights) = made_up(ty, &mut next);
-            unsafe { pack(i, ty, &file, base.add(at)) };
+            unsafe { pack(i, ty, &file, base.add(at), 0..3) };
             w[i] = weights;
         }
         let e = base as *const u8;

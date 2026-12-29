@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+/// This many threads read, or twice as many if experts come in many pieces.
 pub const THREADS: usize = 8;
 /// Longest wait for the drive while the GPU waits too. Windows restarts the graphics driver after two seconds.
 pub const PATIENCE: Duration = Duration::from_millis(1200);
@@ -46,9 +47,9 @@ impl Fetch {
         if tries > 3 { eprintln!("  {what} from the SSD: there now, after {tries} tries"); }
         *self.landed.lock().unwrap() = Some(Instant::now());
     }
-    /// `read` loads one part of one expert.
-    pub fn start(self: &Arc<Self>, g: &Gguf, read: Arc<dyn Fn(&Gguf, usize, usize, &mut Aligned) -> Result<(), String> + Send + Sync>) -> Result<(), String> {
-        for i in 0..THREADS {
+    /// `read` loads one part of one expert; `parts`: how many it has when it is needed at once.
+    pub fn start(self: &Arc<Self>, g: &Gguf, parts: u8, read: Arc<dyn Fn(&Gguf, usize, usize, &mut Aligned) -> Result<(), String> + Send + Sync>) -> Result<(), String> {
+        for i in 0..(parts as usize).clamp(THREADS, 2 * THREADS) {
             let (me, g, read) = (self.clone(), g.twin()?, read.clone());
             std::thread::Builder::new().name(format!("experts from the SSD {i}")).spawn(move || {
                 let mut buf = Aligned::new();

@@ -33,7 +33,8 @@ pub const TABLES: [usize; 2] = [1, 14];
 /// Room for any expert of the usual formats: whole pages, so that places can be page-locked.
 pub const SLOT: usize = super::experts::USUAL.next_multiple_of(4096);
 /// In how many pieces an expert is read from the SSD: when it is needed at once, and when many are.
-const PIECES: [u8; 2] = [6, 3];
+/// The more pieces are on their way at a time, the more a drive delivers: with 24 the wait for an expert is a fifth shorter than with 6.
+const PIECES: [u8; 2] = [24, 3];
 
 // A matrix is held in one of two ways. In the format its place usually has (that of the first files there were): as the kernels for it want
 // it. In any other: as in qwen4/any.rs, or as in the file if it has 16 bits per number, with the format's number in the lower bits of its
@@ -529,10 +530,10 @@ impl Model {
         }
         run_all(g, jobs, threads, &self.store, &self.kinds(), std::ptr::null_mut(), places < all)
     }
-    /// Loads part `which` of expert `id` into its place in RAM, by itself: halves of its three matrices, then whole ones (see PIECES).
+    /// Loads part `which` of expert `id` into its place in RAM, by itself: eighths of its three matrices, then whole ones (see PIECES).
     pub fn load_part(&self, g: &Gguf, id: usize, which: usize, buf: &mut Aligned, s: &Stream) -> Result<(), String> {
-        let small = PIECES[0] as usize;
-        let (m, from, n) = if which < small { (which / 2, which % 2 * (N / 2), N / 2) } else { (which - small, 0, N) };
+        let (small, each) = (PIECES[0] as usize, PIECES[0] as usize / 3);
+        let (m, from, n) = if which < small { (which / each, which % each * (N / each), N / each) } else { (which - small, 0, N) };
         let (b, e) = (id / EXPERTS, id % EXPERTS);
         let (kind, t) = (self.blocks[b].kind, g.tensor(&self.names[b * 3 + m])?);
         let d = g.read(t, e * N + from, n, buf)?;

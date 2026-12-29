@@ -465,7 +465,7 @@ impl Model {
         let [mut main, more] = std::mem::take(&mut self.later);
         if self.store.on_ssd {
             self.source = Some(g.twin()?);
-            self.store.pieces = if self.any { [2, 2] } else { [6, 2] };
+            self.store.pieces = [6, 2];
             self.names = vec![String::new(); MOE * 2];
             for j in &main { if let Job::Experts { name, mi, which, .. } = j { self.names[mi * 2 + which] = name.clone(); } }
         }
@@ -483,20 +483,22 @@ impl Model {
     }
     /// Loads part `which` of expert `id` into its place in RAM, by itself.
     pub fn load_part(&self, g: &Gguf, id: usize, which: usize, buf: &mut Aligned, s: &Stream) -> Result<(), String> {
-        if which >= 6 || self.any {
-            let which = if self.any { which } else { which - 6 };
+        if which >= 6 {
+            let which = which - 6;
             let j = Job::Experts { name: self.names[id / EXPERTS * 2 + which].clone(), mi: id / EXPERTS, e0: id % EXPERTS, e1: id % EXPERTS + 1, which, kind: self.kind(id / EXPERTS) };
             return run(g, &j, buf, std::ptr::null_mut(), s, &self.store, std::ptr::null_mut());
         }
         // thirds of both matrices: the drive and the processor get through them side by side
         let (w, i) = (which / 3, which % 3);
-        let n = 768 * 4096 / 3;
-        let d = g.read(g.tensor(&self.names[id / EXPERTS * 2 + w])?, (id % EXPERTS * 3 + i) * n, n, buf)?;
+        let (n, kind, t) = (768 * 4096 / 3, self.kind(id / EXPERTS), g.tensor(&self.names[id / EXPERTS * 2 + w])?);
+        let d = g.read(t, (id % EXPERTS * 3 + i) * n, n, buf)?;
         unsafe {
-            let dst = self.store.load_to(id).add(w * (W_NIB + W_SCL));
-            if w == 1 { pack2(d.as_ptr(), dst, i * PIECES / 3..(i + 1) * PIECES / 3) } else { pack1(d, dst, i * W_SCL / 3..(i + 1) * W_SCL / 3) }
+            let e = self.store.load_to(id);
+            if iq::is(kind) { iq::pack(w, t.ty, d, e.add(if w == 0 { 0 } else { iq::second_at(kind) }), i..i + 1) }
+            else if kind != 0 { if w == 0 { mix::pack_first(mix::types(kind)[0], t.ty, d, e, i..i + 1) } else { mix::pack_second(mix::types(kind)[1], t.ty, d, e.add(mix::second_at(kind)), i..i + 1) } }
+            else if w == 1 { pack2(d.as_ptr(), e.add(W_NIB + W_SCL), i * PIECES / 3..(i + 1) * PIECES / 3) } else { pack1(d, e, i * W_SCL / 3..(i + 1) * W_SCL / 3) }
         }
-        self.store.loaded(id, SLOT, std::ptr::null_mut(), s);
+        self.store.loaded(id, self.size(id), std::ptr::null_mut(), s);
         Ok(())
     }
     /// How many experts there are, the draft head's included.
@@ -791,7 +793,7 @@ fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, store: 
             if iq::is(*kind) {
                 for (e, src) in (*e0..*e1).zip(d.chunks_exact(d.len() / (e1 - e0))) {
                     let id = mi * EXPERTS + e;
-                    unsafe { iq::pack(*which, t.ty, src, store.load_to(id).add(if *which == 0 { 0 } else { iq::second_at(*kind) })) };
+                    unsafe { iq::pack(*which, t.ty, src, store.load_to(id).add(if *which == 0 { 0 } else { iq::second_at(*kind) }), 0..3) };
                     store.loaded(id, iq::used(*kind), stage, s);
                 }
                 return Ok(());
@@ -799,7 +801,7 @@ fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, store: 
             if *kind != 0 {
                 for (e, src) in (*e0..*e1).zip(d.chunks_exact(d.len() / (e1 - e0))) {
                     let id = mi * EXPERTS + e;
-                    unsafe { if *which == 0 { mix::pack_first(mix::types(*kind)[0], t.ty, src, store.load_to(id)) } else { mix::pack_second(mix::types(*kind)[1], t.ty, src, store.load_to(id).add(mix::second_at(*kind))) } }
+                    unsafe { if *which == 0 { mix::pack_first(mix::types(*kind)[0], t.ty, src, store.load_to(id), 0..3) } else { mix::pack_second(mix::types(*kind)[1], t.ty, src, store.load_to(id).add(mix::second_at(*kind)), 0..3) } }
                     store.loaded(id, mix::used(*kind), stage, s);
                 }
                 return Ok(());
