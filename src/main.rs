@@ -174,6 +174,9 @@ fn ram_left(a: &Args) -> usize { ((if eyes_file(a).is_some() { 1.9 } else { 1.0 
 
 /// Whether a file with Qwen4's architecture is the wider Qwen3.8-Flash-Next.
 fn is_next(g: &gguf::Gguf) -> bool { g.int("qwen4exp.embedding_length") == Some(flash::model::H as i64) }
+/// The models whose old context cannot go to RAM. DeepSeek has no kernels for that. Flash-Next's have never been checked against the normal ones:
+/// `spill-test` knows only the sizes of the 35B model.
+fn no_spill(deepseek: bool, next: bool) -> Option<&'static str> { if deepseek { Some("DeepSeek") } else if next { Some(flash::sizes::NAME) } else { None } }
 /// Qwen4's n-gram table stays on the SSD if RAM cannot hold it beside the experts (--table ram|disk decides otherwise). Prompts are
 /// read a little faster with the table in RAM. So it goes there, and experts live in VRAM alone, as long as that leaves a decent context.
 /// `vram`: bytes the card has for Pyroclast.
@@ -222,6 +225,7 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     let mut g = gguf::Gguf::open(&model_dir(a)?)?;
     let tk = tok::Tokenizer::load(&g)?;
     let (qwen, deepseek) = (tk.family == tok::Family::Qwen, tk.family == tok::Family::DeepSeek);
+    if a.num("kv-spill", 0.0f64)? > 0.0 { if let Some(m) = no_spill(deepseek, is_next(&g)) { return Err(format!("--kv-spill does not work with {m}: please leave it out")); } }
     if let Some(file) = a.str("ple") {
         if !qwen && !deepseek { return Err("--ple is only for Qwen4 and DeepSeek models".into()); }
         other_table(&mut g, file)?;
