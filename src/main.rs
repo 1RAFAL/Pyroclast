@@ -66,7 +66,7 @@ Common: --model nemochonk|qwen4|muse|DIR  --ple FILE (Qwen4: n-gram table from a
         --gpu N (which graphics card, if there are several)  --card GIB (use no more VRAM than a card of this size has)  --ram GIB (use no more RAM than this)
         --ssd auto|on|off (whether the rarest experts may stay on the SSD: if they fit nowhere else, for a longer context too, or never)
         --table auto|ram|disk (Qwen4: whether its word table for the layers lies in RAM or stays on the SSD)
-        --threads N (default: the processor's cores, at most 16)  --simd avx2|avx512 (default: the best the processor has)
+        --threads N (default: the processor's cores, at most 16; more only if there are more cores)  --simd avx2|avx512 (default: the best the processor has)
 Prefill: --prefill-cpu-cost 1  [--prefill-cpu-cost-1k N]            CPU cost relative to the model estimate
         --kv f16|int8|nvfp4|q4_0 (Qwen4: keys and values of the context in 16 bits, or in 8 or 4: not exact, 1.7 or 2.6 times as many tokens fit; Muse: f16|int8|k6v4|q4_0, not exact, 1.9, 2.9 or 3.6 times as many)
         --kv-spill GIB (stream old KV blocks to page-locked RAM, default 0 = off)  --kv-window N (blocks of 4096 positions kept in VRAM, default auto)
@@ -173,6 +173,15 @@ const LONGEST: usize = 1 << 20; // the longest any of the models was made for; e
 /// Bytes of RAM Pyroclast leaves alone: for Windows and the picture reader.
 fn ram_left(a: &Args) -> usize { ((if eyes_file(a).is_some() { 1.9 } else { 1.0 }) * (1u64 << 30) as f64) as usize }
 
+/// Threads for the experts on the processor. By itself Pyroclast takes no more than 16, but whoever has more cores may ask for them:
+/// on one with 32, reading was 2 to 10% faster that way (issue 156). `cores`: 0 if that cannot be found out.
+fn threads_for(cores: usize, asked: Option<usize>) -> usize {
+    match asked { None => if cores == 0 { 16 } else { cores.min(16) }, Some(n) => n.clamp(1, cores.max(16)) }
+}
+#[cfg(test)]
+#[test] fn more_threads_only_if_asked_for() {
+    for (cores, asked, want) in [(8, None, 8), (32, None, 16), (0, None, 16), (32, Some(32), 32), (32, Some(64), 32), (24, Some(20), 20), (8, Some(12), 12), (8, Some(32), 16), (0, Some(32), 16), (32, Some(0), 1)] { assert_eq!(threads_for(cores, asked), want, "{cores} cores, {asked:?}"); }
+}
 /// Whether a file with Qwen4's architecture is the wider Qwen3.8-Flash-Next.
 fn is_next(g: &gguf::Gguf) -> bool { g.int("qwen4exp.embedding_length") == Some(flash::model::H as i64) }
 /// The models whose old context cannot go to RAM. DeepSeek has no kernels for that. Flash-Next's have never been checked against the normal ones:
@@ -326,8 +335,11 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     let kv_spill_gib = a.num("kv-spill", 0.0f64)?;
     if !kv_spill_gib.is_finite() || kv_spill_gib < 0.0 { return Err("--kv-spill must be non-negative and finite".into()); }
     let ssd = match a.str("ssd").unwrap_or("auto") { "auto" => None, "on" => Some(true), "off" => Some(false), x => return Err(format!("--ssd {x}: it is auto, on or off")) };
+    let asked = a.str("threads").map(|_| a.num("threads", 16usize)).transpose()?;
+    let threads = threads_for(cpu::cores().len(), asked);
+    if let Some(n) = asked.filter(|&n| n > threads) { eprintln!("  --threads {n} is more than this processor can use: it gets {threads}"); }
     let opt = Options { ssd, ram, cpu_pace, cpu_times: None, prefill_cpu_cost, prefill_cpu_cost_1k,
-        chunk: a.num("chunk", 16384usize)?.clamp(256, 32768).next_multiple_of(128), chunk_asked: a.str("chunk").is_some(), reserve, card: (card * (1u64 << 30) as f64) as usize, threads: a.num("threads", if cpu::cores().is_empty() { 16 } else { cpu::cores().len() })?.clamp(1, 16), ctx: a.num("ctx", LONGEST)?, ctx_asked: a.str("ctx").is_some() || deepseek /* its context is small: a million tokens cost 0.5% of the places for experts */,
+        chunk: a.num("chunk", 16384usize)?.clamp(256, 32768).next_multiple_of(128), chunk_asked: a.str("chunk").is_some(), reserve, card: (card * (1u64 << 30) as f64) as usize, threads, ctx: a.num("ctx", LONGEST)?, ctx_asked: a.str("ctx").is_some() || deepseek /* its context is small: a million tokens cost 0.5% of the places for experts */,
         swaps: a.num("swaps", busy)?, belt: a.str("belt").map(|_| a.num("belt", 1)).transpose()?, guess: a.num("guess", if deepseek { deepseek::args::GT } else if matches!(m, Loaded::Q(_) | Loaded::F(_)) { 5 } else { 3 })?, copy: a.num("copy", if tk.family == tok::Family::Muse { 15 } else { 7 })?, bar: a.num("bar", if deepseek || matches!(m, Loaded::F(_)) { 0.45 } else { 0.35 })?, memory: a.num("memory", 160.0)?, checkpoints: a.num("checkpoints", 16)?, park: (a.num("park", 8.0f64)? * (1u64 << 30) as f64) as usize, kv: a.str("kv").map_or(Ok(run::Kv::F16), run::Kv::parse)?, profile: Some(g.dir.join(if qwen { "qwen4.eprof" } else if deepseek { "deepseek.eprof" } else { "nemochonk.eprof" })),
         slots: a.num("slots", 1usize)?.clamp(1, server::MOST_SLOTS), kv_spill: (kv_spill_gib * (1u64 << 30) as f64) as usize, kv_window: a.num("kv-window", 0usize)?,
     };

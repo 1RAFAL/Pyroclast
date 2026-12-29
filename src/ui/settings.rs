@@ -56,8 +56,8 @@ pub const OPTIONS: [Opt; 24] = [
         "Large pieces read long prompts fastest. Small ones need less graphics memory while a prompt is read. Muse never takes more than 1,536."),
     o("prefill-cpu-cost", "Processor when reading", "nq", &[("", "automatic"), ("1", "1, helps most"), ("2", "2"), ("3", "3"), ("5", "5"), ("8", "8"), ("16", "16, helps least")],
         "How much the processor helps to read prompts. Pyroclast times it at the start, which is usually best. A higher number leaves more to the graphics card."),
-    o("threads", "Processor threads", "nqfd", &[("", "automatic"), ("4", "4"), ("6", "6"), ("8", "8"), ("12", "12"), ("16", "16")],
-        "How many threads calculate the experts that are not on the card. Fewer leave more of the processor to other programs."),
+    o("threads", "Processor threads", "nqfd", &[("", "automatic"), ("4", "4"), ("6", "6"), ("8", "8"), ("12", "12"), ("16", "16"), ("24", "24"), ("32", "32")],
+        "How many threads calculate the experts that are not on the card. Fewer leave more of the processor to other programs. Automatic takes 16 at most."),
 ];
 
 /// What this PC has: no larger values are offered. `card`: GiB of graphics memory.

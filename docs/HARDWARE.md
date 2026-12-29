@@ -228,7 +228,7 @@ on the Ryzen 9 9950X3D:
 An older processor also has slower cores and often slower RAM, so it loses more than that. With the same graphics card, model and settings, tanc's
 Ryzen 9 5950X on Linux wrote [about a quarter slower](bench-results/2026-12-21-avx2/README.md#a-processor-without-avx-512), at 110 to 127 tok/s, and read 7% slower at 16K tokens and 21% slower at 4K.
 
-**Intel processors with fast and slow cores:** Pyroclast uses up to 16 cores, the fast ones first. If it seems slow, try `--threads` with the number of fast cores.
+**Intel processors with fast and slow cores:** Pyroclast uses up to 16 cores by itself, the fast ones first. If it seems slow, try `--threads` with the number of fast cores.
 
 ## DeepSeek on an RX 9000 card: testers wanted
 

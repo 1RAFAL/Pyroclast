@@ -186,7 +186,7 @@ For `pyroclast serve`, `chat` and the other commands. Most of them are also on t
 | `--prefill-cpu-cost-1k` | off | the same per 1,024 new tokens, at most `--prefill-cpu-cost`: with 64 and 4 it is 4 up to 1K tokens, 16 at 4K and 64 from 16K on |
 | `--slots` | 1 | answers written at the same time, up to 16, for [several agents](#several-agents-at-once). Not together with `--kv-spill` |
 | `--turns` | reading | with `--slots`: who comes first while a long prompt is read. `reading`: the prompt; `even`: the others write for as long as the prompt is read; `writing`: they write for twice as long. [Numbers](#several-agents-at-once) |
-| `--threads` | the processor's cores, at most 16 | processor threads for the experts |
+| `--threads` | the processor's cores, at most 16 | processor threads for the experts, up to the number of cores. With more than 16 cores, more threads can be a little faster: [on a Threadripper with 32](https://github.com/AlienTekOrigin/Pyroclast/issues/156) reading gained 2 to 10% |
 | `--simd` | the best there is | `avx2` or `avx512`: instructions for the experts on the processor |
 | `--card` | all there is | use no more graphics memory than a card with this many GiB has |
 | `--park` | 8 | GiB of RAM for keeping other chats ready (0 = off) |
