@@ -805,7 +805,8 @@ impl Engine {
             let mut want: Vec<usize> = (0..MOE * EXPERTS).filter(|&e| c.table[e] == -1 && !st.has(e) && !st.coming(e)).collect();
             want.sort_by(|&a, &b| busy[b].total_cmp(&busy[a]));
             for e in want { let n = &mut twice[st.class(e) as usize]; if *n > 0 { *n -= 1; all.push(e); } }
-            read_in(c, st, &self.svc.fetch, &all, false, &|_| false);
+            let left = read_in(c, st, &self.svc.fetch, &all, false, &|_| false);
+            all.retain(|e| !left.contains(e));
         }
         let t = Instant::now();
         while all.iter().any(|&e| !st.has(e)) {
@@ -1656,9 +1657,15 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
                         while a < b { if m.store.has(of[a].0) { a += 1; } else { b -= 1; of.swap(a, b); } }
                         late = nu - a;
                         if late > 0 {
-                            let g = svc.cache.lock().unwrap();
-                            let need: Vec<usize> = of[a..nu].iter().map(|o| o.0).collect();
-                            read_in(&g.0, &m.store, &svc.fetch, &need, true, &|e| of[..a].iter().any(|b| b.0 == e));
+                            let mut need: Vec<usize> = of[a..nu].iter().map(|o| o.0).collect();
+                            let t = Instant::now();
+                            loop {
+                                need = read_in(&svc.cache.lock().unwrap().0, &m.store, &svc.fetch, &need, true, &|e| of[..nu].iter().any(|b| b.0 == e));
+                                // all places of this size are in use: one gets free when a copy to VRAM is done or a guess has arrived
+                                if need.is_empty() { break; }
+                                if svc.lost.load(Relaxed) || t.elapsed() > crate::fetch::PATIENCE { svc.lost.store(true, Release); break; }
+                                std::thread::yield_now();
+                            }
                         }
                     }
                     let (cold, lat, of) = (&cold, &lat, &of);
@@ -2946,8 +2953,10 @@ fn answer_guess(m: &Model, pool: &Pool, [mails, replies, flags]: [usize; 3], seq
     }
 }
 /// Starts to read the experts `want` from the SSD, each into the place of the one in RAM that was needed least lately, but none of `busy`.
-/// `c` is locked: the engine's thread chooses what moves to VRAM under the same lock, and pins it.
-fn read_in(c: &Cache, st: &crate::store::Store, fetch: &crate::fetch::Fetch, want: &[usize], first: bool, busy: &dyn Fn(usize) -> bool) {
+/// `c` is locked: the engine's thread chooses what moves to VRAM under the same lock, and pins it. `first`: they are needed now, and may
+/// take the spare places too. Returns those that found no place.
+fn read_in(c: &Cache, st: &crate::store::Store, fetch: &crate::fetch::Fetch, want: &[usize], first: bool, busy: &dyn Fn(usize) -> bool) -> Vec<usize> {
+    let mut left = vec![];
     for class in 0..st.sizes.classes() as u8 {
         let mine: Vec<usize> = want.iter().copied().filter(|&e| st.class(e) == class && !st.coming(e) && !st.has(e)).collect();
         if mine.is_empty() { continue; }
@@ -2955,11 +2964,13 @@ fn read_in(c: &Cache, st: &crate::store::Store, fetch: &crate::fetch::Fetch, wan
         let mut room = st.room(class);
         for e in mine {
             let free = if room > 0 { room -= 1; st.take(class).map(|t| t.0) } else { None };
-            let place = free.or_else(|| out.next().map(|x| st.evict(x.1))).or_else(|| st.take(class).map(|t| t.0)).expect("no place in RAM for an expert from the SSD");
+            let place = free.or_else(|| out.next().map(|x| st.evict(x.1))).or_else(|| if first { st.take(class).map(|t| t.0) } else { None });
+            let Some(place) = place else { left.push(e); continue };
             st.begin(e, place, st.pieces[0]);
             fetch.ask(e, 0..st.pieces[0], first);
         }
     }
+    left
 }
 /// The experts that the layer after `mi` will probably use, the likeliest first: those of the card's guess that `keep` likes, given how
 /// far above the line each one lies.
@@ -2980,13 +2991,16 @@ fn likely(mails: usize, mi: usize, want: u32, batch: usize, keep: &dyn Fn(usize,
     all[..n].sort_by(|a, b| b.0.total_cmp(&a.0));
     (all, n)
 }
-/// Starts to read the experts that the layer after `mi` will probably need and that are only on the SSD. `busy`: those in use now.
+/// Starts to read the experts that the layer after `mi` will probably need and that are only on the SSD. `busy`: those in use now. That
+/// layer's own keep their places, unless no other layer has experts of this size: then those go that the guess does not name.
 fn look_ahead(svc: &Service, st: &crate::store::Store, mails: usize, mi: usize, want: u32, batch: usize, busy: &dyn Fn(usize) -> bool) {
-    let (all, n) = likely(mails, mi, want, batch, &|e, v| v >= ABOVE && !st.has(e) && !st.coming(e));
-    if n == 0 { return; }
+    let (all, n) = likely(mails, mi, want, batch, &|_, v| v >= ABOVE);
+    let named = &all[..n];
+    if named.iter().all(|x| st.has(x.1) || st.coming(x.1)) { return; }
     let g = svc.cache.lock().unwrap();
-    let list: Vec<usize> = all[..n].iter().map(|x| x.1).filter(|&e| g.0.table[e] == -1).collect();
-    read_in(&g.0, st, &svc.fetch, &list, false, &|e| e / EXPERTS == mi + 1 || busy(e));
+    let list: Vec<usize> = named.iter().map(|x| x.1).filter(|&e| !st.has(e) && !st.coming(e) && g.0.table[e] == -1).collect();
+    let left = read_in(&g.0, st, &svc.fetch, &list, false, &|e| e / EXPERTS == mi + 1 || busy(e));
+    if !left.is_empty() { read_in(&g.0, st, &svc.fetch, &left, false, &|e| busy(e) || named.iter().any(|x| x.1 == e)); }
 }
 /// Experts of a prompt that come from the SSD: those of layer `lay` / EXPERTS that are on their way or there, those that wait for a place,
 /// and those that the copy queue reads or has read, with what says so.
