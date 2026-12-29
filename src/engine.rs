@@ -125,7 +125,7 @@ impl Cache {
 }
 
 /// Why an answer is broken off, for whoever asked. What was sent of it is right; its chat may not be, and is forgotten.
-const NO_SCORES: &str = "the calculation went wrong: the model's scores are no numbers any more. The answer was stopped here instead of going on with nonsense. Please send the request again: the chat is then read from its start";
+const NO_SCORES: &str = "the calculation went wrong: the model's scores are no numbers any more. The answer was stopped here instead of going on with nonsense. Please send the request again: the chat is then read from its start. If it happens again, the graphics card may be undervolted or overclocked too far: please try its standard settings";
 const TOO_LATE: &str = "the drive with the model file did not deliver an expert in time, so the answer was stopped. Please send the request again. If this happens often, another program may keep the drive busy";
 /// The answer is complete, only what was calculated ahead of its end is not right.
 const LATE_AFTER: &str = "an expert from the SSD came too late for what follows this answer, so the chat is read from its start next time";
@@ -1291,7 +1291,7 @@ impl Engine {
         Ok(told.join("; "))
     }
     /// For checks: a chat whose state holds no numbers, and one that an expert came too late for, end without a single token of it going
-    /// out, and the same prompt gets the same answer as before afterwards. With swaps the experts would move, and round differently.
+    /// out, and the same prompt gets a whole answer afterwards. Not always the same one: reading a prompt moves experts, and the processor rounds differently.
     pub fn verify_faults(&mut self, ids: &[u32]) -> Result<String, String> {
         const N: usize = 24;
         let sp = Sampling { temp: 0.0, top_p: 1.0, min_p: 0.0, top_k: 0, seed: 1, penalty: Default::default() };
@@ -1307,10 +1307,10 @@ impl Engine {
         };
         let mut told = vec![];
         for (harm, name, why) in [(1, "a state without numbers", NO_SCORES), (2, "an expert that is late", TOO_LATE)] {
-            let (before, bad, after) = (write(self, 0), write(self, harm), write(self, 0));
+            let (bad, after) = (write(self, harm), write(self, 0));
             if bad != (vec![], Some(why), 0) { self.opt.swaps = swaps; return Err(format!("{name}: {} tokens went out, {} are kept, and the reason is {:?}", bad.0.len(), bad.2, bad.1)); }
-            if before.1.is_some() || after.1.is_some() || after.0.len() != N { self.opt.swaps = swaps; return Err(format!("{name}: the next answer has {} tokens and ends with {:?}", after.0.len(), after.1)); }
-            told.push(format!("{name}: noticed at once, then {} of {N} tokens as before", before.0.iter().zip(&after.0).take_while(|(a, b)| a == b).count()));
+            if after.1.is_some() || after.0.len() != N { self.opt.swaps = swaps; return Err(format!("{name}: the next answer has {} tokens and ends with {:?}", after.0.len(), after.1)); }
+            told.push(format!("{name}: noticed at once, and the next answer is whole"));
         }
         self.opt.swaps = swaps;
         Ok(told.join("; "))
@@ -1716,6 +1716,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
                         let u = (0..nu).find(|&u| of[u].0 == cold[e].0).unwrap_or(nu);
                         if u == nu { of[u] = (cold[e].0, [0; VT], 0); nu += 1; }
                         let o = &mut of[u];
+                        if o.2 == VT { continue; } // one token wants the same expert again: only without real scores, and then `wrong` ends the answer
                         o.1[o.2] = e;
                         o.2 += 1;
                     }

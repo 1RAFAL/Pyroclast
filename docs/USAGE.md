@@ -229,6 +229,9 @@ RAM. Just start the model again: since 0.6.25 Pyroclast notes such a start, also
 program; delete it to try everything again. To choose yourself, set the environment variable `PYROCLAST_LOCK` to the most GiB to lock, or to 0: `$env:PYROCLAST_LOCK = "0"`.
 On [a PC with graphics inside the processor](https://github.com/AlienTekOrigin/Pyroclast/issues/48) it went away once HIP saw only the card: `$env:HIP_VISIBLE_DEVICES = "1"`. The error message says which number yours has.
 
+**"The model's scores are no numbers any more", or one word again and again?** The graphics card has probably miscalculated. On [one PC](https://github.com/AlienTekOrigin/Pyroclast/issues/135) it was undervolted by 125 mV, and at 50 mV
+the fault was gone. Games can run fine with such settings all the same. Please try the card's standard settings, and run `pyroclast check`: "identical to the last bit" has to say `yes` everywhere.
+
 `pyroclast help` lists all commands, such as `chat` for a single question without a server.
 
 ## Several agents at once
