@@ -41,10 +41,28 @@ The file was made here from the BF16 one, with ggml's rounding. `eyes-test`: the
 What the model gets to see is 99.9% like that of the BF16 file on average, but single parts of a picture differ more (85% in the worst case): that is the rounding of the file. With enough RAM the BF16 file is the better choice.
 The server test passes all 49 checks with it.
 
+## The crash with nearly all RAM page-locked
+
+Flash-Next GSQ-RCO IQ3_S (78 GB) with all 96 GB of RAM. Windows lets this PC lock about 76 GiB; 27.2 GiB of it is the word table. 0.6.4 and 0.6.5 end the same way.
+
+| Experts page-locked | Result |
+| ---: | --- |
+| 47.7 GiB (1 GiB below the limit, as before) | error 719 at the first calculation, every time |
+| 47.4, 47.1, 46.8, 46.4 and 44.0 GiB | works |
+| 46.6 GiB (2 GiB below the limit, as now) | works, three starts out of three |
+
+With the old margin and the new safety net the first start failed, and the second one locked less and worked.
+
 ## Checks
 
+One PC with an RX 7900 XTX ran all of this. "RDNA 2" and "RDNA 4" are the kernels for those cards, run on this one; smaller cards and less RAM are set with `--card` and `--ram`. That is no proof for the real cards, nor for Linux.
+
 - 268 unit tests. Built for all 13 chips and for Linux; no kernel spills more registers than before.
-- `eyes-test` with this card's kernels and with those for RDNA 2 and RDNA 4, run on this card.
-- `same` with Flash-Next and `--ram 25`: 100 of 100 words identical at temperature 0, 0.7 and 1, and all 25,088 experts have the bytes of the file.
-- `tools/server_test.py`: all 49 checks with NemoChonk MXFP4, Qwen4 UD-Q4_K_XL and Flash-Next with `--ram 25`; all 9 with Muse Glimmer IQ3_XXS and several chats.
+- The kernel tests, with the kernels for RDNA 2, 3 and 4: all pass.
+- `check` with 11 model files, each with the kernels for RDNA 2, 3 and 4 (33 runs): all fine. The very large models ran with `--ram 60`.
+- `same` with 16 smaller setups (cards of 8 to 20 GB, 16 to 50 GB of RAM, AVX2, 6 threads): 11 write identical text, with every expert as in the file. 5 are refused with a message, because the model does not fit.
+- `tools/server_test.py` in 17 setups: 13 pass everything. In 4 a single check fails that depends on how long an answer or a thought happens to be: Muse Glimmer INT4 "context grows while writing" (3 times), Flash-Next "a limit that is not reached changes nothing" (once).
+- Endurance: 5 clients at once with short, long, broken and cut-off requests, 1,229 in all, with 6 models; each engine was killed and started again at once. No crash, no wrong answer.
+- The page: 32 checks in a browser.
+- `bench` against 0.6.5 in turns: NemoChonk, Qwen4, Muse Glimmer, Flash-Next and DeepSeek read and write as fast as before.
 - The changes for Linux (#138, `pyroclast.sh`) were only compiled here, and the logic of the script was tested with a stand-in for the engine. sonjek and D4rkTT ran theirs on Linux.

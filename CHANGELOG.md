@@ -16,6 +16,9 @@ Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from versio
 
 **Fixed**
 - **Linux:** changing the model on the page could fail with "Another program uses port 8083", because the old one was still ending. By [sonjek](https://github.com/sonjek) (#138).
+- **Crash at the first question** with a model that takes nearly all RAM: Pyroclast page-locked RAM right up to the limit of Windows, and the graphics driver gave up (error 719), for example with Qwen3.8-Flash-Next GSQ-RCO IQ3_S on a PC
+  with 96 GB. Now 2 GiB stay free below that limit. If the driver still gives up at the first calculation, the next start locks less by itself.
+- **"Not enough RAM"** named far too much: it now says how much more is needed if the rarest experts may stay on the SSD.
 
 ## 0.6.5 - 2026-12-29
 
