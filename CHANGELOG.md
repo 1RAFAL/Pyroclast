@@ -2,7 +2,7 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
-## 0.6.6 - not published yet
+## 0.6.6 - 2026-12-29
 
 **Faster**
 - **Qwen3.8-Flash-Next with experts on the SSD** writes faster: 8 to 19% with `--ram 25`, as on a PC with 32 GB of RAM, and 3 to 4% with `--ram 50`. What gives up its place in RAM is now chosen once per step, no longer for every

@@ -1,6 +1,6 @@
 # Pyroclast 0.6.6
 
-Not published yet. PC: Radeon RX 7900 XTX (24 GB), Ryzen 9 9950X3D, 96 GB RAM (6000 MT/s), WD_BLACK SN850X, Windows 11, ROCm 10.2. BetterBench was not run.
+PC: Radeon RX 7900 XTX (24 GB), Ryzen 9 9950X3D, 96 GB RAM (6000 MT/s), WD_BLACK SN850X, Windows 11, ROCm 10.2. BetterBench was not run.
 
 ## Experts on the SSD: who gives up a place in RAM
 
