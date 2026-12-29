@@ -7,7 +7,7 @@ a run behind it does not go in this file or in the README.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="img/models-dark.svg">
-  <img src="img/models-light.svg" width="880" alt="How fast Pyroclast is on an RX 7900 XTX. NemoChonk Nano 95B: writes 225 tokens per second, reads 5,175. Qwen4 35B-A3B, 4-bit: writes 306 tokens per second, reads 7,287. Qwen4 35B-A3B, 8-bit: writes 211 tokens per second, reads 6,550. Qwen4 35B-A3B, 3-bit: writes 324 tokens per second, reads 7,309. Muse Glimmer 1.5 30B, 4-bit: writes 177 tokens per second, reads 1,650. Muse Glimmer 1.5 30B, 3-bit: writes 241 tokens per second, reads 1,548. Qwen3.8-Flash-Next, 4-bit: writes 90 tokens per second, reads 2,716. Gemma 4 26B-A4B, 4-bit: writes 384 tokens per second, reads 5,933. Gemma 4 31B, 4-bit: writes 159 tokens per second, reads 1,079. DeepSeek V4.1 Flash, 2-bit: writes 48 tokens per second, reads 1,549.">
+  <img src="img/models-light.svg" width="880" alt="How fast Pyroclast is on an RX 7900 XTX. NemoChonk Nano 95B: writes 225 tokens per second, reads 5,175. Qwen4 35B-A3B, 4-bit: writes 306 tokens per second, reads 7,287. Qwen4 35B-A3B, 8-bit: writes 211 tokens per second, reads 6,550. Qwen4 35B-A3B, 3-bit: writes 324 tokens per second, reads 7,309. Qwen3.8-Flash-Next, 4-bit: writes 90 tokens per second, reads 2,716. Muse Glimmer 1.5 30B, 4-bit: writes 177 tokens per second, reads 1,650. Muse Glimmer 1.5 30B, 3-bit: writes 241 tokens per second, reads 1,548. Gemma 4 26B-A4B, 4-bit: writes 384 tokens per second, reads 5,933. Gemma 4 31B, 4-bit: writes 159 tokens per second, reads 1,079. DeepSeek V4.1 Flash, 2-bit: writes 48 tokens per second, reads 1,549.">
 </picture>
 
 <!-- summary: filled in by tools/readme_art.py -->
@@ -18,9 +18,9 @@ a run behind it does not go in this file or in the README.
 | [Qwen4 35B-A3B, 4-bit](benchmarks/qwen4.md) | Avalon | 306 tok/s | 1.95x | 7,779 tok/s | 1.47x to 3.84x | 105 ms, instead of 171 |
 | [Qwen4 35B-A3B, 8-bit](benchmarks/qwen4.md) | Avalon | 211 tok/s | 1.72x | 7,345 tok/s | 1.15x to 5.14x | 176 ms, instead of 468 |
 | [Qwen4 35B-A3B, 3-bit](benchmarks/qwen4.md) | Avalon | 324 tok/s | 1.91x | 7,883 tok/s | 1.21x to 2.09x | 112 ms, instead of 154 |
+| [Qwen3.8-Flash-Next, 4-bit](benchmarks/flash-next.md) | Avalon | 90 tok/s | 1.31x | 3,260 tok/s | 1.01x to 3.21x | 496 ms, instead of 1027 |
 | [Muse Glimmer 1.5 30B, 4-bit](benchmarks/muse.md) | Avalon | 177 tok/s | 2.10x | 1,682 tok/s | 1.45x to 1.67x | 134 ms, instead of 349 |
 | [Muse Glimmer 1.5 30B, 3-bit](benchmarks/muse.md) | Avalon | 241 tok/s | 2.25x | 1,576 tok/s | 1.39x to 1.60x | 137 ms, instead of 365 |
-| [Qwen3.8-Flash-Next, 4-bit](benchmarks/flash-next.md) | Avalon | 90 tok/s | 1.31x | 3,260 tok/s | 1.01x to 3.21x | 496 ms, instead of 1027 |
 | [Gemma 4 26B-A4B, 4-bit](benchmarks/gemma.md) | not compared | 384 tok/s | | 6,510 tok/s | | 99 ms |
 | [Gemma 4 31B, 4-bit](benchmarks/gemma.md) | not compared | 159 tok/s | | 1,134 tok/s | | 206 ms |
 | [DeepSeek V4.1 Flash, 2-bit](benchmarks/deepseek.md) | Avalon cannot run it | 48 tok/s | | 2,176 tok/s | | 854 ms |
