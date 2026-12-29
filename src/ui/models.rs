@@ -13,8 +13,8 @@ const KNOWN: [(&str, &str); 10] = [("nemochonk", "NemoChonk Nano 95B"), ("qwen4"
 pub enum Kind { NemoChonk, Qwen4, Muse, FlashNext, DeepSeek, Other }
 impl Kind {
     pub fn name(self) -> &'static str { match self { Kind::NemoChonk => "NemoChonk Nano 95B", Kind::Qwen4 => "Qwen4 35B-A3B", Kind::Muse => "Muse Glimmer 1.5 30B", Kind::FlashNext => "Qwen3.8-Flash-Next", Kind::DeepSeek => "DeepSeek V4.1 Flash", Kind::Other => "Other files" } }
-    /// Whose settings these are (`who` in settings.rs). There are none for the last two yet.
-    pub fn who(self) -> char { match self { Kind::NemoChonk => 'n', Kind::Qwen4 => 'q', Kind::Muse => 'm', _ => '-' } }
+    /// Whose settings these are (`who` in settings.rs). There are none for other files.
+    pub fn who(self) -> char { match self { Kind::NemoChonk => 'n', Kind::Qwen4 => 'q', Kind::Muse => 'm', Kind::FlashNext => 'f', Kind::DeepSeek => 'd', Kind::Other => '-' } }
 }
 
 /// Whether Pyroclast can run a file. `why`: what is in the way, in plain words; `detail`: the same for those who know the formats.

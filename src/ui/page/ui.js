@@ -146,6 +146,63 @@ function meters(at, list) {
   keep(at, list.filter(x => x && x[1] != null && !isNaN(x[1])), x => el("div", "", el("dt", "", x[0]), el("dd", "", bar()), el("dd")), (e, x) => { fillBar(e.children[1].firstChild, x[1], x[3]); put(e.children[2], x[2]); });
 }
 
+/// What was learnt from the chats, as a fire: the more, the higher it burns. Its outline is real: a place for every layer of the model, from
+/// left to right, and how many of the layer's experts did half of the work (white), 80% of it, 95%, and all of it (dark). Without experts on
+/// the SSD nothing is learnt, and there is no fire.
+const FLAMES = [["#54210f", "#2b1812"], ["#b5420e", "#6e2a10"], ["#ff8b30", "#d9581c"], ["#fff2e2", "#ffc684"]];
+const GROWN = 8000; // tokens until it burns at its full height
+let learnt = null;
+function drawLearnt(s) {
+  const l = s.engine === "ready" ? s.learnt : null;
+  show($("learnt-panel"), !!l);
+  if (!l) { learnt = null; return; }
+  if (!learnt || learnt.name !== s.name || learnt.now.length !== l.fire.length) learnt = { name: s.name, now: l.fire.map(() => [0, 0, 0, 0]), clock: 0, wind: 0, rest: 0, embers: [] };
+  const high = l.tokens ? .3 + .7 * Math.sqrt(Math.min(1, l.tokens / GROWN)) : 0;
+  learnt.to = l.fire.map((_, i) => [3, 2, 1, 0].map(k => {
+    const at = j => l.fire[Math.max(0, Math.min(l.fire.length - 1, j))][k];
+    return ((at(i - 1) + 2 * at(i) + at(i + 1)) / 4 / l.experts) ** .8 * high;
+  }));
+  learnt.writing = s.doing === "writing";
+  const t = l.there, words = l.tokens * .75, about = words < 1000 ? Math.max(10, Math.round(words / 10) * 10) : Math.round(words / 100) * 100;
+  put($("learnt-note"), l.tokens ? `from about ${num(about)} words so far` : "nothing yet");
+  put($("learnt-text"), t ? `${Math.round(100 * t[0])}% of what you usually need was ready at this start.` : l.tokens ? "It is learning. The next start will be faster." : "It starts to learn with your first message.");
+  meters($("learnt-there"), [["Ready with learning", t ? t[0] : 0, t ? `${Math.round(100 * t[0])}%` : "after the next start"], ["Without it", t ? t[1] : 0, t ? `${Math.round(100 * t[1])}%` : "after the next start", "old"]]);
+}
+function burn(dt) {
+  const m = learnt, c = $("learnt"), W = c.clientWidth, H = c.clientHeight, k = devicePixelRatio || 1;
+  if (!m || !W || (m.rest += dt) < .032) return; // 30 pictures a second are enough
+  dt = Math.min(.1, m.rest); m.rest = 0;
+  if (c.width !== Math.round(W * k) || c.height !== Math.round(H * k)) { c.width = Math.round(W * k); c.height = Math.round(H * k); }
+  m.wind += ((m.writing ? 1 : 0) - m.wind) * (1 - Math.exp(-dt / 1.2));
+  if (!still.matches) m.clock += dt * (.55 + .9 * m.wind);
+  const g = c.getContext("2d"), n = m.now.length, T = m.clock, soft = still.matches ? 1 : 1 - Math.exp(-dt / .9);
+  g.setTransform(k, 0, 0, k, 0, 0); g.clearRect(0, 0, W, H);
+  m.now.forEach((v, i) => v.forEach((x, j) => v[j] = x + (m.to[i][j] - x) * soft));
+  const tops = [];
+  FLAMES.forEach(([light, dark], j) => {
+    const p = m.now.map((v, i) => {
+      const x = (i + .5) / n, side = Math.min(1, Math.min(x, 1 - x) / .07), sway = 1 + (.035 + .035 * m.wind) * (Math.sin(T * 1.7 + i * .8 + j * .7) + Math.sin(T * 2.6 - i * .45 + j * 1.9));
+      return [x * W, H - (H - 16) * v[j] * sway * Math.sqrt(side * (2 - side))];
+    });
+    tops.push(p);
+    const line = new Path2D(); line.moveTo(0, H);
+    let a = [0, H]; for (const b of p) { line.quadraticCurveTo(a[0], a[1], (a[0] + b[0]) / 2, (a[1] + b[1]) / 2); a = b; }
+    line.quadraticCurveTo(a[0], a[1], (a[0] + W) / 2, (a[1] + H) / 2); line.lineTo(W, H);
+    g.strokeStyle = light; g.lineJoin = "round";
+    g.globalAlpha = .012 + .004 * j;
+    for (let wide = 30; wide > 0; wide -= 2) { g.lineWidth = wide; g.stroke(line); } // the glow
+    g.globalAlpha = 1;
+    const f = g.createLinearGradient(0, Math.min(...p.map(q => q[1])), 0, H); f.addColorStop(0, light); f.addColorStop(1, dark);
+    line.closePath(); g.fillStyle = f; g.fill(line);
+  });
+  if (!still.matches && Math.random() < dt * 9 * m.wind && m.embers.length < 40) { const q = tops[1][2 + Math.random() * (n - 4) | 0]; m.embers.push({ x: q[0], y: q[1], up: 16 + Math.random() * 22, side: Math.random() * 6.3, age: 0, life: 1.6 + Math.random() * 1.6 }); }
+  m.embers = m.embers.filter(e => (e.age += dt) < e.life);
+  for (const e of m.embers) {
+    e.y -= e.up * dt; e.x += Math.sin(e.side + e.age * 2.2) * 9 * dt;
+    g.globalAlpha = Math.sin(Math.PI * e.age / e.life); g.fillStyle = "#ffb066"; g.beginPath(); g.arc(e.x, e.y, 1.6, 0, 7); g.fill();
+  }
+  g.globalAlpha = 1;
+}
 /// The last minute as two curves that move on by themselves, reading and writing, each with a scale of its own. They run a little late, so
 /// that the next number is always there before it is needed. How fast a prompt was read is only known when that is done: until then a low
 /// mark says that it is being read, then the curve grows out of it.
@@ -223,6 +280,7 @@ function drawDetails(s) {
   show($("agents-panel"), live && s.slots > 1);
   if (live && s.slots > 1) drawAgents(s);
   show($("pasts"), live);
+  drawLearnt(s);
   // while it loads, the panel at the top says all there is
   show($("verdict"), live && !!s.verdict);
   if (live && s.verdict && settled("verdict", s.verdict[1], { else: 1500 })) {
@@ -562,6 +620,7 @@ function frame(ms) {
     drawBig(b);
   }
   if (!$("pasts").hidden) for (const o of PASTS) drawPast(o, performance.now() / 1000);
+  if (!$("learnt-panel").hidden) burn(dt);
 }
 
 // ---------------------------------------------------------------- start

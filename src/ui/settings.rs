@@ -3,14 +3,14 @@
 use crate::json::{q, J};
 use std::path::Path;
 
-/// `who`: the models it is for (n, q, m). `values`: the first one is Pyroclast's own choice, which is not passed on.
+/// `who`: the models it is for (n, q, m; f for Qwen3.8-Flash-Next, d for DeepSeek). `values`: the first one is Pyroclast's own choice, which is not passed on.
 pub struct Opt { pub name: &'static str, pub label: &'static str, pub who: &'static str, pub values: &'static [(&'static str, &'static str)], pub what: &'static str }
 const fn o(name: &'static str, label: &'static str, who: &'static str, values: &'static [(&'static str, &'static str)], what: &'static str) -> Opt { Opt { name, label, who, values, what } }
 /// Who moves graphics memory to RAM when the card is full.
 const MOVER: &str = if cfg!(windows) { "Windows" } else { "the driver" };
 
-pub const OPTIONS: [Opt; 23] = [
-    o("ctx", "Longest chat", "nqm", &[("", "automatic"), ("16384", "16K tokens"), ("32768", "32K tokens"), ("65536", "64K tokens"), ("98304", "96K tokens"), ("131072", "128K tokens"), ("196608", "192K tokens"), ("262144", "256K tokens"), ("393216", "384K tokens"), ("524288", "512K tokens"), ("786432", "768K tokens"), ("1048576", "1024K tokens")],
+pub const OPTIONS: [Opt; 24] = [
+    o("ctx", "Longest chat", "nqmfd", &[("", "automatic"), ("16384", "16K tokens"), ("32768", "32K tokens"), ("65536", "64K tokens"), ("98304", "96K tokens"), ("131072", "128K tokens"), ("196608", "192K tokens"), ("262144", "256K tokens"), ("393216", "384K tokens"), ("524288", "512K tokens"), ("786432", "768K tokens"), ("1048576", "1024K tokens")],
         "How long one chat can get. Shorter leaves more room on the card for experts. Your chat program has a limit of its own: it must not be higher than this one."),
     o("kv-spill", "Old chat parts in RAM", "nqm", &[("", "off"), ("1", "1 GiB"), ("2", "2 GiB"), ("4", "4 GiB"), ("6", "6 GiB"), ("8", "8 GiB"), ("12", "12 GiB"), ("16", "16 GiB")],
         "Moves the older part of a long chat from the card to RAM, with the same answers. Worth it for very long chats on small cards: they get longer, and reading stays close to resident speed. Writing at long contexts can be slower."),
@@ -22,16 +22,18 @@ pub const OPTIONS: [Opt; 23] = [
         "How exactly Pyroclast remembers the chat. 16-bit is exact and best if your chats fit. 8-bit makes room for 1.6 times as long chats, 6 and 4-bit for 2.1 times, 4-bit for 2.4 times, but they round: answers can differ a little. In very long chats they also write about 4% faster."),
     o("kv", "Chat memory", "m", &[("", "16-bit, exact"), ("int8", "8-bit, balanced"), ("k6v4", "6 and 4-bit, smaller"), ("q4_0", "4-bit, smallest")],
         "How exactly Pyroclast remembers the chat. 16-bit is exact and best if your chats fit. 8-bit makes room for 1.9 times as long chats, 6 and 4-bit for 2.9 times, 4-bit for 3.6 times, but they round: answers can differ a little. It is no faster."),
-    o("reserve", "Left for other programs", "nqm", &[("", "automatic"), ("2", "2 GiB"), ("3", "3 GiB"), ("4", "4 GiB"), ("5", "5 GiB"), ("6", "6 GiB"), ("8", "8 GiB"), ("10", "10 GiB")],
+    o("reserve", "Left for other programs", "nqmfd", &[("", "automatic"), ("2", "2 GiB"), ("3", "3 GiB"), ("4", "4 GiB"), ("5", "5 GiB"), ("6", "6 GiB"), ("8", "8 GiB"), ("10", "10 GiB")],
         "Graphics memory that Pyroclast leaves alone. More helps if you play or watch videos meanwhile. Too little, and {MOVER} moves Pyroclast's memory to RAM, which makes everything very slow."),
     o("card", "Graphics memory at most", "nqm", &[("", "the whole card"), ("8", "8 GiB"), ("10", "10 GiB"), ("12", "12 GiB"), ("16", "16 GiB"), ("20", "20 GiB")],
         "Uses no more than a card of this size has. For trying out how Pyroclast runs on a smaller card, or for keeping a lot free."),
-    o("ram", "RAM at most", "nq", &[("", "what is free"), ("16", "16 GiB"), ("24", "24 GiB"), ("32", "32 GiB"), ("48", "48 GiB"), ("64", "64 GiB")],
+    o("ram", "RAM at most", "nqfd", &[("", "what is free"), ("16", "16 GiB"), ("24", "24 GiB"), ("32", "32 GiB"), ("48", "48 GiB"), ("64", "64 GiB")],
         "How much RAM Pyroclast may use. If that is too little for all experts, some are kept on the card only, or the rarest on the SSD."),
     o("table", "Word table", "q", &[("", "automatic"), ("ram", "in RAM"), ("disk", "on the SSD")],
         "Qwen4 has a large word table, 11 to 20 GiB. On the SSD it takes no RAM, and the answers are the same. Automatic uses the SSD only if RAM is short."),
     o("ssd", "Rarest experts", "nq", &[("", "automatic"), ("on", "also for longer chats"), ("off", "never on the SSD")],
         "If the experts do not fit into graphics memory and RAM together, the rarest can stay on the SSD, with the same answers. Automatic does that only if the model would not start otherwise. Prompts are then read much slower."),
+    o("learn", "Learn from your chats", "nqfd", &[("", "on"), ("off", "off")],
+        "Only where experts lie on the SSD: Pyroclast counts which experts your chats use and has those in memory first at the next start, so the first answers come faster. It notes these counts only, no words, in its folder expert-use."),
     o("slots", "Agents at once", "nqm", &[("", "one"), ("2", "2"), ("3", "3"), ("4", "4"), ("6", "6"), ("8", "8")],
         "How many answers are written at the same time, for programs that run several agents. Each writes slower, all together faster. They share the chat memory; one alone is as fast as ever. Not together with old chat parts in RAM."),
     o("turns", "While a long prompt is read", "nqm", &[("", "the prompt goes first"), ("even", "equal shares"), ("writing", "answers go first")],
@@ -40,9 +42,9 @@ pub const OPTIONS: [Opt; 23] = [
         "RAM for chats you left for another one, so that they need not be read again when you come back."),
     o("keep-chats", "Chats kept on the SSD", "nqm", &[("", "off"), ("8", "up to 8 GiB"), ("16", "up to 16 GiB"), ("32", "up to 32 GiB"), ("64", "up to 64 GiB"), ("128", "up to 128 GiB")],
         "Long chats need not be read again after a restart. Pyroclast saves them while it has nothing else to do, in its folder saved-chats, and the oldest go first. The files hold what was said: delete the folder to be rid of them."),
-    o("eyes", "Pictures", "nqm", &[("", "on"), ("off", "off")],
+    o("eyes", "Pictures", "nqmfd", &[("", "on"), ("off", "off")],
         "Whether the model can look at pictures. Its picture reader is only loaded when the first one comes, so switching it off gains little."),
-    o("draft", "Draft model", "nqm", &[("", "on"), ("off", "off")],
+    o("draft", "Draft model", "nqmfd", &[("", "on"), ("off", "off")],
         "The small model or head that does the guessing takes graphics memory. Without it more room is left for the model and the chat, but it writes much more slowly."),
     o("guess", "Words guessed ahead", "nqm", &[("", "automatic"), ("0", "off"), ("1", "1"), ("2", "2"), ("3", "3")],
         "Pyroclast guesses the next words and checks them together. The text stays the same, only the speed changes. Automatic is nearly always fastest."),
@@ -54,7 +56,7 @@ pub const OPTIONS: [Opt; 23] = [
         "Large pieces read long prompts fastest. Small ones need less graphics memory while a prompt is read. Muse never takes more than 1,536."),
     o("prefill-cpu-cost", "Processor when reading", "nq", &[("", "automatic"), ("1", "1, helps most"), ("2", "2"), ("3", "3"), ("5", "5"), ("8", "8"), ("16", "16, helps least")],
         "How much the processor helps to read prompts. Pyroclast times it at the start, which is usually best. A higher number leaves more to the graphics card."),
-    o("threads", "Processor threads", "nq", &[("", "automatic"), ("4", "4"), ("6", "6"), ("8", "8"), ("12", "12"), ("16", "16")],
+    o("threads", "Processor threads", "nqfd", &[("", "automatic"), ("4", "4"), ("6", "6"), ("8", "8"), ("12", "12"), ("16", "16")],
         "How many threads calculate the experts that are not on the card. Fewer leave more of the processor to other programs."),
 ];
 
