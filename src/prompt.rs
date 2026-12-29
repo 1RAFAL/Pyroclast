@@ -443,7 +443,12 @@ impl Answer {
                     None => return false,
                     Some("self") => { if told.0 { out.push(Piece::Think("\n\n".into())); } Mode::Think }
                     Some("user" | "commentary") => { if told.1 { out.push(Piece::Text("\n\n".into())); } Mode::Text }
-                    Some(tool) => { if self.one_call && self.calls > 0 { return false; } self.name = tool.into(); Mode::Tags }
+                    Some(tool) => {
+                        if self.one_call && self.calls > 0 { return false; }
+                        self.name = tool.into();
+                        if let Some(c) = &mut self.muse_call { c.to = tool.into(); }
+                        Mode::Tags
+                    }
                 };
             }
             _ => {}
@@ -512,7 +517,7 @@ impl Answer {
                     if self.one_call && self.calls > 0 { self.end_call(out, true); return false; }
                     if s.contains('>') && crate::deepseek::chat::over(&self.args, self.one_call) { self.end_call(out, true); self.fresh = true; return !self.one_call; }
                 } else if self.qwen_answer() && self.mode == Mode::Tags { self.qwen_feed(s, out, false); }
-                else if self.muse.is_some() && self.mode == Mode::Tags { self.muse_feed(s, out); }
+                else if self.muse.is_some() && self.mode == Mode::Tags { self.muse_feed(s, out, false); }
             }
             Mode::Id => {}
             Mode::Text => {
@@ -567,8 +572,9 @@ impl Answer {
         self.calls += 1;
         out.push(Piece::CallDelta { name: None, args: "}".into(), end: true });
     }
-    /// One more piece of the call being written, as fragments.
-    fn muse_feed(&mut self, s: &str, out: &mut Vec<Piece>) {
+    /// One more piece of the call being written, as fragments. Finalizing uses
+    /// the whole parser's recovery rules for a message that ended itself.
+    fn muse_feed(&mut self, s: &str, out: &mut Vec<Piece>, finalizing: bool) {
         const OPEN: &str = "<atem:invoke name=\"";
         const PARAMETER: &str = "<atem:parameter name=\"";
         const CLOSE: &str = "</atem:parameter>";
@@ -580,61 +586,124 @@ impl Answer {
             let Some(c) = &mut self.muse_call else { return };
             match c.stage {
                 MuseStage::BeforeInvoke => {
-                    match c.buf.find(OPEN) {
-                        Some(at) => { c.buf.drain(..at + OPEN.len()); c.stage = MuseStage::InvokeName; }
-                        None => { let drop = c.buf.len() - Self::held_prefix(&c.buf, OPEN); c.buf.drain(..drop); return; }
+                    if finalizing && c.started {
+                        c.name = None;
+                        c.value.clear();
+                        close_it = true;
+                    } else {
+                        match c.buf.find(OPEN) {
+                            Some(at) => { c.buf.drain(..at + OPEN.len()); c.stage = MuseStage::InvokeName; }
+                            None => { let drop = c.buf.len() - Self::held_prefix(&c.buf, OPEN); c.buf.drain(..drop); return; }
+                        }
                     }
                 }
                 MuseStage::InvokeName => {
-                    let Some(at) = c.buf.find("\">") else { return };
-                    let raw = c.buf[..at].to_string();
-                    let name = if raw.is_empty() { c.to.clone() } else { crate::muse::chat::plain(&raw) };
-                    c.buf.drain(..at + 2);
-                    c.name = Some(name.clone());
-                    c.need_open = Some(name);
-                    c.first_param = true;
-                    c.stage = MuseStage::AfterInvoke;
+                    if let Some(at) = c.buf.find("\">") {
+                        let raw = c.buf[..at].to_string();
+                        let raw_name = if raw.is_empty() { c.to.clone() } else { crate::muse::chat::plain(&raw) };
+                        let name = crate::muse::chat::declared(&raw_name, self.qwen.as_deref().unwrap_or(&[]));
+                        c.buf.drain(..at + 2);
+                        c.name = Some(name.clone());
+                        c.need_open = Some(name);
+                        c.first_param = true;
+                        c.stage = MuseStage::AfterInvoke;
+                    } else if finalizing && c.started {
+                        c.stage = MuseStage::BeforeInvoke;
+                        c.name = None;
+                        c.value.clear();
+                        close_it = true;
+                    } else { return; }
                 }
                 MuseStage::AfterInvoke | MuseStage::AfterParam => {
                     let ws = c.buf.len() - c.buf.trim_start().len();
                     if ws > 0 { c.buf.drain(..ws); continue; }
                     if c.buf.starts_with(PARAMETER) { c.buf.drain(..PARAMETER.len()); c.stage = MuseStage::ParamName; }
                     else if c.buf.starts_with(END) { c.buf.drain(..END.len()); c.stage = MuseStage::BeforeInvoke; c.name = None; c.value.clear(); close_it = true; }
+                    else if finalizing {
+                        // The whole parser accepts the call before junk and then
+                        // looks for another invoke in the remaining text.
+                        c.stage = MuseStage::BeforeInvoke;
+                        c.name = None;
+                        c.value.clear();
+                        close_it = true;
+                    }
                     else if c.buf.len() < PARAMETER.len() && PARAMETER.starts_with(&c.buf) || c.buf.len() < END.len() && END.starts_with(&c.buf) { return; }
-                    else { c.stage = MuseStage::BeforeInvoke; } // junk between calls: look for the next invoke
+                    else {
+                        // Do not close a possibly cut-off call on junk. Keep the
+                        // text here until the answer's finalization decides.
+                        return;
+                    }
                 }
                 MuseStage::ParamName => {
-                    let Some(at) = c.buf.find("\">") else { return };
-                    let key = crate::muse::chat::plain(&c.buf[..at]);
-                    c.buf.drain(..at + 2);
-                    let schema = c.name.as_deref().and_then(|n| self.qwen.as_deref().and_then(|q| q.iter().find(|t| t.0 == n).map(|t| &t.1)));
-                    c.kinds = schema.map_or(vec![], |s| s.get("properties").and_then(|p| p.get(&key)).map_or(vec![], |p| crate::qwen4::chat::kinds(p, s, 0)));
-                    let head = format!("{}{}: ", if c.first_param { "" } else { ", " }, crate::json::q(&key));
-                    c.first_param = false;
-                    c.streaming = c.kinds.len() == 1 && c.kinds[0] == "string";
-                    c.value.clear();
-                    out.push(Piece::CallDelta { name: None, args: if c.streaming { head + "\"" } else { head }, end: false });
-                    c.stage = MuseStage::Value;
+                    if let Some(at) = c.buf.find("\">") {
+                        let key = crate::muse::chat::plain(&c.buf[..at]);
+                        c.buf.drain(..at + 2);
+                        let schema = c.name.as_deref().and_then(|n| self.qwen.as_deref().and_then(|q| q.iter().find(|t| t.0 == n).map(|t| &t.1)));
+                        c.kinds = schema.map_or(vec![], |s| s.get("properties").and_then(|p| p.get(&key)).map_or(vec![], |p| crate::qwen4::chat::kinds(p, s, 0)));
+                        let head = format!("{}{}: ", if c.first_param { "" } else { ", " }, crate::json::q(&key));
+                        c.first_param = false;
+                        c.streaming = c.kinds.len() == 1 && c.kinds[0] == "string";
+                        c.value.clear();
+                        out.push(Piece::CallDelta { name: None, args: if c.streaming { head + "\"" } else { head }, end: false });
+                        c.stage = MuseStage::Value;
+                    } else if finalizing {
+                        c.stage = MuseStage::BeforeInvoke;
+                        c.name = None;
+                        c.value.clear();
+                        close_it = true;
+                    } else { return; }
                 }
                 MuseStage::Value => {
                     let (streaming, kinds) = (c.streaming, c.kinds.clone());
                     let mut work = std::mem::take(&mut c.value);
                     work.push_str(&std::mem::take(&mut c.buf));
+                    let mut search = 0;
                     let done = loop {
-                        let Some(at) = work.find(CLOSE) else {
+                        let Some(rel) = work[search..].find(CLOSE) else {
+                            if finalizing {
+                                // With no real close, `calls` recovers at the
+                                // last invoke end and ignores the rest.
+                                let (end, after) = match work.rfind(END) { Some(at) => (at, at), None => (work.len(), work.len()) };
+                                if streaming {
+                                    if end > 0 { out.push(Piece::CallDelta { name: None, args: Self::escaped(&work[..end]), end: false }); }
+                                    out.push(Piece::CallDelta { name: None, args: "\"".into(), end: false });
+                                } else {
+                                    out.push(Piece::CallDelta { name: None, args: crate::qwen4::chat::value(&work[..end], &kinds).python(), end: false });
+                                }
+                                break Some(work[after..].to_string());
+                            }
                             if streaming {
-                                let keep = Self::held_prefix(&work, CLOSE);
-                                if keep < work.len() { out.push(Piece::CallDelta { name: None, args: Self::escaped(&work[..work.len() - keep]), end: false }); }
-                                work = work[work.len() - keep..].into();
+                                // Keep the last possible invoke end back: a
+                                // later end may make this one ordinary value
+                                // text, while finalization may recover here.
+                                let first_end = work.find(END);
+                                let keep = Self::held_prefix(&work, CLOSE).max(Self::held_prefix(&work, END));
+                                let at = first_end.unwrap_or(work.len() - keep);
+                                if at > 0 { out.push(Piece::CallDelta { name: None, args: Self::escaped(&work[..at]), end: false }); }
+                                work = work[at..].into();
                             }
                             break None;
                         };
+                        let at = search + rel;
                         let after = work[at + CLOSE.len()..].to_string();
-                        let Some(first) = after.find(|ch: char| !ch.is_whitespace()) else { break None };
-                        // only whitespace or a part of the next tag so far: not decided yet
-                        if (after[first..].len() < PARAMETER.len() && PARAMETER.starts_with(&after[first..])) || (after[first..].len() < END.len() && END.starts_with(&after[first..])) { break None; }
-                        if after[first..].starts_with(PARAMETER) || after[first..].starts_with(END) {
-                            // the real closing tag
+                        let (real, wait) = {
+                            let trimmed = after.trim_start();
+                            let real = trimmed.starts_with(PARAMETER) || trimmed.starts_with(END) || (finalizing && trimmed.is_empty());
+                            let partial_parameter = trimmed.len() < PARAMETER.len() && PARAMETER.starts_with(trimmed);
+                            let partial_end = trimmed.len() < END.len() && END.starts_with(trimmed);
+                            let wait = !finalizing && !real && (trimmed.is_empty() || partial_parameter || partial_end);
+                            (real, wait)
+                        };
+                        if wait { break None; }
+                        let first_end = work.find(END);
+                        if streaming && !real && first_end.is_some_and(|end| end < at) {
+                            // The whole parser may recover at this earlier
+                            // invoke end, so do not emit a non-real close after
+                            // it. Keep scanning for a later real close.
+                            search = at + CLOSE.len();
+                            continue;
+                        }
+                        if real {
                             if streaming {
                                 if at > 0 { out.push(Piece::CallDelta { name: None, args: Self::escaped(&work[..at]), end: false }); }
                                 out.push(Piece::CallDelta { name: None, args: "\"".into(), end: false });
@@ -643,9 +712,16 @@ impl Answer {
                             }
                             break Some(after);
                         }
-                        // a closing tag inside the value: it goes out as text
-                        if streaming { out.push(Piece::CallDelta { name: None, args: Self::escaped(&work[..at + CLOSE.len()]), end: false }); }
-                        work = after;
+                        // This closing tag is value text. Buffered values keep
+                        // it and resume after it; streamed values have already
+                        // emitted it, so only the un-emitted suffix remains.
+                        if streaming {
+                            out.push(Piece::CallDelta { name: None, args: Self::escaped(&work[..at + CLOSE.len()]), end: false });
+                            work = after;
+                            search = 0;
+                        } else {
+                            search = at + CLOSE.len();
+                        }
                     };
                     match done {
                         Some(rest) => { c.buf = rest; c.value.clear(); c.stage = MuseStage::AfterParam; }
@@ -661,27 +737,10 @@ impl Answer {
     /// already-sent fragments are not a completed call.
     fn muse_flush(&mut self, out: &mut Vec<Piece>, whole: bool) {
         let Some(c) = &mut self.muse_call else { return };
-        let (stage, started, streaming, pending) = (c.stage, c.started, c.streaming, c.need_open.is_some());
-        let (buf, value, kinds) = (std::mem::take(&mut c.buf), std::mem::take(&mut c.value), c.kinds.clone());
+        let (stage, started, pending) = (c.stage, c.started, c.need_open.is_some());
         if !whole && (stage != MuseStage::BeforeInvoke || started || pending) { c.reset(); return; }
-        if !started && !pending && stage != MuseStage::Value { c.reset(); return; }
-        self.muse_open(out);
-        match stage {
-            MuseStage::InvokeName => {} // no name yet: no call
-            MuseStage::Value => {
-                let mut work = value + &buf;
-                // as in `calls` with `whole`: the value ends at the last `</atem:invoke>`
-                if let Some(at) = work.rfind("</atem:invoke>") { work.truncate(at); }
-                if streaming {
-                    if !work.is_empty() { out.push(Piece::CallDelta { name: None, args: Self::escaped(&work), end: false }); }
-                    out.push(Piece::CallDelta { name: None, args: "\"".into(), end: false });
-                } else {
-                    out.push(Piece::CallDelta { name: None, args: crate::qwen4::chat::value(&work, &kinds).python(), end: false });
-                }
-                self.muse_close(out);
-            }
-            _ => self.muse_close(out),
-        }
+        if !started && !pending { c.reset(); return; }
+        if whole { self.muse_feed("", out, true); }
         if let Some(c) = &mut self.muse_call { c.reset(); }
     }
     fn deep_open(&mut self, out: &mut Vec<Piece>) {
@@ -1647,6 +1706,46 @@ mod tests {
         assert_eq!(crate::muse::chat::calls(raw, "f", &schemas, true)[0].1, "{\"n\": 2}");
         assert_eq!(a.calls, 1);
     }
+    #[test] fn muse_streaming_recovery_and_names_match_whole_parser() {
+        use tok::muse::*;
+        let run = |raw: &str, to: &str, schemas: &[(String, J)], chunk: usize| {
+            let mut a = Answer::muse(&Start::Text, vec![], false, schemas.iter().map(|t| t.0.clone()).collect(), schemas.to_vec(), false);
+            let mut p = vec![];
+            let head = format!(" to={to}");
+            assert!(a.token(T, head.as_bytes(), false, &mut p));
+            assert!(a.token(MESSAGE, b"", true, &mut p));
+            for bytes in raw.as_bytes().chunks(chunk) { assert!(a.token(T, bytes, false, &mut p), "{raw:?}"); }
+            assert!(a.token(END_OF_MESSAGE, b"", true, &mut p));
+            let calls = a.calls;
+            (joined(p), calls)
+        };
+        let check = |raw: &str, to: &str, schemas: &[(String, J)]| {
+            let want = crate::muse::chat::calls(raw, to, schemas, true);
+            let want_len = want.len();
+            let want = want.into_iter().map(|(name, args)| Piece::Call { name, args }).collect::<Vec<_>>();
+            for chunk in [1, 3, 7] {
+                let (got, calls) = run(raw, to, schemas, chunk);
+                assert_eq!(got, want, "{raw:?} in {chunk}-byte chunks");
+                assert_eq!(calls, want_len, "{raw:?} in {chunk}-byte chunks");
+            }
+        };
+        let strings = vec![("f".to_string(), J::parse(r#"{"properties":{"path":{"type":"string"}}}"#).unwrap())];
+        let integers = vec![("f".to_string(), J::parse(r#"{"properties":{"n":{"type":"integer"}}}"#).unwrap())];
+        check("<atem:invoke name=\"f\"><atem:parameter name=\"n\">1</atem:parameter>x</atem:parameter></atem:invoke>", "f", &integers);
+        check("<atem:invoke name=\"f\"><atem:parameter name=\"path\">abc</atem:invoke>", "f", &strings);
+        check("<atem:invoke name=\"f\"><atem:parameter name=\"path\">abc</atem:parameter>", "f", &strings);
+        check("<atem:invoke name=\"f\"><atem:parameter name=\"path\">abc</atem:parameter>\n", "f", &strings);
+        check("<atem:invoke name=\"f\"><atem:parameter name=\"path\">abc</atem:invoke>def</atem:parameter>junk</atem:parameter></atem:invoke>", "f", &strings);
+        check("<atem:invoke name=\"f\"><atem:parameter name=\"path\">abc</atem:invoke>def</atem:parameter>junk</atem:invoke>", "f", &strings);
+        check("<atem:invoke name=\"f\"><atem:parameter name=\"path\">abc</atem:invoke>def</atem:invoke>ghi", "f", &strings);
+        let ls = vec![("ls".to_string(), J::parse(r#"{"properties":{}}"#).unwrap())];
+        check("<atem:invoke name=\"\"></atem:invoke>", "ls", &ls);
+        let exec = vec![("exec".to_string(), J::parse(r#"{"properties":{"path":{"type":"string"}}}"#).unwrap())];
+        check("<atem:invoke name=\"exec.exec\"><atem:parameter name=\"path\">12</atem:parameter></atem:invoke>", "exec.exec", &exec);
+        let both = vec![("f".to_string(), J::parse("{}").unwrap()), ("g".to_string(), J::parse("{}").unwrap())];
+        check("<atem:invoke name=\"f\">junk<atem:invoke name=\"g\"></atem:invoke>", "f", &both);
+    }
+
     #[test] fn split_characters() {
         let mut a = Answer::new(&Start::Text, vec![], false, vec![]);
         let e = "é€😀".as_bytes();

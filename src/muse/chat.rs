@@ -272,7 +272,7 @@ pub fn recipient(head: &str) -> Option<&str> {
     Some(rest.trim().strip_prefix("to=").unwrap_or("").split_whitespace().next().unwrap_or("user"))
 }
 /// Map a namespaced tool name ("exec.exec", "functions.exec") to the declared tool.
-fn declared(name: &str, schemas: &[(String, J)]) -> String {
+pub(crate) fn declared(name: &str, schemas: &[(String, J)]) -> String {
     if schemas.iter().any(|t| t.0 == name) { return name.to_string(); }
     name.rsplit('.').find(|part| schemas.iter().any(|t| t.0 == *part)).unwrap_or(name).to_string()
 }
