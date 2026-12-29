@@ -82,7 +82,8 @@ pub enum Part<'a> { Head(&'a Head), Bytes(&'a [u8]) }
 pub struct Pen<'a> { pub slot: usize, pub rules: Option<&'a mut Rules>, pub f: &'a mut dyn FnMut(u32) -> bool, pub over: bool }
 /// How an answer was written. A pass for several chats counts for each of them, and so do the experts it looked up.
 #[derive(Default, Clone, Copy)]
-pub struct Told { pub passes: u64, pub guesses: u64, pub right: u64, pub lookups: u64, pub cold: u64 }
+pub struct Told { pub passes: u64, pub guesses: u64, pub right: u64, pub lookups: u64, pub cold: u64, /// why it had to be broken off
+    pub fault: Option<&'static str> }
 
 /// One model on one GPU, with one conversation at a time or, with --slots, several. src/engine.rs implements it once per model.
 pub trait Engine: Send {
@@ -125,6 +126,9 @@ pub trait Engine: Send {
     fn verify_indexer(&mut self) -> Result<String, String>;
     /// With several chats: does a token get the same bits in a pass with other chats as alone? Empty: `chats-test` answers that.
     fn verify_chats(&mut self) -> Result<String, String> { Ok(String::new()) }
+    fn verify_faults(&mut self, _ids: &[u32]) -> Result<String, String> { Ok(String::new()) }
+    /// Why the answer of the last `generate` had to be broken off, if it was.
+    fn fault(&mut self) -> Option<&'static str> { None }
     fn verify_sampler(&mut self) -> Result<String, String>;
     fn verify_experts(&mut self) -> Result<String, String>;
     fn profile(&mut self);

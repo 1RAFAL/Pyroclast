@@ -556,6 +556,9 @@ fn check(a: &Args) -> Result<(), String> {
     }
     e.reset();
     println!("drawing: {}", e.verify_sampler().unwrap_or_else(|x| format!("WRONG: {x}")));
+    let faults = e.verify_faults(&ids[..ids.len().min(1500)]).unwrap_or_else(|x| format!("WRONG: {x}"));
+    if !faults.is_empty() { println!("answers that must be broken off: {faults}"); }
+    e.reset();
     if e.opt().park > 0 {
         let n = (e.max_ctx() - 1).min(21_000);
         while ids.len() < n { ids.extend_from_within(1..); }

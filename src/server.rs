@@ -222,7 +222,7 @@ impl Server {
                 e.generate(first, max, &sp, rules.as_mut(), &mut |id| talk.token(id, &tk, &self.shared));
             }
             let s = e.stats();
-            let told = Told { passes: s.passes - before.passes, guesses: s.guesses.saturating_sub(before.guesses), right: s.right.saturating_sub(before.right), lookups: s.lookups - before.lookups, cold: s.cold - before.cold };
+            let told = Told { passes: s.passes - before.passes, guesses: s.guesses.saturating_sub(before.guesses), right: s.right.saturating_sub(before.right), lookups: s.lookups - before.lookups, cold: s.cold - before.cold, fault: e.fault() };
             self.shared.vram_experts.store(e.vram_experts(), SeqCst);
             talk.end(told, rules.as_ref(), &self.shared, e.all_experts() > 0);
         }
@@ -415,9 +415,9 @@ impl Talk {
     /// The last pieces, the numbers, and a line for the window.
     fn end(mut self, told: Told, rules: Option<&Rules>, sh: &Shared, experts: bool) {
         let (n, job) = (self.n, &self.job);
-        if !self.over { self.a.finish(&mut self.out); for p in self.out.drain(..) { let _ = job.to.send(Event::Piece(p)); } }
+        if !self.over && told.fault.is_none() { self.a.finish(&mut self.out); for p in self.out.drain(..) { let _ = job.to.send(Event::Piece(p)); } }
         if self.a.ended && job.start == prompt::Start::Text { sh.memory.lock().unwrap().add(prompt::meaning(&self.said.0, &self.said.1, self.said.2.iter().map(|c| (c.0.as_str(), c.1.clone()))), self.wrote); }
-        let finish = if !self.over { "length" } else if self.a.calls > 0 { "tool_calls" } else { "stop" };
+        let finish = if told.fault.is_some() { "broken off" } else if !self.over { "length" } else if self.a.calls > 0 { "tool_calls" } else { "stop" };
         let r = Report { finish, prompt: job.ids.len(), cached: self.cached, written: n, thought: self.thought, drafted: told.guesses as usize, accepted: told.right as usize, experts: told.lookups, there: told.lookups.saturating_sub(told.cold), read_ms: self.read_ms, write_ms: self.first.elapsed().as_secs_f64() * 1000.0 };
         *sh.last.lock().unwrap() = r.timings();
         sh.pp_tokens.fetch_add((r.prompt - r.cached) as u64, Relaxed);
@@ -431,7 +431,7 @@ impl Talk {
             if self.swapped { " (conversation restored)" } else { "" }, n.saturating_sub(1) as f64 / (r.write_ms / 1000.0).max(1e-9), n as f64 / told.passes.max(1) as f64,
             if experts { format!(", {:.0}% of experts in VRAM", 100.0 * (1.0 - told.cold as f64 / told.lookups.max(1) as f64)) } else { String::new() },
             if self.pictures > 0 { format!(" | {} picture(s)", self.pictures) } else { String::new() }, rules.map_or(String::new(), |r| format!(" | {}, {} tokens redrawn", if r.free { "limited thought" } else { "JSON" }, r.redrawn)), if job.cancel.load(SeqCst) { "cancelled" } else { finish });
-        let _ = job.to.send(Event::Done(r));
+        let _ = job.to.send(match told.fault { Some(why) => Event::Failed(why.into()), None => Event::Done(r) });
     }
 }
 

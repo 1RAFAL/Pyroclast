@@ -125,6 +125,15 @@ impl Cache {
 }
 
 /// How a token is drawn: 0 among the likeliest, 1 the best one, 2 among all (s_gum).
+/// Why an answer is broken off, for whoever asked. What was sent of it is right; its chat may not be, and is forgotten.
+const NO_SCORES: &str = "the calculation went wrong: the model's scores are no numbers any more. The answer was stopped here instead of going on with nonsense. Please send the request again: the chat is then read from its start";
+const TOO_LATE: &str = "the drive with the model file did not deliver an expert in time, so the answer was stopped. Please send the request again. If this happens often, another program may keep the drive busy";
+/// The answer is complete, only what was calculated ahead of its end is not right.
+const LATE_AFTER: &str = "an expert from the SSD came too late for what follows this answer, so the chat is read from its start next time";
+/// Whether `best`, the highest score of a token as the GPU found it (s_max), is one. If none is a number, it stays where the search began.
+fn is_score(best: f32) -> bool { best.abs() < 3e38 }
+/// Whether these bytes of a recurrent state are all finite numbers.
+fn sound(v: &[u8]) -> bool { v.chunks(4096).all(|c| !c.chunks_exact(4).fold(false, |bad, x| bad | (u32::from_le_bytes([x[0], x[1], x[2], x[3]]) & 0x7F80_0000 == 0x7F80_0000))) }
 fn draw_mode(sp: &Sampling) -> i32 { if sp.temp <= 0.0 { 1 } else if sp.top_p >= 1.0 && sp.top_k <= 0 { 2 } else { 0 } }
 /// If slots have classes, a prompt's staging ring cannot borrow any slot: the ones beyond `PARTS` get so many bytes beside the buffers
 /// of a chunk of `t` tokens.
@@ -281,6 +290,7 @@ impl Repeats {
 pub struct Engine {
     m: Arc<Model>,
     habit: Option<Notes>, // where the use of the experts is noted
+    fault: Option<&'static str>, // see run.rs
     k: Kernels,
     kt: Batched,
     sk: Option<SpillKernels>,
@@ -657,7 +667,7 @@ impl Engine {
         });
         let kv_top = arena + arena_len as Ptr;
         let mut e = Engine {
-            own, habit, sizes, lent: 0, k, kt, sk, states, small: sc, look: Lookup::default(), pace: PACE, rest: 0, trust: std::array::from_fn(|_| std::array::from_fn(|b| 0.1 + 0.08 * b as f32)), last_h: 0, last_n: 0, last_chunk: false, pairs: 0, main, copy, ferry: Ferry::new(), sc, arena, arena_len, kv_end: arena + arena_len as Ptr, kvb, kvkvb, kv_layer, kv_stage, kv_idxb, stage: 0, win_base: if plan.win > 0 { arena + arena_len as Ptr - (plan.win * kvkvb) as Ptr } else { 0 }, win: plan.win, win_mask: plan.win_mask, first: 0, spill_host, spill_dev, spill_blocks: plan.spill_blocks, spill_src: Relay::new(), spill_dst: Relay::new(), spill_copy: Stream::new(), stage_bufs: [0; 2], stage_ready: [Relay::new(), Relay::new()], stage_free: [Relay::new(), Relay::new()], table, n_slots, state, ring: 0, tokens: vec![], marks: vec![], spare: vec![], parked: vec![], passing: 0, chats: std::iter::once((0, Own::default())).chain(more).zip(shown).map(|((s, o), h)| Chat::new(s, o, kv_top, h)).collect(), cur: 0, ids_at: 0, pays: std::array::from_fn(Pays::new), pause: None, lead: None, splits: vec![], clock: 0, cancel: Arc::new(AtomicBool::new(false)), progress: None, progress_cache: 0,
+            own, habit, fault: None, sizes, lent: 0, k, kt, sk, states, small: sc, look: Lookup::default(), pace: PACE, rest: 0, trust: std::array::from_fn(|_| std::array::from_fn(|b| 0.1 + 0.08 * b as f32)), last_h: 0, last_n: 0, last_chunk: false, pairs: 0, main, copy, ferry: Ferry::new(), sc, arena, arena_len, kv_end: arena + arena_len as Ptr, kvb, kvkvb, kv_layer, kv_stage, kv_idxb, stage: 0, win_base: if plan.win > 0 { arena + arena_len as Ptr - (plan.win * kvkvb) as Ptr } else { 0 }, win: plan.win, win_mask: plan.win_mask, first: 0, spill_host, spill_dev, spill_blocks: plan.spill_blocks, spill_src: Relay::new(), spill_dst: Relay::new(), spill_copy: Stream::new(), stage_bufs: [0; 2], stage_ready: [Relay::new(), Relay::new()], stage_free: [Relay::new(), Relay::new()], table, n_slots, state, ring: 0, tokens: vec![], marks: vec![], spare: vec![], parked: vec![], passing: 0, chats: std::iter::once((0, Own::default())).chain(more).zip(shown).map(|((s, o), h)| Chat::new(s, o, kv_top, h)).collect(), cur: 0, ids_at: 0, pays: std::array::from_fn(Pays::new), pause: None, lead: None, splits: vec![], clock: 0, cancel: Arc::new(AtomicBool::new(false)), progress: None, progress_cache: 0,
             svc, pool: Pool::new(opt.threads), mails: co((MOE + 1) * VT * MAIL) as _, share: None, replies: co((MOE + 1) * VT * XO * 4) as _, reply_flags: co((MOE + 1) * 64) as _, outs: co(8192) as _,
             step: 0, ev: (0..8).map(|_| Event::new()).collect(), part_done: (0..MAX_PARTS).map(|_| Relay::new()).collect(), belt: vec![], lanes: vec![], leaving: VecDeque::new(), refill: VecDeque::new(), refill_ev: vec![], eager: false, part_ready: (0..MAX_PARTS).map(|_| Relay::new()).collect(), early: vec![], turn: 0, from_ssd: FromSsd { read: vec![0; ALL], ..Default::default() }, coming: vec![], ahead_ready: Relay::new(), ahead_done: Relay::new(), back: Stream::new(), lat_ready: Event::new(), lat_copied: Event::new(),
             h_ids: co(c.max(64) * 4) as _, h_route: co(c * KX * 4) as _, h_wts: co(c * KX * 4) as _, h_lat: co(c * XI * 2) as _, h_on: co(c * KX) as _, h_cpu: co(c * XO * 4) as _,
@@ -719,7 +729,7 @@ impl Engine {
             let t = Instant::now();
             st.begin(e, place, st.pieces[0]);
             self.svc.fetch.ask(e, 0..st.pieces[0], true);
-            while !st.has(e) { if self.svc.fetch.stuck(t, 20) { return Err(format!("the drive with the model file does not answer{}", self.svc.fetch.why())); } std::hint::spin_loop(); }
+            while !st.has(e) { if self.svc.fetch.stuck(t, 20) { return Err(format!("the drive with the model file does not answer.{}", self.svc.fetch.why())); } std::hint::spin_loop(); }
             ms.push(t.elapsed().as_secs_f64() * 1e3);
             st.release(e);
         }
@@ -816,7 +826,7 @@ impl Engine {
         }
         let t = Instant::now();
         while all.iter().any(|&e| !st.has(e)) {
-            if self.svc.fetch.stuck(t, 60) { return Err(format!("the drive with the model file does not answer{}", self.svc.fetch.why())); }
+            if self.svc.fetch.stuck(t, 60) { return Err(format!("the drive with the model file does not answer.{}", self.svc.fetch.why())); }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         Ok(())
@@ -1280,6 +1290,31 @@ impl Engine {
         }
         Ok(told.join("; "))
     }
+    /// For checks: a chat whose state holds no numbers, and one that an expert came too late for, end without a single token of it going
+    /// out, and the same prompt gets the same answer as before afterwards. With swaps the experts would move, and round differently.
+    pub fn verify_faults(&mut self, ids: &[u32]) -> Result<String, String> {
+        const N: usize = 24;
+        let sp = Sampling { temp: 0.0, top_p: 1.0, min_p: 0.0, top_k: 0, seed: 1, penalty: Default::default() };
+        let swaps = std::mem::replace(&mut self.opt.swaps, 0);
+        let write = |e: &mut Engine, harm: usize| {
+            if harm == 0 { e.reset(); }
+            e.prepare(ids);
+            if harm == 1 { let bad = vec![f32::NAN; STATE / 4]; e.main.copy_h2d(e.state[e.ring], bad.as_ptr() as _, STATE); e.main.sync(); }
+            if harm == 2 { e.svc.lost.store(true, Release); }
+            let mut out = vec![];
+            e.generate(*ids.last().unwrap(), N, &sp, None, &mut |t| { out.push(t); true });
+            (out, e.fault.take(), e.tokens.len())
+        };
+        let mut told = vec![];
+        for (harm, name, why) in [(1, "a state without numbers", NO_SCORES), (2, "an expert that is late", TOO_LATE)] {
+            let (before, bad, after) = (write(self, 0), write(self, harm), write(self, 0));
+            if bad != (vec![], Some(why), 0) { self.opt.swaps = swaps; return Err(format!("{name}: {} tokens went out, {} are kept, and the reason is {:?}", bad.0.len(), bad.2, bad.1)); }
+            if before.1.is_some() || after.1.is_some() || after.0.len() != N { self.opt.swaps = swaps; return Err(format!("{name}: the next answer has {} tokens and ends with {:?}", after.0.len(), after.1)); }
+            told.push(format!("{name}: noticed at once, then {} of {N} tokens as before", before.0.iter().zip(&after.0).take_while(|(a, b)| a == b).count()));
+        }
+        self.opt.swaps = swaps;
+        Ok(told.join("; "))
+    }
     /// Where the logits of token `t` of a pass go. Single tokens are run ahead, so they take turns.
     fn logits_at(&self, step: u64, n: usize, t: usize) -> Ptr { self.sc.vocab + ((if n == 1 { step as usize % VT } else { t }) * LOGITS * 4) as Ptr }
     fn out_at(&self, step: u64, t: usize) -> *const Out { unsafe { (self.outs as *const u8).add((step as usize % 8 * VT + t) * 64) as *const Out } }
@@ -1287,8 +1322,21 @@ impl Engine {
     fn drawn(&self, step: u64, t: usize) -> Option<u32> {
         let o = unsafe { &*self.out_at(step, t) };
         spin(|| o.seq.load(Acquire) == step as u32 + 1);
-        self.drive_answers();
         unsafe { if std::ptr::read_volatile(&o.overflow) != 0 { None } else { Some(std::ptr::read_volatile(&o.token)) } }
+    }
+
+    /// Why the token drawn after token `t` of pass `step` must not be used. It has arrived, and what tells came with it: this waits for nothing.
+    fn wrong(&self, step: u64, t: usize) -> Option<&'static str> {
+        if self.svc.lost.load(Acquire) { return Some(TOO_LATE); }
+        if is_score(unsafe { std::ptr::read_volatile(&(*self.out_at(step, t)).max_logit) }) { None } else { Some(NO_SCORES) }
+    }
+    /// The present chat may have a wrong state: it is forgotten, and so are chats set aside whose states hold something that is no number.
+    fn start_over(&mut self, why: &str) {
+        let v = grab(self.main, self.state[self.ring], STATE);
+        let bad: Vec<usize> = v.chunks_exact(4).enumerate().filter(|x| !sound(x.1)).map(|x| x.0).collect();
+        eprintln!("  after {} tokens: {why}.{}", self.tokens.len(), if bad.is_empty() { String::new() } else { format!(" In the state {} of {} numbers are not finite, from {} to {}", bad.len(), STATE / 4, bad[0], bad[bad.len() - 1]) });
+        self.reset();
+        self.parked.retain(|p| sound(&p.state) && p.marks.iter().all(|m| sound(&m.2)));
     }
 
     fn service(&self, on: bool) {
@@ -1311,7 +1359,9 @@ impl Engine {
     /// `rules` limit the answer: a drawn token they forbid is drawn again among the allowed ones. That gives every token the
     /// same chance as if the forbidden ones had been taken out at once, but costs time only when it happens.
     pub fn generate(&mut self, first: u32, max: usize, sp: &Sampling, rules: Option<&mut Rules>, f: &mut dyn FnMut(u32) -> bool) {
-        self.go_on(&mut Writing::new(first, max, sp), usize::MAX, rules, f);
+        let mut w = Writing::new(first, max, sp);
+        self.go_on(&mut w, usize::MAX, rules, f);
+        self.fault = w.told.fault;
     }
     /// Goes on with an answer for up to `most` tokens, or until `pause` is set. It can be continued afterwards unless it is over: the last
     /// token is drawn, but not processed.
@@ -1342,7 +1392,8 @@ impl Engine {
         let mut last = Instant::now();
         let mut hold = false;    // a guess is waiting for the queue to run dry
         let mut over = false;
-        if let Some(lead) = lead {
+        let mut fault = None;
+        'lead: { if let Some(lead) = lead {
             // `prepare` left a token out behind its checkpoint: it goes through together with `first`, like a guess known to be right
             unsafe { *self.h_ids.add(8) = lead; *self.h_ids.add(9) = first; }
             if m_draft { self.draft_catch_up(lead); }
@@ -1358,6 +1409,8 @@ impl Engine {
             self.swap_in(sent, seen, true);
             self.drawn(step, 0);
             let drawn = self.drawn(step, 1);
+            fault = self.wrong(step, 1);
+            if fault.is_some() { over = true; break 'lead; }
             input = match drawn { Some(x) if rules.as_mut().is_none_or(|r| r.allows(x)) => x, _ => self.redraw(self.logits_at(step, 2, 1), sp, rules.as_deref_mut(), if drawn.is_some() { again(pos + 1) } else { us[1] }) };
             if let Some(r) = &mut rules { r.take(input); }
             if let Some(r) = &mut repeats { r.push(input); }
@@ -1368,8 +1421,8 @@ impl Engine {
             over = !f(input) || got >= max;
             if over { self.main.sync(); }
             last = Instant::now();
-        }
-        while !over {
+        } }
+        'all: while !over {
             if self.pause.as_ref().is_some_and(|p| p.load(Relaxed)) { max = max.min(got + ahead.max(1)); } // whoever waits gets a turn after this pass
             if ahead == 0 && most > 0 {
                 let room = most.min(max - got - 1);
@@ -1405,6 +1458,8 @@ impl Engine {
                     let (mut used, mut stop) = (0, false);
                     for t in 0..n {
                         let drawn = self.drawn(step, t);
+                        fault = self.wrong(step, t);
+                        if fault.is_some() { break 'all; }
                         let tok = match drawn { Some(x) if rules.as_mut().is_none_or(|r| r.allows(x)) => x, _ => self.redraw(self.logits_at(step, n, t), sp, rules.as_deref_mut(), if drawn.is_some() { again(pos + t) } else { us[t] }) };
                         if let Some(r) = &mut rules { r.take(tok); }
                         if let Some(r) = &mut repeats { r.push(tok); }
@@ -1456,6 +1511,8 @@ let ms = (t0.elapsed().as_secs_f32() * 1000.0).min(SLOW);
             }
             let step = self.step - ahead as u64;
             let drawn = self.drawn(step, 0);
+            fault = self.wrong(step, 0);
+            if fault.is_some() { break; }
             let pos = self.tokens.len();
             self.tokens.push(input);
             got += 1;
@@ -1465,7 +1522,7 @@ let ms = (t0.elapsed().as_secs_f32() * 1000.0).min(SLOW);
                 // Finish the queue, drop the run-ahead and draw on the CPU.
                 let t = self.redraw(self.logits_at(step, 1, 0), sp, rules.as_deref_mut(), if drawn.is_some() { again(pos) } else { uniform(pos) });
                 self.ring = (self.ring + self.states - ahead) % self.states;
-                self.wait_service();
+                self.caught_up();
                 self.finish_swap();
                 if ahead > 0 { self.last_n = 0; }
                 ahead = 0;
@@ -1493,7 +1550,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
                 break;
             }
         }
-        self.wait_service();
+        self.caught_up();
         self.main.sync();
         if stamps().is_some() { println!("{} passes", self.svc.cache.lock().unwrap().1.passes - stamped); self.report_stamps(got, host0.elapsed().as_secs_f64()); }
         self.finish_swap();
@@ -1501,6 +1558,10 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         (w.input, w.repeats, w.begun) = (input, repeats, true);
         w.left = w.left.saturating_sub(got);
         w.over = stopped || w.left == 0 || end(self);
+        // an expert that came too late after the last token: that one is right, but the state is not
+        let late = self.svc.lost.swap(false, AcqRel);
+        if fault.is_none() && late && !w.over { fault = Some(TOO_LATE); }
+        if fault.is_some() || late { w.over = true; w.told.fault = fault; self.start_over(fault.unwrap_or(LATE_AFTER)); }
     }
     /// Writes the penalty lists of the next pass: for each position as if the guesses before it were right. If one is not,
     /// nothing drawn after it counts anyway.
@@ -1519,8 +1580,10 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         if let Some(r) = rules { r.mask(&mut l); }
         pick(&l, sp, u)
     }
-    fn wait_service(&self) { spin(|| self.svc.done.load(Acquire) == self.svc.target.load(Acquire)); self.drive_answers(); }
-    /// Rather no answer than a wrong one.
+    /// Every expert that the GPU has asked for is calculated.
+    fn caught_up(&self) { spin(|| self.svc.done.load(Acquire) == self.svc.target.load(Acquire)); }
+    fn wait_service(&self) { self.caught_up(); self.drive_answers(); }
+    /// Rather no answer than a wrong one. While an answer is written `wrong` sees to that, and only the answer ends.
     fn drive_answers(&self) { if self.svc.lost.load(Acquire) { panic!("the drive with the model file did not deliver an expert in time: is it still there, or very busy?"); } }
     fn set_token(&self, t: u32) {
         self.main.launch(self.k.d_token, (1, 1), 1, &TokenA { token: self.sc.token, v: t });
@@ -2049,6 +2112,8 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
                 for t in 0..n {
                     let (row, pos) = (r0 + t, rows.pos[r0 + t]);
                     let drawn = self.drawn(step, row);
+                    w.told.fault = self.wrong(step, row);
+                    if w.told.fault.is_some() { break; }
                     let tok = match drawn { Some(x) if pen.rules.as_mut().is_none_or(|r| r.allows(x)) => x, _ => self.redraw(self.logits_at(step, rows.n, row), &w.sp, pen.rules.as_deref_mut(), uniform(if drawn.is_some() { w.sp.seed ^ 0xA5A5_5A5A_C3C3_3C3C } else { w.sp.seed }, pos)) };
                     if let Some(r) = &mut pen.rules { r.take(tok); }
                     if let Some(r) = &mut w.repeats { r.push(tok); }
@@ -2064,6 +2129,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
                     if stop && right { c.tokens.push(tok); used += 1; } // already processed: keep that state
                     if stop || !right { break; }
                 }
+                if w.told.fault.is_some() { (w.over, pen.over, over) = (true, true, true); continue; }
                 news += used;
                 let at_draft = self.for_draft();
                 let c = &mut self.chats[i];
@@ -2083,18 +2149,26 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
             self.near_over();
             if self.step_by_step() { for (j, w) in work.iter().enumerate() { self.cur = who[j]; self.exchange(); self.soon(&[w.input]); self.exchange(); } }
             seen = sent;
-            if turn > 0 { self.pays[n_chats].learn(way, news, (began.elapsed().as_secs_f32() * 1000.0).min(SLOW * 4.0)); }
+            if turn > 0 && news > 0 { self.pays[n_chats].learn(way, news, (began.elapsed().as_secs_f32() * 1000.0).min(SLOW * 4.0)); }
             if self.opt.belt != Some(1) { self.swap_in(sent, seen, false); }
             let s = self.stats();
             for w in &mut work { (w.told.lookups, w.told.cold) = (w.told.lookups + s.lookups - before.lookups, w.told.cold + s.cold - before.cold); }
         }
-        self.wait_service();
+        self.caught_up();
         self.main.sync();
         self.finish_swap();
         self.service(false);
-        for (&i, w) in who.iter().zip(work) { self.keep_shown(i); self.chats[i].answer = Some(w); }
+        let late = self.svc.lost.swap(false, AcqRel); // see go_on
+        let mut again = vec![];
+        for ((&i, mut w), pen) in who.iter().zip(work).zip(pens.iter_mut()) {
+            if late && !w.over { (w.told.fault, w.over, pen.over) = (Some(TOO_LATE), true, true); }
+            if late || w.told.fault.is_some() { again.push((i, w.told.fault.unwrap_or(LATE_AFTER))); }
+            self.keep_shown(i);
+            self.chats[i].answer = Some(w);
+        }
         self.cur = who[0];
         self.exchange();
+        for (i, why) in again { self.select(i); self.start_over(why); }
     }
 
     // ------------------------------------------------------------ sessions
@@ -2333,7 +2407,8 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         }
         let mut get = |n: usize| -> Result<Vec<u8>, String> { let mut v = vec![0u8; n]; read(&mut v)?; Ok(v) };
         let (kv, state) = (get(n)?, get(STATE)?);
-        let marks = h.marks.iter().map(|m| Ok((m.0, m.1, get(STATE)?))).collect::<Result<Vec<_>, String>>()?;
+        let marks = h.marks.iter().map(|m| Ok((m.0, m.1, get(STATE)?))).collect::<Result<Vec<(usize, bool, Vec<u8>)>, String>>()?;
+        if !sound(&state) || !marks.iter().all(|m| sound(&m.2)) { return Err("its state holds something that is no number".into()); }
         self.parked.retain(|p| !h.tokens.starts_with(&p.tokens));
         self.clock += 1;
         self.parked.push(Parked { tokens: h.tokens, kv, state, marks, used: self.clock, streaming: self.win > 0, kvb: self.kvb, kvkvb: self.kvkvb, idxb: self.kv_idxb });
@@ -2600,7 +2675,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
     }
     /// While waiting for the SSD since `t`, with nothing on the GPU that waits too.
     fn drive(&self, t: Instant) {
-        if self.svc.fetch.stuck(t, 60) { panic!("the drive with the model file has delivered nothing for a minute: is it still there?{}", self.svc.fetch.why()); }
+        if self.svc.fetch.stuck(t, 60) { panic!("the drive with the model file has delivered nothing for a minute.{}", self.svc.fetch.why()); }
         std::thread::yield_now();
     }
     /// The CPU's share of a layer's experts, largest first.
@@ -2887,6 +2962,8 @@ impl crate::run::Engine for Engine {
     fn widest(&self) -> usize { Engine::widest(self) }
     fn verify_indexer(&mut self) -> Result<String, String> { Engine::verify_indexer(self) }
     fn verify_sampler(&mut self) -> Result<String, String> { Engine::verify_sampler(self) }
+    fn verify_faults(&mut self, ids: &[u32]) -> Result<String, String> { Engine::verify_faults(self, ids) }
+    fn fault(&mut self) -> Option<&'static str> { self.fault.take() }
     fn verify_experts(&mut self) -> Result<String, String> { Engine::verify_experts(self) }
     fn profile(&mut self) { if self.win > 0 { eprintln!("profile: kernel timings need --kv-spill 0"); return; } self.all_hot(); self.profile_decode(); self.profile_prefill(); }
     fn timeline(&mut self) { Engine::timeline(self) }
@@ -3286,6 +3363,17 @@ mod tests {
     }
     #[test] fn no_finite_score_does_not_panic() {
         for l in [[f32::NAN; 8], [f32::NEG_INFINITY; 8]] { assert_eq!(pick(&l, &Sampling { temp: 0.7, top_p: 0.95, min_p: 0.0, top_k: 0, seed: 0, penalty: Penalty::default() }, 0.5), 0); }
+    }
+    #[test] fn what_is_no_number_is_noticed() {
+        // what s_max leaves if all scores are NaN: it begins below every number and takes only what is greater
+        let best = |l: &[f32]| l.iter().fold(-3.4e38f32, |m, &v| if v > m { v } else { m });
+        assert!(!is_score(best(&[f32::NAN; 8])) && !is_score(best(&[f32::NEG_INFINITY; 8])) && !is_score(best(&[1.0, f32::INFINITY])) && !is_score(f32::NAN));
+        assert!(is_score(best(&[f32::NEG_INFINITY, -900.0])) && is_score(0.0) && is_score(best(&[f32::NAN, 31.5])));
+        let bytes = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let mut v = vec![0.5f32; 3000];
+        (v[7], v[8]) = (f32::MAX, -f32::MIN_POSITIVE / 2.0);
+        assert!(sound(&bytes(&v)) && sound(&[]));
+        for (at, x) in [(0, f32::NAN), (1023, f32::INFINITY), (1024, f32::NEG_INFINITY), (2999, -f32::NAN)] { let mut v = v.clone(); v[at] = x; assert!(!sound(&bytes(&v)), "{at}"); }
     }
     #[test] fn forbidden_tokens_are_never_picked() {
         let mut l = vec![f32::NEG_INFINITY; 50];
