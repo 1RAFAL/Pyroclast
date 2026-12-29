@@ -1633,7 +1633,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
                 if nc > 0 {
                     let t0 = Instant::now();
                     let (ip, pp) = (inter.as_mut_ptr() as usize, part.as_mut_ptr() as usize);
-                    let (per, pieces) = (maths::PARTS, maths::PIECES);
+                    let (per, pieces) = (maths::PARTS, m.pieces(mi));
                     // Tokens that share an expert share one read of it from RAM: `of[u]` lists the entries of expert u.
                     let mut of = [(0usize, [0usize; VT], 0usize); VT * KX];
                     let mut nu = 0;
