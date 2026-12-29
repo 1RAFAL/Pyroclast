@@ -2,6 +2,31 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
+## 0.6.4 - 2026-12-29
+
+Same quality: nothing here uses fewer bits, leaves something out or approximates more than before.
+
+**Fixed**
+- **Qwen4 in 3 and 4 bits wrote 10 to 29% slower with 0.6.3 than with 0.6.25** on processors without AVX-512, if some of its experts lie in RAM. The new way of building the program made those experts up to five times as slow
+  to calculate. They are as fast as before again. Found and fixed by [ppkrol](https://github.com/ppkrol) (#128, #130), confirmed by [petzlux](https://github.com/petzlux) and [de0rc](https://github.com/de0rc). Sorry!
+- **Qwen3.8-Flash-Next** ended at the start with "no place in RAM for an expert" on PCs with little free RAM, for example with 64 GB.
+- **Experts on the SSD:** with a file whose largest experts are in only a few layers, some could be missing without a message, and the answers got worse. No file is known that this happened with.
+  By [ppkrol](https://github.com/ppkrol) (#129).
+- **NemoChonk** in mixed formats could crash on processors with AVX-512, depending on where its experts happened to lie in RAM. By [shanetab](https://github.com/shanetab) (#126).
+
+**Faster with experts on the SSD**
+- An expert that comes from the SSD is put in order 5 to 13 times as fast. On an imitated PC with 64 GB of RAM, Qwen3.8-Flash-Next writes 24% faster and reads 2,000 tokens 69% faster; NemoChonk in 2 bits writes about 30% faster
+  with 16 GB of RAM and a 16 GB card. Files whose experts are only copied, such as NemoChonk MXFP4, gain nothing.
+- **DeepSeek V4.1 Flash** reads its experts in smaller pieces, more of them at a time, and writes 4% faster.
+- **Pyroclast learns which experts your chats use** and has those in memory first at the next start. With Qwen3.8-Flash-Next and little RAM, the first answer after a start came 1 to 15% faster in eight comparisons. The Status page shows what it has learnt as a fire that grows. It notes counts and no words,
+  in the folder `expert-use` beside the program; `--learn off` or **Learn from your chats** in the settings switches it off. With all experts in memory there is nothing to learn, and nothing changes. [More](docs/USAGE.md#experts-that-your-chats-use)
+
+**The page**
+- **Qwen3.8-Flash-Next and DeepSeek V4.1 Flash have settings** now: longest chat, graphics memory for other programs, RAM, learning, pictures, draft model and processor threads.
+
+**Faster with all experts in memory**
+- The processor hears of its experts while the graphics card still chooses them. Qwen4 writes 1 to 3% faster. Qwen3.8-Flash-Next, whose guesses the processor now helps with as well, writes 5% faster.
+
 ## 0.6.3 - 2026-12-28
 
 Same quality: nothing here uses fewer bits, leaves something out or approximates more than before.

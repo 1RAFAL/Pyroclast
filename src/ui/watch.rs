@@ -94,6 +94,23 @@ pub struct Seen {
     count: Option<(f64, f64)>, // /stats "read": tokens and milliseconds so far
     quick: Option<f64>, // a prompt that was read between two looks
     past: VecDeque<Past>, // the last minute
+    learnt: Option<Learnt>,
+}
+/// Which experts the chats use, if the engine counts that: see src/habit.rs. `fire`: four numbers for every layer, none above `experts`.
+#[derive(Clone, PartialEq, Debug)]
+struct Learnt { tokens: f64, experts: usize, there: Option<[f64; 2]>, fire: Vec<[usize; 4]> }
+impl Learnt {
+    fn of(j: &J) -> Option<Learnt> {
+        let experts = j.get("experts")?.num()? as usize;
+        let fire = j.get("fire")?.arr().iter().map(|l| <[usize; 4]>::try_from(l.arr().iter().filter_map(J::num).map(|x| x as usize).collect::<Vec<_>>()).ok().filter(|l| l.iter().all(|&x| x <= experts))).collect::<Option<Vec<_>>>()?;
+        if experts == 0 || fire.is_empty() || fire.len() > 1000 { return None; }
+        let there = j.get("there").and_then(|t| <[f64; 2]>::try_from(t.arr().iter().filter_map(J::num).collect::<Vec<_>>()).ok());
+        Some(Learnt { tokens: j.get("tokens")?.num()?, experts, there, fire })
+    }
+    fn json(&self) -> String {
+        let fire: Vec<String> = self.fire.iter().map(|f| format!("[{},{},{},{}]", f[0], f[1], f[2], f[3])).collect();
+        format!("{{\"tokens\":{:.0},\"experts\":{},\"there\":{},\"fire\":[{}]}}", self.tokens, self.experts, self.there.map_or("null".into(), |t| format!("[{:.3},{:.3}]", t[0], t[1])), fire.join(","))
+    }
 }
 /// A moment. `read` and `write`: tokens per second, 0 if there was none; None: it was reading or writing, but the speed is not known yet.
 struct Past { at: Instant, reads: bool, read: Option<f64>, write: Option<f64> }
@@ -122,6 +139,7 @@ impl Seen {
             self.marks.clear();
         }
         self.total = total;
+        self.learnt = s.get("learnt").and_then(Learnt::of);
         self.prompt = s.get("prompt").and_then(|p| <[f64; 4]>::try_from(p.arr().iter().filter_map(J::num).collect::<Vec<_>>()).ok());
         // reading is counted after every portion of a prompt, with one chat that is the whole prompt
         if let Some([tokens, ms]) = s.get("read").map(|r| r.arr().iter().filter_map(J::num).collect::<Vec<_>>()).as_deref() {
@@ -282,6 +300,7 @@ pub fn state(ui: &Ui) -> String {
         q(if crashed { &own.why } else { "" }), q(if ours || crashed { &own.note } else { "" }), if crashed { lines(keeper::last_words(&ui.root)) } else { String::new() });
     o += &format!("\"engine_version\":{},\"pictures\":{},\"ctx\":{},\"fit\":{},\"experts\":{},", q(if live { &s.version } else { "" }), live && s.sees, if live { some(s.ctx) } else { "null".into() }, s.fit, s.experts);
     o += &format!("\"doing\":\"{doing}\",\"busy\":{},\"speed\":{:.1},\"tokens\":{},\"active\":{},\"queued\":{},\"slots\":{},\"agents\":[{}],\"prompt\":{},\"chat\":{},", if doing == "idle" { "null".into() } else { secs(s.began) }, if doing == "writing" { steady(&s.marks).unwrap_or(0.0) } else { 0.0 }, (s.total - s.first).max(0.0), s.active, s.queued, s.slots.max(1), if live { agents.join(",") } else { String::new() }, s.prompt.filter(|_| live).map_or("null".into(), |p| format!("[{},{},{},{:.2}]", p[0], p[1], p[2], p[3] / 1000.0)), if live { some(s.chat) } else { "null".into() });
+    o += &format!("\"learnt\":{},", s.learnt.as_ref().filter(|_| live).map_or("null".into(), Learnt::json));
     o += &format!("\"last\":{},\"ram\":{},", s.last.json(), s.pc.ram.map_or("null".into(), |r| format!("[{},{}]", r.1.saturating_sub(r.0), r.1)));
     // ---- the card, the processor, what the model does with them
     let n = &s.pc.now;
@@ -308,6 +327,14 @@ pub fn state(ui: &Ui) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn only_a_real_fire_is_shown() {
+        let of = |t: &str| Learnt::of(&J::parse(t).unwrap());
+        let l = of(r#"{"tokens":300,"experts":8,"there":[0.94,0.87],"fire":[[1,2,3,8],[0,0,0,0]]}"#).unwrap();
+        assert_eq!((l.tokens, l.experts, l.there, l.fire.len()), (300.0, 8, Some([0.94, 0.87]), 2));
+        assert_eq!(of(&l.json()), Some(l));
+        for bad in [r#"{"tokens":3,"experts":8,"fire":[[1,2,3]]}"#, r#"{"tokens":3,"experts":8,"fire":[[1,2,3,9]]}"#, r#"{"tokens":3,"experts":0,"fire":[[0,0,0,0]]}"#, r#"{"tokens":3,"experts":8,"fire":[]}"#, r#"{"experts":8,"fire":[[1,2,3,8]]}"#] { assert_eq!(of(bad), None, "{bad}"); }
+        assert!(Learnt::of(&J::parse("null").unwrap()).is_none());
+    }
     #[test] fn reads_what_the_server_says() {
         let mut s = Seen::default();
         s.health(&J::parse(r#"{"status":"loading","engine":"pyroclast","version":"1","model":"M","vision":false,"max_ctx":0}"#).unwrap());

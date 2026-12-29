@@ -438,7 +438,7 @@ move $to\MTP\*.gguf $to
 | **Context** | 262,144 tokens, all of which fit on a 24 GB card |
 | **License** | Qwen Community License 1.0 (comes with the model) |
 
-- **Memory:** its experts take 73 GiB of RAM; it was made and tested with 96 GB. The word table for the layers (26.8 GiB) stays on the SSD there. Nobody has tried it on a PC with less. With `--ram 40` on this PC, the rarest 9,766 experts stay on the SSD as well
+- **Memory:** its experts take 73 GiB of RAM; it was made and tested with 96 GB. The word table for the layers (26.8 GiB) stays on the SSD there. With `--ram 50`, about what a PC with 64 GB has free, a 4-bit file wrote [98 tokens per second](bench-results/v0.6.4/README.md#experts-on-the-ssd) with 0.6.4. With 0.5.8 and `--ram 40` on this PC, the rarest 9,766 experts stay on the SSD as well
   and it writes [41 to 51 tokens per second](bench-results/v0.5.8/README.md#what-changed).
 - **With 24 GB** of graphics memory, 4,336 of its experts are on the card.
 - **Exactness:** in a text of 4,000 tokens the distance from a full-precision calculation (mean KL divergence, last 500 positions) is 0.003. For Qwen4 35B-A3B it is

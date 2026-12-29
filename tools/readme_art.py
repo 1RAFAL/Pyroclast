@@ -31,15 +31,15 @@ MODELS = {
                        writing=[("not pinned", NEXT / "avalon-nopin-writing.json"), ("defaults", NEXT / "avalon-writing.json")], reading=[("not pinned", NEXT / "avalon-nopin-reading.json"), ("defaults", NEXT / "avalon-reading.json")]),
 }
 # models that were not compared with another engine: only in the tables of the versions page
-ALSO = {"qwen4-unbound": "Qwen4 35B-A3B Unbound", "muse-int4": "Muse Glimmer 30B, INT4"}
+ALSO = {"qwen4-unbound": "Qwen4 35B-A3B Unbound", "muse-int4": "Muse Glimmer 30B, INT4", "flash-next-iq4xs": "Qwen3.8-Flash-Next, UD-IQ4_XS"}
 # models without a comparison with another engine on this PC: a page of their own, and a row in the charts without a speedup
 SOLO = {"deepseek": dict(name="DeepSeek V4.1 Flash", title="DeepSeek V4.1 Flash, 2-bit", page="deepseek", banner="DeepSeek V4.1 Flash", why="Avalon cannot run it")}
 NEW = max((v for v in VERSIONS if (v / "nemochonk-reading.json").exists()), key=VERSIONS.index)  # the newest that ran with the older models; one that only adds models has no such runs
 number = lambda d: d.name[1:]
 CODING = RESULTS / "2026-12-23-copies"  # MODEL-VERSION.json: six requests of a coding tool (coding.py), for versions that change how fast code is written
-AGAINST = {"0.5.5": "0.5.3", "0.5.12": "0.5.5", "0.6.3": "0.6.25"}  # the version the newest one is compared with, if not the measured one before it
+AGAINST = {"0.5.5": "0.5.3", "0.5.12": "0.5.5", "0.6.3": "0.6.25", "0.6.4": "0.6.3"}  # the version the newest one is compared with, if not the measured one before it
 STANDS_IN = {"0.5.3": "0.5.2"}  # versions without a BetterBench run, and the version as fast as them whose run is shown instead; chart and tables say so
-SEVERAL = {"0.6.3": ", the middle one of three for NemoChonk"}  # what the chart says about runs that were repeated
+SEVERAL = {v: ", the middle one of three for NemoChonk" for v in ("0.6.3", "0.6.4")}  # what the chart says about runs that were repeated
 OUT = ROOT / "docs/img"
 FONT = "font-family=\"'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif\""
 TASKS = {"json": "JSON", "file_edit": "File edit", "math": "Math", "code": "Code", "summarization": "Summary", "prose": "Prose", "reasoning": "Reasoning", "chat": "Chat"}

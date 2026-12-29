@@ -10,7 +10,7 @@ Speeds that owners of other PCs posted in issues and pull requests, open and clo
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../img/community-dark.svg">
-  <img src="../img/community-light.svg" width="880" alt="Fastest speeds reported by users, in tokens per second. Qwen4 35B-A3B: RX 7900 XTX writes 255, reads 7,097; RX 7900 XT writes 221, reads 5,665; RX 9060 XT writes 172, reads 2,185; RX 9070 XT writes 150, reads 2,143; RX 6800 XT writes 110, reads 2,328. NemoChonk Nano 95B: RX 7900 XTX writes 172, reads 4,973; RX 9060 XT writes 124; RX 6950 XT writes 99, reads 1,665; RX 9070 XT writes 81, reads 5,063; RX 7800 XT writes 80, reads 2,961; RX 6800 XT writes 73, reads 1,574; RX 6800M writes 59, reads 757. Muse Glimmer 1.5 30B: RX 9070 XT writes 174, reads 1,488; RX 7900 XTX writes 159, reads 1,505; RX 7800 XT writes 126, reads 815; RX 9060 XT writes 117, reads 837; RX 7900 XT writes 102 to 107, reads 1,297; RX 6800 XT writes 61, reads 231. Qwen3.8-Flash-Next: RX 6800 XT writes 38, reads 925.">
+  <img src="../img/community-light.svg" width="880" alt="Fastest speeds reported by users, in tokens per second. Qwen4 35B-A3B: RX 7900 XTX writes 255, reads 7,097; RX 7900 XT writes 221, reads 5,665; RX 9060 XT writes 172, reads 2,185; RX 9070 XT writes 150, reads 2,143; RX 6800 XT writes 110, reads 2,328; RX 6800M writes 66, reads 1,444. NemoChonk Nano 95B: RX 7900 XTX writes 172, reads 4,973; RX 9060 XT writes 124; RX 6950 XT writes 99, reads 1,665; RX 9070 XT writes 81, reads 5,063; RX 7800 XT writes 80, reads 2,961; RX 6800 XT writes 73, reads 1,574; RX 6800M writes 59, reads 757. Muse Glimmer 1.5 30B: RX 9070 XT writes 174, reads 1,488; RX 7900 XTX writes 159, reads 1,505; RX 7800 XT writes 126, reads 815; RX 9060 XT writes 117, reads 837; RX 7900 XT writes 102 to 107, reads 1,297; RX 6800 XT writes 61, reads 231. Qwen3.8-Flash-Next: RX 6800 XT writes 38, reads 925.">
 </picture>
 
 <!-- end of chart -->
@@ -35,6 +35,7 @@ How fast a model writes also depends on the text: code goes faster than a story.
 | RX 9060 XT | **172** | Unsloth UD-Q3_K_XL, [#44](https://github.com/AlienTekOrigin/Pyroclast/issues/44) | 2,185 (8K) | Unsloth UD-Q3_K_XL, [#44](https://github.com/AlienTekOrigin/Pyroclast/issues/44) |
 | RX 9070 XT | **150** | Unbound Q4_K_M, [#48](https://github.com/AlienTekOrigin/Pyroclast/issues/48) | 2,143 | Unbound Q4_K_M, [#48](https://github.com/AlienTekOrigin/Pyroclast/issues/48) |
 | RX 6800 XT | **110** | Unsloth UD-Q4_K_XL, [#26](https://github.com/AlienTekOrigin/Pyroclast/issues/26) | 2,328 (32K) | Unsloth UD-Q4_K_XL, [#26](https://github.com/AlienTekOrigin/Pyroclast/issues/26) |
+| RX 6800M | **66** | QUASAR Q5_K_M, [#125](https://github.com/AlienTekOrigin/Pyroclast/issues/125) | 1,444 (8K) | QUASAR Q5_K_M, [#125](https://github.com/AlienTekOrigin/Pyroclast/issues/125) |
 
 **NemoChonk Nano 95B**
 
@@ -83,8 +84,12 @@ Fastest writing first; reports with reading only are at the end.
 | ---: | ---: | --- | --- | --- | --- | --- |
 | **255** | 6,400 (8K) | Unbound Q4_K_M | Ryzen 7 5800X3D, 64 GB DDR4, Windows 11 | 0.5.12 | own script, three questions, twice each | [#75](https://github.com/AlienTekOrigin/Pyroclast/issues/75), ppkrol |
 | **202** | 6,930 (6K) | Unsloth UD-Q4_K_XL | Ryzen 7 5700X, 92 GB, Ubuntu, card at 315 W | 0.2.0 with #15 | `tools/bench.py`. Writes 231 after a short question, 192 after 22K | [#16](https://github.com/AlienTekOrigin/Pyroclast/issues/16), tuukka-miettinen |
+| **199 to 329** | 6,990 (32K) | GSQ-RCO IQ3_S | Ryzen 7 5800X3D, 64 GB DDR4, Windows 11 | 0.6.3 | own script, no thinking: English prose 220, Polish prose 199, new code 325, JSON 329. All experts on the card, word table on the SSD | [#130](https://github.com/AlienTekOrigin/Pyroclast/issues/130), ppkrol |
 | **190 to 320** | 6,100 (40K) | GSQ-RCO IQ3_XXS | Ryzen 9 7950X3D, 32 GB, Ubuntu | 0.2.2 with #33, part of 0.4.1 | `bench`, word table on the SSD | [#33](https://github.com/AlienTekOrigin/Pyroclast/issues/33), D4rkTT |
+| **178 to 188** | 6,423 (32K) | Unsloth UD-Q4_K_XL | Xeon E5-2680 v4, Ubuntu | 0.6.3 with `lto = "fat"` | writes 187.9 after 8K, 178.3 after 32K; 186.0 and 178.0 with 0.6.25 | [#130](https://github.com/AlienTekOrigin/Pyroclast/issues/130), petzlux |
+| **178 to 237** | 6,841 (8K) | Unbound Q4_K_M | Ryzen 7 5800X3D, 64 GB DDR4, Windows 11 | 0.6.3 | own script, no thinking: English prose 182, Polish prose 178, new code 192, JSON 237. With #128, part of 0.6.4: 193, 179, 256 and 283 | [#130](https://github.com/AlienTekOrigin/Pyroclast/issues/130), ppkrol |
 | **171 to 245** |  | Unsloth UD-Q6_K_XL | 12 cores with AVX-512, 32 GB, Linux | not named, 24 December | 14 answers: 171 for stories, 245 for a calculator in HTML (medians) | [#50](https://github.com/AlienTekOrigin/Pyroclast/issues/50), FasterFall |
+| **167 to 228** | 6,932 (32K) | Unsloth UD-Q4_K_XL, Dynamic v3.5 | Ryzen 7 5800X3D, 64 GB DDR4, Windows 11 | 0.6.3 | own script, no thinking: English prose 172, Polish prose 171, new code 167, JSON 228. With #128, part of 0.6.4: 190, 177, 196 and 291 | [#130](https://github.com/AlienTekOrigin/Pyroclast/issues/130), ppkrol |
 | **150 to 180** | 7,000 | Unsloth UD-Q8_K_XL | 12 cores with AVX-512, 32 GB, Linux | not named, 23 December | rough values from use, reading 5,000 to 7,000 | [#42](https://github.com/AlienTekOrigin/Pyroclast/issues/42), FasterFall |
 | **97** | 6,314 (22K) | Unsloth UD-Q8_K_XL | Ryzen 7 5700X, 92 GB, Ubuntu, card at 315 W | 0.2.0 with #15 | `tools/bench.py`. Writes 132 after a short question, 94 after 22K | [#16](https://github.com/AlienTekOrigin/Pyroclast/issues/16), tuukka-miettinen |
 |  | 7,097 (66K) | Unsloth UD-Q4_K_XL | Ryzen 7 5800X3D, 128 GB, Windows | 0.4.1 with #25, part of 0.5.0 | `bench`. 500,000 tokens: 6,636 | [#25](https://github.com/AlienTekOrigin/Pyroclast/issues/25), noctrex |
@@ -103,9 +108,11 @@ Fastest writing first; reports with reading only are at the end.
 | **130** | 4,869 (16K) | GSQ-RCO IQ3_S | Ryzen 7 5800X3D, 64 GB DDR4, Windows 11 | 0.5.12 with #82, part of 0.6.2 | `tune`, three rounds: 123, 133 and 130 | [#82](https://github.com/AlienTekOrigin/Pyroclast/issues/82), ppkrol |
 | **123** | 4,795 (8K) | Unsloth UD-Q4_K_XL | Ryzen 7 5800X3D, 64 GB DDR4, Windows 11 | 0.5.12 | own script. A chat of 476,344 tokens: reads 3,956, writes 78 to 98 | [#75](https://github.com/AlienTekOrigin/Pyroclast/issues/75), ppkrol |
 | **121** | 4,892 (32K) | CreeJee Heretic, UD-Q4_K_XL | Ryzen 7 5800X3D, 64 GB DDR4, Windows 11 | 0.5.12 | own script | [#75](https://github.com/AlienTekOrigin/Pyroclast/issues/75), ppkrol |
+| **120 to 159** | 4,410 (16K) | Uncensored, MXFP4 | Ryzen 7 5800X3D, 64 GB DDR4, Windows 11 | 0.6.3 | own script, no thinking: English prose 144, Polish prose 159, new code 120, JSON 156 | [#130](https://github.com/AlienTekOrigin/Pyroclast/issues/130), ppkrol |
 | **114** | 4,222 (16K) | official MXFP4 | Ryzen 5 7600, 187 GB DDR5, Fedora | 0.2.0 with #14, part of 0.2.2 | `tools/bench.py`. Writes 123 after a short question, 109 after 16K | [#14](https://github.com/AlienTekOrigin/Pyroclast/issues/14), kpolo528491 |
 | **112** | 3,589 (16K) | MXFP4 | Ryzen 9 5950X, 128 GB DDR4, Linux | before 0.1.0 | `tools/bench.py`. Writes 127 after a short question, 110 after 16K | [#4](https://github.com/AlienTekOrigin/Pyroclast/issues/4), tanc |
 | **110** |  | file not named | DDR4-2666 | not named, 24 December | at 256K. At 512K: 98.7 | [#52](https://github.com/AlienTekOrigin/Pyroclast/issues/52), mimimiflapjack-gif |
+| **110 to 145** | 4,356 (16K) | GSQ-RCO IQ3_S | Ryzen 7 5800X3D, 64 GB DDR4, Windows 11 | 0.6.3 | own script, no thinking: English prose 139, Polish prose 144, new code 110, JSON 145 | [#130](https://github.com/AlienTekOrigin/Pyroclast/issues/130), ppkrol |
 | **91** | 4,088 (16K) | MXFP4 | Ryzen 7 5700X, 92 GB, Ubuntu, card at 315 W | 0.2.0 with #15 and #17 to #20 | `tools/bench.py`. Writes 118 after a short question, 93 after 16K | [#20](https://github.com/AlienTekOrigin/Pyroclast/issues/20), tuukka-miettinen |
 | **19** |  | MXFP4 | Ryzen AI 9 365, 48 GB, Windows 11, card outside the PC over OCuLink | 0.6.1 | one answer of 160 tokens right after the start, limited to 20 GB of RAM, 5,696 experts on the SSD | [#101](https://github.com/AlienTekOrigin/Pyroclast/issues/101), Cosyurt |
 |  | 4,973 (66K) | MXFP4 | Ryzen 7 5800X3D, 128 GB, Windows | 0.4.1 with #25, part of 0.5.0 | `bench`. 500,000 tokens: 3,535. 1,000,000 tokens: 2,581 | [#25](https://github.com/AlienTekOrigin/Pyroclast/issues/25), noctrex |
@@ -120,6 +127,8 @@ Fastest writing first; reports with reading only are at the end.
 | **154** | 582 (262K) | INT4 | Ryzen 9 9950X3D, 96 GB, Windows 11 | 0.5.2 with #40, part of 0.6.2 | `bench`: writes after 40K tokens, reads 262K | [#40](https://github.com/AlienTekOrigin/Pyroclast/issues/40), noctrex |
 | **154** | 1,505 (8K) | INT4 | Ryzen AI 9 365, 48 GB, Windows 11, card outside the PC over OCuLink | 0.5.9 writing, 0.6.1 reading | one answer of 822 tokens. A short correction of code: 419. A prompt of 130,010 tokens: reads 954 | [#102](https://github.com/AlienTekOrigin/Pyroclast/issues/102), Cosyurt |
 | **96** | 1,327 (2K) | Unbound Q4_K_M | Ryzen 7 5800X3D, 64 GB DDR4, Windows 11 | 0.5.12 | own script. Part of it probably lay in RAM, [fixed in 0.6.1](https://github.com/AlienTekOrigin/Pyroclast/issues/79) | [#75](https://github.com/AlienTekOrigin/Pyroclast/issues/75), ppkrol |
+| **57 to 224** | 1,478 (2K) | Unsloth UD-Q4_K_XL | Ryzen 7 5800X3D, 64 GB DDR4, Windows 11 | 0.6.3 | own script, no thinking: English prose 88, Polish prose 57, new code 163, JSON 224 | [#130](https://github.com/AlienTekOrigin/Pyroclast/issues/130), ppkrol |
+| **53 to 176** | 1,473 (2K) | Unbound Q4_K_M | Ryzen 7 5800X3D, 64 GB DDR4, Windows 11 | 0.6.3 | own script, no thinking: English prose 67, Polish prose 53, new code 139, JSON 176 | [#130](https://github.com/AlienTekOrigin/Pyroclast/issues/130), ppkrol |
 |  | 1,374 (33K) | UD-Q4_K_XL | Linux, card at 300 W | 0.6.23 | `bench`, one round. Unbound Q4_K_M: 1,347 | [#107](https://github.com/AlienTekOrigin/Pyroclast/issues/107), fritanga |
 
 ### RX 7900 XT
@@ -220,6 +229,7 @@ Fastest writing first; reports with reading only are at the end.
 | Writes | Reads up to | File | PC | Pyroclast | How it was measured | Report |
 | ---: | ---: | --- | --- | --- | --- | --- |
 | **110** | 2,328 (32K) | Unsloth UD-Q4_K_XL | Ryzen 7 5800X3D, 96 GB, Windows 10 | 0.2.0, branch rdna2 | `bench`. After 32K: writes 92 | [#26](https://github.com/AlienTekOrigin/Pyroclast/issues/26), maxrightgame |
+| **107** | 1,303 | Unsloth UD-IQ4_NL | Ryzen 7 5700X, 64 GB DDR4, Ubuntu | 0.6.3 with `lto = "fat"` | 56 requests of an agent, up to 160,000 tokens long | [#128](https://github.com/AlienTekOrigin/Pyroclast/issues/128), de0rc |
 
 **NemoChonk Nano 95B**
 
@@ -242,6 +252,12 @@ Fastest writing first; reports with reading only are at the end.
 ### RX 6800M
 
 12 GB, RDNA 2, in laptops
+
+**Qwen4 35B-A3B**
+
+| Writes | Reads up to | File | PC | Pyroclast | How it was measured | Report |
+| ---: | ---: | --- | --- | --- | --- | --- |
+| **66** | 1,444 (8K) | QUASAR Q5_K_M | Laptop, Ryzen 9 5900HX, 32 GB DDR4, openSUSE Leap 16 | 0.6.25 | `bench`, middle one of three rounds: 57.8, 66.4 and 78.5. Word table on the SSD | [#125](https://github.com/AlienTekOrigin/Pyroclast/issues/125), mamei16 |
 
 **NemoChonk Nano 95B**
 

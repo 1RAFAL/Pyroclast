@@ -404,7 +404,7 @@ fn made_up(kind: usize, n: usize, next: &mut impl FnMut() -> u64) -> (Vec<u8>, V
     let [a, b] = mix::types(kind);
     let v = all.chunks_exact_mut(size).map(|e| {
         let ((x, v), (y, w)) = (mix::random(a, mix::N, next), mix::random(b, mix::N, next));
-        unsafe { mix::pack_first(a, a, &x, e.as_mut_ptr()); mix::pack_second(b, b, &y, e.as_mut_ptr().add(mix::second_at(kind))); }
+        unsafe { mix::pack_first(a, a, &x, e.as_mut_ptr(), 0..3); mix::pack_second(b, b, &y, e.as_mut_ptr().add(mix::second_at(kind)), 0..3); }
         [v, w]
     }).collect();
     (all, v)
@@ -935,7 +935,7 @@ fn iq_test_of(more: bool) -> Result<(), String> {
                 let ty = iq::types(k)[i];
                 let (file, v) = iq::made_up(ty, &mut small);
                 w.extend(v.into_iter().map(|v| v as f32));
-                unsafe { iq::pack(i, ty, &file, e.add(at)) };
+                unsafe { iq::pack(i, ty, &file, e.add(at), 0..3) };
             }
         }
         let room = hip::malloc(b.len());

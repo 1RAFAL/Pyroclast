@@ -40,6 +40,13 @@ pub fn parts_of(e: *mut u8, kind: usize, which: usize) -> [*mut u8; 4] { kq::par
 /// Where the 32 weights from weight `i` of a matrix on go.
 #[inline] pub fn seat(which: usize, i: usize) -> usize { let (k, rows) = if which < 2 { (H, M) } else { (M, H) }; place_in(rows, i / k, i % k / 32, k / 32) }
 
+/// The same for the 256 weights from there on, which may end in the next row.
+#[inline] pub fn seats(which: usize, i: usize) -> [usize; 8] {
+    let (k, rows) = if which < 2 { (H, M) } else { (M, H) };
+    let (r, c, kb) = (i / k, i % k / 32, k / 32);
+    std::array::from_fn(|j| if c + j < kb { place_in(rows, r, c + j, kb) } else { place_in(rows, r + 1, c + j - kb, kb) })
+}
+
 unsafe fn matrix<const TY: u32>(p: *const u8) -> Matrix<TY> { Matrix { m: p, n: N, ext: p.add(ext_of(TY, N)) as _ } }
 /// `$f` with the matrix at `$p`, whose format is `$ty` and which has `$kb` blocks of 32 columns.
 macro_rules! with { ($f:ident, $ty:expr, $kb:expr, $p:expr, $($a:expr),*) => { match $ty {
@@ -92,6 +99,9 @@ mod tests {
             assert!(types(k) == [a, b, c] && k < 1 << 16 && k >= kq::KINDS.len());
         } } }
         assert_eq!(kind([Q4_K, Q4_K, crate::gguf::IQ2_XS]), None);
+    }
+    #[test] fn seats_of_a_block() {
+        for which in 0..3 { for i in (0..N).step_by(256) { assert_eq!(seats(which, i), std::array::from_fn(|j| seat(which, i + j * 32)), "{which}, {i}"); } }
     }
     #[test] fn two_bits_fit_in_four() {
         let b: Vec<u8> = (0..4).flat_map(|b| crate::gguf::f32_to_f16(0.5 + b as f32).to_le_bytes().into_iter().chain((0..16).map(move |i| (i * 37 + b * 11) as u8))).collect();

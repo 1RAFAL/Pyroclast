@@ -92,6 +92,10 @@ select { padding: 6px 10px; max-width: 100%; }
 .note:empty { display: none; }
 
 .past-minute { display: block; width: 100%; height: 110px; }
+#learnt { display: block; width: 100%; height: 190px; }
+#learnt + p { margin: 14px 0 10px; }
+#learnt-there .old i { background: var(--rust); }
+#learnt-there + p { margin-top: 12px; }
 
 #verdict strong { color: var(--title); }
 #verdict.good strong { color: var(--flame); }

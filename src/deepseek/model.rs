@@ -33,7 +33,8 @@ pub const TABLES: [usize; 2] = [1, 14];
 /// Room for any expert of the usual formats: whole pages, so that places can be page-locked.
 pub const SLOT: usize = super::experts::USUAL.next_multiple_of(4096);
 /// In how many pieces an expert is read from the SSD: when it is needed at once, and when many are.
-const PIECES: [u8; 2] = [6, 3];
+/// The more pieces are on their way at a time, the more a drive delivers: with 24 the wait for an expert is a fifth shorter than with 6.
+const PIECES: [u8; 2] = [24, 3];
 
 // A matrix is held in one of two ways. In the format its place usually has (that of the first files there were): as the kernels for it want
 // it. In any other: as in qwen4/any.rs, or as in the file if it has 16 bits per number, with the format's number in the lower bits of its
@@ -507,9 +508,9 @@ impl Model {
     fn kinds(&self) -> Vec<Kind> { self.blocks.iter().map(|b| b.kind).collect() }
     /// Loads the experts into `places` places in RAM; the ones with an address in `direct` end up there, in VRAM, and only there.
     /// Those in `skip` stay on the SSD.
-    pub fn load_experts(&mut self, g: &Gguf, threads: usize, places: usize, direct: Vec<Ptr>, skip: &[bool]) -> Result<(), String> {
+    pub fn load_experts(&mut self, g: &Gguf, threads: usize, (sizes, places): (crate::store::Sizes, usize), direct: Vec<Ptr>, skip: &[bool]) -> Result<(), String> {
         let (t, all) = (std::time::Instant::now(), direct.len());
-        let (sizes, class) = (self.places(), (0..all).map(|e| self.class(e)).collect());
+        let class = (0..all).map(|e| self.class(e)).collect();
         let group = sizes.group() * if places < all { 1 } else { 8 };
         self.store = Store::sized(sizes, class, places, group, 3, direct, skip.contains(&true))?;
         mem::told(self.store.sizes.at(self.store.locked), self.store.places - self.store.locked, t);
@@ -518,17 +519,21 @@ impl Model {
             self.source = Some(g.twin()?);
             self.store.pieces = PIECES;
             self.names = (0..BLOCKS * 3).map(|i| exps(i / 3, i % 3)).collect();
+        }
+        // in small portions if RAM is short, and only what does not stay on the SSD
+        if places < all {
+            let n = if self.store.on_ssd { 1 } else { self.store.sizes.at_once(threads) };
             jobs = jobs.into_iter().flat_map(|j| match j {
-                Job::Experts { b, which, e0, e1 } => (e0..e1).filter(|e| !skip[b * EXPERTS + e]).map(|e| Job::Experts { b, which, e0: e, e1: e + 1 }).collect(),
+                Job::Experts { b, which, e0, e1 } => (e0..e1).step_by(n).filter(|e| !skip[b * EXPERTS + e]).map(|e| Job::Experts { b, which, e0: e, e1: (e + n).min(e1) }).collect(),
                 j => vec![j],
             }).collect();
         }
         run_all(g, jobs, threads, &self.store, &self.kinds(), std::ptr::null_mut(), places < all)
     }
-    /// Loads part `which` of expert `id` into its place in RAM, by itself: halves of its three matrices, then whole ones (see PIECES).
+    /// Loads part `which` of expert `id` into its place in RAM, by itself: eighths of its three matrices, then whole ones (see PIECES).
     pub fn load_part(&self, g: &Gguf, id: usize, which: usize, buf: &mut Aligned, s: &Stream) -> Result<(), String> {
-        let small = PIECES[0] as usize;
-        let (m, from, n) = if which < small { (which / 2, which % 2 * (N / 2), N / 2) } else { (which - small, 0, N) };
+        let (small, each) = (PIECES[0] as usize, PIECES[0] as usize / 3);
+        let (m, from, n) = if which < small { (which / each, which % each * (N / each), N / each) } else { (which - small, 0, N) };
         let (b, e) = (id / EXPERTS, id % EXPERTS);
         let (kind, t) = (self.blocks[b].kind, g.tensor(&self.names[b * 3 + m])?);
         let d = g.read(t, e * N + from, n, buf)?;
