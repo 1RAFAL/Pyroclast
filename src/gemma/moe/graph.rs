@@ -81,7 +81,7 @@ impl SpillKernels { fn new(_: &Module) -> SpillKernels { SpillKernels } }
 kernels! {
     d_table d_token d_copy d_flag d_stamp s_adjust s_max s_gum s_sum s_pick t_hist t_pick t_count t_emit m_sum m_pick
     a_prep_near a_near a_join_near a_join_near_f a_prep_far a_prep_far_i8 a_prep_far_k6 a_prep_far_q4 a_far a_far_i8 a_far_k6 a_far_q4 p_far p_far_i8 p_far_k6 p_far_q4 a_join_far a_join_far_back a_join_far_f a_join_far_back_f
-    g_words p_router d_split p_split d_route d_ffn2 d_close p_close d_enter p_enter p_mul p_dense1 p_route p_expert1 p_expert2 p_ring
+    g_words p_router d_split p_split d_route d_ffn2 d_close p_close d_enter p_enter p_mul p_mul_wide p_dense1 p_route p_expert1 p_expert2 p_ring
 }
 batch_kernels! { d_mul_2816 d_mul_4096 d_mul_8192 d_qkv d_side d_half }
 
@@ -186,7 +186,12 @@ impl Engine {
     /// The same for a prompt, whose inputs are f16.
     fn gemm(&self, m: &Mat, x: Ptr, y: Ptr, t: usize, stride: usize) {
         let (g, rows) = hip::tiles(t, m.n);
-        self.main.launch(self.k.p_mul, g, 128, &PMulA { w: m.w, x, y, t: t as i32, k: m.k as i32, n: m.n as i32, stride: stride as i32, fmt: m.ty as i32, rows: rows as i32 });
+        let (g, look, th) = match (m.k > H, rows) {        // `tiles` counts 128 rows a group, p_mul_wide takes 256
+            (false, _) => (g, self.k.p_mul, 128),
+            (true, true) => ((g.0.div_ceil(2), g.1), self.k.p_mul_wide, 256),
+            (true, false) => ((g.0, g.1.div_ceil(2)), self.k.p_mul_wide, 256),
+        };
+        self.main.launch(look, g, th, &PMulA { w: m.w, x, y, t: t as i32, k: m.k as i32, n: m.n as i32, stride: stride as i32, fmt: m.ty as i32, rows: rows as i32 });
     }
     /// The best tokens of `t` rows of logits, for a draw.
     fn top(&self, v: Ptr, out: Ptr, stride: usize, n0: usize, inc: usize, t: usize) {
