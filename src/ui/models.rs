@@ -231,11 +231,12 @@ fn only(g: &Gguf, end: &str, formats: &[u32]) -> Result<(), String> {
 mod tests {
     use super::*;
     /// A file with an architecture and a tensor, or one that is no GGUF at all.
-    fn write(p: &Path, arch: &str) {
+    fn write(p: &Path, arch: &str) { with(p, "general.architecture", arch) }
+    fn with(p: &Path, key: &str, value: &str) {
         let mut b = b"GGUF".to_vec();
         b.extend(3u32.to_le_bytes()); b.extend(1u64.to_le_bytes()); b.extend(1u64.to_le_bytes());
         let text = |b: &mut Vec<u8>, s: &str| { b.extend((s.len() as u64).to_le_bytes()); b.extend(s.as_bytes()); };
-        text(&mut b, "general.architecture"); b.extend(8u32.to_le_bytes()); text(&mut b, arch);
+        text(&mut b, key); b.extend(8u32.to_le_bytes()); text(&mut b, value);
         text(&mut b, "a.weight"); b.extend(1u32.to_le_bytes()); b.extend(4u64.to_le_bytes()); b.extend(gguf::F8.to_le_bytes()); b.extend(0u64.to_le_bytes());
         b.resize(b.len().next_multiple_of(32) + 4, 0);
         std::fs::write(p, b).unwrap();
@@ -250,6 +251,24 @@ mod tests {
         assert_eq!(part("a-b-00002-of-00003.gguf"), ("a-b", 2, 3));
         assert_eq!(part("a-of-b.gguf"), ("a-of-b", 1, 1));
         assert_eq!(part("é-00001-of-00002.GGUF"), ("é", 1, 2));
+    }
+    /// The page asks for every model. Once the family of the first one was taken for all of them.
+    #[test] fn each_model_has_its_own_picture_reader() {
+        let d = std::env::temp_dir().join(format!("pyroclast-ui-{}-eyes", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        for (name, words, reader) in [("a", "joyai-llm", "deepseek41v"), ("b", "qwen35", "qwen3vl_merger"), ("c", "llama4", "muse-glimmer-1.5"), ("d", "qwen35", "")] {
+            let dir = d.join(name).join("it"); // the engine also looks one folder up
+            std::fs::create_dir_all(&dir).unwrap();
+            with(&dir.join("model.gguf"), "tokenizer.ggml.pre", words);
+            if !reader.is_empty() { with(&dir.join("mmproj-model.gguf"), "clip.projector_type", reader); }
+        }
+        for (name, want) in [("a", true), ("b", true), ("c", true), ("a", true)] {
+            let found = crate::eyes_file(&args(&d.join(name).join("it").join("model.gguf").to_string_lossy()).unwrap());
+            assert_eq!(found.is_some_and(|f| f.starts_with(d.join(name))), want, "{name}");
+        }
+        let none = crate::eyes_file(&args(&d.join("d").join("it").join("model.gguf").to_string_lossy()).unwrap());
+        assert!(none.is_none_or(|f| !f.starts_with(d.join("d"))));
+        let _ = std::fs::remove_dir_all(&d);
     }
     #[test] fn finds_models_and_says_what_is_wrong() {
         let d = std::env::temp_dir().join(format!("pyroclast-ui-{}-scan", std::process::id()));

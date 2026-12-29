@@ -127,8 +127,12 @@ fn gpu_wanted(a: &Args) -> Result<Option<usize>, String> { a.str("gpu").map(|_| 
 
 /// What the model is by its header, which is read once, and whether it is Qwen3.8-Flash-Next. A finetune's name need not tell.
 fn family_guess(a: &Args) -> (tok::Family, bool) {
-    static SEEN: std::sync::OnceLock<Option<(tok::Family, bool)>> = std::sync::OnceLock::new();
-    if let Some(f) = SEEN.get_or_init(|| { let g = gguf::Gguf::open(&model_dir(a).ok()?).ok()?; Some((tok::Family::of(&g), is_next(&g))) }) { return *f; }
+    // file by file: the page asks about every model there is, not only about the one that runs
+    static SEEN: std::sync::Mutex<std::collections::BTreeMap<PathBuf, (tok::Family, bool)>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+    if let Ok(m) = model_dir(a) {
+        let known = SEEN.lock().unwrap().get(&m).copied();
+        if let Some(f) = known.or_else(|| gguf::Gguf::open(&m).ok().map(|g| (tok::Family::of(&g), is_next(&g)))) { SEEN.lock().unwrap().insert(m, f); return f; }
+    }
     let m = model_dir(a).map_or(String::new(), |m| m.to_string_lossy().to_lowercase());
     (if m.contains("qwen") { tok::Family::Qwen } else if m.contains("muse") { tok::Family::Muse } else if m.contains("deepseek") { tok::Family::DeepSeek } else { tok::Family::Tekken }, m.contains("flash-next"))
 }
