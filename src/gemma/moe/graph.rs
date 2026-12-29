@@ -158,9 +158,10 @@ impl Engine {
             kv: self.opt.kv, keys: [self.attn(near, (self.window(near), SRING), 0, 0, pos, 1), self.attn(far, (0, SRING), 0, 0, pos, 1)],
         };
         let mut all = 1.0;
-        let r = m.draft.as_ref().unwrap().guess(&lent, input, pos, most, sp, &us, &mut |i, sure| { all *= self.trust[i][bin(sure)]; all >= self.opt.bar });
+        let (ids, out, refused) = m.draft.as_ref().unwrap().guess(&lent, input, pos, most, sp, &us, &mut |i, sure| { all *= self.trust[i][bin(sure)]; all >= self.opt.bar });
+        self.refused = refused;
         self.stamp("draft model");
-        r
+        (ids, out)
     }
     fn uncut(&self, now: usize, t: usize) -> usize { pieces(&self.pictures, now, t, usize::MAX / 2).first().map_or(t, |p| p.1) }
     fn prompt_pairs(&mut self, _: &[u32], _: usize, _: usize) {}

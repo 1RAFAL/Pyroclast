@@ -85,7 +85,7 @@ def slots_test():
     cities = [json.loads(o["calls"][0]["function"]["arguments"]).get("city") if o["calls"] else None for o in r[:-1]]
     check("tool calls beside other answers", [(c or "").split(",")[0] for c in cities] == towns[:max(1, n - 1)] and right(r[-1], 7) and not r[-1]["calls"], f"asked for {cities}; the count beside them is right: {right(r[-1], 7)}")  # "Rome, Italy" is right too
     # a short question while a long prompt is read, and answers go on meanwhile
-    long = "".join(f"Line {i}: value {i * 7919 % 10007}.\n" for i in range(4000))
+    long = "".join(f"Line {i}: value {i * 7919 % 10007}.\n" for i in range(min(4000, room // 20)))
     res = {}
     a = threading.Thread(target=lambda: res.__setitem__("long", crowd([{"messages": [u("Notes.\nThe password is violet-harbour-52.\n" + long + "What is the password? Only the password.")], **quiet}])[0])); a.start(); time.sleep(0.6)
     o = crowd([count(3, 20)])[0]; a.join()
@@ -275,9 +275,15 @@ check("a tool call is still possible instead", s["finish"] == "tool_calls" and j
 # penalties; with Gemma the scores of all other words can be below zero here, and then a division alone never makes one of them the best:
 # it gets a little help, which alone (`weak`) is not enough. How soon the two together stop it depends on the file: with 26B in 8 bits after 86 words
 strong, little = (5, {"frequency_penalty": 0.1}) if arch == "gemma" else (1.8, {})
+tale = {"messages": [u("Write a story of about 300 words about a lighthouse keeper who finds a letter.")], "temperature": 0, "max_tokens": 400, "reasoning_effort": "none"}
+kept = lambda: (lambda t: t["draft_n_accepted"] / t["predicted_n"])(post(tale)[1]["timings"])  # the share of words that were guessed ahead
+before = kept()
 echo = {"messages": [u("Write the word echo 150 times, separated by spaces. Nothing else.")], "temperature": 0, "max_tokens": 200, "reasoning_effort": "none"}
 n = {k: text(post({**echo, **x})[1]).split().count("echo") for k, x in {"none": {}, "zero": {"frequency_penalty": 0, "repeat_penalty": 1}, "frequency": {"frequency_penalty": 1.5}, "presence": {"presence_penalty": 2}, "weak": little, "repeat": {"repeat_penalty": strong, **little}, "vllm": {"repetition_penalty": strong, **little}}.items()}
 check("penalties stop repetition, zero changes nothing", n["none"] == n["zero"] > 80 and n["weak"] > 80 and n["frequency"] < 60 and max(n["repeat"], n["vllm"]) < (0.7 * n["weak"] if arch == "gemma" else 60), str(n))
+# under penalties most guesses are wrong, and the model trusts them less; it must find back
+kept(); after = kept()
+check("guesses ahead come back after penalties", after > 0.6 * before, f"{before:.0%} of the words before, {after:.0%} after")
 
 # pictures
 def picture(w, h, colour):

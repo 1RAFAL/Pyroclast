@@ -1,22 +1,27 @@
-// The engine for Gemma 4 31B: one sequence, one GPU, every weight in VRAM. Its frame is that of src/muse/engine.rs.
+// The engine for Gemma 4 31B: one GPU, every weight in VRAM. Its frame is that of src/muse/engine.rs. Several chats at once: chats.rs.
 //
 // Writing: a pass runs up to WIDEST tokens at once, the last real one and guesses for those after it. Reading the weights takes the
 // time, not the tokens, so guesses are nearly free. The model draws its own token at every position; a guess only counts if it is
 // that very token, so guessing changes the speed and never the text.
-// Five of six layers see the last WINDOW tokens only and keep them in a ring; going back further takes a checkpoint in RAM.
+// Five of six layers see the last WINDOW tokens only and keep them in a ring; going back further takes a checkpoint in RAM. Every chat has
+// such rings, 0.8 GiB. A prompt's chunk needs more positions, but of one layer at a time: that ring is there once, for all layers and chats.
+#[path = "chats.rs"]
+mod chats;
+use chats::{Chat, Part, Writing};
 use super::super::draft::{self, Draft};
 use super::super::eyes::Eyes;
 use super::super::kvq::{self, Form};
-use super::super::{far, pieces, room_to_step, tops, units, Attn, FAR, GROUP, NEAR, UNITS, VOCAB, WINDOW};
+use super::super::{far, pieces, cut, room_to_step, tops, units, Attn, Spans, FAR, GROUP, NEAR, UNITS, VOCAB, WINDOW};
 use super::model::*;
 use crate::grammar::Rules;
 use crate::hip::{self, Event, Kernel, Module, Ptr, Relay, Stream};
 use crate::mem;
+use crate::muse::engine::{chats::Pays, uniform};
 use crate::muse::mixed;
 use crate::muse::model::Mat;
 use crate::picture::{Picture, Reader};
 use crate::qwen4::engine::{pick, Lookup, Repeats};
-use crate::run::{Head, Options, Part as Piece, ProgressCallback, Sampling, Stats};
+use crate::run::{Head, Options, Part as Piece, Pen, ProgressCallback, Sampling, Stats, Told};
 use crate::tok::gemma::IMG;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
 use std::sync::Arc;
@@ -36,7 +41,8 @@ const MIDDLE_SCALE: f32 = 16.0; // 1 / MID in kernels/gemma.cpp
 const SLOT: usize = KV[0] * NEAR * 2; // bytes of the keys, and of the values, of one position in a layer near
 const FULL_LAYERS: usize = LAYERS / 6;
 const SLIDING: usize = LAYERS - FULL_LAYERS;
-const HELD: usize = (WINDOW + 32) * 2 * SLOT * SLIDING; // bytes of a checkpoint
+const RING: usize = WINDOW + 32; // positions a chat keeps in a layer near: the window, a pass, and what the blocks of 16 take
+const HELD: usize = RING * 2 * SLOT * SLIDING; // bytes of a checkpoint
 const MARKS: usize = 3; // checkpoints at most, unless asked for otherwise: each takes 0.8 GiB of RAM
 
 // Streamed full-context KV: 4096-position blocks, a power-of-two window in VRAM, older blocks in page-locked RAM.
@@ -52,11 +58,12 @@ fn full_index(layer: usize) -> usize { layer / 6 }
 #[repr(C)] #[derive(Clone, Copy)] struct Turn { y: Ptr, wy: Ptr, h: Ptr, wx: Ptr, x: Ptr, scale: f32, parts: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Top { v: Ptr, hist: Ptr, meta: Ptr, cnt: Ptr, out: Ptr, stride: i32, n0: i32, inc: i32, level: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Sample { logits: Ptr, red: Ptr, list: Ptr, token: Ptr, out: Ptr, seq: u32, mode: i32, top_k: i32, inv_temp: f32, top_p: f32, min_p: f32, u: [f32; DRAWN] }
+#[repr(C)] #[derive(Clone, Copy)] struct RingA { from: Ptr, to: Ptr, fring: i32, tring: i32, pos: i32, words: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Adjust { logits: Ptr, list: Ptr, n: [i32; DRAWN], rep: f32 }
 #[repr(C, align(64))] struct Out { seq: AtomicU32, token: u32, overflow: u32, max_logit: f32 }
 
 macro_rules! kernels { ($($n:ident)*) => { struct Kernels { $($n: Kernel,)* } impl Kernels { fn new(m: &Module) -> Kernels { Kernels { $($n: m.get(stringify!($n)),)* } } } } }
-kernels! { d_mix d_mix_ffn d_mix8 d_mix8_ffn p_mix p_mix_ffn g_words g_turn a_prep_near a_near a_join_near t_hist t_pick t_count t_emit s_adjust s_max s_gum s_sum s_pick }
+kernels! { d_mix d_mix_ffn d_mix8 d_mix8_ffn p_mix p_mix_ffn g_words g_turn a_prep_near a_near a_join_near c_prep_near c_near c_join_near p_ring t_hist t_pick t_count t_emit s_adjust s_max s_gum s_sum s_pick }
 
 /// Buffers for one pass. The attention's result lies where the middle of the feed-forward is written later.
 struct Scratch { h: Ptr, x: Ptr, y: Ptr, mid: Ptr, part: Ptr, dots: Ptr, logits: Ptr, hist: Ptr, meta: Ptr, cnt: Ptr, list: Ptr, red: Ptr, token: Ptr, turns: Ptr }
@@ -74,14 +81,22 @@ pub struct Engine {
     eyes: Option<(Eyes, Stream, hip::Ferry)>,
     lent: (*mut u8, usize), // a copy in RAM of the weights where pictures are read, once there has been one
     tops: *mut i32, // of a prompt's tokens, see `tops`
-    last: Option<usize>, // the row of the last pass that ended with the chat's last token: what the model had in mind there is still in sc.x
+    last: Option<(u64, usize)>, // the pass that ended with the chat's last token, and its row: until the next pass, what the model had in mind there is in sc.x
+    runs: u64, // passes and chunks so far
     k: Kernels,
     _module: Module,
     main: Stream,
     sc: Scratch,
-    kv: Vec<(Ptr, Ptr)>, // keys and values of every layer
+    kv: Vec<(Ptr, Ptr)>, // keys and values of every layer, of the present chat
+    home: Vec<(Ptr, Ptr)>, // those of the first chat, from which `chats` finds the place of the others
+    chats: Vec<Chat>, // one per slot
+    cur: usize, // the present one, whose things are in the fields here
+    pays: [Pays; WIDEST + 1], // by the number of chats in a pass
+    pause: Option<Arc<AtomicBool>>,
+    after: usize, // tokens of a prompt that are read later, see `prepare_part`
+    pool: usize, // checkpoints that stay in use
     ctx: usize,
-    ring: usize,         // positions the layers with a window keep
+    wide: (Ptr, usize),  // the ring of a prompt's chunk, keys and then values, and its positions
     win: usize,          // streamed: blocks of full-context KV kept in VRAM; 0 = off
     win_mask: u32,
     first: usize,        // streamed: oldest full-context block in the window (0..first are in the spill)
@@ -99,6 +114,9 @@ pub struct Engine {
     stage_prefetched: usize,   // spilled blocks already copied for the next graph's far layer 0, or NO_PREFETCH
     form: Form,
     far: [Kernel; 4], // of the layers that see the whole chat, for this form: what makes ready, looks, adds up, and looks for a prompt
+    far_all: [Kernel; 3], // the first three for a pass of several chats
+    /// PYROCLAST_PROMPT=exact: prompts through the matrix products of writing, slower, to judge the faster ones by.
+    exact: bool,
     held: (usize, usize), // from .. to: the positions the rings hold now
     tokens: Vec<u32>,    // everything the caches have seen
     marks: Vec<Checkpoint>,
@@ -147,10 +165,17 @@ impl Engine {
             h: get(chunk * H * 4)?, x: get(chunk * H * 2)?, y: get(chunk * qkv(true).max(qkv(false)) * 4)?, mid: get(chunk * MIDDLE * 2)?, part: get(part)?, dots: get(part / NEAR * 2)?,
             logits: get(WIDEST * LOGITS * 4)?, hist: get(WIDEST * 2048 * 4)?, meta: get(WIDEST * 16)?, cnt: get(WIDEST * 1024)?, list: get(WIDEST * 2048 * 4)?, red: get(WIDEST * 2048)?, token: get(256)?, turns: get(m.turns.len() * 8)?,
         };
-        let ring = (WINDOW + chunk + 32).next_multiple_of(16);
-        let mut kv = vec![(0, 0); LAYERS];
-        for (i, x) in kv.iter_mut().enumerate() { if !far(i) { *x = (get(ring * SLOT)?, get(ring * SLOT)?); } }
         let gib = |n: usize| n as f64 / (1u64 << 30) as f64;
+        let ring = (WINDOW + chunk + 32).next_multiple_of(16);
+        let wide = (get(2 * ring * SLOT)?, ring);
+        // Rings for every chat that is written at the same time, as long as enough room for their contexts is left
+        if opt.kv_spill > 0 && opt.slots > 1 { eprintln!("  --slots {}: not together with --kv-spill; one chat at a time", opt.slots); }
+        let asked = if opt.kv_spill > 0 { 1 } else { opt.slots.clamp(1, WIDEST) };
+        let left = |slots: usize| budget.saturating_sub(own.get() + slots * HELD).min(hip::mem_info().0.saturating_sub((256 << 20) + slots * HELD)) / (FULL_LAYERS * form.both());
+        let slots = (1..=asked).rev().find(|&s| s == 1 || left(s).min(m.ctx) >= (4096 * s).max(8192)).unwrap();
+        if slots < asked { eprintln!("  --slots {asked}: the graphics memory has room for {slots} at once; every chat takes {:.1} GiB besides its tokens. A smaller --reserve or --kv int8 makes more room", gib(HELD)); }
+        let mut kv = vec![(0, 0); LAYERS];
+        for (i, x) in kv.iter_mut().enumerate() { if !far(i) { *x = (get(slots * RING * SLOT)?, get(slots * RING * SLOT)?); } }
         let mib = |n: usize| n as f64 / (1u64 << 20) as f64;
         let room = budget.saturating_sub(own.get()).min(hip::mem_info().0.saturating_sub(256 << 20));
         let mut win = 0usize;
@@ -227,16 +252,19 @@ impl Engine {
         main.copy_h2d(sc.turns, m.turns.as_ptr() as _, m.turns.len() * 8);
         main.zero(sc.hist, WIDEST * 2048 * 4);
         // the kernels also read what lies before the window: it counts nothing, but must be numbers, even after a chat has come back to a new ring
-        for (i, x) in kv.iter().enumerate() { if !far(i) { main.zero(x.0, ring * SLOT); main.zero(x.1, ring * SLOT); } }
+        for (i, x) in kv.iter().enumerate() { if !far(i) { main.zero(x.0, slots * RING * SLOT); main.zero(x.1, slots * RING * SLOT); } }
+        main.zero(wide.0, 2 * ring * SLOT);
         main.sync();
-        let spare = (0..if opt.checkpoints == 16 { MARKS } else { opt.checkpoints.clamp(2, 8) }).map(|_| hip::try_host_alloc(HELD, false)).collect::<Result<Vec<_>, _>>()?;
-        let most = spare.len();
+        let pool = if opt.checkpoints == 16 { MARKS } else { opt.checkpoints.clamp(2, 8) }.max(if slots > 1 { 2 * slots } else { 0 });
+        let spare = (0..pool).map(|_| hip::try_host_alloc(HELD, false)).collect::<Result<Vec<_>, _>>()?;
         Ok(Engine {
-            draft, trust: [std::array::from_fn(|i| 0.05 + 0.1 * i as f32); draft::MOST], pictures: vec![], eyes: None, lent: (std::ptr::null_mut(), 0), tops: hip::try_host_alloc(chunk * 4, true)? as _, last: None, k, main, sc, kv, ctx, ring, win, win_mask, first: 0, spill_host, spill_blocks, spill_per_layer, spill_copy, spill_src: Relay::new(), spill_dst: Relay::new(), stage_bufs, kept, stage_ready: [Relay::new(), Relay::new()], stage_free: [Relay::new(), Relay::new()], stage_parity: 0, stage_prefetched: NO_PREFETCH,
-            form, far: { let n = kvq::NAMES[kvq::which(opt.kv)]; [module.get(&format!("a_prep_far{n}")), module.get(&format!("a_far{n}")), module.get(if n.is_empty() { "a_join_far" } else { "a_join_far_back" }), module.get(&format!("p_far{n}"))] }, _module: module, held: (0, 0), tokens: vec![], marks: vec![], spare, parked: vec![], clock: 0, splits: vec![],
+            home: kv.clone(), chats: (0..slots).map(|_| Chat::new(if slots == 1 { ctx } else { 0 })).collect(), cur: 0, pays: std::array::from_fn(Pays::new), pause: None, after: 0, pool, runs: 0, wide,
+            draft, trust: [std::array::from_fn(|i| 0.05 + 0.1 * i as f32); draft::MOST], pictures: vec![], eyes: None, lent: (std::ptr::null_mut(), 0), tops: hip::try_host_alloc(chunk * 4, true)? as _, last: None, k, main, sc, kv, ctx, win, win_mask, first: 0, spill_host, spill_blocks, spill_per_layer, spill_copy, spill_src: Relay::new(), spill_dst: Relay::new(), stage_bufs, kept, stage_ready: [Relay::new(), Relay::new()], stage_free: [Relay::new(), Relay::new()], stage_parity: 0, stage_prefetched: NO_PREFETCH,
+            form, far: { let n = kvq::NAMES[kvq::which(opt.kv)]; [module.get(&format!("a_prep_far{n}")), module.get(&format!("a_far{n}")), module.get(if n.is_empty() { "a_join_far" } else { "a_join_far_back" }), module.get(&format!("p_far{n}"))] },
+            far_all: { let n = kvq::NAMES[kvq::which(opt.kv)]; [module.get(&format!("c_prep_far{n}")), module.get(&format!("c_far{n}")), module.get(if n.is_empty() { "c_join_far" } else { "c_join_far_back" })] }, _module: module, exact: std::env::var("PYROCLAST_PROMPT").is_ok_and(|v| v == "exact"), held: (0, 0), tokens: vec![], marks: vec![], spare, parked: vec![], clock: 0, splits: vec![],
             h_ids: hip::try_host_alloc((ctx + WIDEST) * 4, true)? as _, outs: hip::try_host_alloc(WIDEST * 64, true)? as _, h_adjust: std::ptr::null_mut(),
             step: 0, ev: std::array::from_fn(|_| Event::new()), look: Lookup::default(), usual: 0..VOCAB as u32, cancel: Arc::default(), progress: None, progress_cache: 0,
-            opt: Options { chunk, checkpoints: most, park: opt.park.min(opt.ram.map_or(usize::MAX, |r| r / 2)), ..opt }, own: own.get(), m, stats: Stats::default(), times: [0.0; 6],
+            opt: Options { chunk, checkpoints: pool, park: opt.park.min(opt.ram.map_or(usize::MAX, |r| r / 2)), ..opt }, own: own.get(), m, stats: Stats::default(), times: [0.0; 6],
         })
     }
 
@@ -248,6 +276,10 @@ impl Engine {
         let a = self.mix_args(m, x, y, stride, n, scale, parts, bend);
         let rows = m.iter().map(|m| m.n).sum();
         assert_eq!(m[0].k / 32 % (8 * parts), 0, "columns would be left out");
+        if prompt && self.exact {
+            for from in (0..n).step_by(WIDEST) { self.main.launch(self.k.d_mix, (groups(rows, MIX_ROWS), 1), 256, &Formats { x: x + (from * m[0].k * 2) as Ptr, y: y + (from * stride * 4) as Ptr, t: (n - from).min(WIDEST) as i32, ..a }); }
+            return;
+        }
         if prompt { let (g, first) = hip::tiles(n, rows); return self.main.launch(self.k.p_mix, g, 128, &Formats { parts: 1 + first as i32, ..a }); }
         self.main.launch(if n <= NARROW { self.k.d_mix8 } else { self.k.d_mix }, (groups(rows, MIX_ROWS), parts as u32), 256, &a);
     }
@@ -259,13 +291,19 @@ impl Engine {
     /// gelu(gate x) * up x, the middle of the feed-forward.
     fn mix_ffn(&self, pair: &[Mat; 2], x: Ptr, y: Ptr, n: usize, prompt: bool) {
         let a = self.mix_args(pair, x, y, MIDDLE, n, 1.0, 1, false);
+        if prompt && self.exact {
+            for from in (0..n).step_by(WIDEST) { self.main.launch(self.k.d_mix_ffn, (groups(MIDDLE, MIX_ROWS), 1), 256, &Formats { x: x + (from * pair[0].k * 2) as Ptr, y: y + (from * MIDDLE * 2) as Ptr, t: (n - from).min(WIDEST) as i32, ..a }); }
+            return;
+        }
         if prompt { let (g, first) = hip::tiles(n, 2 * MIDDLE); return self.main.launch(self.k.p_mix_ffn, g, 128, &Formats { parts: 1 + first as i32, ..a }); }
         self.main.launch(if n <= NARROW { self.k.d_mix8_ffn } else { self.k.d_mix_ffn }, (groups(MIDDLE, MIX_ROWS), 1), 256, &a);
     }
     /// One pass over the `n` tokens whose ids are at `ids`, from position `pos` on. Afterwards sc.x has the input of the output
-    /// head, unless `blind`: then only the caches are of interest.
-    fn graph(&mut self, ids: Ptr, pos: usize, n: usize, prompt: bool, blind: bool) {
+    /// head, unless `blind`: then only the caches are of interest. `chats`: the tokens belong to several chats, and `pos` means nothing.
+    fn graph(&mut self, ids: Ptr, pos: usize, n: usize, prompt: bool, blind: bool, chats: Option<&[Part]>) {
+        self.runs += 1;
         let parity = self.stage_parity & 1;
+        let spans = chats.map(|c| cut(&c.iter().map(|p| (p.at, p.n, p.pos, p.slot)).collect::<Vec<_>>()));
         let (m, s, k, sc) = (&self.m, &self.main, &self.k, &self.sc);
         let t = n as u32;
         let turn = |y: Ptr, wy: Ptr, wx: Ptr, scale: f32, parts: usize| s.launch(k.g_turn, (t, 1), 192, &Turn { y, wy, h: sc.h, wx, x: sc.x, scale, parts: if prompt { 1 } else { parts as i32 } });
@@ -303,11 +341,15 @@ impl Engine {
                     self.stage_prefetched = self.first;
                 }
             }
-            let a = Attn { tops: if seen && !f { p(self.tops) } else { 0 }, ..self.keys(i, old, pos, n) };
+            if let Some(spans) = &spans { self.look_all(i, n, spans); } else {
+            let mut a = Attn { tops: if seen && !f { p(self.tops) } else { 0 }, ..self.keys(i, old, pos, n) };
+            if prompt && !f { (a.k, a.v, a.ring) = (self.wide.0, self.wide.0 + (self.wide.1 * SLOT) as Ptr, self.wide.1 as i32); self.rings(i, pos, true); }
             let d = if f { FAR } else { NEAR };
             s.launch(if f { self.far[0] } else { k.a_prep_near }, ((qkv(f) / d) as u32, t), d as u32, &a);
             if blind && i + 1 == LAYERS { return; }
             self.look(&a, f, n, prompt);
+            if prompt && !f { self.rings(i, pos + n, false); }
+            }
             self.mix(&[b.out], sc.mid, sc.y, H, n, 1.0, prompt, false);
             turn(sc.y, b.post, b.ffn_norm, 1.0, 1);
             self.mix_ffn(&b.pair, sc.x, sc.mid, n, prompt);
@@ -318,8 +360,17 @@ impl Engine {
     /// The arguments of layer `i`'s attention for `n` tokens from `pos` on. `old`: where the blocks are that have left the window.
     fn keys(&self, i: usize, old: Ptr, pos: usize, n: usize) -> Attn {
         let (f, b, sc) = (far(i), &self.m.blocks[i], &self.sc);
-        let ring = if !f { self.ring } else if self.win > 0 { self.win * KV_POS } else { self.ctx };
+        let ring = if !f { RING } else if self.win > 0 { self.win * KV_POS } else { self.ctx };
         Attn { y: sc.y, wq: b.q_norm, wk: b.k_norm, turns: sc.turns + if f { NEAR as Ptr / 2 * 8 } else { 0 }, k: self.kv[i].0, v: self.kv[i].1, part: sc.part, dots: sc.dots, x: sc.mid, tops: 0, old, step: (KV_POS * self.form.both()) as i64, kstep: (KV_POS * self.form.k) as i64, vstep: (KV_POS * self.form.v) as i64, pos: pos as i32, window: if f { 1 << 30 } else { WINDOW as i32 }, ring: ring as i32, t: n as i32, unit: 0, u0: 0, parts: 1, first: if f { (self.first * KV_POS) as i32 } else { 0 } }
+    }
+    /// Copies what a layer near needs to go on from `pos` between the chat's ring and a prompt's: `there`, or back.
+    fn rings(&self, i: usize, pos: usize, there: bool) {
+        let from = pos.saturating_sub(WINDOW) / 16 * 16;
+        if pos == from { return; }
+        for (own, wide) in [(self.kv[i].0, self.wide.0), (self.kv[i].1, self.wide.0 + (self.wide.1 * SLOT) as Ptr)] {
+            let ((f, fr), (t, tr)) = if there { ((own, RING), (wide, self.wide.1)) } else { ((wide, self.wide.1), (own, RING)) };
+            self.main.launch(self.k.p_ring, (groups(pos - from, 4), 1), 256, &RingA { from: f, to: t, fring: fr as i32, tring: tr as i32, pos: from as i32, words: (SLOT / 4) as i32 });
+        }
     }
     /// Attention of `n` tokens whose queries, keys and values are ready.
     fn look(&self, a: &Attn, f: bool, n: usize, prompt: bool) {
@@ -337,7 +388,7 @@ impl Engine {
     }
     /// The scores of up to WIDEST tokens from their inputs at `x`.
     fn head(&self, x: Ptr, n: usize) { self.mix(&[self.m.head], x, self.sc.logits, LOGITS, n, 1.0, false, true); }
-    fn wrote(&mut self, pos: usize, n: usize) { self.held = (self.held.0.max((pos + n).saturating_sub(self.ring)), pos + n); }
+    fn wrote(&mut self, pos: usize, n: usize) { self.held = (self.held.0.max((pos + n).saturating_sub(RING)), pos + n); }
     /// Copies the blocks that leave the window to the host spill before anything overwrites their slots.
     fn advance_kv(&mut self, end: usize) {
         let (k_bytes, v_bytes) = (KV_POS * self.form.k, KV_POS * self.form.v);
@@ -493,24 +544,23 @@ impl Engine {
     /// Queues a pass over `ids` and hands it to the GPU.
     fn pass(&mut self, ids: &[u32], sample: Option<(&Sampling, &[f32], &[usize])>, logits: bool) {
         let (pos, n) = (self.tokens.len(), ids.len());
-        self.last = None;
         if self.win > 0 { self.advance_kv(pos + n); }
         let at = unsafe { self.h_ids.add(self.ctx) };
         for (i, &id) in ids.iter().enumerate() { unsafe { *at.add(i) = word(id) }; }
-        self.graph(p(at), pos, n, false, false);
+        self.graph(p(at), pos, n, false, false, None);
         self.stage_parity ^= 1;
         if logits || sample.is_some() { self.head(self.sc.x, n); }
         self.step = self.step.wrapping_add(1).max(1);
-        if let Some((sp, us, adjust)) = sample { self.draw(n, sp, us, adjust); }
+        if let Some((sp, us, adjust)) = sample { self.draw(0, n, sp, us, adjust); }
         self.main.hand_over(self.ev[3]);
         self.wrote(pos, n);
     }
-    /// Queues the draw of a token from each of the first `n` rows of logits.
-    fn draw(&self, n: usize, sp: &Sampling, us: &[f32], adjust: &[usize]) {
+    /// Queues the draw of a token from each of `n` rows of logits, from row `first` on.
+    fn draw(&self, first: usize, n: usize, sp: &Sampling, us: &[f32], adjust: &[usize]) {
         let (k, s, sc) = (&self.k, &self.main, &self.sc);
         let mode = if sp.temp <= 0.0 { 1 } else if sp.top_p >= 1.0 && sp.top_k <= 0 { 2 } else { 0 };
         for from in (0..n).step_by(DRAWN) {
-            let (rows, at) = ((n - from).min(DRAWN), |p: Ptr, each: usize| p + (from * each) as Ptr);
+            let (rows, at) = ((n - from).min(DRAWN), |p: Ptr, each: usize| p + ((first + from) * each) as Ptr);
             let logits = at(sc.logits, LOGITS * 4);
             let a = Sample { logits, red: at(sc.red, 2048), list: at(sc.list, 8192), token: at(sc.token, 4), out: at(p(self.outs), 64), seq: self.step, mode, top_k: sp.top_k, inv_temp: if sp.temp > 0.0 { 1.0 / sp.temp } else { 1.0 }, top_p: sp.top_p, min_p: sp.min_p, u: std::array::from_fn(|t| us.get(from + t).copied().unwrap_or(0.0)) };
             let g = |per: usize| (groups(LOGITS, per), rows as u32);
@@ -544,9 +594,10 @@ impl Engine {
         self.main.sync();
         v
     }
-    /// Guesses up to `most` tokens after `input`, as long as they are likely enough to be right together.
-    fn sketch(&mut self, input: u32, most: usize, sp: &Sampling, us: &[f32]) -> Vec<(u32, f32)> {
-        let (Some(d), Some(row)) = (&self.draft, self.last) else { return vec![] };
+    /// Guesses up to `most` tokens after `input`, as long as they are likely enough to be right together: how many, and the guesses with the
+    /// one that was refused.
+    fn sketch(&mut self, input: u32, most: usize, sp: &Sampling, us: &[f32]) -> (usize, Vec<(u32, f32)>) {
+        let (Some(d), Some((_, row))) = (&self.draft, self.last.filter(|l| l.0 == self.runs)) else { return (0, vec![]) };
         let (pos, m, sc) = (self.tokens.len(), &self.m, &self.sc);
         let [near, far] = draft::last(LAYERS).map(|i| self.keys(i, self.kept, pos, 1));
         let lent = draft::Lent {
@@ -554,72 +605,51 @@ impl Engine {
             word: &|ids, h| self.main.launch(self.k.g_words, (1, 1), 256, &Words { m: FormatMat { w: m.head.w, rows: m.head.n as i32, fmt: mixed::kernel_format(m.head.ty) as i32 }, ids, h }),
         };
         let mut all = 1.0;
-        d.guess(&lent, input, pos, most, sp, us, &mut |i, sure| { all *= self.trust[i][draft::bin(sure)]; all >= self.opt.bar }).1
+        let (_, mut g, refused) = d.guess(&lent, input, pos, most, sp, us, &mut |i, sure| { all *= self.trust[i][draft::bin(sure)]; all >= self.opt.bar });
+        let n = g.len();
+        g.extend(refused);
+        (n, g)
     }
     fn generate(&mut self, first: u32, max: usize, sp: &Sampling, mut rules: Option<&mut Rules>, f: &mut dyn FnMut(u32) -> bool) {
-        // one random number per position, so the text does not depend on how it was cut into passes
-        let uniform = |seed: u64, pos: usize| {
-            let mut x = (seed ^ 0x9E37_79B9_7F4A_7C15).wrapping_add((pos as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-            x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            (((x ^ (x >> 31)) >> 40) as f32 + 0.5) / 16777216.0
-        };
-        let max = max.min(self.ctx.saturating_sub(self.tokens.len() + WIDEST));
+        let mut w = self.writing(first, max, sp);
+        while !w.over { self.fit(self.tokens.len()); self.go_on(&mut w, rules.as_deref_mut(), f); }
+    }
+    /// An answer of the present chat that begins after `first`.
+    fn writing(&mut self, first: u32, max: usize, sp: &Sampling) -> Writing {
+        if self.opt.guess > 0 && self.opt.copy > 0 { self.look.start(&self.tokens, first); }
+        let repeats = Repeats::new(sp.penalty, self.usual.clone(), self.tokens.iter().copied().chain([first]).collect());
+        Writing { input: first, left: max, sp: *sp, repeats, over: false, told: Told::default() }
+    }
+    /// What may come next in an answer of the present chat, in a pass with `room` rows for it: a copy from the text, which is judged also when
+    /// it is not used, and what is guessed, each with how sure the draft model is, and after them the one it was not sure enough of; none if that is the copy.
+    fn guesses(&mut self, w: &Writing, room: usize, drafts: bool) -> (Vec<u32>, Vec<u32>, Vec<(u32, f32)>) {
         let most = if self.opt.guess == 0 { 0 } else { self.opt.copy.min(WIDEST - 1) };
-        let mut repeats = Repeats::new(sp.penalty, self.usual.clone(), self.tokens.iter().copied().chain([first]).collect());
-        if repeats.is_some() && self.h_adjust.is_null() { self.h_adjust = hip::host_alloc(WIDEST * PENALIZED * 8, true) as _; }
-        if most > 0 { self.look.start(&self.tokens, first); }
-        let (mut input, mut got) = (first, 0);
-        while got < max {
+        let text: Vec<u32> = if most > 0 { self.look.guess(most.min(room - 1)).into_iter().take_while(|&t| word(t) == t).collect() } else { vec![] };
+        if !text.is_empty() && self.look.rate[self.look.class] > if drafts { 0.8 } else { 0.3 } { return (text.clone(), text, vec![]); }
+        if !drafts || room < 2 { return (text, vec![], vec![]); }
+        let pos = self.tokens.len(); // one random number per position, so the text does not depend on how it was cut into passes
+        let us: Vec<f32> = (0..draft::MOST).map(|t| uniform(w.sp.seed, pos + t)).collect();
+        let (n, sketched) = self.sketch(w.input, self.opt.guess.min(room - 1).min(WIDEST - 1), &w.sp, &us);
+        (text, sketched[..n].iter().map(|g| g.0).collect(), sketched)
+    }
+    /// Goes on with an answer until it is over, the chat needs more memory, or `pause` is set.
+    fn go_on(&mut self, w: &mut Writing, mut rules: Option<&mut Rules>, f: &mut dyn FnMut(u32) -> bool) {
+        let drafts = self.draft.is_some() && self.opt.guess > 0;
+        let mut passes = 0;
+        loop {
             let pos = self.tokens.len();
-            let room = room_to_step(pos);
-            let text: Vec<u32> = if most > 0 { self.look.guess(most.min(max - got - 1).min(room - 1)).into_iter().take_while(|&t| word(t) == t).collect() } else { vec![] }; // also judged when not used
-            let drafts = self.draft.is_some() && self.opt.guess > 0;
-            let copied = !text.is_empty() && self.look.rate[self.look.class] > if drafts { 0.8 } else { 0.3 };
-            let sketched = if copied || !drafts { vec![] } else {
-                let us: Vec<f32> = (0..draft::MOST).map(|t| uniform(sp.seed, pos + t)).collect();
-                self.sketch(input, self.opt.guess.min(max - got - 1).min(room - 1).min(WIDEST - 1), sp, &us)
-            };
-            let guess: Vec<u32> = if copied { text.clone() } else { sketched.iter().map(|g| g.0).collect() };
-            let ids: Vec<u32> = std::iter::once(input).chain(guess.iter().copied()).collect();
-            let us: Vec<f32> = (0..ids.len()).map(|t| uniform(sp.seed, pos + t)).collect();
+            w.left = w.left.min(self.ctx.saturating_sub(pos + WIDEST)); // tokens that can still come
+            if w.left == 0 { w.over = true; }
+            if w.over || pos + WIDEST > self.room() || passes > 0 && self.paused() { break; }
+            let (text, guess, sketched) = self.guesses(w, room_to_step(pos).min(w.left), drafts);
+            let ids: Vec<u32> = std::iter::once(w.input).chain(guess.iter().copied()).collect();
+            let us: Vec<f32> = (0..ids.len()).map(|t| uniform(w.sp.seed, pos + t)).collect();
             let mut adjust = vec![];
-            if let Some(r) = &mut repeats { // for each position as if the guesses before it were right; if one is not, nothing after it counts
-                for t in 0..ids.len() {
-                    if t > 0 { r.push(ids[t]); }
-                    adjust.push(r.list(unsafe { std::slice::from_raw_parts_mut(self.h_adjust.add(t * PENALIZED), PENALIZED) }));
-                }
-                for _ in 1..ids.len() { r.pop(); }
-            }
-            self.pass(&ids, Some((sp, &us, &adjust)), false);
-            let (mut used, mut news) = (0, vec![]);
-            let stop = loop {
-                let t = used;
-                let drawn = self.drawn(t);
-                let tok = match drawn { Some(x) if rules.as_mut().is_none_or(|r| r.allows(x)) => x, _ => {
-                    let mut l = self.row(t);
-                    if let Some(r) = &mut rules { r.mask(&mut l); }
-                    pick(&l, sp, if drawn.is_some() { uniform(sp.seed ^ 0xA5A5_5A5A_C3C3_3C3C, pos + t) } else { us[t] })
-                } };
-                if let Some(r) = &mut rules { r.take(tok); }
-                if let Some(r) = &mut repeats { r.push(tok); }
-                self.tokens.push(input);
-                (used, got, input) = (used + 1, got + 1, tok);
-                self.look.push(tok);
-                news.push(tok);
-                let right = guess.get(t) == Some(&tok);
-                let stop = !f(tok) || got >= max;
-                if stop && right { self.tokens.push(tok); } // already processed
-                if stop || !right { break stop; }
-            };
-            self.drawn(ids.len() - 1); // the whole pass must be over before its buffers are used again
-            self.last = Some(self.tokens.len() - pos - 1);
-            for (i, g) in sketched.iter().enumerate().take(used) { let r = &mut self.trust[i][draft::bin(g.1)]; *r += 0.03 * ((i + 1 < used) as u32 as f32 - *r); }
-            self.look.learn(&text, &news);
+            self.lists(w, &ids, 0, &mut adjust);
+            self.pass(&ids, Some((&w.sp.clone(), &us, &adjust)), false);
+            self.take(w, &guess, &sketched, 0, pos, &us, &text, rules.as_deref_mut(), f, ids.len() - 1);
             self.stats.passes += 1;
-            self.stats.guesses += guess.len() as u64;
-            self.stats.right += used as u64 - 1;
-            if stop { break; }
+            passes += 1;
         }
         self.main.sync();
     }
@@ -641,7 +671,9 @@ impl Engine {
     fn report_progress(&mut self, under_way: usize) {
         if let Some(f) = self.progress.as_mut() { f(self.progress_cache, self.tokens.len() - under_way, true); }
     }
-    fn prepare(&mut self, ids: &[u32]) -> (usize, usize) {
+    fn prepare(&mut self, ids: &[u32]) -> (usize, usize) { self.fit(ids.len()); let (reused, read, _) = self.prepare_part(ids, usize::MAX); (reused, read) }
+    /// The same for about `most` tokens at a time. The last value: whether that was all.
+    fn prepare_part(&mut self, ids: &[u32], most: usize) -> (usize, usize, bool) {
         let want = (ids.len() - 1).min(self.ctx - WIDEST);
         let same = self.tokens.iter().zip(ids).take_while(|(a, b)| a == b).count().min(want);
         if self.tokens.len() > same { self.back_to(same); }
@@ -649,10 +681,15 @@ impl Engine {
         self.progress_cache = reused;
         self.report_progress(0);
         for (at, p) in self.pictures.clone() { if at < want && at + p.tokens() > reused && p.seen().is_none() && !self.cancel.load(Relaxed) { self.read_picture(&p); } }
-        self.prefill(&ids[reused..want], None);
+        let all = want - reused;
+        let now = if all > most.saturating_add(most / 4) { most } else { all };
+        self.after = all - now;
+        self.prefill(&ids[reused..reused + now], None);
+        self.after = 0;
+        if now < all { return (reused, now, false); }
         self.splits.clear();
         self.mark(false);
-        (reused, want - reused)
+        (reused, all, true)
     }
     /// Loads the picture reader into RAM if it is not there yet. Needed before a prompt with these pictures.
     fn open_eyes(&mut self, file: Option<&std::path::Path>, pictures: &[(usize, Arc<Picture>)]) -> Result<(), String> {
@@ -700,7 +737,7 @@ impl Engine {
         let same = common(&self.tokens).min(ids.len() - 1);
         let here = if same.saturating_sub(WINDOW) >= self.held.0 { same } else { newest(&self.marks, same) };
         // Where this prompt leaves a conversation we know, the next one may well leave too: a checkpoint there will serve it.
-        let fork = self.parked.iter().map(|p| common(&p.tokens)).fold(common(&self.tokens), usize::max);
+        let fork = self.parked.iter().map(|p| common(&p.tokens)).chain(self.chats_common(ids)).fold(common(&self.tokens), usize::max);
         if fork >= 1024 && fork + 1024 < ids.len() && self.splits.iter().all(|s| s.abs_diff(fork) > 512) { self.splits.push(fork); }
         let best = self.parked.iter().enumerate().map(|(i, p)| (newest(&p.marks, common(&p.tokens).min(ids.len() - 1)), i)).max(); // (kept, which)
         let next = best.filter(|b| b.0 > here + 1024).map(|(keep, i)| (keep, self.parked.remove(i)));
@@ -713,7 +750,7 @@ impl Engine {
     fn weight(&self, p: &Parked) -> usize { p.size + p.marks.len() * HELD }
     /// Buffers for checkpoints go back to the pile, or to the system if there are enough.
     fn recycle(&mut self, marks: Vec<Checkpoint>) {
-        for m in marks { if self.spare.len() + self.marks.len() < self.opt.checkpoints { self.spare.push(m.buf); } else { hip::host_free(m.buf); } }
+        for m in marks { if self.spare.len() + self.marks.len() + self.other_marks() < self.pool { self.spare.push(m.buf); } else { hip::host_free(m.buf); } }
     }
     fn forget(&mut self, p: Parked) { hip::host_free(p.kv); self.recycle(p.marks); }
     /// Copies the first `n` positions of the blocks without a window to `buf`, or `back` from there; `room`: positions `buf` is laid out for.
@@ -793,11 +830,8 @@ impl Engine {
 
     // ------------------------------------------------------------ chats for the SSD, see run.rs and keep.rs
     fn knows(&self, ids: &[u32]) -> usize {
-        let same = |t: &[u32]| t.iter().zip(ids).take_while(|(a, b)| a == b).count().min(ids.len().saturating_sub(1));
-        let newest = |marks: &[Checkpoint], same: usize| marks.iter().map(|m| m.pos).filter(|&p| p <= same).max().unwrap_or(0);
-        let n = same(&self.tokens);
-        let here = if n.saturating_sub(WINDOW) >= self.held.0 { n } else { newest(&self.marks, n) };
-        self.parked.iter().map(|p| newest(&p.marks, same(&p.tokens))).fold(here, usize::max)
+        let newest = |p: &Parked| { let same = p.tokens.iter().zip(ids).take_while(|(a, b)| a == b).count().min(ids.len().saturating_sub(1)); p.marks.iter().map(|m| m.pos).filter(|&p| p <= same).max().unwrap_or(0) };
+        (0..self.chats.len()).map(|i| self.keeps(i, ids)).chain(self.parked.iter().map(newest)).max().unwrap_or(0)
     }
     /// Hands out the first `room` positions of the keys, or of the values, of a layer that sees everything.
     fn column(&self, layer: usize, values: bool, room: usize, out: &mut dyn FnMut(Piece) -> bool) -> bool {
@@ -819,11 +853,13 @@ impl Engine {
     }
     fn hand_out(&mut self, i: usize, out: &mut dyn FnMut(Piece) -> bool) -> Result<bool, String> {
         let bytes = |p: *mut u8, n: usize| unsafe { std::slice::from_raw_parts(p, n) };
-        if i > 0 {
-            let p = &self.parked[i - 1];
+        let slots = self.chats.len();
+        if i >= slots {
+            let p = &self.parked[i - slots];
             let h = Head { tokens: p.tokens.clone(), marks: p.marks.iter().map(|m| (m.pos, m.base, 0)).collect(), bytes: self.weight(p) };
             return Ok(out(Piece::Head(&h)) && bytes(p.kv, p.size).chunks(32 << 20).all(|c| out(Piece::Bytes(c))) && p.marks.iter().all(|m| out(Piece::Bytes(bytes(m.buf, HELD)))));
         }
+        self.select(i);
         self.mark(false); // its end
         let len = self.tokens.len();
         if len == 0 || self.marks.last().is_none_or(|m| m.pos != len) { return Err("this chat cannot be kept now".into()); }
@@ -868,8 +904,8 @@ impl Engine {
             for part in [kv.0, kv.1] {
                 let mut a = from;
                 while a < to { // in one piece, or two around the ring's end
-                    let slot = a % self.ring;
-                    let n = (to - a).min(self.ring - slot);
+                    let slot = a % RING;
+                    let n = (to - a).min(RING - slot);
                     let gpu = part + (slot * size) as Ptr;
                     if back { self.main.copy_h2d(gpu, at, n * size); } else { self.main.copy_d2h(at, gpu, n * size); }
                     at = unsafe { at.add(n * size) };
@@ -883,6 +919,7 @@ impl Engine {
     fn mark(&mut self, base: bool) {
         let pos = self.tokens.len();
         if pos < 256 || self.marks.last().is_some_and(|m| m.pos >= pos) || pos.saturating_sub(WINDOW) < self.held.0 { return; }
+        if self.spare.is_empty() && self.marks.len() < 2 { self.borrow_mark(); }
         if self.spare.is_empty() {
             if self.marks.len() < 2 { return; }
             // drop the one whose loss leaves the smallest gap
@@ -902,7 +939,7 @@ impl Engine {
         let t0 = Instant::now();
         let (mut at, mut sent, mut last) = (0, 0usize, 0);
         while at < ids.len() && !self.cancel.load(Relaxed) {
-            let (now, end) = (self.tokens.len(), self.tokens.len() + ids.len() - at);
+            let (now, end) = (self.tokens.len(), self.tokens.len() + ids.len() - at + self.after);
             // a chunk also ends where a checkpoint is wanted
             let split = self.splits.iter().copied().filter(|&s| s >= now + 256 && s < end).min().map(|s| s - now);
             let t = (ids.len() - at).min(self.opt.chunk).min(split.unwrap_or(usize::MAX));
@@ -912,12 +949,11 @@ impl Engine {
             if self.win > 0 { self.advance_kv(now + t); }
             let place = unsafe { self.h_ids.add(now) };
             for (i, &id) in ids[at..at + t].iter().enumerate() { unsafe { *place.add(i) = word(id) }; }
-            self.last = None;
-            self.graph(p(place), now, t, true, logits.is_none());
+            self.graph(p(place), now, t, true, logits.is_none(), None);
             self.stage_parity ^= 1;
             self.main.record(self.ev[sent % 2]);
             sent += 1;
-            self.wrote(now, t);
+            self.held = (self.held.0.max((now + t).saturating_sub(WINDOW) / 16 * 16), now + t);
             if let Some((from, f)) = logits.as_mut().filter(|l| l.0 < at + t) {
                 for i in (from.saturating_sub(at)..t).step_by(WIDEST) {
                     let n = (t - i).min(WIDEST);
@@ -929,9 +965,9 @@ impl Engine {
             at += t;
             last = t;
             // One more shortly before the end, for another question about the same text, and one now and then in long prompts.
-            let rest = ids.len() - at;
+            let rest = ids.len() - at + self.after;
             if split == Some(t) { self.mark(true); }
-            else if logits.is_none() && rest >= 64 && (rest < self.opt.chunk + 64 || (now + t) / 8192 > now / 8192) { self.mark(rest < self.opt.chunk + 64 && ids.len() >= 4096); } // the end of a long document is worth keeping
+            else if logits.is_none() && rest >= 64 && (rest < self.opt.chunk + 64 || (now + t) / 8192 > now / 8192) { self.mark(rest < self.opt.chunk + 64 && ids.len() + self.after >= 4096); } // the end of a long document is worth keeping
         }
         self.main.sync();
         if self.win > 0 { self.spill_copy.sync(); }
@@ -969,13 +1005,24 @@ impl crate::run::Engine for Engine {
     fn lookups(&self) -> usize { 0 }
     fn widest(&self) -> usize { WIDEST }
     fn verify_indexer(&mut self) -> Result<String, String> { Ok("none in this engine".into()) }
+    fn verify_chats(&mut self) -> Result<String, String> { self.compare_chats() }
     fn verify_sampler(&mut self) -> Result<String, String> { Ok("the kernels of the other engines".into()) }
     fn verify_experts(&mut self) -> Result<String, String> { Ok("no experts in this model".into()) }
     fn profile(&mut self) { println!("not available for this model"); }
     fn timeline(&mut self) { println!("not available for this model"); }
     fn shape(&self) -> String { format!("kv {} {} of {FULL_LAYERS} held {HELD}", self.opt.kv.name(), self.form.both()) }
-    fn known(&self) -> Vec<&[u32]> { std::iter::once(&self.tokens[..]).chain(self.parked.iter().map(|p| &p.tokens[..])).collect() }
+    fn known(&self) -> Vec<&[u32]> { (0..self.chats.len()).map(|i| self.chat(i).0).chain(self.parked.iter().map(|p| &p.tokens[..])).collect() }
     fn knows(&self, ids: &[u32]) -> usize { Engine::knows(self, ids) }
     fn hand_out(&mut self, i: usize, out: &mut dyn FnMut(Piece) -> bool) -> Result<bool, String> { Engine::hand_out(self, i, out) }
     fn take_in(&mut self, h: Head, read: &mut dyn FnMut(&mut [u8]) -> Result<(), String>) -> Result<(), String> { Engine::take_in(self, h, read) }
+    fn slots(&self) -> usize { self.chats.len() }
+    fn set_pause(&mut self, p: Arc<AtomicBool>) { self.pause = Some(p); }
+    fn seat(&mut self, ids: &[u32], _: &[(usize, Arc<Picture>)], busy: &[usize]) -> Option<(usize, bool)> { self.seat_chat(ids, busy) }
+    fn settle(&mut self, busy: &[usize]) -> Vec<usize> { self.settle_chats(busy) }
+    fn select(&mut self, slot: usize) { Engine::select(self, slot) }
+    /// A chunk takes most of a second, as with Muse: one while others write, two otherwise.
+    fn read(&mut self, ids: &[u32], most: usize) -> (usize, usize, bool) { let n = self.opt.chunk; self.prepare_part(ids, most.min(if most <= 2 * CHUNK { n } else { 2 * n })) }
+    fn begin(&mut self, first: u32, max: usize, sp: &Sampling) { self.begin_answer(first, max, sp) }
+    fn write(&mut self, pens: &mut [Pen]) { self.write_all(pens) }
+    fn finish(&mut self, slot: usize) -> Told { self.finish_answer(slot) }
 }

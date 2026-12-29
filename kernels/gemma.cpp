@@ -34,6 +34,15 @@
 #define TURN_LANES 192
 #endif
 #include "gturn.h"
+// Copies `words` 4-byte words per position between two rings of keys and values: before a prompt's chunk and after it.
+struct RingArgs { const u8* from; u8* to; i32 fring, tring, pos, words; };
+KERNEL WG(256) void p_ring(RingArgs a) {
+    const i64 g = a.pos / 4 + (int)gid();                  // values lie in groups of four positions
+    const u32* f = (const u32*)a.from + (g % (a.fring / 4)) * a.words * 4;
+    u32* to = (u32*)a.to + (g % (a.tring / 4)) * a.words * 4;
+#pragma unroll 1
+    for (int i = tid() * 4; i < a.words * 4; i += 1024) *(u32x4*)(to + i) = *(const u32x4*)(f + i);
+}
 
 #ifndef MOE
 #define LANES (WIDE / 32)

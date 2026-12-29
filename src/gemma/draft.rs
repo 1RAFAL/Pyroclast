@@ -131,8 +131,9 @@ impl Draft {
         (l.flush)();
     }
     /// Guesses up to `most` tokens after `input`, which stands at `pos`. `more(i, sure)` says of each guess whether it may stay, and the row go on.
-    /// Returns where the GPU has the token and its guesses, and the guesses.
-    pub fn guess(&self, l: &Lent, input: u32, pos: usize, most: usize, sp: &Sampling, us: &[f32], more: &mut dyn FnMut(usize, f32) -> bool) -> (Ptr, Vec<(u32, f32)>) {
+    /// Returns where the GPU has the token and its guesses, the guesses, and the one that was refused: the next word shows whether it was right.
+    /// Without learning from those, a guesser that was wrong for a while would never be asked again.
+    pub fn guess(&self, l: &Lent, input: u32, pos: usize, most: usize, sp: &Sampling, us: &[f32], more: &mut dyn FnMut(usize, f32) -> bool) -> (Ptr, Vec<(u32, f32)>, Option<(u32, f32)>) {
         let most = most.min(MOST).min(us.len());
         l.s.launch(self.k.put, (1, 1), 1, &Put { ids: self.sc.ids, top: self.sc.last, token: input, last: pos as i32 - 1 });
         let (mut out, mut sent) = (vec![], 0);
@@ -141,10 +142,10 @@ impl Draft {
             let host = unsafe { &*self.host.add(i) };
             while host[0].load(Acquire) == u32::MAX { std::hint::spin_loop(); }
             let (token, sure) = (host[0].load(Acquire), f32::from_bits(host[1].load(Acquire)));
-            if !more(i, sure) { break; }
+            if !more(i, sure) { return (self.sc.ids, out, Some((token, sure))); }
             out.push((token, sure));
         }
-        (self.sc.ids, out)
+        (self.sc.ids, out, None)
     }
 }
 /// The model's layers whose keys the draft model looks at.

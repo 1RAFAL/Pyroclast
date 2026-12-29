@@ -162,6 +162,18 @@ with the same prompts in direct turn, [old and new are as fast as each other](..
 | **0.5.8** | 89.7 (+12%) | 1,467 (+8%) | 2,886 (+2%) | 3,250 (+2%) | 3,260 (+2%) | 496 ms |
 | 0.5.7 | 80.1 | 1,364 | 2,837 | 3,190 | 3,191 | 495 ms |
 
+**Gemma 4 26B**
+
+| Version | Writes | Reads 2K | Reads 8K | Reads 16K | Reads 32K | First token |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **0.7.0** | 384.1 | 5,847 | 6,510 | 6,166 | 5,208 | 99 ms |
+
+**Gemma 4 31B**
+
+| Version | Writes | Reads 2K | Reads 8K | Reads 16K | Reads 32K | First token |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **0.7.0** | 158.9 | 1,108 | 1,134 | 1,098 | 978 | 206 ms |
+
 **DeepSeek V4.1 Flash**
 
 | Version | Writes | Reads 2K | Reads 8K | Reads 16K | Reads 32K | First token |

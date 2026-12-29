@@ -298,6 +298,7 @@ pub struct Engine {
     pace: [(f32, f32); 2], // recent tokens and milliseconds per pass, without and with guesses
     rest: usize,         // tokens to write without the draft head, because it did not pay
     trust: [[f32; 10]; VT - 1], // how often a guess is right, by its position and the draft head's confidence
+    refused: Option<(u32, f32)>, // the guess after the last ones that was not sure enough; only Gemma's draft model tells
     last_h: Ptr,         // final hidden states of the last `last_n` processed tokens, for the draft head
     last_n: usize,
     last_chunk: bool,    // of the prompt being read
@@ -667,7 +668,7 @@ impl Engine {
         });
         let kv_top = arena + arena_len as Ptr;
         let mut e = Engine {
-            own, habit, fault: None, sizes, lent: 0, k, kt, sk, states, small: sc, look: Lookup::default(), pace: PACE, rest: 0, trust: std::array::from_fn(|_| std::array::from_fn(|b| 0.1 + 0.08 * b as f32)), last_h: 0, last_n: 0, last_chunk: false, pairs: 0, main, copy, ferry: Ferry::new(), sc, arena, arena_len, kv_end: arena + arena_len as Ptr, kvb, kvkvb, kv_layer, kv_stage, kv_idxb, stage: 0, win_base: if plan.win > 0 { arena + arena_len as Ptr - (plan.win * kvkvb) as Ptr } else { 0 }, win: plan.win, win_mask: plan.win_mask, first: 0, spill_host, spill_dev, spill_blocks: plan.spill_blocks, spill_src: Relay::new(), spill_dst: Relay::new(), spill_copy: Stream::new(), stage_bufs: [0; 2], stage_ready: [Relay::new(), Relay::new()], stage_free: [Relay::new(), Relay::new()], table, n_slots, state, ring: 0, tokens: vec![], marks: vec![], spare: vec![], parked: vec![], passing: 0, chats: std::iter::once((0, Own::default())).chain(more).zip(shown).map(|((s, o), h)| Chat::new(s, o, kv_top, h)).collect(), cur: 0, ids_at: 0, pays: std::array::from_fn(Pays::new), pause: None, lead: None, splits: vec![], clock: 0, cancel: Arc::new(AtomicBool::new(false)), progress: None, progress_cache: 0,
+            own, habit, fault: None, sizes, lent: 0, k, kt, sk, states, small: sc, look: Lookup::default(), pace: PACE, rest: 0, refused: None, trust: std::array::from_fn(|_| std::array::from_fn(|b| 0.1 + 0.08 * b as f32)), last_h: 0, last_n: 0, last_chunk: false, pairs: 0, main, copy, ferry: Ferry::new(), sc, arena, arena_len, kv_end: arena + arena_len as Ptr, kvb, kvkvb, kv_layer, kv_stage, kv_idxb, stage: 0, win_base: if plan.win > 0 { arena + arena_len as Ptr - (plan.win * kvkvb) as Ptr } else { 0 }, win: plan.win, win_mask: plan.win_mask, first: 0, spill_host, spill_dev, spill_blocks: plan.spill_blocks, spill_src: Relay::new(), spill_dst: Relay::new(), spill_copy: Stream::new(), stage_bufs: [0; 2], stage_ready: [Relay::new(), Relay::new()], stage_free: [Relay::new(), Relay::new()], table, n_slots, state, ring: 0, tokens: vec![], marks: vec![], spare: vec![], parked: vec![], passing: 0, chats: std::iter::once((0, Own::default())).chain(more).zip(shown).map(|((s, o), h)| Chat::new(s, o, kv_top, h)).collect(), cur: 0, ids_at: 0, pays: std::array::from_fn(Pays::new), pause: None, lead: None, splits: vec![], clock: 0, cancel: Arc::new(AtomicBool::new(false)), progress: None, progress_cache: 0,
             svc, pool: Pool::new(opt.threads), mails: co((MOE + 1) * VT * MAIL) as _, share: None, replies: co((MOE + 1) * VT * XO * 4) as _, reply_flags: co((MOE + 1) * 64) as _, outs: co(8192) as _,
             step: 0, ev: (0..8).map(|_| Event::new()).collect(), part_done: (0..MAX_PARTS).map(|_| Relay::new()).collect(), belt: vec![], lanes: vec![], leaving: VecDeque::new(), refill: VecDeque::new(), refill_ev: vec![], eager: false, part_ready: (0..MAX_PARTS).map(|_| Relay::new()).collect(), early: vec![], turn: 0, from_ssd: FromSsd { read: vec![0; ALL], ..Default::default() }, coming: vec![], ahead_ready: Relay::new(), ahead_done: Relay::new(), back: Stream::new(), lat_ready: Event::new(), lat_copied: Event::new(),
             h_ids: co(c.max(64) * 4) as _, h_route: co(c * KX * 4) as _, h_wts: co(c * KX * 4) as _, h_lat: co(c * XI * 2) as _, h_on: co(c * KX) as _, h_cpu: co(c * XO * 4) as _,
@@ -1476,6 +1477,7 @@ impl Engine {
                     seen = sent;
                     if self.opt.belt != Some(1) { self.swap_in(sent, seen, false); }
                     for i in 0..drafted.min(used) { let r = &mut self.trust[i][bin(sure[i])]; *r += 0.03 * ((i + 1 < used) as u32 as f32 - *r); }
+                    if let Some((tok, sure)) = self.refused.take() { if used == n && !stop { self.judge(n - 1, sure, tok == input); } }
                     let news: Vec<u32> = self.tokens[at.min(self.tokens.len())..].iter().copied().chain(std::iter::once(input)).collect();
                     self.look.learn(&text, &news);
 let ms = (t0.elapsed().as_secs_f32() * 1000.0).min(SLOW);
@@ -2004,6 +2006,8 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         for p in &pens[..most] { self.chats[p.slot].wrote = self.clock; }
         self.together(&mut pens[..most], TURN);
     }
+    /// Whether a guess that was refused would have been right.
+    fn judge(&mut self, i: usize, sure: f32, right: bool) { let r = &mut self.trust[i][bin(sure)]; *r += 0.03 * (right as u32 as f32 - *r); }
     /// What the present chat probably goes on with: tokens, the draft head's confidence if they are its, and the guess from the text.
     /// `way`: see Pays.
     fn guesses(&mut self, input: u32, room: usize, sp: &Sampling, way: usize) -> (Vec<u32>, Vec<f32>, Vec<u32>) {
@@ -2017,7 +2021,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         if !m_draft || self.last_n == 0 || room == 0 || way == 0 { return (vec![], vec![], text); }
         let at = self.tokens.len();
         let (_, mut g) = self.draft(input, room.min(self.opt.guess).min(DRAFTS), (sp, std::array::from_fn(|i| uniform(sp.seed, at + i))));
-        if way == 1 { let sure = (0..g.len()).take_while(|&i| self.trust[i][bin(g[i].1)] >= SURE).count(); g.truncate(sure); }
+        if way == 1 { let sure = (0..g.len()).take_while(|&i| self.trust[i][bin(g[i].1)] >= SURE).count(); if sure < g.len() { self.refused = None; } g.truncate(sure); }
         if self.m.all() > MOE * EXPERTS {
             let mut c = self.svc.cache.lock().unwrap();
             for i in 0..g.len() { for e in unsafe { std::ptr::read_volatile(&(*(self.mails as *const u8).add((MOE * VT + i) * MAIL).cast::<Mail>()).ids) } { c.0.drafted(e as usize, self.opt.memory); } }
@@ -2053,7 +2057,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
             let mut news = 0;
             let spare = self.widest() - n_chats;
             let mut rows = Rows { n: 0, first: vec![0], from: vec![], to: std::array::from_fn(|r| free.get(r).map_or(0, |&f| self.state[f])), kv: [0; VT], pos: [0; VT], past: [0; VT], shift: [0; VT] };
-            let mut said = vec![];
+            let (mut said, mut refused) = (vec![], vec![]);
             self.now(&[]);
             for j in 0..n_chats {
                 let (i, w) = (who[j], &work[j]);
@@ -2061,6 +2065,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
                 (self.cur, self.ids_at) = (i, 16 + j * VT);
                 self.exchange();
                 let g = self.guesses(w.input, room, &w.sp, way);
+                refused.push(self.refused.take());
                 self.now_too(&[&[w.input], &g.0[..]].concat());
                 self.exchange();
                 let (c, r0) = (&self.chats[i], rows.n);
@@ -2137,6 +2142,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
                 if !ONE_STATE { std::mem::swap(&mut self.state[free[r0 + used - 1]], &mut c.state); }
                 (c.last_h, c.last_n) = (at_draft + (r0 * SHOWN) as Ptr, used);
                 for i in 0..sure.len().min(used) { let r = &mut self.trust[i][bin(sure[i])]; *r += 0.03 * ((i + 1 < used) as u32 as f32 - *r); }
+                if let Some((tok, sure)) = refused[j] { if used == n && !w.over { let r = &mut self.trust[n - 1][bin(sure)]; *r += 0.03 * ((tok == w.input) as u32 as f32 - *r); } }
                 let news: Vec<u32> = c.tokens[at.min(c.tokens.len())..].iter().copied().chain(std::iter::once(w.input)).collect();
                 c.look.learn(text, &news);
                 w.over |= c.tokens.len() + VT >= self.max_ctx();
