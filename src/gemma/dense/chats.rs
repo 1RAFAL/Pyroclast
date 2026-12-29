@@ -13,7 +13,7 @@ const STEP: usize = 1024;
 const AMPLE: usize = 512;
 
 /// An answer that is being written: what is needed to go on with it.
-pub(super) struct Writing { pub input: u32, pub left: usize, pub sp: Sampling, pub repeats: Option<Repeats>, pub over: bool, pub told: Told }
+pub(super) struct Writing { pub input: u32, pub left: usize, pub sp: Sampling, pub repeats: Option<Repeats>, pub trust: Option<Box<super::Trust>>, pub over: bool, pub told: Told }
 
 /// What belongs to one chat. The first part is empty for the present one, whose things are in the engine's fields.
 pub(super) struct Chat {
@@ -339,7 +339,8 @@ impl Engine {
         }
         self.drawn(last); // the whole pass must be over before its buffers are used again
         self.last = Some((self.runs, at + self.tokens.len() - pos - 1));
-        for (i, g) in sketched.iter().enumerate().take(used) { let r = &mut self.trust[i][draft::bin(g.1)]; *r += 0.03 * ((news[i] == g.0) as u32 as f32 - *r); }
+        let trust = w.trust.as_deref_mut().unwrap_or(&mut self.trust);
+        for (i, g) in sketched.iter().enumerate().take(used) { let r = &mut trust[i][draft::bin(g.1)]; *r += 0.03 * ((news[i] == g.0) as u32 as f32 - *r); }
         self.look.learn(text, &news);
         self.stats.guesses += guess.len() as u64;
         self.stats.right += used as u64 - 1;

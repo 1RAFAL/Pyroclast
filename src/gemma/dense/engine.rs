@@ -73,10 +73,12 @@ struct Checkpoint { pos: usize, buf: *mut u8, base: bool } // base: where other 
 /// at its end. All of it page-locked, so that it comes back at the speed of the bus.
 struct Parked { tokens: Vec<u32>, kv: *mut u8, size: usize, marks: Vec<Checkpoint>, used: u64 }
 
+/// How often a guess of the draft model is right, by its place and by how sure it is.
+pub(super) type Trust = [[f32; 10]; draft::MOST];
 pub struct Engine {
     m: Model,
     draft: Option<Draft>,
-    trust: [[f32; 10]; draft::MOST], // how often a guess of the draft model is right, by its place and by how sure it is
+    trust: Trust, // how often a guess of the draft model is right, by its place and by how sure it is
     pictures: Vec<(usize, Arc<Picture>)>, // of the next prompt, with the positions they start at
     eyes: Option<(Eyes, Stream, hip::Ferry)>,
     lent: (*mut u8, usize), // a copy in RAM of the weights where pictures are read, once there has been one
@@ -596,7 +598,7 @@ impl Engine {
     }
     /// Guesses up to `most` tokens after `input`, as long as they are likely enough to be right together: how many, and the guesses with the
     /// one that was refused.
-    fn sketch(&mut self, input: u32, most: usize, sp: &Sampling, us: &[f32]) -> (usize, Vec<(u32, f32)>) {
+    fn sketch(&mut self, input: u32, most: usize, sp: &Sampling, us: &[f32], trust: Option<&Trust>) -> (usize, Vec<(u32, f32)>) {
         let (Some(d), Some((_, row))) = (&self.draft, self.last.filter(|l| l.0 == self.runs)) else { return (0, vec![]) };
         let (pos, m, sc) = (self.tokens.len(), &self.m, &self.sc);
         let [near, far] = draft::last(LAYERS).map(|i| self.keys(i, self.kept, pos, 1));
@@ -605,7 +607,8 @@ impl Engine {
             word: &|ids, h| self.main.launch(self.k.g_words, (1, 1), 256, &Words { m: FormatMat { w: m.head.w, rows: m.head.n as i32, fmt: mixed::kernel_format(m.head.ty) as i32 }, ids, h }),
         };
         let mut all = 1.0;
-        let (_, mut g, refused) = d.guess(&lent, input, pos, most, sp, us, &mut |i, sure| { all *= self.trust[i][draft::bin(sure)]; all >= self.opt.bar });
+        let trust = trust.unwrap_or(&self.trust);
+        let (_, mut g, refused) = d.guess(&lent, input, pos, most, sp, us, &mut |i, sure| { all *= trust[i][draft::bin(sure)]; all >= self.opt.bar });
         let n = g.len();
         g.extend(refused);
         (n, g)
@@ -618,7 +621,9 @@ impl Engine {
     fn writing(&mut self, first: u32, max: usize, sp: &Sampling) -> Writing {
         if self.opt.guess > 0 && self.opt.copy > 0 { self.look.start(&self.tokens, first); }
         let repeats = Repeats::new(sp.penalty, self.usual.clone(), self.tokens.iter().copied().chain([first]).collect());
-        Writing { input: first, left: max, sp: *sp, repeats, over: false, told: Told::default() }
+        // under penalties most guesses are wrong: such an answer has its own trust, so that it spoils no other
+        let trust = repeats.is_some().then(|| Box::new(self.trust));
+        Writing { input: first, left: max, sp: *sp, repeats, trust, over: false, told: Told::default() }
     }
     /// What may come next in an answer of the present chat, in a pass with `room` rows for it: a copy from the text, which is judged also when
     /// it is not used, and what is guessed, each with how sure the draft model is, and after them the one it was not sure enough of; none if that is the copy.
@@ -629,7 +634,7 @@ impl Engine {
         if !drafts || room < 2 { return (text, vec![], vec![]); }
         let pos = self.tokens.len(); // one random number per position, so the text does not depend on how it was cut into passes
         let us: Vec<f32> = (0..draft::MOST).map(|t| uniform(w.sp.seed, pos + t)).collect();
-        let (n, sketched) = self.sketch(w.input, self.opt.guess.min(room - 1).min(WIDEST - 1), &w.sp, &us);
+        let (n, sketched) = self.sketch(w.input, self.opt.guess.min(room - 1).min(WIDEST - 1), &w.sp, &us, w.trust.as_deref());
         (text, sketched[..n].iter().map(|g| g.0).collect(), sketched)
     }
     /// Goes on with an answer until it is over, the chat needs more memory, or `pause` is set.

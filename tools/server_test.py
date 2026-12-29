@@ -281,8 +281,8 @@ before = kept()
 echo = {"messages": [u("Write the word echo 150 times, separated by spaces. Nothing else.")], "temperature": 0, "max_tokens": 200, "reasoning_effort": "none"}
 n = {k: text(post({**echo, **x})[1]).split().count("echo") for k, x in {"none": {}, "zero": {"frequency_penalty": 0, "repeat_penalty": 1}, "frequency": {"frequency_penalty": 1.5}, "presence": {"presence_penalty": 2}, "weak": little, "repeat": {"repeat_penalty": strong, **little}, "vllm": {"repetition_penalty": strong, **little}}.items()}
 check("penalties stop repetition, zero changes nothing", n["none"] == n["zero"] > 80 and n["weak"] > 80 and n["frequency"] < 60 and max(n["repeat"], n["vllm"]) < (0.7 * n["weak"] if arch == "gemma" else 60), str(n))
-# under penalties most guesses are wrong, and the model trusts them less; it must find back
-kept(); after = kept()
+# under penalties most guesses are wrong; the next chat must not suffer from that
+after = kept()
 check("guesses ahead come back after penalties", after > 0.6 * before, f"{before:.0%} of the words before, {after:.0%} after")
 
 # pictures

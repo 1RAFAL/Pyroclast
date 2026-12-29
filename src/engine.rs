@@ -214,8 +214,10 @@ const CROWD: usize = 6;
 /// Seconds after which an idle chat makes room for experts while others are at work.
 const IDLE: u64 = 60;
 /// An answer that is being written: what is needed to go on with it.
-struct Writing { input: u32, left: usize, sp: Sampling, repeats: Option<Repeats>, begun: bool, over: bool, told: crate::run::Told }
-impl Writing { fn new(first: u32, max: usize, sp: &Sampling) -> Writing { Writing { input: first, left: max, sp: *sp, repeats: None, begun: false, over: false, told: Default::default() } } }
+/// `trust`: under penalties most guesses are wrong. Such an answer has its own trust, pace and rest, so that it spoils no other.
+struct Writing { input: u32, left: usize, sp: Sampling, repeats: Option<Repeats>, trust: Option<Box<Trust>>, begun: bool, over: bool, told: crate::run::Told }
+type Trust = ([[f32; 10]; VT - 1], (f32, f32), usize);
+impl Writing { fn new(first: u32, max: usize, sp: &Sampling) -> Writing { Writing { input: first, left: max, sp: *sp, repeats: None, trust: None, begun: false, over: false, told: Default::default() } } }
 /// A pass for several chats: chat i has the rows first[i] to first[i + 1] - 1. `from`: its state before them; `to`: where the state after
 /// each row goes; `kv`, `pos`, `past`: each row's cache, position and list of tokens.
 #[allow(dead_code)]
@@ -1381,6 +1383,7 @@ impl Engine {
         self.adjust = [0; VT];
         let mut repeats = if w.begun { w.repeats.take() } else { Repeats::new(sp.penalty, self.usual.clone(), self.tokens.iter().copied().chain(lead).chain([first]).collect()) };
         if repeats.is_some() && self.h_adjust.is_null() { self.h_adjust = hip::host_alloc(VT * PENALIZED * 8, true) as _; }
+        if repeats.is_some() { self.other_trust(w); }
         let most = if self.opt.guess == 0 { 0 } else { self.opt.copy.max(self.opt.guess.min(DRAFTS)).min(self.widest() - 1) }; // small cards: passes of four
         if most > 0 && !w.begun { self.look.start(&self.tokens, lead.unwrap_or(first)); if lead.is_some() { self.look.push(first); } }
         self.service(true);
@@ -1556,6 +1559,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         if stamps().is_some() { println!("{} passes", self.svc.cache.lock().unwrap().1.passes - stamped); self.report_stamps(got, host0.elapsed().as_secs_f64()); }
         self.finish_swap();
         self.service(false);
+        if repeats.is_some() { self.other_trust(w); }
         (w.input, w.repeats, w.begun) = (input, repeats, true);
         w.left = w.left.saturating_sub(got);
         w.over = stopped || w.left == 0 || end(self);
@@ -1563,6 +1567,13 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         let late = self.svc.lost.swap(false, AcqRel);
         if fault.is_none() && late && !w.over { fault = Some(TOO_LATE); }
         if fault.is_some() || late { w.over = true; w.told.fault = fault; self.start_over(fault.unwrap_or(LATE_AFTER)); }
+    }
+    /// Changes to the trust of an answer with penalties, and back.
+    fn other_trust(&mut self, w: &mut Writing) {
+        let t = &mut **w.trust.get_or_insert_with(|| Box::new((self.trust, self.pace[1], self.rest)));
+        std::mem::swap(&mut self.trust, &mut t.0);
+        std::mem::swap(&mut self.pace[1], &mut t.1);
+        std::mem::swap(&mut self.rest, &mut t.2);
     }
     /// Writes the penalty lists of the next pass: for each position as if the guesses before it were right. If one is not,
     /// nothing drawn after it counts anyway.
@@ -2060,11 +2071,13 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
             let (mut said, mut refused) = (vec![], vec![]);
             self.now(&[]);
             for j in 0..n_chats {
-                let (i, w) = (who[j], &work[j]);
+                let (i, w) = (who[j], &mut work[j]);
                 let room = (spare / n_chats + ((j + turn) % n_chats < spare % n_chats) as usize).min(w.left - 1);
                 (self.cur, self.ids_at) = (i, 16 + j * VT);
                 self.exchange();
+                if w.repeats.is_some() { self.other_trust(w); }
                 let g = self.guesses(w.input, room, &w.sp, way);
+                if w.repeats.is_some() { self.other_trust(w); }
                 refused.push(self.refused.take());
                 self.now_too(&[&[w.input], &g.0[..]].concat());
                 self.exchange();
@@ -2141,8 +2154,9 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
                 let c = &mut self.chats[i];
                 if !ONE_STATE { std::mem::swap(&mut self.state[free[r0 + used - 1]], &mut c.state); }
                 (c.last_h, c.last_n) = (at_draft + (r0 * SHOWN) as Ptr, used);
-                for i in 0..sure.len().min(used) { let r = &mut self.trust[i][bin(sure[i])]; *r += 0.03 * ((i + 1 < used) as u32 as f32 - *r); }
-                if let Some((tok, sure)) = refused[j] { if used == n && !w.over { let r = &mut self.trust[n - 1][bin(sure)]; *r += 0.03 * ((tok == w.input) as u32 as f32 - *r); } }
+                let trust = match &mut w.trust { Some(t) if w.repeats.is_some() => &mut t.0, _ => &mut self.trust };
+                for i in 0..sure.len().min(used) { let r = &mut trust[i][bin(sure[i])]; *r += 0.03 * ((i + 1 < used) as u32 as f32 - *r); }
+                if let Some((tok, sure)) = refused[j] { if used == n && !w.over { let r = &mut trust[n - 1][bin(sure)]; *r += 0.03 * ((tok == w.input) as u32 as f32 - *r); } }
                 let news: Vec<u32> = c.tokens[at.min(c.tokens.len())..].iter().copied().chain(std::iter::once(w.input)).collect();
                 c.look.learn(text, &news);
                 w.over |= c.tokens.len() + VT >= self.max_ctx();
