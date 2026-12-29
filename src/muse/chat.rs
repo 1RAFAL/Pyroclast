@@ -6,7 +6,7 @@
 // is the answer, and any other name is the tool that is called.
 use crate::json::J;
 use crate::prompt::{meaning_of, role, url, Look, Memory, Out, Prompt, Start, PICTURE};
-use crate::qwen4::chat::{kinds, value};
+#[cfg(test)] use crate::qwen4::chat::{kinds, value};
 use crate::tok::{muse::*, Tokenizer};
 
 const HEAD: &str = "You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: ";
@@ -278,6 +278,8 @@ pub(crate) fn declared(name: &str, schemas: &[(String, J)]) -> String {
 }
 
 /// The calls in a message to the tool `to`, as name and JSON arguments. `whole`: the model ended the message itself.
+/// Production parses calls as fragments (`muse_feed` in `prompt.rs`); this is what the tests compare the fragments against.
+#[cfg(test)]
 pub fn calls(raw: &str, to: &str, schemas: &[(String, J)], whole: bool) -> Vec<(String, String)> {
     const OPEN: &str = "<atem:invoke name=\"";
     const PARAMETER: &str = "<atem:parameter name=\"";
