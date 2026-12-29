@@ -33,9 +33,9 @@ MODELS = {
 # models that were not compared with another engine: only in the tables of the versions page
 ALSO = {"qwen4-unbound": "Qwen4 35B-A3B Unbound", "muse-int4": "Muse Glimmer 30B, INT4", "flash-next-iq4xs": "Qwen3.8-Flash-Next, UD-IQ4_XS"}
 # models without a comparison with another engine on this PC: a page of their own, and a row in the charts without a speedup
-SOLO = {"gemma-26b-qat": dict(name="Gemma 4 26B", title="Gemma 4 26B-A4B, 4-bit", page="gemma", banner="Gemma 4 26B-A4B", why="not compared"),
-        "gemma-31b": dict(name="Gemma 4 31B", title="Gemma 4 31B, 4-bit", page="gemma", banner="Gemma 4 31B", why="not compared"),
-        "deepseek": dict(name="DeepSeek V4.1 Flash", title="DeepSeek V4.1 Flash, 2-bit", page="deepseek", banner="DeepSeek V4.1 Flash", why="Avalon cannot run it")}
+SOLO = {"gemma-26b-qat": dict(name="Gemma 4 26B", title="Gemma 4 26B-A4B, 4-bit", quant="QAT UD-Q4_K_XL", page="gemma", banner="Gemma 4 26B-A4B", why="not compared"),
+        "gemma-31b": dict(name="Gemma 4 31B", title="Gemma 4 31B, 4-bit", quant="Q4_K_S", page="gemma", banner="Gemma 4 31B", why="not compared"),
+        "deepseek": dict(name="DeepSeek V4.1 Flash", title="DeepSeek V4.1 Flash, 2-bit", quant="GSQ-RCO IQ2_XXS", page="deepseek", banner="DeepSeek V4.1 Flash", why="Avalon cannot run it")}
 NEW = max((v for v in VERSIONS if (v / "nemochonk-reading.json").exists()), key=VERSIONS.index)  # the newest that ran with the older models; one that only adds models has no such runs
 number = lambda d: d.name[1:]
 CODING = RESULTS / "2026-12-23-copies"  # MODEL-VERSION.json: six requests of a coding tool (coding.py), for versions that change how fast code is written
@@ -158,6 +158,12 @@ def board(name, head, stats, write, read, foot, label):
         b.save(f"{name}-wide-{mode}", end + 56, label)
 
 
+def label(m):
+    """A model's name and the exact file: its format, and the version of the model if it is not the maker's own."""
+    d = (MODELS | SOLO)[m]
+    return d["title"].split(",")[0], {"muse": "Unbound ", "nemochonk": "Uncensored "}.get(m, "") + d["quant"]
+
+
 MAKERS = {"nemochonk": "mistral", "qwen4": "qwen", "muse": "meta", "flash-next": "qwen", "deepseek": "deepseek", "gemma": "gemma"}
 
 
@@ -172,7 +178,7 @@ def icon(model, x, y, size):
 def overview(done):
     """Every model in one row, with its maker's logo: how fast Pyroclast writes and reads."""
     row, H = 46, 138 + len(done) * 46
-    label = "How fast Pyroclast is on an RX 7900 XTX. " + " ".join(f"{(MODELS | SOLO)[m]['title']}: writes {d['write'][0]:.0f} tokens per second, reads {d['read'][0]:,.0f}." for m, d in done.items())
+    told = "How fast Pyroclast is on an RX 7900 XTX. " + " ".join(f"{', '.join(label(m))}: writes {d['write'][0]:.0f} tokens per second, reads {d['read'][0]:,.0f}." for m, d in done.items())
     for mode in BOARD:
         b = Board(880, mode)
         b.box(0, 0, 880, H)
@@ -180,7 +186,8 @@ def overview(done):
             y = 90 + r * row
             if r: b.o.append(f'<path d="M24 {y - .5}H856" stroke="{b.m["line"]}"/>')
             b.o.append(icon(m, 24, y + 11, 24))
-            b.text(60, y + 28, (MODELS | SOLO)[m]["name"], 15, weight=600)
+            b.text(60, y + 20, label(m)[0], 15, weight=600)
+            b.text(60, y + 37, label(m)[1], 12.5, True)
         for x, w, title, note, key in ((236, 290, "Writing", "tokens per second, average of 8 tasks", "write"), (560, 296, "Reading", "tokens per second, average of 2K to 32K prompts", "read")):
             b.text(x, 40, title, 17, weight=600)
             b.text(x, 60, note, 12.5, True)
@@ -191,7 +198,7 @@ def overview(done):
                 b.o.append(f'<path d="M{x + 1:.1f} {yb}h{l - 4:.1f}a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-{l - 4:.1f}z" fill="{b.m["c"][0]}"/>')
                 b.text(x + l + 9, yb + 12, f"{v:,.0f}", 13.5, weight=600)
         b.text(24, H - 18, "Radeon RX 7900 XTX \u00b7 one chat \u00b7 measured with BetterBench \u00b7 longer is better", 12.5, True)
-        b.save(f"models-{mode}", H, label)
+        b.save(f"models-{mode}", H, told)
 
 
 def coding(new):
@@ -296,7 +303,7 @@ def hero(models):
     mono = "font-family=\"ui-monospace,'Cascadia Mono',Consolas,'DejaVu Sans Mono',Menlo,monospace\""
     page = (ROOT / "src/ui/page/index.html").read_text(encoding="utf8")
     thin, full = (re.search(rf'<path class="{c}"[^>]* d="([^"]+)"', page)[1] for c in ("thin", "full"))
-    told = "; ".join(f"{name}: writes {w} and reads up to {r} tokens per second, first token after {t} ms" for _, name, w, r, t in models)
+    told = "; ".join(f"{name}, {label(key)[1]}: writes {w} and reads up to {r} tokens per second, first token after {t} ms" for key, name, w, r, t in models)
     o = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" {FONT} role="img" aria-label="Pyroclast: large AI models on one Radeon graphics card. Measured on an RX 7900 XTX. {told}">',
          '<style>.light{transform:translateX(-160px);animation:pass 7s linear infinite}@keyframes pass{0%{transform:translateX(-160px)}22%,100%{transform:translateX(840px)}}@media (prefers-reduced-motion:reduce){.light{animation:none}}</style>',
          '<defs><linearGradient id="g" x1="0" x2="1" y1="0" y2=".5"><stop offset="0" stop-color="#fff0e0" stop-opacity="0"/><stop offset=".5" stop-color="#fff0e0"/><stop offset="1" stop-color="#fff0e0" stop-opacity="0"/></linearGradient>',
@@ -316,10 +323,10 @@ def hero(models):
     for x, head in ((500, "writes, tokens/s"), (690, "reads up to, tokens/s"), (838, "first token")): o.append(f'<text x="{x}" y="{top + 31}" font-size="13" fill="#a89488" text-anchor="end" {mono}>{head}</text>')
     for r, (key, name, w, read, t) in enumerate(models):
         y = top + 42 + r * 42
-        o += [f'<path d="M42 {y + .5}H{W - 42}" stroke="#2e231d"/>', icon(key, 42, y + 9, 24), f'<text x="78" y="{y + 28}" font-size="19" fill="#fff4ec">{name}</text>',
+        o += [f'<path d="M42 {y + .5}H{W - 42}" stroke="#2e231d"/>', icon(key, 42, y + 9, 24), f'<text x="78" y="{y + 28}" font-size="19" fill="#fff4ec">{name}</text>', f'<text x="286" y="{y + 28}" font-size="13" fill="#a89488" {mono}>{label(key)[1]}</text>',
               f'<path fill="#ffa04d" d="{blocks(500, y + 11, w, 4.2, True)}"/>', f'<path fill="#d9581c" d="{blocks(690, y + 11, read, 4.2, True)}"/>',
               f'<text x="838" y="{y + 28}" font-size="18" fill="#fff4ec" text-anchor="end" {mono}>{t} ms</text>']
-    o.append(f'<path d="M42 {top + 42.5 + len(models) * 42}H{W - 42}" stroke="#2e231d"/><text x="42" y="{H - 34}" font-size="12.5" fill="#a89488">4-bit models, DeepSeek in 2 bits \u00b7 one chat, measured with BetterBench</text>')
+    o.append(f'<path d="M42 {top + 42.5 + len(models) * 42}H{W - 42}" stroke="#2e231d"/><text x="42" y="{H - 34}" font-size="12.5" fill="#a89488">One chat, measured with BetterBench</text>')
     (OUT / "hero.svg").write_text("\n".join(o + ["</svg>\n"]), encoding="utf8", newline="\n")
 
 
