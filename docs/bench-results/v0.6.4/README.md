@@ -78,3 +78,11 @@ card. Prescribed texts, in turns, all experts in memory:
 | Qwen3.8-Flash-Next UD-IQ4_XS | 130.1 tok/s | **136.6 tok/s** (+5%) |
 
 DeepSeek gained nothing from it (43.6 instead of 43.3 tok/s) and works as before.
+
+## Checks
+
+- 254 unit tests; the kernel tests on this card, and those of the changed parts as RDNA 4 and RDNA 2 (`as-rdna4`, `as-rdna2`). Built for all 13 chips and checked for Linux. No kernel spills more registers than in 0.6.3.
+- The server test with Qwen4 UD-Q4_K_XL and NemoChonk MXFP4: all 49 checks passed.
+- The server test with Qwen3.8-Flash-Next and `--ram 50`: 47 of 49. One was invalid Python in a file the model wrote. In the other, asked for two numbers from a list of 60,000 tokens after a cancelled request, it got one wrong. The same
+  sequence was then right ten times out of ten, so the cause is not known.
+- One kernel test fails with `--model flash-next`: `spill-test`, for old parts of a chat in RAM. It fails in the same way in 0.6.25 and 0.6.3.
