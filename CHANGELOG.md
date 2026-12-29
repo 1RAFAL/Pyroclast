@@ -2,6 +2,21 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
+## 0.6.6 - not published yet
+
+**Faster**
+- **Qwen3.8-Flash-Next with experts on the SSD** writes faster: 8 to 19% with `--ram 25`, as on a PC with 32 GB of RAM, and 3 to 4% with `--ram 50`. What gives up its place in RAM is now chosen once per step, no longer for every
+  expert that is missing. The idea is from [FasterFall](https://github.com/FasterFall) (#80). [Numbers](docs/bench-results/v0.6.6/README.md)
+- **Drawing a word** with `top_p` takes about a quarter less time (0.03 ms less per word). The words are the same. By [NickyADuck](https://github.com/NickyADuck) (#90).
+
+**New**
+- **NemoChonk's picture reader in 8 bits** (Q8_0): 1.7 instead of 3.1 GiB of RAM. By [D4rkTT](https://github.com/D4rkTT) (#67). [More](docs/MODELS.md)
+- **`pyroclast.sh` on Linux** takes any model and any option of the engine, on any port and address, and `restart` remembers them. By [D4rkTT](https://github.com/D4rkTT) (#67). [More](docs/USAGE.md)
+- **For other programs:** `timings` says how many experts an answer needed (`expert_n`) and how many of them were in graphics memory (`expert_n_vram`). By [CodeXTF2](https://github.com/CodeXTF2) (#74).
+
+**Fixed**
+- **Linux:** changing the model on the page could fail with "Another program uses port 8083", because the old one was still ending. By [sonjek](https://github.com/sonjek) (#138).
+
 ## 0.6.5 - 2026-12-29
 
 Almost everything in this version comes from other people. Thank you! Same quality as before: nothing here uses fewer bits, leaves something out or approximates more.

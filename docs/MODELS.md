@@ -77,6 +77,7 @@ hf download AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF mmproj-NemoChonk-N
 | Routing and normalization | 32- and 16-bit | under 0.1% |
 | Draft head (guesses ahead), separate file | Q8_0 and MXFP4 | 3.3 GiB |
 | Picture reader, separate file | BF16 (16-bit) | 3.1 GiB |
+| The same in 8 bits, if RAM is short | Q8_0 | 1.7 GiB |
 
 It also runs from Unsloth's UD-Q4_K_XL file (`--model` with its folder; tested by [noctrex](https://github.com/noctrex)) and from the official MXFP4 file of ggml-org
 (by [kpolo528491](https://github.com/kpolo528491)).
