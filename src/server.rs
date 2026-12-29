@@ -1114,7 +1114,7 @@ mod tests {
     }
 
     fn report(finish: &'static str) -> Report {
-        Report { finish, prompt: 1, cached: 0, written: 2, thought: 0, drafted: 0, accepted: 0, read_ms: 0.0, write_ms: 0.0 }
+        Report { finish, prompt: 1, cached: 0, written: 2, thought: 0, drafted: 0, accepted: 0, experts: 0, there: 0, read_ms: 0.0, write_ms: 0.0 }
     }
 
     fn chat_response(events: Vec<Event>, stream: bool) -> String {
