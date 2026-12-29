@@ -2,7 +2,7 @@
 // The layers near keep their last keys and values in a ring that is the chat's state (STATE), as DeepSeek's windows are; those of the layers
 // far lie at the end of the arena, in blocks of 4096 positions growing downwards.
 use super::super::kvq::{which, Form};
-use super::super::{far, pieces, tops, units, Attn, FAR, GROUP, NEAR, PIECE, PROMPT, UNITS, WINDOW};
+use super::super::{cut, far, pieces, tops, units, Attn, Spans, FAR, GROUP, NEAR, PIECE, PROMPT, UNITS, WINDOW};
 
 const KX: usize = 8;
 /// Numbers in an expert's input, and its result.
@@ -33,7 +33,7 @@ const RING: usize = VT + 1;
 const FEW_STATES: usize = RING;
 const ROOMY: usize = 0;
 const ONE_STATE: bool = true; // the rings hold more than any pass writes: a wrong guess is written over
-const SHOWN: usize = 0;
+const SHOWN: usize = H * 4; // bytes per token of what the draft head sees of the model
 const SLIDING: usize = BLOCKS - FULL;
 const FULL: usize = BLOCKS / 6;
 const NEAR_SLOT: usize = KVH[0] * NEAR * 2; // bytes of the keys, and of the values, of one position in a layer near
@@ -81,6 +81,7 @@ impl SpillKernels { fn new(_: &Module) -> SpillKernels { SpillKernels } }
 kernels! {
     d_table d_token d_copy d_flag d_stamp s_adjust s_max s_gum s_sum s_pick t_hist t_pick t_count t_emit m_sum m_pick
     a_prep_near a_near a_join_near a_join_near_f a_prep_far a_prep_far_i8 a_prep_far_k6 a_prep_far_q4 a_far a_far_i8 a_far_k6 a_far_q4 p_far p_far_i8 p_far_k6 p_far_q4 a_join_far a_join_far_back a_join_far_f a_join_far_back_f
+    c_prep_near c_near c_join_near c_prep_far c_prep_far_i8 c_prep_far_k6 c_prep_far_q4 c_far c_far_i8 c_far_k6 c_far_q4 c_join_far c_join_far_back
     g_words p_router d_split p_split d_route d_half_own d_ffn2 d_close p_close d_enter p_enter p_mul p_mul_wide p_dense1 p_route p_expert1 p_expert2 p_ring
 }
 batch_kernels! { d_mul_2816 d_mul_4096 d_mul_8192 d_qkv d_side d_half }
@@ -142,8 +143,7 @@ impl Engine {
     fn complete(&self) -> bool { true }
     fn tokens_after(&self, t: usize) -> usize { t }
     fn for_draft(&self) -> Ptr { self.sc.xa }
-    /// One pass serves one chat: several take turns.
-    fn shares(&self) -> bool { false }
+    fn shares(&self) -> bool { true }
     fn forget(&mut self) {}
     fn draft_catch_up(&mut self, _: u32) {}
     /// Guesses the tokens after `input` and keeps as many as are likely enough to be right together, see gemma/draft.rs.
@@ -226,11 +226,18 @@ impl Engine {
         [[k.a_prep_far, k.a_prep_far_i8, k.a_prep_far_k6, k.a_prep_far_q4][i], [k.a_far, k.a_far_i8, k.a_far_k6, k.a_far_q4][i], if back { k.a_join_far_back } else { k.a_join_far }, if back { k.a_join_far_back_f } else { k.a_join_far_f }, [k.p_far, k.p_far_i8, k.p_far_k6, k.p_far_q4][i]]
     }
     /// The 30 layers for `n` tokens; the input of the output matrix lands in sc.xa.
-    fn graph(&self, ids: Ptr, pos: usize, n: usize, _: Option<&Rows>) {
+    fn graph(&self, ids: Ptr, pos: usize, n: usize, rows: Option<&Rows>) {
         let m = self.m.clone();
         let (k, kt, s, sc) = (self.k, self.kt, self.main, &self.sc);
         let (step, i, tn) = (self.step, n - 1, n as u32);
         let [prep, look, _, join, _] = self.far_ones();
+        // whose rows these are; a pass that goes past a length where the attention's unit changes is cut there too
+        let spans = match rows {
+            None => cut(&[(0, n, pos, 0)]),
+            Some(r) => cut(&(0..r.chats()).map(|c| (r.first[c], r.first[c + 1] - r.first[c], r.pos[r.first[c]], c)).collect::<Vec<_>>()),
+        };
+        let i_kv = which(self.opt.kv);
+        let many = [[k.c_prep_near, k.c_near, k.c_join_near], [[k.c_prep_far, k.c_prep_far_i8, k.c_prep_far_k6, k.c_prep_far_q4][i_kv], [k.c_far, k.c_far_i8, k.c_far_k6, k.c_far_q4][i_kv], if i_kv > 0 { k.c_join_far_back } else { k.c_join_far }]];
         self.stamp("between passes");
         s.launch(k.g_words, (tn, 1), 96, &WordA { w: m.head.w, ids, h: sc.h, fmt: m.head.ty as i32, rows: m.head.n as i32 });
         s.launch(k.d_enter, (tn, 1), 352, &EnterA { h: sc.h, wx: m.blocks[0].norm, x: sc.xa });
@@ -241,12 +248,24 @@ impl Engine {
             let (q, kv) = sizes_of(f);
             s.launch(kt.d_qkv[i], (groups(qkv(f), 8), 1), 352, &QkvA { w: std::array::from_fn(|j| blk.qkv[j].w), x: sc.xa, y: sc.y, k: q as i32, v: (q + kv) as i32, rows: qkv(f) as i32, f: std::array::from_fn(|j| blk.qkv[j].ty as i32) });
             self.stamp("attention: queries, keys, values");
+            let (kind, d) = (f as usize, if f { FAR } else { NEAR });
+            if rows.is_some() || spans.len() > 1 {
+                let a = self.attn(b, (if f { 0 } else { self.window(b) }, SRING), sc.y, sc.o, pos, n);
+                let (a, look) = Spans::new(a, &spans, f, KVH[kind], &|c| match rows {
+                    None => (a.k, a.v, a.old),
+                    Some(r) if f => (a.k, a.v, a.old.wrapping_sub(self.kv_end).wrapping_add(r.kv[r.first[c]])),
+                    Some(r) => { let its = |x: Ptr| x.wrapping_sub(self.state[0]).wrapping_add(r.from[c]); (its(a.k), its(a.v), 0) }
+                });
+                s.launch(many[kind][0], ((qkv(f) / d) as u32, tn), d as u32, &a);
+                s.launch(many[kind][1], (look, 1), GROUP[kind].1, &a);
+                s.launch(many[kind][2], (HEADS as u32, tn), d as u32, &a);
+            } else {
             let (u0, parts) = units(pos, n, f);
             let a = Attn { unit: super::super::unit(pos, f) as i32, u0: u0 as i32, parts: parts as i32, ..self.attn(b, (if f { 0 } else { self.window(b) }, SRING), sc.y, sc.o, pos, n) };
-            let (kind, d) = (f as usize, if f { FAR } else { NEAR });
             s.launch(if f { prep } else { k.a_prep_near }, ((qkv(f) / d) as u32, tn), d as u32, &a);
             s.launch(if f { look } else { k.a_near }, ((KVH[kind] * parts) as u32, groups(n, GROUP[kind].0)), GROUP[kind].1, &a);
             s.launch(if f { join } else { k.a_join_near_f }, (HEADS as u32, tn), d as u32, &a);
+            }
             self.stamp(if f { "attention: look-up far" } else { "attention: look-up near" });
             self.gemv(&blk.out, sc.o, sc.dense, n);
             self.stamp("attention: output");

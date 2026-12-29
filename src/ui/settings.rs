@@ -36,9 +36,9 @@ pub const OPTIONS: [Opt; 27] = [
         "If the experts do not fit into graphics memory and RAM together, the rarest can stay on the SSD, with the same answers. Automatic does that only if the model would not start otherwise. Prompts are then read much slower."),
     o("learn", "Learn from your chats", "nqfdx", &[("", "on"), ("off", "off")],
         "Only where experts lie on the SSD: Pyroclast counts which experts your chats use and has those in memory first at the next start, so the first answers come faster. It notes these counts only, no words, in its folder expert-use."),
-    o("slots", "Agents at once", "nqm", &[("", "one"), ("2", "2"), ("3", "3"), ("4", "4"), ("6", "6"), ("8", "8")],
+    o("slots", "Agents at once", "nqmx", &[("", "one"), ("2", "2"), ("3", "3"), ("4", "4"), ("6", "6"), ("8", "8")],
         "How many answers are written at the same time, for programs that run several agents. Each writes slower, all together faster. They share the chat memory; one alone is as fast as ever. Not together with old chat parts in RAM."),
-    o("turns", "While a long prompt is read", "nqm", &[("", "the prompt goes first"), ("even", "equal shares"), ("writing", "answers go first")],
+    o("turns", "While a long prompt is read", "nqmx", &[("", "the prompt goes first"), ("even", "equal shares"), ("writing", "answers go first")],
         "Only with several agents. If one brings a long prompt, the others write on in between, but slower. Equal shares let them write faster, answers first faster still, and the prompt then takes longer."),
     o("park", "Other chats kept ready", "nqmxg", &[("", "automatic (8 GiB)"), ("0", "none"), ("2", "2 GiB"), ("4", "4 GiB"), ("16", "16 GiB"), ("32", "32 GiB")],
         "RAM for chats you left for another one, so that they need not be read again when you come back."),
@@ -183,7 +183,7 @@ mod tests {
         assert_eq!(ask(r#"{"ctx":"70000","reserve":"","guess":"0"}"#, 'q').unwrap(), [("ctx".to_string(), "70000".to_string()), ("guess".into(), "0".into()), ("later".into(), "1".into())]);
         for bad in [r#"{"bind":"0.0.0.0"}"#, r#"{"ctx":"70001"}"#, r#"{"threads":"16"}"#, r#"{"card":"16"}"#, r#"{"ram":"64"}"#, r#"{"ctx":5}"#, r#"[1]"#] { assert!(ask(bad, 'q').is_err(), "{bad}"); }
         assert!(ask(r#"{"swaps":"4"}"#, 'm').is_err()); // not for Muse
-        assert!(ask(r#"{"slots":"2"}"#, 'm').is_ok());
+        assert!(ask(r#"{"slots":"2"}"#, 'm').is_ok() && ask(r#"{"slots":"2"}"#, 'x').is_ok());
         assert!(ask(r#"{"guess":"7","kv":"k6v4","picture-tokens":"560"}"#, 'g').is_ok() && ask(r#"{"guess":"7"}"#, 'x').is_err() && ask(r#"{"slots":"2"}"#, 'g').is_err());
         assert!(!options(&PC).contains("[\"64\",\"64 GiB\"]") && options(&PC).contains("[\"32\",\"32 GiB\"]"));
     }

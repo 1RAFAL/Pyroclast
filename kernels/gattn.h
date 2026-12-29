@@ -66,10 +66,20 @@ DEV f32 turn512(f32 x, f32* lds) {
 }
 
 // Queries and keys are normed, weighed and turned, values only normed. One group per head and token.
-template <class K, int KV = 0> DEV void prepare(const AttnArgs& a) {
+// Which group of a launch this is; or of one span of it, see the end.
+struct Here {
+    __attribute__((device, always_inline)) u32 x() const { return gid(); }
+    __attribute__((device, always_inline)) u32 y() const { return gidy(); }
+};
+struct There {
+    u32 gx, gy;
+    __attribute__((device, always_inline)) u32 x() const { return gx; }
+    __attribute__((device, always_inline)) u32 y() const { return gy; }
+};
+template <class K, int KV = 0, class Where = Here> DEV void prepare(const AttnArgs& a, const Where where = {}) {
     constexpr int D = K::D;
     LDS f32 r[D / 32], v[D];
-    const int g = gid(), t = gidy(), d = tid(), key = g - HEADS, pos = a.pos + t;
+    const int g = where.x(), t = where.y(), d = tid(), key = g - HEADS, pos = a.pos + t;
     u8 *kb, *vb;
     place<K, KV>(a, pos & ~3, kb, vb);
     f32 x = a.y[(i64)t * QKV<K> + g * D + d];
@@ -127,14 +137,14 @@ template <class K, int KV> requires (KV != 0) struct Keys<K, KV> {
 // PROMPT: for the layers far, whose time grows with the chat. It needs so few registers that two groups fit on a unit and one works while the other waits,
 // so it fetches a step's keys and values one after the other and not ahead. Its groups start in another order: all tokens go over the same part of the
 // keys before the next part's turn comes, so that these come from the card's caches and not from memory again for every four tokens.
-template <class K, int LESS = 0, bool PROMPT = false> DEV void attend(const AttnArgs& a) {
+template <class K, int LESS = 0, bool PROMPT = false, class Where = Here> DEV void attend(const AttnArgs& a, const Where where = {}) {
     constexpr int D = K::D, KV = K::KV, PER = K::PER, W = K::WAVES, SETS = K::SETS, S = Keys<K, LESS>::S, TOKENS = SETS * SET_TOKENS<K>;
     static_assert(W >= SETS);
     LDS f32x8 ex[SETS][W][16];                             // [set][wave][query + 8 (half of the wave)]
     LDS Operand chances[SETS][FA_OP == 8 ? 32 : 16];
     alignas(16) LDS u32 fading[4];                         // is any of the set's fades not 1?
     alignas(16) LDS f32 fades[SETS][2][4];
-    const int head = gid() % KV, sp = PROMPT ? gidy() : gid() / KV, t0 = (PROMPT ? gid() / KV : gidy()) * TOKENS, l = tid(), w = l >> 5, n = l & 31, r = n & 15, half = n >> 4, e8 = r & 7;
+    const int head = where.x() % KV, sp = PROMPT ? where.y() : where.x() / KV, t0 = (PROMPT ? where.x() / KV : where.y()) * TOKENS, l = tid(), w = l >> 5, n = l & 31, r = n & 15, half = n >> 4, e8 = r & 7;
     const int d0 = w * (D / W), more = e8 | half << 3;
     auto token_of = [&](int set) { return t0 + set * SET_TOKENS<K> + e8 / PER; };
     auto low = [&](int p) { return p + 1 > a.window ? p + 1 - a.window : 0; };
@@ -384,8 +394,8 @@ template <class K, int LESS = 0, bool PROMPT = false> DEV void attend(const Attn
         }
 }
 // The parts weighed by their maxima, divided by the sum: the input of the output matrix. One group per head and token.
-template <class K, class Out = f16, int KV = 0> DEV void join(const AttnArgs& a) {
-    const int h = gid(), t = gidy(), d = tid();
+template <class K, class Out = f16, int KV = 0, class Where = Here> DEV void join(const AttnArgs& a, const Where where = {}) {
+    const int h = where.x(), t = where.y(), d = tid();
     const i64 at = (i64)t * a.parts * HEADS + h;
     f32 mx = -3.4e38f, sum = 0, o = 0;
 #pragma unroll 1
@@ -430,4 +440,46 @@ LESS_KERNELS(q4, KV_Q4)
 KERNEL WG(512) void a_join_far_back(AttnArgs a) { join<Kind<true>, f16, 1>(a); }                // turns the result back
 #ifdef MOE
 KERNEL WG(512) void a_join_far_back_f(AttnArgs a) { join<Kind<true>, f32, 1>(a); }
+#endif
+
+#ifdef SPANS
+// A pass for several chats, or one that goes past a length where `unit` changes: its rows are cut into spans, each with a chat's keys, a position and units of
+// its own. The groups of all spans are one launch; each does exactly what it would do in a pass of its span alone.
+struct Span { f16* k; f16* v; u8* old; i32 pos, row, T, u0, unit, parts, part, group; };  // `row`, `part`, `group`: how many are before it
+struct SpansArgs { AttnArgs a; Span s[SPANS]; };                                          // behind the last one `row` and `group` are out of reach
+template <class K, class Out = f16> DEV AttnArgs of_span(const SpansArgs& c, int i) {
+    const Span& s = c.s[i];
+    AttnArgs a = c.a;
+    a.k = s.k; a.v = s.v; a.old = s.old; a.pos = s.pos; a.T = s.T; a.u0 = s.u0; a.unit = s.unit; a.parts = s.parts;
+    a.y += (i64)s.row * QKV<K>; a.part += (i64)s.part * HEADS * K::D; a.dots += (i64)s.part * HEADS * 2;
+    a.x = (f16*)((Out*)a.x + (i64)s.row * HEADS * K::D);
+    return a;
+}
+DEV int span_of_row(const SpansArgs& c, int t) { int i = 0; while (i + 1 < SPANS && c.s[i + 1].row <= t) ++i; return i; }
+template <class K, int KV = 0> DEV void prepare_spans(const SpansArgs& c) { const int i = span_of_row(c, gidy()); prepare<K, KV>(of_span<K>(c, i), There{gid(), gidy() - (u32)c.s[i].row}); }
+template <class K, class Out, int KV = 0> DEV void join_spans(const SpansArgs& c) { const int i = span_of_row(c, gidy()); join<K, Out, KV>(of_span<K, Out>(c, i), There{gid(), gidy() - (u32)c.s[i].row}); }
+template <class K, int KV = 0> DEV void attend_spans(const SpansArgs& c) {
+    const int g = gid();
+    int i = 0;
+    while (i + 1 < SPANS && c.s[i + 1].group <= g) ++i;
+    const u32 wide = K::KV * c.s[i].parts, in = g - c.s[i].group;
+    attend<K, KV>(of_span<K>(c, i), There{in % wide, in / wide});
+}
+#ifdef MOE
+typedef f32 Joined;
+#else
+typedef f16 Joined;
+#endif
+KERNEL WG(256) void c_prep_near(SpansArgs a) { prepare_spans<Kind<false>>(a); }
+KERNEL WG(NEAR_WAVES * 32) void c_near(SpansArgs a) { attend_spans<Kind<false>>(a); }
+KERNEL WG(256) void c_join_near(SpansArgs a) { join_spans<Kind<false>, Joined>(a); }
+KERNEL WG(512) void c_join_far(SpansArgs a) { join_spans<Kind<true>, Joined>(a); }
+KERNEL WG(512) void c_join_far_back(SpansArgs a) { join_spans<Kind<true>, Joined, 1>(a); }
+#define SPANS_FAR(NAME, KV)                                                                      \
+    KERNEL WG(512) void c_prep_far##NAME(SpansArgs a) { prepare_spans<Kind<true>, KV>(a); }      \
+    KERNEL WG(FAR_WAVES * 32) void c_far##NAME(SpansArgs a) { attend_spans<Kind<true>, KV>(a); }
+SPANS_FAR(, 0)
+SPANS_FAR(_i8, KV_I8)
+SPANS_FAR(_k6, KV_K6V4)
+SPANS_FAR(_q4, KV_Q4)
 #endif

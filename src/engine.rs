@@ -1897,7 +1897,8 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         let free: Vec<usize> = (0..self.chats.len()).filter(|i| !busy.contains(i)).collect();
         let kept = |e: &Engine, i: usize| { let (t, m) = e.chat(i); if t.is_empty() { 0 } else { Self::keeps(t, m.iter().map(|m| m.pos), ids) } };
         // the slot whose chat goes on here, or an empty one, or the one that has been idle longest
-        let on = free.iter().copied().filter(|&i| { let k = kept(self, i); k > 0 && k >= self.chat(i).0.len() / 4 * 3 }).max_by_key(|&i| kept(self, i));
+        // A prompt that has all of a chat's last one goes on with it, however long the answer was: thoughts are not in the next prompt.
+        let on = free.iter().copied().filter(|&i| { let (k, (t, m)) = (kept(self, i), self.chat(i)); k > 0 && (k >= t.len() / 4 * 3 || m.last().is_some_and(|m| m.pos == k)) }).max_by_key(|&i| kept(self, i));
         let i = on.or_else(|| free.iter().copied().find(|&i| self.chat(i).0.is_empty())).or_else(|| free.iter().copied().min_by_key(|&i| self.chats[i].used))?;
         self.select(i);
         if on.is_none() && !self.tokens.is_empty() { self.empty(i); }
@@ -2133,7 +2134,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
                 news += used;
                 let at_draft = self.for_draft();
                 let c = &mut self.chats[i];
-                std::mem::swap(&mut self.state[free[r0 + used - 1]], &mut c.state);
+                if !ONE_STATE { std::mem::swap(&mut self.state[free[r0 + used - 1]], &mut c.state); }
                 (c.last_h, c.last_n) = (at_draft + (r0 * SHOWN) as Ptr, used);
                 for i in 0..sure.len().min(used) { let r = &mut self.trust[i][bin(sure[i])]; *r += 0.03 * ((i + 1 < used) as u32 as f32 - *r); }
                 let news: Vec<u32> = c.tokens[at.min(c.tokens.len())..].iter().copied().chain(std::iter::once(w.input)).collect();

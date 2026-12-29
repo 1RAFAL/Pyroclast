@@ -24,6 +24,7 @@
 #define FAR_WAVES 16
 #define FAR_SETS 4
 #endif
+#define SPANS 16                                           // most of them in a pass, see the end of gattn.h
 #include "gattn.h"
 #include "sample.h"
 

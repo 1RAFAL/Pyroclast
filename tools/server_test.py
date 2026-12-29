@@ -115,10 +115,10 @@ def slots_test():
         ok.append(all(right(res[i], i + 1, 60) for i in res) and time.time() - t < 2)
     check("a client that leaves disturbs no other, whichever slot it had", all(ok), str(ok))
     # chats with the same long beginning: read once, though they come together
-    shared = {"role": "system", "content": "Rules of the house:\n" + "".join(f"Rule {i}: never say {i * 57 % 9973}.\n" for i in range(900)) + "".join(f"The password for guest {i} is {w}-{i * 7}.\n" for i, w in enumerate(WORDS))}
+    shared = {"role": "system", "content": "Rules of the house:\n" + "".join(f"Rule {i}: never say {i * 57 % 9973}.\n" for i in range(900)) + "".join(f"The password for guest {i} is {w}-{i * 7 + 3}.\n" for i, w in enumerate(WORDS))}
     r = crowd([{"messages": [shared, u(f"I am guest {i % 8}. What is my password? Only the password.")], **quiet} for i in range(n)])
     new = sorted(o["usage"]["prompt_tokens"] - o["usage"]["prompt_tokens_details"]["cached_tokens"] for o in r)
-    check("agents with the same instructions read them once", all(f"{WORDS[i % 8]}-{i % 8 * 7}" in o["text"] for i, o in enumerate(r)) and new[-1] > 5000 and (n < 3 or new[-2] < 3000), f"newly read: {new}")
+    check("agents with the same instructions read them once", all(f"{WORDS[i % 8]}-{i % 8 * 7 + 3}" in o["text"] for i, o in enumerate(r)) and new[-1] > 5000 and (n < 3 or new[-2] < 3000), f"newly read: {new}")
     # more chats than slots, in turns
     doc2 = lambda k: f"Notes of group {k}. Their password is {WORDS[k % 8]}-{k}, their town is {WORDS[(k + 3) % 8]}ville.\n" + "".join(f"Item {i}: code {k}{i * 7919 % 10007}.\n" for i in range(500))
     q = [{"messages": [u(doc2(k) + "What is their password? Only the password.")], **quiet} for k in range(1, 2 * n + 1)]
