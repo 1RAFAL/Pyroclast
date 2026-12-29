@@ -227,8 +227,9 @@ struct Route { u32 n_cold; u32 ids[KX]; f32 wts[KX]; i32 slots[KX]; };
 static_assert(sizeof(Mail) <= MAIL);
 // Picks the experts, looks each one up in the table of those in VRAM, and mails the CPU its share.
 struct RouteArgs { const f32* logits; const f32* scale; const f32* x; const i32* table; Route* route; u8* mail; u32 seq, batch; };
-KERNEL WG(32) void d_route(RouteArgs a) {
-    const int lane = tid(), t = gid();
+DEV void route(const RouteArgs& a, int t) {                // by the first wave of a group
+    const int lane = tid();
+    if (lane >= 32) return;
     const f32* x = a.x + t * H;
     Mail* mail = (Mail*)(a.mail + t * MAIL);
     Route* route = a.route + t;
@@ -258,22 +259,33 @@ KERNEL WG(32) void d_route(RouteArgs a) {
     barrier();
     if (lane == 0) host_store(&mail->seq, a.seq);
 }
+KERNEL WG(32) void d_route(RouteArgs a) { route(a, gid()); }
 // The experts in VRAM: expert e = token * 8 + rank. The table's numbers count slots of `slot` bytes.
 struct FfnArgs { const u8* arena; const Route* route; const f32* x; f32* y; u32 slot; i32 kind; };
 #define X1_GROUPS (XM / 32)
 #define X2_GROUPS (H / 64)
-DEV void ffn1(const FfnArgs& a, int g) {
+// OWN: which expert it is, each group finds out by itself, as `route` does beside it. For one token that costs less than a launch to wait
+// for (+2 %), for several more (-1 %).
+template <bool OWN> DEV void ffn1(const FfnArgs& a, const RouteArgs& r, int g) {
     const int l = tid(), e = g / X1_GROUPS, q = g % X1_GROUPS, t = e / KX;
-    const i32 slot = a.route[t].slots[e % KX];
+    i32 slot;
+    if constexpr (OWN) {
+        u32 ids[KX], id = 0; f32 wts[KX];
+        topk8(r.logits + t * EXPERTS, r.scale, ids, wts);
+#pragma unroll
+        for (int k = 0; k < KX; ++k) if (k == e % KX) id = ids[k];
+        slot = r.table[__builtin_amdgcn_readfirstlane(id)];
+    } else slot = a.route[t].slots[e % KX];
     if (slot < 0) return;
     const u8* p = a.arena + (u64)slot * a.slot;
     tile_any<H, 11, XN, true>(any_gate(p, a.kind), any_up(p, a.kind), a.x + t * H, q * 32, [&](auto sum) { if (l < 32) a.y[e * XM + q * 32 + l] = gelu(sum(l)) * sum(32 + l); });
 }
-// Beside it the second half of the dense feed-forward, whose rows have fewer columns: two of the 11 waves have nothing to do there.
-struct HalfArgs { FfnArgs e; const u8* w; const f32* x; f32* y; i32 fmt, pad; };
-template <int T> DEV void half(const HalfArgs& a) {
-    const int n = T * KX * X1_GROUPS, g = (gid() - n) * 8, l = tid();
-    if (g < 0) { ffn1(a.e, gid()); return; }
+// Beside it with OWN the choice for all that follows, one group per token, and always the second half of the dense feed-forward, whose rows have fewer columns: two of the 11 waves have nothing to do there.
+struct HalfArgs { FfnArgs e; RouteArgs r; const u8* w; const f32* x; f32* y; i32 fmt, pad; };
+template <int T, bool OWN = false> DEV void half(const HalfArgs& a) {
+    const int n = T * KX * X1_GROUPS, i = (int)gid() - (OWN ? T : 0), g = (i - n) * 8, l = tid();
+    if constexpr (OWN) if (i < 0) { route(a.r, gid()); return; }
+    if (g < 0) { ffn1<OWN>(a.e, a.r, i); return; }
     if (l >= MIDP / 8) return;
     const AnyM m = {a.w, a.fmt};
     mulv_any<T, 8, MIDP / 256, 2, false>(a.x, MIDP, m, m, H, g, [&](auto sum) { if (l < 8 * T) a.y[(l % T) * H + g + l / T] = sum(l / T, l % T); });
@@ -282,6 +294,7 @@ template <int T> DEV void half(const HalfArgs& a) {
     KERNEL WG(352) void d_side_t##T(SideArgs a) { side<T>(a); }         \
     KERNEL WG(352) void d_half_t##T(HalfArgs a) { half<T>(a); }
 PASS2(1) PASS2(2) PASS2(3) PASS2(4) PASS2(5)
+KERNEL WG(352) void d_half_own(HalfArgs a) { half<1, true>(a); }
 KERNEL WG(352) void d_ffn2(FfnArgs a) {
     const int g = gid(), l = tid(), e = g / X2_GROUPS, q = g % X2_GROUPS;
     const i32 slot = a.route[e / KX].slots[e % KX];

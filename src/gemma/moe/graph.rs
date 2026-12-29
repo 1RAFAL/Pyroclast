@@ -67,7 +67,7 @@ impl SpillKernels { fn new(_: &Module) -> SpillKernels { SpillKernels } }
 /// Launches in one, see kernels/gmoe.h.
 #[repr(C)] #[derive(Clone, Copy)] struct QkvA { w: [Ptr; 3], x: Ptr, y: Ptr, k: i32, v: i32, rows: i32, f: [i32; 3] }
 #[repr(C)] #[derive(Clone, Copy)] struct SideA { r: RouterA, d: DenseA }
-#[repr(C)] #[derive(Clone, Copy)] struct HalfA { e: FfnA, w: Ptr, x: Ptr, y: Ptr, fmt: i32, pad: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct HalfA { e: FfnA, r: RouteA, w: Ptr, x: Ptr, y: Ptr, fmt: i32, pad: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct RouteA { logits: Ptr, scale: Ptr, x: Ptr, table: Ptr, route: Ptr, mail: Ptr, seq: u32, batch: u32 }
 #[repr(C)] #[derive(Clone, Copy)] struct FfnA { arena: Ptr, route: Ptr, x: Ptr, y: Ptr, slot: u32, kind: i32 }
 #[repr(C)] #[derive(Clone, Copy, Default)] struct CloseA { route: Ptr, part: Ptr, flag: Ptr, cpu: Ptr, wts: Ptr, on: Ptr, dense: Ptr, w1: Ptr, w2: Ptr, wy: Ptr, h: Ptr, wx: Ptr, x: Ptr, seq: u32, scale: f32 }
@@ -81,7 +81,7 @@ impl SpillKernels { fn new(_: &Module) -> SpillKernels { SpillKernels } }
 kernels! {
     d_table d_token d_copy d_flag d_stamp s_adjust s_max s_gum s_sum s_pick t_hist t_pick t_count t_emit m_sum m_pick
     a_prep_near a_near a_join_near a_join_near_f a_prep_far a_prep_far_i8 a_prep_far_k6 a_prep_far_q4 a_far a_far_i8 a_far_k6 a_far_q4 p_far p_far_i8 p_far_k6 p_far_q4 a_join_far a_join_far_back a_join_far_f a_join_far_back_f
-    g_words p_router d_split p_split d_route d_ffn2 d_close p_close d_enter p_enter p_mul p_mul_wide p_dense1 p_route p_expert1 p_expert2 p_ring
+    g_words p_router d_split p_split d_route d_half_own d_ffn2 d_close p_close d_enter p_enter p_mul p_mul_wide p_dense1 p_route p_expert1 p_expert2 p_ring
 }
 batch_kernels! { d_mul_2816 d_mul_4096 d_mul_8192 d_qkv d_side d_half }
 
@@ -254,10 +254,12 @@ impl Engine {
             let [gate, up, down] = &blk.dense;
             s.launch(kt.d_side[i], (tn * (EXPERTS / 8) as u32 + groups(MIDP, 8), 1), 352, &SideA { r: RouterA { w: blk.router, x: sc.xr, y: sc.logits }, d: DenseA { gate: gate.w, up: up.w, x: sc.x1, y: sc.mid, fg: gate.ty as i32, fu: up.ty as i32 } });
             let seq = seq_of(step, b);
-            s.launch(k.d_route, (tn, 1), 32, &RouteA { logits: sc.logits, scale: blk.factors, x: sc.lat, table: self.table + (b * EXPERTS * 4) as Ptr, route: sc.route, mail: p(self.mails) + (b * VT * MAIL) as Ptr, seq, batch: tn });
+            let r = RouteA { logits: sc.logits, scale: blk.factors, x: sc.lat, table: self.table + (b * EXPERTS * 4) as Ptr, route: sc.route, mail: p(self.mails) + (b * VT * MAIL) as Ptr, seq, batch: tn };
+            let own = n == 1;                              // the choice in one launch with what follows
+            if !own { s.launch(k.d_route, (tn, 1), 32, &r); }
             self.stamp("router, dense part");
             let e = FfnA { arena: self.arena, route: sc.route, x: sc.lat, y: sc.ey, slot: m.step() as u32, kind: blk.kind as i32 };
-            s.launch(kt.d_half[i], (tn * (KX * XM / 32) as u32 + groups(H, 8), 1), 352, &HalfA { e, w: down.w, x: sc.mid, y: sc.dense, fmt: down.ty as i32, pad: 0 });
+            s.launch(if own { k.d_half_own } else { kt.d_half[i] }, (own as u32 + tn * (KX * XM / 32) as u32 + groups(H, 8), 1), 352, &HalfA { e, r, w: down.w, x: sc.mid, y: sc.dense, fmt: down.ty as i32, pad: 0 });
             s.launch(k.d_ffn2, (tn * (KX * H / 64) as u32, 1), 352, &FfnA { x: sc.ey, y: sc.part, ..e });
             self.stamp("feed-forward");
             s.launch(k.d_close, (tn, 1), 352, &CloseA { route: sc.route, part: sc.part, flag: p(self.reply_flags) + (b * 64) as Ptr, cpu: p(self.replies) + (b * VT * XO * 4) as Ptr, dense: sc.dense, w1: blk.parts[0], w2: blk.parts[1], wy: blk.ffn_post, h: sc.h, wx: m.blocks.get(b + 1).map_or(m.norm, |x| x.norm), x: sc.xa, seq, scale: blk.scale, ..Default::default() });
