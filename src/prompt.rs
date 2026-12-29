@@ -1283,19 +1283,19 @@ impl Answer {
             self.open_tekken();
             if self.tekken_call.is_some() { self.end_tekken(out, whole); return; }
         }
-            if self.mode == Mode::Tags {
-                self.mode = Mode::Text;
-                let raw = std::mem::take(&mut self.args);
-                if self.qwen_answer() {
-                    self.qwen_flush(out, whole, &raw);
-                    return;
-                }
-                if self.muse.is_some() {
+        if self.mode == Mode::Tags {
+            self.mode = Mode::Text;
+            if self.muse.is_some() {
                 // the call went out as fragments while it was written; only
                 // what was held back is left. A call ended by the model is
                 // completed from there; a cut-off call is left open.
+                self.args.clear();
                 self.muse_flush(out, whole);
-                let _ = raw;
+                return;
+            }
+            let raw = std::mem::take(&mut self.args);
+            if self.qwen_answer() {
+                self.qwen_flush(out, whole, &raw);
                 return;
             }
             if self.deep {
@@ -1680,7 +1680,6 @@ mod tests {
         assert_eq!((name, args), ("write".into(), "{\"n\": 7}".into()));
     }
     #[test] fn cut_off_muse_stream_stays_open() {
-        use tok::muse::*;
         let schemas = vec![("f".to_string(), J::parse(r#"{"properties":{"path":{"type":"string"}}}"#).unwrap())];
         let mut a = Answer::muse(&Start::ToolArgs("f".into()), vec![], false, vec!["f".into()], schemas, true);
         let mut p = vec![];
