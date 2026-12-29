@@ -126,7 +126,7 @@ The draft head and the picture reader are found in the model's folder.
 IQ3_S beside Unsloth's 4-bit file on a PC with an RX 7900 XTX, a Ryzen 7 5800X3D and 64 GB of RAM:
 
 - **8 GiB less RAM for the experts,** and with 24 GB of graphics memory about 6,100 experts on the card instead of 4,200.
-- **As fast at writing** (about 130 tokens per second), 4 to 6% slower at reading.
+- **As fast at writing** (about 130 tokens per second), 4 to 6% slower at reading. Since then it writes [7 to 27% faster](bench-results/2026-12-29-nemochonk-iq-faster/README.md).
 - **As exact:** the distance from a full-precision calculation of the file (mean KL divergence) is 0.001 for code and 0.0025 for prose.
 - At temperature 0 it can get stuck in a loop while thinking. The file does that in full precision too; with 0.7 it did not.
 

@@ -12,10 +12,15 @@ Almost everything in this version comes from other people. Thank you! Same quali
 - **Docker on Linux,** without ROCm or Rust on the PC itself. By [Fluorax](https://github.com/Fluorax) (#103, #84). [More](docs/DOCKER.md)
 - **Arch Linux:** how to install Pyroclast from the AUR. By [ponleou](https://github.com/ponleou) (#121). [More](docs/LINUX-PORT.md)
 
+**Fixed**
+- **Experts on the SSD:** Qwen3.8-Flash-Next could end with "no place in RAM for an expert from the SSD" while it wrote, with files in which one layer has experts of a size of its own. Found by [FasterFall](https://github.com/FasterFall) (#80).
+
 **Faster**
+- **NemoChonk in 2 and 3 bits** (GSQ-RCO) writes 7 to 27% faster where the processor calculates a part of the experts, measured with the 3-bit file and a Ryzen 7 5800X3D by [ppkrol](https://github.com/ppkrol) (#137).
+  [Numbers](docs/bench-results/2026-12-29-nemochonk-iq-faster/README.md)
 - **Muse Glimmer** reads short messages faster: 20 to 30 tokens about 60%, 45 tokens 20%. Longer prompts are read as fast as before. From the work of [NickyADuck](https://github.com/NickyADuck) (#90).
 - **RX 6000:** Muse Glimmer files in mixed formats are read about 80% faster, measured on an RX 6800 XT by [douggreer](https://github.com/douggreer) (#119).
-- **RX 9000:** prompts of Qwen4 and Muse Glimmer are read 2.6% faster, measured on an RX 9060 XT by [sonjek](https://github.com/sonjek) (#131).
+- **RX 9000:** prompts of Qwen4 and Muse Glimmer are read about 3% faster, measured on an RX 9060 XT by [sonjek](https://github.com/sonjek) (#131).
 - **Experts on the SSD:** `--chunk` takes up to 32768 now. With 32 GB of RAM and an RX 7900 XT, NemoChonk read a prompt of 134,000 tokens 51% faster that way. It stays at 8192 if you do not ask for more.
   By [calebrio02](https://github.com/calebrio02) (#112).
 - **NemoChonk** writes about 1% faster. By [NickyADuck](https://github.com/NickyADuck) (#132).

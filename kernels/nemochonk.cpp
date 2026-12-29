@@ -1680,7 +1680,12 @@ struct FinalistsArgs { const u32* best; const u32* ids; const f32* x; f32* y; co
 KERNEL WG(32) void d_finalists(FinalistsArgs a) {
     const int g = gid();
     const int id = (int)__builtin_amdgcn_readfirstlane(g < a.n ? a.best[g] : ((const volatile u32*)a.ids)[g - a.n]);
-    gemv<Q8, 32, 3, 1, 1, false>(a.head, a.scales, a.x, id, a.all, [&](int, f32 v) { a.y[g < a.n ? g : 4096 + g - a.n] = v; });
+    auto store = [&](int, f32 v) { a.y[g < a.n ? g : 4096 + g - a.n] = v; };
+#ifdef IQ
+    row_iq(a.head, a.scales, a.x, H, id, a.all, store);
+#else
+    gemv<Q8, 32, 3, 1, 1, false>(a.head, a.scales, a.x, id, a.all, store);
+#endif
 }
 // m_pick for those scores. An id is read once, so that GPU and host get the same one.
 struct PickFinalArgs { GuessArgs g; const u32* best; const u32* ids; };

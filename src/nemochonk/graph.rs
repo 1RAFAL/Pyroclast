@@ -605,15 +605,17 @@ fn any_speed(s: &Stream, module: &Module) -> Result<(), String> {
 pub fn beside_test() -> Result<(), String> {
     use super::any as mix;
     together_test()?;
-    signs_test()?;
+    signs_test(false)?;
     beside_of(None)?;
     for kind in mix::some() { beside_of(Some(kind))?; }
     println!("beside-test: PASS");
     Ok(())
 }
 /// The draft head's look through signs: a state that looks like one row of the head has to lead to that word, also to a rare one.
-fn signs_test() -> Result<(), String> {
-    let module = Module::load(hip::gpu().nemochonk())?;
+/// `few`: with a head in Q4_K, as files with i-quants have it, and their kernels.
+fn signs_test(few: bool) -> Result<(), String> {
+    use crate::gguf::{f32_to_f16, Q4_K};
+    let module = Module::load(if few { hip::gpu().nemochonki() } else { hip::gpu().nemochonk() })?;
     let k = |n: &str| module.get(n);
     let s = Stream::new();
     let mut seed = 0x9E37_79B9_7F4A_7C15u64;
@@ -623,9 +625,29 @@ fn signs_test() -> Result<(), String> {
     let sc: Vec<u16> = (0..rows * H / 32).map(|_| crate::gguf::f32_to_f16(1e-4 + (rnd() >> 48) as f32 * 1e-8)).collect();
     let norm: Vec<f32> = (0..H).map(|i| if i % 97 == 5 { 8.0 } else { 1.0 }).collect();
     let up = |v: *const u8, n: usize| { let p = hip::malloc(n); s.copy_h2d(p, v, n); s.sync(); p };
-    let head = Mat { w: up(w.as_ptr() as _, w.len()), s: up(sc.as_ptr() as _, sc.len() * 2), k: H, n: rows };
     let (dn, x, y, red, token) = (up(norm.as_ptr() as _, H * 4), hip::malloc(H * 4), hip::malloc(16384 * 4), hip::malloc(4096), hip::malloc(256));
-    let table = super::model::signs(&s, &head, dn, 8, &mut 0);
+    // Q4_K with the same scales everywhere: a weight is 0.005 times a number from 0 to 15, less 0.0375
+    let mut file = vec![0u8; if few { rows * H / 256 * 144 } else { 0 }];
+    for b in file.chunks_exact_mut(144) {
+        b[..2].copy_from_slice(&f32_to_f16(0.005 / 15.0).to_le_bytes());
+        b[2..4].copy_from_slice(&f32_to_f16(0.0375 / 15.0).to_le_bytes());
+        b[4..12].fill(15);
+        b[12..16].fill(255);
+        for x in b[16..].chunks_exact_mut(8) { x.copy_from_slice(&rnd().to_le_bytes()); }
+    }
+    let (head, table) = if few {
+        use crate::muse::mixed;
+        let mut packed = vec![0u8; mixed::size(Q4_K, rows * H)];
+        unsafe { mixed::words(Q4_K, &file, 0, rows, H, packed.as_mut_ptr()) };
+        let part = super::model::Part { w: up(packed.as_ptr(), packed.len()), from: 0, rows: rows as i32, ty: mixed::kernel_format(Q4_K) as i32, pad: 0 };
+        let mut all = super::model::Parts::default();
+        (all.p[0], all.n) = (part, 1);
+        (all.few(H, rows, |_| unreachable!()), super::model::signs_of(&s, Q4_K, &file[..FEW * H / 256 * 144], dn, 8, &mut 0))
+    } else {
+        let head = Mat { w: up(w.as_ptr() as _, w.len()), s: up(sc.as_ptr() as _, sc.len() * 2), k: H, n: rows };
+        (head, super::model::signs(&s, &head, dn, 8, &mut 0))
+    };
+    let number = |r: usize, c: usize| if few { let b = &file[(r * H + c) / 256 * 144 + 16..]; let i = c % 256; ((b[i / 64 * 32 + i % 32] >> (i / 32 % 2 * 4) & 15) as f32 * 0.005 - 0.0375) * 1.2 } else { w[r * H + c] as f32 * crate::gguf::f16_to_f32(sc[(r * H + c) / 32]) };
     let (ids, host) = (hip::host_alloc(EXTRA * 4, true) as *mut u32, hip::host_alloc(256, true) as *mut u32);
     for i in 0..EXTRA { unsafe { ids.add(i).write_volatile((FEW + i % 1024) as u32) }; }
     s.fill(y, 0xFE, (4096 + EXTRA) * 4);
@@ -634,7 +656,7 @@ fn signs_test() -> Result<(), String> {
     for i in 0..200 {
         let own = i % 4 == 3;
         let want = if own { FEW + rnd() as usize % 1024 } else { rnd() as usize % FEW };
-        let v: Vec<f32> = (0..H).map(|c| w[want * H + c] as f32 * crate::gguf::f16_to_f32(sc[(want * H + c) / 32]) * 100.0 + ((rnd() >> 40) as f32 / 8388608.0 - 1.0) * 6.0).collect();
+        let v: Vec<f32> = (0..H).map(|c| number(want, c) * 100.0 + ((rnd() >> 40) as f32 / 8388608.0 - 1.0) * 6.0).collect();
         s.copy_h2d(x, v.as_ptr() as _, H * 4);
         s.sync();
         let t = Instant::now();
@@ -650,8 +672,9 @@ fn signs_test() -> Result<(), String> {
         let got = unsafe { (host.read_volatile(), f32::from_bits(host.add(1).read_volatile())) };
         if got.0 as usize != want || !(got.1 > 0.0 && got.1 <= 1.001) { return Err(format!("signs: state {i} looks like word {want}, found {} with {}", got.0, got.1)); }
     }
-    println!("the draft head's words by signs: 200 of 200 found, {us:.1} us (with the wait for the card)");
-    for p in [head.w, head.s, dn, x, y, red, token] { hip::free(p); }
+    print!("the draft head's words by signs{}: 200 of 200 found,", if few { ", head in Q4_K" } else { "" });
+    println!(" {us:.1} us (with the wait for the card)");
+    for p in [head.w, if few { 0 } else { head.s }, dn, x, y, red, token] { if p != 0 { hip::free(p); } }
     Ok(())
 }
 /// d_choose against its three kernels one after the other: the same bits, also in the mails, many times in a row, because which group ends
@@ -880,7 +903,7 @@ pub fn chats_test() -> Result<(), String> {
 }
 
 /// Part of `pyroclast iq-test`: the kernels for files with experts in i-quants, and the processor's, on made-up experts against f64.
-pub fn iq_test() -> Result<(), String> { iq_test_of(false)?; iq_test_of(true) }
+pub fn iq_test() -> Result<(), String> { signs_test(true)?; iq_test_of(false)?; iq_test_of(true) }
 /// `more`: the kernels for files that have experts in other formats beside i-quants.
 fn iq_test_of(more: bool) -> Result<(), String> {
     use super::experts::{pack2, SLOT, W_SCL};
@@ -1746,7 +1769,8 @@ impl Engine {
                 let seq = seq_of(step, q.mi);
                 let merge = Merge { route: sc.route, part: sc.part, flag: p(self.reply_flags) + (q.mi * 64) as Ptr, cpu: p(self.replies) + (q.mi * VT * L * 4) as Ptr, norm: q.norm, out: sc.conv, seq, eps };
                 match m.blocks.get(b + 1) {
-                    // the word at 192 of `token` is nobody else's. In files with any formats `w` and `s` are no plain addresses
+                    // the word at 192 of `token` is nobody else's. In files with any formats `w` and `s` are no plain addresses. With i-quants, whose
+                    // projections are half as large, it was tried and gained nothing
                     Some(Block { mixer: Mixer::Gdp(g), .. }) if !m.any && reads_ahead() => s.launch(k.d_merge_ahead, (tn + FETCHERS, 1), 256, &MergeAhead { m: merge, w: g.proj.w, s: g.proj.s, stop: sc.token + 192, rows: g.proj.n as i32, batch: tn, groups: FETCHERS, pad: 0 }),
                     _ => s.launch(k.d_merge, (tn, 1), 256, &merge),
                 }
@@ -1800,10 +1824,10 @@ impl Engine {
         let sc = &self.sc;
         AttnA { x: sc.proj, kv: sc.dkv + KV_BLOCK as Ptr, q: sc.aq, iw: sc.aiw, nw: d.attn.kw, nb: d.attn.kb, y: sc.o, score: 0, list: 0, dots: sc.dots, part: sc.apart, layer: 0, pos: (at % SEEN) as i32, t: n as i32, chunk: 32, stride: 0, eps: 1e-6 }
     }
-    /// Before a draft step: the rare words that came since the last one. Only where the output head is plain Q8_0,
-    /// as `d_finalists` reads it; elsewhere the list stays empty.
+    /// Before a draft step: the rare words that came since the last one. Only where `d_finalists` reads the output head; elsewhere the
+    /// list stays empty.
     fn hear(&mut self) {
-        if self.m.any || !self.m.draft.as_ref().is_some_and(|d| d.signs.is_some()) { return; }
+        if !self.m.draft.as_ref().is_some_and(|d| d.signs.is_some()) { return; }
         self.near.hear(&mut self.look);
         // -1.7e38 where no word is yet: never the best, and nothing in the sum
         if !self.near.filled { self.near.filled = true; self.main.fill(self.sc.guessed, 0xFE, (4096 + EXTRA) * 4); }
