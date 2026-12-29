@@ -63,6 +63,7 @@ impl SpillKernels { fn new(_: &Module) -> SpillKernels { SpillKernels } }
 #[repr(C)] #[derive(Clone, Copy)] struct MulA { w: Ptr, x: Ptr, y: Ptr, rows: i32, stride: i32, fmt: i32, bend: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct DenseA { gate: Ptr, up: Ptr, x: Ptr, y: Ptr, fg: i32, fu: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct RouterA { w: Ptr, x: Ptr, y: Ptr }
+#[repr(C)] #[derive(Clone, Copy)] struct PRouterA { r: RouterA, t: i32, pad: i32 }
 /// Launches in one, see kernels/gmoe.h.
 #[repr(C)] #[derive(Clone, Copy)] struct QkvA { w: [Ptr; 3], x: Ptr, y: Ptr, k: i32, v: i32, rows: i32, f: [i32; 3] }
 #[repr(C)] #[derive(Clone, Copy)] struct SideA { r: RouterA, d: DenseA }
@@ -80,7 +81,7 @@ impl SpillKernels { fn new(_: &Module) -> SpillKernels { SpillKernels } }
 kernels! {
     d_table d_token d_copy d_flag d_stamp s_adjust s_max s_gum s_sum s_pick t_hist t_pick t_count t_emit m_sum m_pick
     a_prep_near a_near a_join_near a_join_near_f a_prep_far a_prep_far_i8 a_prep_far_k6 a_prep_far_q4 a_far a_far_i8 a_far_k6 a_far_q4 p_far p_far_i8 p_far_k6 p_far_q4 a_join_far a_join_far_back a_join_far_f a_join_far_back_f
-    g_words g_router d_split p_split d_route d_ffn2 d_close p_close d_enter p_enter p_mul p_dense1 p_route p_expert1 p_expert2 p_ring
+    g_words p_router d_split p_split d_route d_ffn2 d_close p_close d_enter p_enter p_mul p_dense1 p_route p_expert1 p_expert2 p_ring
 }
 batch_kernels! { d_mul_2816 d_mul_4096 d_mul_8192 d_qkv d_side d_half }
 
@@ -234,14 +235,16 @@ impl Engine {
             let f = far(b);
             let (q, kv) = sizes_of(f);
             s.launch(kt.d_qkv[i], (groups(qkv(f), 8), 1), 352, &QkvA { w: std::array::from_fn(|j| blk.qkv[j].w), x: sc.xa, y: sc.y, k: q as i32, v: (q + kv) as i32, rows: qkv(f) as i32, f: std::array::from_fn(|j| blk.qkv[j].ty as i32) });
+            self.stamp("attention: queries, keys, values");
             let (u0, parts) = units(pos, n, f);
             let a = Attn { unit: super::super::unit(pos, f) as i32, u0: u0 as i32, parts: parts as i32, ..self.attn(b, (if f { 0 } else { self.window(b) }, SRING), sc.y, sc.o, pos, n) };
             let (kind, d) = (f as usize, if f { FAR } else { NEAR });
             s.launch(if f { prep } else { k.a_prep_near }, ((qkv(f) / d) as u32, tn), d as u32, &a);
             s.launch(if f { look } else { k.a_near }, ((KVH[kind] * parts) as u32, groups(n, GROUP[kind].0)), GROUP[kind].1, &a);
             s.launch(if f { join } else { k.a_join_near_f }, (HEADS as u32, tn), d as u32, &a);
+            self.stamp(if f { "attention: look-up far" } else { "attention: look-up near" });
             self.gemv(&blk.out, sc.o, sc.dense, n);
-            self.stamp("attention");
+            self.stamp("attention: output");
             s.launch(k.d_split, (tn, 1), 352, &SplitA { y: sc.dense, wy: blk.post, h: sc.h, w: blk.enter, x1: sc.x1, x2: sc.lat, x3: sc.xr });
             let [gate, up, down] = &blk.dense;
             s.launch(kt.d_side[i], (tn * (EXPERTS / 8) as u32 + groups(MIDP, 8), 1), 352, &SideA { r: RouterA { w: blk.router, x: sc.xr, y: sc.logits }, d: DenseA { gate: gate.w, up: up.w, x: sc.x1, y: sc.mid, fg: gate.ty as i32, fu: up.ty as i32 } });
@@ -309,6 +312,7 @@ impl Engine {
                 let sc = &self.sc;
                 let x = sc.xa + (o * H * 2) as Ptr;
                 for (w, at) in blk.qkv.iter().zip([0, q, q + kv]) { self.gemm(w, x, sc.y + (at * 4) as Ptr, n, row); }
+                self.stamp("attention: queries, keys, values");
                 let a = Attn { parts: PPARTS[kind] as i32, ..self.attn(b, (if f { 0 } else { sc.win }, PRING), sc.y, sc.o, pos + o, n) };
                 s.launch(if f { prep } else { k.a_prep_near }, ((row / d) as u32, n as u32), d as u32, &a);
                 for i in (0..n).step_by(PBATCH[kind]) {
@@ -319,14 +323,17 @@ impl Engine {
                     s.launch(if f { join } else { k.a_join_near }, (HEADS as u32, c as u32), d as u32, &a);
                 }
                 let y = sc.dense + (o * H * 4) as Ptr;
+                self.stamp(if f { "attention: look-up far" } else { "attention: look-up near" });
                 self.gemm(&blk.out, sc.o, y, n, H);
-                self.stamp("attention");
+                self.stamp("attention: output");
                 s.launch(k.p_split, (n as u32, 1), 352, &SplitA { y, wy: blk.post, h: sc.h + (o * H * 4) as Ptr, w: blk.enter, x1: sc.x1, x2: sc.lat + (o * H * 2) as Ptr, x3: sc.xr });
-                s.launch(k.g_router, ((EXPERTS / 8) as u32, n as u32), 352, &RouterA { w: blk.router, x: sc.xr, y: sc.logits + (o * EXPERTS * 4) as Ptr });
+                self.stamp("split");
+                s.launch(k.p_router, ((EXPERTS / 8) as u32, groups(n, 16)), 352, &PRouterA { r: RouterA { w: blk.router, x: sc.xr, y: sc.logits + (o * EXPERTS * 4) as Ptr }, t: n as i32, pad: 0 });
+                self.stamp("router");
                 let [gate, up, down] = &blk.dense;
                 s.launch(k.p_dense1, (groups(MIDN_ROWS, 64), groups(n, 128)), 128, &PDenseA { gate: gate.w, up: up.w, x: sc.x1, y: sc.mid, t: n as i32, fg: gate.ty as i32, fu: up.ty as i32, pad: 0 });
                 self.gemm(down, sc.mid, y, n, H);
-                self.stamp("dense feed-forward, router");
+                self.stamp("dense feed-forward");
             }
             if !f { self.rings(b, pos + t, false); }
             let sc = &self.sc;

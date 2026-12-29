@@ -45,6 +45,16 @@ KERNEL WG(96) void g_words(WordArgs a) {
         }
     });
 }
+// Eight numbers at once. One by one between stores the compiler has to wait for each, because it cannot know that nothing overlaps.
+struct Eight { f32 v[8]; __attribute__((device, always_inline)) f32 operator[](int i) const { return v[i]; } };
+DEV Eight eight(const f32* p) {
+    const f32x4 a = ((const f32x4*)p)[0], b = ((const f32x4*)p)[1];
+    return {{a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w}};
+}
+template <class Out> DEV void put8(void* to, i64 at, const f32 (&v)[8]) {
+    if constexpr (sizeof(Out) == 4) { f32x4* p = (f32x4*)((f32*)to + at); p[0] = (f32x4){v[0], v[1], v[2], v[3]}; p[1] = (f32x4){v[4], v[5], v[6], v[7]}; }
+    else *(f16x8*)((f16*)to + at) = (f16x8){(f16)v[0], (f16)v[1], (f16)v[2], (f16)v[3], (f16)v[4], (f16)v[5], (f16)v[6], (f16)v[7]};
+}
 // A lane has 8 numbers of the width. The root mean square of all, inverted.
 template <class V> DEV f32 whole_norm(f32 (&r)[GH / 32], V v) {
     const int l = tid();
@@ -65,19 +75,20 @@ struct SplitArgs { const f32* y; const f32* wy; f32* h; const f32* w1; const f32
 template <class Out> DEV void split(const SplitArgs& a) {
     LDS f32 r[GH / 32];
     const int l = tid(), at = l * 8; const i64 o = (i64)gid() * H + at;
-    f32 h[8], y[8];
-#pragma unroll
-    for (int i = 0; i < 8; ++i) { h[i] = a.h[o + i]; y[i] = a.y[o + i]; }
+    const Eight wy = eight(a.wy + at), w1 = eight(a.w1 + at), w2 = eight(a.w2 + at), w3 = eight(a.w3 + at), y = eight(a.y + o), was = eight(a.h + o);
+    f32 h[8], x1[8], x2[8], x3[8];
     f32 k = whole_norm(r, [&](int i) { return y[i]; });
 #pragma unroll
-    for (int i = 0; i < 8; ++i) { h[i] += y[i] * k * a.wy[at + i]; a.h[o + i] = h[i]; }
+    for (int i = 0; i < 8; ++i) h[i] = was[i] + y[i] * k * wy[i];
+    put8<f32>(a.h, o, h);
     k = whole_norm(r, [&](int i) { return h[i]; });
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const f32 v = h[i] * k;
-        ((Out*)a.x1)[o + i] = (Out)(v * a.w1[at + i]); ((Out*)a.x2)[o + i] = (Out)(v * a.w2[at + i]);
-        a.x3[o + i] = v * a.w3[at + i] * 0.018844458f;     // 1 / sqrt(H)
+        x1[i] = v * w1[i]; x2[i] = v * w2[i];
+        x3[i] = v * w3[i] * 0.018844458f;                  // 1 / sqrt(H)
     }
+    put8<Out>(a.x1, o, x1); put8<Out>(a.x2, o, x2); put8<f32>(a.x3, o, x3);
 }
 KERNEL WG(GH) void d_split(SplitArgs a) { split<f32>(a); }
 KERNEL WG(GH) void p_split(SplitArgs a) { split<f16>(a); }
@@ -141,6 +152,40 @@ DEV void router(const RouterArgs& a, int g, int t) {
         a.y[(i64)t * EXPERTS + e0 + l] = s; }
 }
 KERNEL WG(GH) void g_router(RouterArgs a) { router(a, gid(), gidy()); }
+// The same for a prompt, 16 tokens a group: read again for every token, the weights alone took a tenth of the time.
+struct PRouterArgs { RouterArgs r; i32 T, pad; };
+KERNEL WG(GH) void p_router(PRouterArgs a) {
+    constexpr int N = 16;
+    LDS f32 part[GH / 32][8][N];
+    const int e0 = gid() * 8, t0 = gidy() * N, l = tid(), at = l * 8;
+    f32 x[N][8];
+#pragma unroll
+    for (int t = 0; t < N; ++t) {
+        f32x4 u = {0, 0, 0, 0}, v = u;
+        if (t0 + t < a.T) { const f32x4* p = (const f32x4*)(a.r.x + (i64)(t0 + t) * H + at); u = p[0]; v = p[1]; }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) { x[t][i] = u[i]; x[t][i + 4] = v[i]; }
+    }
+#pragma unroll 1
+    for (int e = 0; e < 8; ++e) {
+        const f32x4* w = (const f32x4*)(a.r.w + (i64)(e0 + e) * H + at);
+        const f32x4 p = w[0], q = w[1];
+#pragma unroll
+        for (int t = 0; t < N; ++t) {
+            f32 s = p.x * x[t][0] + p.y * x[t][1] + p.z * x[t][2] + p.w * x[t][3] + q.x * x[t][4] + q.y * x[t][5] + q.z * x[t][6] + q.w * x[t][7];
+            s = lane_sum<32>(s);
+            if ((l & 31) == 0) part[l >> 5][e][t] = s;
+        }
+    }
+    barrier();
+    if (l >= 8 * N) return;
+    const int e = l / N, t = l % N;
+    if (t0 + t >= a.T) return;
+    f32 s = 0;
+#pragma unroll
+    for (int i = 0; i < GH / 32; ++i) s += part[i][e][t];
+    a.r.y[(i64)(t0 + t) * EXPERTS + e0 + e] = s;
+}
 // The router and the first half of the dense feed-forward.
 struct SideArgs { RouterArgs r; Ffn1Args d; };
 template <int T> DEV void side(const SideArgs& a) {
@@ -282,18 +327,21 @@ template <class Out> DEV void close(const CloseArgs& a) {
 #pragma unroll
         for (int i = 0; i < 4; ++i) { e[i] += w[k] * u[i]; e[i + 4] += w[k] * v[i]; }
     }
-    f32 d[8], h[8];
+    f32 d[8], h[8], x[8];
+    const Eight w1 = eight(a.w1 + at), w2 = eight(a.w2 + at), wy = eight(a.wy + at), wx = eight(a.wx + at), dense = eight(a.dense + o), was = eight(a.h + o);
 #pragma unroll
-    for (int i = 0; i < 8; ++i) { d[i] = a.dense[o + i]; h[i] = a.h[o + i]; }
+    for (int i = 0; i < 8; ++i) { d[i] = dense[i]; h[i] = was[i]; }
     const f32 kd = whole_norm(r, [&](int i) { return d[i]; }), ke = whole_norm(r, [&](int i) { return e[i]; });
 #pragma unroll
-    for (int i = 0; i < 8; ++i) d[i] = d[i] * kd * a.w1[at + i] + e[i] * ke * a.w2[at + i];
+    for (int i = 0; i < 8; ++i) d[i] = d[i] * kd * w1[i] + e[i] * ke * w2[i];
     f32 k = whole_norm(r, [&](int i) { return d[i]; });
 #pragma unroll
-    for (int i = 0; i < 8; ++i) { h[i] = (h[i] + d[i] * k * a.wy[at + i]) * a.scale; a.h[o + i] = h[i]; }
+    for (int i = 0; i < 8; ++i) h[i] = (h[i] + d[i] * k * wy[i]) * a.scale;
+    put8<f32>(a.h, o, h);
     k = whole_norm(r, [&](int i) { return h[i]; });
 #pragma unroll
-    for (int i = 0; i < 8; ++i) ((Out*)a.x)[o + i] = (Out)(h[i] * k * a.wx[at + i]);
+    for (int i = 0; i < 8; ++i) x[i] = h[i] * k * wx[i];
+    put8<Out>(a.x, o, x);
 }
 KERNEL WG(GH) void d_close(CloseArgs a) { close<f32>(a); }
 KERNEL WG(GH) void p_close(CloseArgs a) { close<f16>(a); }
@@ -302,12 +350,12 @@ struct EnterArgs { const f32* h; const f32* wx; void* x; };
 template <class Out> DEV void enter(const EnterArgs& a) {
     LDS f32 r[GH / 32];
     const int at = tid() * 8; const i64 o = (i64)gid() * H + at;
-    f32 h[8];
-#pragma unroll
-    for (int i = 0; i < 8; ++i) h[i] = a.h[o + i];
+    const Eight h = eight(a.h + o), wx = eight(a.wx + at);
+    f32 x[8];
     const f32 k = whole_norm(r, [&](int i) { return h[i]; });
 #pragma unroll
-    for (int i = 0; i < 8; ++i) ((Out*)a.x)[o + i] = (Out)(h[i] * k * a.wx[at + i]);
+    for (int i = 0; i < 8; ++i) x[i] = h[i] * k * wx[i];
+    put8<Out>(a.x, o, x);
 }
 KERNEL WG(GH) void d_enter(EnterArgs a) { enter<f32>(a); }
 KERNEL WG(GH) void p_enter(EnterArgs a) { enter<f16>(a); }
