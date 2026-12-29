@@ -5,7 +5,9 @@ use std::path::Path;
 use std::sync::{atomic::AtomicBool, Arc};
 
 /// Live prefill progress: (cached prefix, processed tokens).
-pub type ProgressCallback = Box<dyn FnMut(usize, usize) + Send>;
+/// Hears of a prompt that is being read: tokens known from before, tokens known by now, and whether those are really read (true) or
+/// estimated from the layers that are done (false).
+pub type ProgressCallback = Box<dyn FnMut(usize, usize, bool) + Send>;
 
 #[derive(Default, Clone, Copy)]
 pub struct Stats { pub lookups: u64, pub cold: u64, pub reads: u64, pub swaps: u64, pub cpu_us: u64, pub passes: u64, pub guesses: u64, pub right: u64, /// experts read from the SSD while writing, and how long the GPU waited for them

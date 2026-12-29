@@ -1182,7 +1182,7 @@ impl Engine {
     // ------------------------------------------------------------ reading
     /// `under_way`: tokens at the end that the GPU has yet to finish.
     fn report_progress(&mut self, under_way: usize) {
-        if let Some(f) = self.progress.as_mut() { f(self.progress_cache, self.tokens.len() - under_way); }
+        if let Some(f) = self.progress.as_mut() { f(self.progress_cache, self.tokens.len() - under_way, true); }
     }
     fn prepare(&mut self, ids: &[u32]) -> (usize, usize) { self.fit(ids.len()); let (reused, read, _) = self.prepare_part(ids, usize::MAX); (reused, read) }
     /// The same for about `most` tokens at a time. The last value: whether that was all.

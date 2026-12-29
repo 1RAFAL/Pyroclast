@@ -485,6 +485,7 @@ impl Engine {
         self.flush();
         let mut how = 1;
         for (b, blk) in m.blocks.iter().enumerate() {
+            self.report_layer(b, m.blocks.len(), t);
             let (from, full) = (if b == 0 { 0 } else { whole(b - 1) }, whole(b));
             if from >= t { break; }
             self.rings(b, blk, pos + from, true);

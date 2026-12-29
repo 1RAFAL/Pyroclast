@@ -112,19 +112,20 @@ fn send_progress(to: &Sender<Event>, total: usize, time_ms: f64, cache: usize, p
 /// Those who asked for it hear of a prompt no more often than this.
 const NEWS: std::time::Duration = std::time::Duration::from_millis(100);
 /// Follows a prompt for /stats, and for the client if it wants that (`to`). `before`: milliseconds its earlier portions took.
+/// /stats and the page also get estimates, so that their bar moves within a chunk; the client only gets what is really read.
 /// The client receives accumulated processing time, excluding queueing and pauses between portions.
 /// `started` is the start of this processing portion.
 fn progress_callback(sh: Arc<Shared>, slot: usize, to: Option<Sender<Event>>, total: usize, mut cache: Option<usize>, before: f64, started: Instant) -> ProgressCallback {
     let mut told = None::<Instant>;
     sh.front.store(slot, SeqCst);
-    Box::new(move |c, processed| {
+    Box::new(move |c, processed, sure| {
         let cache = *cache.get_or_insert(c);
         let l = &sh.lanes[slot];
         let elapsed = before + started.elapsed().as_secs_f64() * 1000.0;
         l.had.store(cache, SeqCst);
         l.ms.store(elapsed as usize, SeqCst);
         l.read.store(processed.min(total), SeqCst);
-        if let Some(to) = to.as_ref().filter(|_| told.is_none_or(|t| t.elapsed() >= NEWS)) { told = Some(Instant::now()); send_progress(to, total, elapsed, cache, processed); }
+        if let Some(to) = to.as_ref().filter(|_| sure && told.is_none_or(|t| t.elapsed() >= NEWS)) { told = Some(Instant::now()); send_progress(to, total, elapsed, cache, processed); }
     })
 }
 #[derive(Clone)]
@@ -914,11 +915,11 @@ mod tests {
         assert_eq!(sh.prompt(), "null");
         sh.takes(2, 100);
         let mut f = progress_callback(sh.clone(), 2, Some(tx), 100, None, 5000.0, Instant::now());
-        f(40, 40);
-        f(40, 50); // too soon for the client, but /stats has it
+        f(40, 40, true);
+        f(40, 50, true); // too soon for the client, but /stats has it
         assert!(sh.prompt().starts_with("[50,100,40,50"), "{}", sh.prompt());
         std::thread::sleep(super::NEWS);
-        f(50, 70);
+        f(50, 70, true);
         match (rx.try_recv().unwrap(), rx.try_recv().unwrap()) {
             (Event::Progress(a), Event::Progress(b)) => {
                 assert_eq!((a.total, a.cache, a.processed), (100, 40, 40));
@@ -936,13 +937,15 @@ mod tests {
         let sh = Arc::new(Shared::new("x".into(), 0, vec![], None));
         // `before` represents earlier multi-slot portions; queue time is not an input.
         let mut first_portion = progress_callback(sh.clone(), 0, Some(tx.clone()), 100, None, 5000.0, Instant::now());
-        first_portion(40, 40);
+        first_portion(40, 40, true);
         let first = match rx.try_recv().unwrap() { Event::Progress(p) => p, _ => panic!("expected progress event") };
         assert!(first.time_ms >= 5000.0);
         std::thread::sleep(super::NEWS);
         // The next portion starts with the accumulated processing time, not with request arrival.
         let mut next_portion = progress_callback(sh, 0, Some(tx), 100, None, first.time_ms, Instant::now());
-        next_portion(40, 70);
+        next_portion(40, 60, false); // an estimate: not for the client
+        assert!(rx.try_recv().is_err());
+        next_portion(40, 70, true);
         let second = match rx.try_recv().unwrap() { Event::Progress(p) => p, _ => panic!("expected progress event") };
         assert!(second.time_ms >= first.time_ms);
     }
