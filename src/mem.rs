@@ -49,7 +49,7 @@ pub static MUCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 pub fn told(n: usize, left: usize, t: std::time::Instant) {
     if n >= 4 << 30 { MUCH.store(true, std::sync::atomic::Ordering::Relaxed); }
     eprintln!("  page-locked {:.1} GiB of RAM in {:.1} s{}", n as f64 / (1u64 << 30) as f64, t.elapsed().as_secs_f32(),
-        if left > 0 { format!("; {}, {left} experts take a detour", if pins::LESS.load(Relaxed) { "this PC gets no more" } else { "Windows allows no more" }) } else { String::new() });
+        if left > 0 { format!("; {}, {left} experts take a detour", if std::env::var_os("PYROCLAST_LOCK").is_some() { "PYROCLAST_LOCK allows no more" } else if pins::LESS.load(Relaxed) { "this PC gets no more" } else { "Windows allows no more" }) } else { String::new() });
 }
 /// RAM in whole pages, to be page-locked.
 pub fn big_host(n: usize) -> Result<*mut u8, String> {

@@ -82,8 +82,8 @@ fn ck(r: i32, what: &str) {
     if r != 0 {
         let s = unsafe { CStr::from_ptr((api().hipGetErrorString)(r)) }.to_string_lossy();
         // at a start with much page-locked RAM that is the first suspect, and the next start will lock less
-        if let Some((had, most)) = if r == 719 { crate::pins::gave_up() } else { None } { panic!("HIP {what} failed: {s} ({r})\n{}", less(had, most)); }
-        let several = match GPU.get() { Some(g) if r == 719 && std::env::var_os("HIP_VISIBLE_DEVICES").is_none() && g.siblings > 1 => format!("\nThis PC has {} AMD graphics units. On one such PC this went away once HIP saw only the card: set the environment variable HIP_VISIBLE_DEVICES to {}.", g.siblings, g.index), _ => String::new() };
+        if let Some((had, most)) = if r == 719 { crate::pins::gave_up() } else { None } { panic!("HIP {what} failed: {s} ({r})\n{}{}", less(had, most), several()); }
+        let several = if r == 719 { several() } else { String::new() };
         let hint = if r == 719 && crate::mem::MUCH.load(std::sync::atomic::Ordering::Relaxed) { "\nIf this happens at every start: some PCs do not cope with so much page-locked RAM. Set the environment variable PYROCLAST_LOCK to the most GiB to\nlock, for example 16, or 0. That is slower, but the answers are as good." } else { "" };
         panic!("HIP {what} failed: {s} ({r}){several}{hint}");
     }
@@ -91,10 +91,20 @@ fn ck(r: i32, what: &str) {
 fn try_ck(r: i32, what: &str) -> Result<(), String> {
     if r == 0 { return Ok(()); }
     let s = unsafe { CStr::from_ptr((api().hipGetErrorString)(r)) }.to_string_lossy().into_owned();
-    let more = if r == 719 { crate::pins::gave_up() } else { None }.map_or(String::new(), |(had, most)| format!("\n{}", less(had, most)));
+    let more = if r == 719 { crate::pins::gave_up() } else { None }.map_or(String::new(), |(had, most)| format!("\n{}{}", less(had, most), several()));
     Err(format!("HIP {what}: {s} ({r}){more}"))
 }
-fn less(had: f64, most: f64) -> String { format!("The graphics driver gave up with {had:.1} GiB of RAM page-locked, which is too much on some PCs. Pyroclast has noted that and will lock at most {most:.1} GiB\non this PC: please start the model again. Reading gets a little slower that way, the answers are as good.") }
+/// Another suspect if the driver gives up: more than one graphics unit, the card and the one inside the processor.
+fn several() -> String {
+    match GPU.get() { Some(g) if g.siblings > 1 && std::env::var_os("HIP_VISIBLE_DEVICES").is_none() => format!("\nThis PC has {} AMD graphics units. On one such PC this went away once HIP saw only the card: set the environment variable HIP_VISIBLE_DEVICES to {}.", g.siblings, g.index), _ => String::new() }
+}
+/// `most`: None if there is nothing left that could stay unlocked.
+fn less(had: f64, most: Option<f64>) -> String {
+    match most {
+        Some(most) => format!("The graphics driver gave up with {had:.1} GiB of RAM page-locked, which is too much on some PCs. Pyroclast has noted that and will lock at most {most:.1} GiB\non this PC: please start the model again. Reading gets a little slower that way, the answers are as good."),
+        None => format!("The graphics driver gave up with {had:.1} GiB of RAM page-locked. The graphics card reads all of that by itself, so Pyroclast cannot lock less: starting again will hardly help.\nWith a Qwen4 model the option --table disk does, because its word table then stays on the SSD. Otherwise a smaller model file is needed."),
+    }
+}
 /// For tests: as if HIP had returned this error.
 pub fn pretend(r: i32) { ck(r, "nothing, for a test") }
 

@@ -13,6 +13,8 @@ const GIB: f64 = (1u64 << 30) as f64;
 const MUCH: usize = 8 << 30;
 /// Bytes that this program has page-locked for the model.
 pub static LOCKED: AtomicUsize = AtomicUsize::new(0);
+/// How much of that the GPU reads by itself, as the word tables: it is locked whatever the limit, which is only for experts.
+static MUST: AtomicUsize = AtomicUsize::new(0);
 /// A start that locks much is under way, or the first calculation after it.
 static STARTING: AtomicBool = AtomicBool::new(false);
 /// This PC gets less than it could have.
@@ -56,6 +58,7 @@ fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.a
 /// How many of `parts` pieces of `each` bytes to page-lock.
 pub fn allow(parts: usize, each: usize) -> usize {
     let had = LOCKED.load(Relaxed);
+    MUST.store(had, Relaxed);
     if had + parts * each < MUCH { return parts; }
     let old = read();
     let mut n = old.clone();
@@ -77,15 +80,17 @@ pub fn allow(parts: usize, each: usize) -> usize {
 pub fn pretend() {
     if std::env::var("PYROCLAST_LOCK_FAILS").ok().and_then(|v| v.parse::<f64>().ok()).is_some_and(|g| LOCKED.load(Relaxed) as f64 > g * GIB) { crate::hip::pretend(719); }
 }
-/// The driver has given up. If that was at a start with much locked RAM: GiB it had, and GiB the next start gets.
-pub fn gave_up() -> Option<(f64, f64)> {
+/// The driver has given up. If that was at a start with much locked RAM: GiB it had, and GiB the next start gets, or None if no less is possible.
+pub fn gave_up() -> Option<(f64, Option<f64>)> {
     if !STARTING.swap(false, SeqCst) { return None; }
     let mut n = read();
     let had = LOCKED.load(Relaxed) as f64 / GIB;
     n.failed(had);
     write(&n);
-    n.most.map(|m| (had, m))
+    n.most.map(|m| (had, next(had, m, MUST.load(Relaxed) as f64 / GIB)))
 }
+/// What a start gets after one with `had` GiB failed, if `must` GiB of them were not for experts: `most`, but not less than those.
+fn next(had: f64, most: f64, must: f64) -> Option<f64> { if had - must < 0.05 { None } else { Some(most.max(must)) } }
 /// The model is ready. From here on closing the program or the PC says nothing, but the driver can still give up at the first calculation.
 pub fn ready() { if STARTING.load(SeqCst) { let mut n = read(); n.trying = None; write(&n); } }
 /// The GPU has calculated with all of it: whatever goes wrong later has another cause.
@@ -102,6 +107,12 @@ mod tests {
         assert_eq!(n.most, Some(21.75 * 0.75));
         n.failed(40.0); // never more again
         assert_eq!(n.most, Some(21.75 * 0.75));
+    }
+    #[test] fn what_the_gpu_reads_by_itself_stays_locked() {
+        assert_eq!(next(29.0, 21.75, 11.2), Some(21.75));
+        assert_eq!(next(14.0, 10.5, 11.2), Some(11.2)); // the word table alone
+        assert_eq!(next(11.2, 8.4, 11.2), None);        // which was all there was
+        assert_eq!(next(16.0, 12.0, 0.0), Some(12.0));
     }
     #[test] fn only_a_restart_of_the_pc_counts() {
         let begun = Note { most: Some(30.0), trying: Some((28.0, 1000)) };
