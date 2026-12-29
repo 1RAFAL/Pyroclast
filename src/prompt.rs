@@ -104,6 +104,22 @@ pub fn role(m: &J) -> &str {
     match m.get("role").and_then(|r| r.str()).unwrap_or("user") { "developer" => "system", "function" => "tool", r => r }
 }
 
+/// How the makers of the model want words to be drawn: temperature, top_p, min_p, top_k. From their model cards, and the same as in
+/// `general.sampling` of the files that have it. `thinks`: Qwen's models want other values if they answer at once.
+pub fn advised(family: tok::Family, thinks: bool) -> (f64, f64, f64, f64) {
+    match family {
+        tok::Family::Tekken => (1.0, 1.0, 0.005, 0.0),
+        tok::Family::Qwen if thinks => (1.0, 0.95, 0.0, 20.0),
+        tok::Family::Qwen => (0.7, 0.8, 0.0, 20.0),
+        tok::Family::Muse => (1.0, 0.95, 0.0, 64.0),
+        tok::Family::DeepSeek => (1.0, 1.0, 0.0, 0.0),
+    }
+}
+/// Whether the model is to think at all.
+pub fn thinks(body: &J, tk: &Tokenizer) -> bool {
+    if ["reasoning_budget_tokens", "thinking_budget_tokens"].iter().find_map(|k| body.get(k)).and_then(|n| n.num()) == Some(0.0) { return false; }
+    match tk.family { tok::Family::Qwen if tk.next => !matches!(crate::flash::chat::effort(body), Ok(None)), tok::Family::Qwen => crate::qwen4::chat::effort(body) != Ok("off"), _ => true } // the others want the same either way
+}
 /// Whether the request leaves it open how long the model may think: no effort, no limit, no word against thinking.
 pub fn thoughts_open(body: &J) -> bool {
     let kw = |k: &str| body.get("chat_template_kwargs").and_then(|x| x.get(k)).or(body.get(k));

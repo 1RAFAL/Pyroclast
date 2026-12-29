@@ -308,7 +308,7 @@ Clients reading the stream line by line should ignore lines starting with `:`. T
 
 | Setting | Notes |
 | --- | --- |
-| `temperature`, `top_p`, `min_p`, `top_k`, `seed` | choosing words |
+| `temperature`, `top_p`, `min_p`, `top_k`, `seed` | choosing words. What you leave out is set [as the model's makers recommend](#how-words-are-chosen) |
 | `max_tokens`, `stop` | ending an answer. Thoughts count as well: see [below](#thoughts-and-max_tokens) |
 | `reasoning_effort` | `none`, `low`, `high`, `max` |
 | `reasoning_budget_tokens` | ends the model's thoughts after so many tokens, so that `max_tokens` leaves room for the answer. 0 = no thoughts, -1 = no limit. A thought cut short can make the answer worse. `thinking_budget_tokens` means the same. With Muse Glimmer it only chooses the effort (up to 512 `low`, up to 2,048 `medium`, above `high`), unless `reasoning_effort` is given |
@@ -318,8 +318,20 @@ Clients reading the stream line by line should ignore lines starting with `:`. T
 | `repeat_penalty` with `repeat_last_n` | as in llama.cpp, over the last 64 tokens |
 | `repetition_penalty` | as in vLLM, over everything |
 
-Muse Glimmer also takes `medium` and `xhigh` as `reasoning_effort`; without it, it thinks at `xhigh`, as its own template does. Its makers recommend `temperature` 1.0,
-`top_p` 0.95 and `top_k` 64.
+Muse Glimmer also takes `medium` and `xhigh` as `reasoning_effort`; without it, it thinks at `xhigh`, as its own template does.
+
+<a id="how-words-are-chosen"></a>
+**How words are chosen** if your program does not say it. These are the values from the model cards. What your program sends always counts instead, each value by itself.
+
+| Model | `temperature` | `top_p` | `min_p` | `top_k` |
+| --- | ---: | ---: | ---: | ---: |
+| [NemoChonk Nano 95B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) (before 0.6.7: 0.7 and 0.95) | 1.0 | 1.0 | 0.005 | off |
+| [Qwen4 35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) and [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) | 1.0 | 0.95 | off | 20 |
+| The same without thinking (before 0.6.7 as with thinking) | 0.7 | 0.8 | off | 20 |
+| [Muse Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) | 1.0 | 0.95 | off | 64 |
+| [DeepSeek V4.1 Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash) | 1.0 | 1.0 | off | off |
+
+For Qwen without thinking the makers also name a `presence_penalty` of 1.5 against endless repetition. Pyroclast does not set it by itself, because they warn that it can mix languages and make answers slightly worse.
 
 <a id="thoughts-and-max_tokens"></a>
 **Thoughts and `max_tokens`.** A model that thinks for long can use up `max_tokens` before it answers. If your request says nothing about thinking, Pyroclast keeps the last quarter of `max_tokens` (64 to 1,024 tokens) for

@@ -680,27 +680,31 @@ fn form(b: &J) -> Result<Option<Option<J>>, String> {
     }
 }
 
+/// How words are drawn: as the client says, and what it leaves out as the makers of the model recommend.
+fn sampling(b: &J, family: Family, thinks: bool) -> Result<Sampling, String> {
+    // `repeat_penalty` is llama.cpp's name and looks back 64 tokens, `repetition_penalty` is vLLM's and looks at everything
+    let all = b.get("repeat_penalty").is_none() && b.get("repetition_penalty").is_some();
+    let back = number(b, "repeat_last_n", if all { -1.0 } else { 64.0 }, -1.0, 1e9)?;
+    let penalty = Penalty {
+        repeat: if back == 0.0 { 1.0 } else { number(b, if all { "repetition_penalty" } else { "repeat_penalty" }, 1.0, 0.1, 10.0)? as f32 },
+        window: if back < 1.0 { 1 << 16 } else { (back as usize).min(1 << 16) },
+        frequency: number(b, "frequency_penalty", 0.0, -2.0, 2.0)? as f32, presence: number(b, "presence_penalty", 0.0, -2.0, 2.0)? as f32,
+    };
+    let fresh = now().to_bits() ^ 0x5DEE_CE66_D1CE_4E5B;
+    let (temp, top_p, min_p, top_k) = prompt::advised(family, thinks);
+    Ok(Sampling {
+        temp: number(b, "temperature", temp, 0.0, 10.0)? as f32, top_p: number(b, "top_p", top_p, 0.0, 1.0)?.max(1e-6) as f32,
+        min_p: number(b, "min_p", min_p, 0.0, 1.0)? as f32, top_k: number(b, "top_k", top_k, -1.0, 1e9)?.max(0.0) as i32,
+        seed: b.get("seed").and_then(|s| s.num()).map_or(fresh, |s| s as i64 as u64), penalty,
+    })
+}
+
 type Plan = (prompt::Prompt, Sampling, Vec<String>, usize, Option<Rules>);
 fn plan(b: &J, tk: &Arc<Tokenizer>, ctx: usize, sh: &Shared) -> Result<Plan, (&'static str, String)> {
     let bad = |e: String| ("invalid_request_error", e);
     if b.get("n").and_then(|n| n.num()).is_some_and(|n| n != 1.0) { return Err(bad("only n = 1 is supported".into())); }
     let form = form(b).map_err(bad)?;
-    // `repeat_penalty` is llama.cpp's name and looks back 64 tokens, `repetition_penalty` is vLLM's and looks at everything
-    let all = b.get("repeat_penalty").is_none() && b.get("repetition_penalty").is_some();
-    let back = number(b, "repeat_last_n", if all { -1.0 } else { 64.0 }, -1.0, 1e9).map_err(bad)?;
-    let penalty = Penalty {
-        repeat: if back == 0.0 { 1.0 } else { number(b, if all { "repetition_penalty" } else { "repeat_penalty" }, 1.0, 0.1, 10.0).map_err(bad)? as f32 },
-        window: if back < 1.0 { 1 << 16 } else { (back as usize).min(1 << 16) },
-        frequency: number(b, "frequency_penalty", 0.0, -2.0, 2.0).map_err(bad)? as f32, presence: number(b, "presence_penalty", 0.0, -2.0, 2.0).map_err(bad)? as f32,
-    };
-    let fresh = now().to_bits() ^ 0x5DEE_CE66_D1CE_4E5B;
-    // what the makers of the model recommend
-    let (temp, top_p, min_p, top_k) = match tk.family { Family::Qwen => (1.0, 0.95, 0.0, 20.0), Family::Muse => (1.0, 0.95, 0.0, 64.0), Family::DeepSeek => (1.0, 1.0, 0.0, 0.0), Family::Tekken => (0.7, 0.95, 0.005, 0.0) };
-    let sp = Sampling {
-        temp: number(b, "temperature", temp, 0.0, 10.0).map_err(bad)? as f32, top_p: number(b, "top_p", top_p, 0.0, 1.0).map_err(bad)?.max(1e-6) as f32,
-        min_p: number(b, "min_p", min_p, 0.0, 1.0).map_err(bad)? as f32, top_k: number(b, "top_k", top_k, -1.0, 1e9).map_err(bad)?.max(0.0) as i32,
-        seed: b.get("seed").and_then(|s| s.num()).map_or(fresh, |s| s as i64 as u64), penalty,
-    };
+    let sp = sampling(b, tk.family, prompt::thinks(b, tk)).map_err(bad)?;
     let stops: Vec<String> = match b.get("stop") { Some(J::Str(s)) => vec![s.clone()], Some(J::Arr(a)) => a.iter().filter_map(|s| s.str()).map(|s| s.to_string()).collect(), _ => vec![] };
     let look = |url: &str| sh.album.get(Kind::for_model(tk.family), url);
     let p = prompt::build(b, tk, &sh.memory.lock().unwrap(), if sh.sees.load(SeqCst) { Some(&look) } else { None }).map_err(bad)?;
@@ -918,6 +922,27 @@ mod tests {
         assert_eq!((Turns::Even.writes(600.0), Turns::Writing.writes(600.0)), (Duration::from_millis(600), Duration::from_millis(1200)));
         assert_eq!(Turns::Writing.writes(0.0), WRITING);
         assert!(Turns::parse("even") == Ok(Turns::Even) && Turns::parse("both").is_err());
+    }
+
+    /// The makers' values only fill in what the client leaves out.
+    #[test]
+    fn words_are_drawn_as_recommended() {
+        use super::{sampling, Family, J};
+        let ask = |b: &str, f, thinks| { let s = sampling(&J::parse(b).unwrap(), f, thinks).unwrap(); (s.temp, s.top_p, s.min_p, s.top_k) };
+        for (f, thinks, want) in [(Family::Tekken, true, (1.0, 1.0, 0.005, 0)), (Family::Qwen, true, (1.0, 0.95, 0.0, 20)), (Family::Qwen, false, (0.7, 0.8, 0.0, 20)), (Family::Muse, true, (1.0, 0.95, 0.0, 64)), (Family::DeepSeek, true, (1.0, 1.0, 0.0, 0))] {
+            assert_eq!(ask("{}", f, thinks), want);
+            assert_eq!(ask(r#"{"temperature": null, "top_p": null}"#, f, thinks), want);
+            assert_eq!(ask(r#"{"temperature": 0.25, "top_p": 0.5, "min_p": 0.125, "top_k": 7}"#, f, thinks), (0.25, 0.5, 0.125, 7));
+            assert_eq!(ask(r#"{"temperature": 0}"#, f, thinks), (0.0, want.1, want.2, want.3));
+        }
+    }
+    #[test]
+    fn whether_the_model_thinks() {
+        use super::{prompt::thinks, Family, J};
+        let tk = crate::tok::Tokenizer::toy(Family::Qwen, &[]);
+        for (b, want) in [("{}", true), (r#"{"reasoning_effort": "low"}"#, true), (r#"{"reasoning_effort": "none"}"#, false), (r#"{"chat_template_kwargs": {"enable_thinking": false}}"#, false), (r#"{"reasoning_budget_tokens": 0}"#, false), (r#"{"reasoning_budget_tokens": 50}"#, true)] {
+            assert_eq!(thinks(&J::parse(b).unwrap(), &tk), want, "{b}");
+        }
     }
 
     #[test]
