@@ -62,7 +62,7 @@ const USAGE: &str = "Pyroclast - NemoChonk Nano 95B, Qwen4 35B-A3B or Muse Glimm
   pyroclast probe                                                    hardware checks, no model needed
   pyroclast --version                                                which version this is
 
-Common: --model nemochonk|qwen4|muse|DIR  --ple FILE (Qwen4: n-gram table from a separate GGUF)  --ctx N (longest chat in tokens; without it what the model was made for, if it fits)  --chunk 16384  --reserve GIB (VRAM left for others)  --swaps 16 (8-bit Qwen4: 32)  --guess N (most tokens guessed per pass: 5 for Qwen, otherwise 3; 0 = off)  --draft DIR|off (draft head or draft model)
+Common: --model nemochonk|qwen4|muse|DIR  --ple FILE (Qwen4: n-gram table from a separate GGUF)  --lora FILE (Muse: GGUF LoRA adapter)  --lora-scale F (default 1; 0 = off)  --ctx N (longest chat in tokens; without it what the model was made for, if it fits)  --chunk 16384  --reserve GIB (VRAM left for others)  --swaps 16 (8-bit Qwen4: 32)  --guess N (most tokens guessed per pass: 5 for Qwen, otherwise 3; 0 = off)  --draft DIR|off (draft head or draft model)
         --gpu N (which graphics card, if there are several)  --card GIB (use no more VRAM than a card of this size has)  --ram GIB (use no more RAM than this)
         --ssd auto|on|off (whether the rarest experts may stay on the SSD: if they fit nowhere else, for a longer context too, or never)
         --table auto|ram|disk (Qwen4: whether its word table for the layers lies in RAM or stays on the SSD)
@@ -70,7 +70,7 @@ Common: --model nemochonk|qwen4|muse|DIR  --ple FILE (Qwen4: n-gram table from a
 Prefill: --prefill-cpu-cost 1  [--prefill-cpu-cost-1k N]            CPU cost relative to the model estimate
         --kv f16|int8|nvfp4|q4_0 (Qwen4: keys and values of the context in 16 bits, or in 8 or 4: not exact, 1.7 or 2.6 times as many tokens fit; Muse: f16|int8|k6v4|q4_0, not exact, 1.9, 2.9 or 3.6 times as many)
         --kv-spill GIB (stream old KV blocks to page-locked RAM, default 0 = off)  --kv-window N (blocks of 4096 positions kept in VRAM, default auto)
-Sampling: --n 2048  --temp 0.7  --top-p 0.95  --min-p 0.005  --top-k 0  --seed N  --repeat 1.0 --window 64  --frequency 0  --presence 0";
+Sampling: --n 2048  --temp, --top-p, --min-p, --top-k (chat: as the makers of the model recommend; bench: --temp 0)  --seed N  --repeat 1.0 --window 64  --frequency 0  --presence 0";
 
 pub struct Args { pub pos: Vec<String>, opt: HashMap<String, String> }
 impl Args {
@@ -108,6 +108,7 @@ fn model_dir(a: &Args) -> Result<PathBuf, String> {
         "muse" => ("Muse-Glimmer-1.5-30B-Unbound-GGUF", "Muse-Glimmer-1.5-30B-Unbound-Q4_K_M.gguf"),
         "muse-int4" => ("Muse-Glimmer-1.5-30B-INT4", "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"),
         "muse-3bit" => ("Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF", "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf"),
+        "muse-ora" => ("Muse-Glimmer-1.5-30B-Ora-3.1bpw", "Muse-Glimmer-1.5-30B-Ora-3.1bpw.gguf"),
         "deepseek" => ("DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF", "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00005.gguf"),
         m => return Ok(m.into()),
     };
@@ -219,11 +220,26 @@ fn table_fits(g: &gguf::Gguf) -> bool {
 fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     let t0 = Instant::now();
     cpu::choose(a.str("simd"))?;
+    if a.str("lora").is_none() && a.str("lora-scale").is_some() { return Err("--lora-scale needs --lora FILE".into()); }
+    let lora_scale = match a.str("lora") {
+        Some(_) => {
+            let s: f32 = a.num("lora-scale", 1.0f32)?;
+            if !s.is_finite() || s < 0.0 { return Err("--lora-scale must be non-negative and finite".into()); }
+            Some(s)
+        }
+        None => None,
+    };
     let (prefill_cpu_cost, prefill_cpu_cost_1k) = prefill_cost(a)?;
     // whoever sets the cost by hand means it relative to the estimate itself
     let cpu_pace = ["prefill-cpu-cost", "prefill-cpu-cost-1k"].iter().any(|k| a.str(k).is_some()).then_some((1.0, 1.0));
     let mut g = gguf::Gguf::open(&model_dir(a)?)?;
     let tk = tok::Tokenizer::load(&g)?;
+    if a.str("lora").is_some() && tk.family != tok::Family::Muse { return Err("--lora is only for Muse Glimmer 1.5".into()); }
+    let lora_file = a.str("lora").map(str::to_string);
+    let lora_prepared = match (lora_file.as_deref(), lora_scale) {
+        (Some(file), Some(scale)) if scale > 0.0 => Some(muse::lora::Lora::prepare(std::path::Path::new(file), scale)?),
+        _ => None,
+    };
     let (qwen, deepseek) = (tk.family == tok::Family::Qwen, tk.family == tok::Family::DeepSeek);
     if a.num("kv-spill", 0.0f64)? > 0.0 { if let Some(m) = no_spill(deepseek, is_next(&g)) { return Err(format!("--kv-spill does not work with {m}: please leave it out")); } }
     if let Some(file) = a.str("ple") {
@@ -292,7 +308,14 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     show("with the weights", vram);
     eprintln!("  weights loaded after {:.1} s ({:.2} GiB in VRAM)", t0.elapsed().as_secs_f32(), vram as f64 / (1u64 << 30) as f64);
     // What the experts may take: without --ram all that is free now, less what Windows and the picture reader need.
-    *keep::FILES.lock().unwrap() = g.paths.iter().chain(&drafts).cloned().collect();
+    let mut files: Vec<PathBuf> = g.paths.iter().chain(&drafts).cloned().collect();
+    if lora_prepared.is_some() {
+        if let Some(file) = &lora_file {
+            let path = PathBuf::from(file);
+            if !files.contains(&path) { files.push(path); }
+        }
+    }
+    *keep::FILES.lock().unwrap() = files;
     let host = match &m { Loaded::N(m) => m.host, Loaded::Q(m) => m.host, Loaded::F(m) => m.host, Loaded::M(m, d) => m.table_bytes + d.as_ref().map_or(0, |d| d.host), Loaded::D(m) => m.host };
     let gib = |x: f64| (x * (1u64 << 30) as f64) as usize;
     let ram = match a.str("ram") { Some(_) => Some(gib(a.num("ram", 0.0)?).saturating_sub(host)), None => win::free_ram().map(|n| n.saturating_sub(ram_left(a))) };
@@ -309,7 +332,22 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
         slots: a.num("slots", 1usize)?.clamp(1, server::MOST_SLOTS), kv_spill: (kv_spill_gib * (1u64 << 30) as f64) as usize, kv_window: a.num("kv-window", 0usize)?,
     };
     let chunk = opt.chunk;
-    let mut e: Box<dyn Engine> = match m { Loaded::N(m) => Box::new(nemochonk::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, dg.as_ref(), 16, n, d, k))?), Loaded::Q(m) => Box::new(qwen4::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, dg.as_ref(), 16, n, d, k))?), Loaded::F(m) => Box::new(flash::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, dg.as_ref(), 16, n, d, k))?), Loaded::M(m, d) => Box::new(muse::engine::Engine::new(m, d, opt)?), Loaded::D(m) => Box::new(deepseek::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, 16, n, d, k))?) };
+    let mut e: Box<dyn Engine> = match m { Loaded::N(m) => Box::new(nemochonk::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, dg.as_ref(), 16, n, d, k))?), Loaded::Q(m) => Box::new(qwen4::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, dg.as_ref(), 16, n, d, k))?), Loaded::F(m) => Box::new(flash::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, dg.as_ref(), 16, n, d, k))?), Loaded::M(m, d) => {
+        let lora = match (&lora_file, lora_prepared) {
+            (Some(file), Some(p)) => {
+                let l = muse::lora::Lora::upload(p)?;
+                eprintln!("  LoRA adapter: {file} (rank {}, scale {:.2})", muse::lora::RANK, l.scale);
+                Some(l)
+            }
+            (Some(file), None) => {
+                eprintln!("  LoRA adapter: {file} (off: --lora-scale 0)");
+                None
+            }
+            _ => None,
+        };
+        Box::new(muse::engine::Engine::new(m, d, opt, lora)?)
+    }
+    Loaded::D(m) => Box::new(deepseek::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, 16, n, d, k))?) };
     pins::ready();
     e.set_usual(tk.usual());
     show("with the engine", e.vram_bytes());
@@ -347,18 +385,14 @@ fn chat(a: &Args) -> Result<(), String> {
     if let Some(f) = a.str("file") { text = format!("{}\n\n{text}", std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?); }
     let mut sp = a.sampling()?;
     let (mut e, tk) = load(a)?;
+    let (temp, top_p, min_p, top_k) = prompt::advised(tk.family, !matches!(a.str("effort"), Some("none" | "off")));
+    (sp.temp, sp.top_p, sp.min_p, sp.top_k) = (a.num("temp", temp as f32)?, a.num("top-p", top_p as f32)?, a.num("min-p", min_p as f32)?, a.num("top-k", top_k as i32)?);
     let ids = if tk.family == tok::Family::Muse {
-        if a.str("temp").is_none() { sp.temp = 1.0; }
-        if a.str("min-p").is_none() { sp.min_p = 0.0; }
-        if a.str("top-k").is_none() { sp.top_k = 64; }
         let pic = match a.str("picture") { None => None, Some(f) => Some(std::sync::Arc::new(picture::Picture::new(picture::Kind::Muse, 1, &picture::open(&std::fs::read(f).map_err(|e| format!("{f}: {e}"))?)?)?)) };
         let q = ask(&tk, a.str("system"), a.str("effort").unwrap_or("xhigh"), &text, pic)?;
         if !q.pictures.is_empty() { e.open_eyes(eyes_file(a).as_deref(), &q.pictures)?; e.set_pictures(q.pictures); }
         q.ids
     } else if tk.family == tok::Family::DeepSeek {
-        if a.str("temp").is_none() { sp.temp = 1.0; }
-        if a.str("min-p").is_none() { sp.min_p = 0.0; }
-        if a.str("top-p").is_none() { sp.top_p = 1.0; }
         let pic = match a.str("picture") { None => None, Some(f) => Some(std::sync::Arc::new(picture::Picture::new(picture::Kind::Deep, 1, &picture::open(&std::fs::read(f).map_err(|e| format!("{f}: {e}"))?)?)?)) };
         let q = ask(&tk, a.str("system"), a.str("effort").unwrap_or("high"), &text, pic)?;
         if !q.pictures.is_empty() { e.open_eyes(eyes_file(a).as_deref(), &q.pictures)?; e.set_pictures(q.pictures); }

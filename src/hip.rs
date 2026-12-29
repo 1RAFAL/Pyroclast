@@ -206,9 +206,10 @@ fn choose(want: Option<usize>, all: Vec<Gpu>, built: impl Fn(&str) -> bool) -> R
     }
 }
 
-/// Whether these are RDNA 2 cards only. The numbers are Linux's gfx_target_version: 100300 for gfx1030, 0 for a processor.
+/// Whether the cards that Pyroclast can use are all RDNA 2. The numbers are Linux's gfx_target_version: 100300 for gfx1030, 0 for a processor.
+/// Older graphics do not count: Pyroclast never takes them, and many Ryzens have some inside (90012).
 #[cfg(any(test, not(windows)))]
-fn only_rdna2(versions: &[u32]) -> bool { let mut v = versions.iter().filter(|&&v| v > 0).peekable(); v.peek().is_some() && v.all(|v| v / 100 == 1003) }
+fn only_rdna2(versions: &[u32]) -> bool { let mut v = versions.iter().filter(|&&v| v >= 100300).peekable(); v.peek().is_some() && v.all(|v| v / 100 == 1003) }
 /// On Linux, prompts hung on an RDNA 2 card in most runs, but in none of ten with a single hardware queue (issue 32; the cause is not known).
 /// The runtime reads this when it is loaded. Someone's own setting stays.
 #[cfg(not(windows))]
@@ -220,7 +221,7 @@ fn settle_queues() {
 }
 #[cfg(test)]
 #[test] fn finds_rdna2_alone() {
-    for (v, want) in [(&[0, 100300][..], true), (&[0, 100302, 100301], true), (&[0, 110000], false), (&[0, 100300, 110000], false), (&[0, 120001], false), (&[0, 90010], false), (&[0], false), (&[], false)] { assert_eq!(only_rdna2(v), want, "{v:?}"); }
+    for (v, want) in [(&[0, 100300][..], true), (&[0, 100302, 100301], true), (&[0, 110000], false), (&[0, 100300, 110000], false), (&[0, 120001], false), (&[0, 90010], false), (&[90012, 100301], true), (&[90012, 110000], false), (&[0], false), (&[], false)] { assert_eq!(only_rdna2(v), want, "{v:?}"); }
 }
 pub fn init(want: Option<usize>) -> Result<(), String> {
     if API.get().is_some() { return Ok(()); }
@@ -254,6 +255,8 @@ pub fn init(want: Option<usize>) -> Result<(), String> {
         let _ = API.set(a);
         try_ck((api().hipInit)(0), "hipInit")?;
         let _ = GPU.set(choose(want, Gpu::all(), |chip| CODES.iter().any(|c| c.0 == chip))?);
+        #[cfg(not(windows))]
+        if gpu().chip.starts_with("gfx103") && std::env::var_os("GPU_MAX_HW_QUEUES").is_none() { eprintln!("  RDNA 2 on Linux: if a prompt hangs, set the environment variable GPU_MAX_HW_QUEUES to 1 and start again"); }
         try_ck((api().hipSetDevice)(gpu().index), "hipSetDevice")?;
         (api().hipFree)(null_mut()); // warms up the context: the first hipMemGetInfo can fail without it
     }

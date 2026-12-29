@@ -2,6 +2,32 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
+## 0.6.7 - not published yet
+
+**Changed: how words are chosen**
+- **NemoChonk now draws words as Mistral recommends:** `temperature` 1.0 and `top_p` 1.0 (before: 0.7 and 0.95), if your program does not set them. Answers get more varied. Send 0.7 and 0.95 for the old behaviour. Qwen4 and
+  Qwen3.8-Flash-Next without thinking now use 0.7 and 0.8, as Qwen recommends. Found by [mickabrig7](https://github.com/mickabrig7) (#154). [All values](docs/USAGE.md#how-words-are-chosen)
+
+**Fixed**
+- **No more empty answers because of long thoughts.** If a program sets `max_tokens` but says nothing about thinking, the last quarter (64 to 1,024 tokens) is now kept for the answer. Before, Muse Glimmer above all could think until
+  the end. Requests with `reasoning_effort` or `reasoning_budget_tokens` stay as they were. Found by [wjjgy](https://github.com/wjjgy) (#141). [More](docs/USAGE.md#thoughts-and-max_tokens)
+- **No more endless repetition of one word.** If a calculation goes wrong and the model's scores are no numbers any more, the answer now ends with an error, and the next request starts clean. Where the wrong number came from in the
+  report (#135) is still unknown. Not for Muse Glimmer yet.
+- **Experts on the SSD:** a drive that is too slow while an answer is written now ends only that answer, not the whole server. If it delivers nothing for a minute while a prompt is read, the message says why (#101).
+- **Error 719 at the start:** the message now also names a second graphics unit as a possible cause, and says so if locking less RAM cannot help (#48).
+- **`--kv-spill`** is refused with Qwen3.8-Flash-Next, where it was never checked, and with DeepSeek, where it never worked.
+- **RX 6000 on Linux:** the protection against hanging prompts (one hardware queue) now also works if the processor has older graphics inside. Beside a newer card, Pyroclast says what to set if a prompt hangs (#32).
+
+**Faster**
+- **Muse Glimmer on RX 6000** reads 42 to 66% faster, and a writing step takes 41 to 53% less time, measured on an RX 6800 XT by [de0rc](https://github.com/de0rc) (#151). That was with `--kv int8`, of which a part that rounded more was left
+  out here, so with `int8` the gain may be smaller. NemoChonk and Qwen4 read a little faster there too.
+- **Muse Glimmer in 4 bits** reads short questions about 20% faster (32 tokens) and longer prompts 3 to 5% faster. By [fritanga](https://github.com/fritanga) (#140). [Numbers](docs/bench-results/v0.6.7/README.md)
+
+**New**
+- **LoRA adapters for Muse Glimmer:** `--lora FILE` adds an adapter (GGUF, rank 16) to the model, `--lora-scale` sets its strength. By [NickyADuck](https://github.com/NickyADuck) (#146). [More](docs/MODELS.md#muse-glimmer-15-30b)
+- **`--model muse-ora`** is a short name for Muse Glimmer Ora 3.1 bpw. By [NickyADuck](https://github.com/NickyADuck) (#145).
+- **Docker:** `docker compose ps` shows when the model is ready, pictures can be switched on with `EYES`, and the container can have a network of its own. Not yet tried in Docker by us (#143). [More](docs/DOCKER.md)
+- Four more results on the page of [speeds measured by users](docs/benchmarks/community.md), by iwzoo, cwtopel and epic0421 (#152, #153, #155).
 ## 0.6.6 - 2026-12-29
 
 **Faster**

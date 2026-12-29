@@ -203,10 +203,12 @@ For `pyroclast serve`, `chat` and the other commands. Most of them are also on t
 | `--tailscale` | off | `on`: learn this PC's name from Tailscale at the start, so that `tailscale serve --bg 8083`, which you run yourself, can pass requests on. Everyone your tailnet lets in can then use the model |
 | `--hosts` | none | names under which a proxy on this PC, such as llama-swap, is reached, separated by commas. Not needed for `localhost` and plain addresses, except if a web page served by the proxy is to use Pyroclast |
 | `--kv` | f16 | Not for DeepSeek. Keeps the context's keys and values in fewer bits than 16, so that more tokens fit on the card. Qwen4: `int8`, or `nvfp4` or `q4_0` with 4 bits, for 1.7 or 2.6 times as many tokens. NemoChonk and Muse Glimmer: `int8`, `k6v4` (keys in 6 bits, values in 4) or `q4_0`, for 1.6, 2.1 or 2.4 times as many with NemoChonk and 1.9, 2.9 or 3.6 times with Muse. **Not exact:** answers can differ from those without it ([Qwen4](MODELS.md#qwen4-files-with-nvfp4-experts), [NemoChonk and Muse](MODELS.md#a-chat-in-fewer-bits)) |
-| `--model` | nemochonk | `nemochonk`, `qwen4` (8-bit), `qwen4-4bit`, `qwen4-3bit`, `qwen4-unbound`, `flash-next`, `deepseek`, `muse`, `muse-int4`, `muse-3bit`, or a model folder or file |
+| `--model` | nemochonk | `nemochonk`, `qwen4` (8-bit), `qwen4-4bit`, `qwen4-3bit`, `qwen4-unbound`, `flash-next`, `deepseek`, `muse`, `muse-int4`, `muse-3bit`, `muse-ora`, or a model folder or file |
 | `--kv-spill` | 0 (off) | GiB of page-locked RAM for streaming old KV blocks out of VRAM. Not for Qwen3.8-Flash-Next and DeepSeek. Rounded down to whole blocks of the selected `--kv` format: 32 MiB for NemoChonk, 52, 27.6, 17.9 or 14.6 MiB for Muse Glimmer `f16`, `int8`, `k6v4` or `q4_0`, and 90, 51.25 or 32.5 MiB for Qwen4 `f16`, `int8` or 4-bit. Prompt reading stages spilled rows ahead in VRAM; Muse also stages them during writing, while NemoChonk and Qwen4 writing reads them directly over PCIe. Muse writing at 262K tokens is slower than without spill with an 8-block window (INT4: 197.5 tok/s off, 128.2 on; the automatic window reaches 199.9; [measurements](bench-results/2026-12-23-muse-kv-spill/README.md)) |
 | `--kv-window` | automatic | blocks of 4,096 positions kept in VRAM for streamed KV; a power of two. Automatic keeps at most 8 blocks for NemoChonk and Qwen4; Muse Glimmer chooses the largest power of two that preserves the most context and fits its two staging buffers. Requires `--kv-spill`; must hold the prompt chunk and at least one open block |
 | `--ple` | off | Qwen4 only: the word table for the layers from a file of its own, instead of the one in the model file. [More](MODELS.md#a-word-table-from-another-file) |
+| `--lora` | off | Muse Glimmer 1.5 only: a GGUF LoRA adapter, rank 16 for `attn_output` and `ffn_down` |
+| `--lora-scale` | 1 | strength of `--lora`; 0 turns it off and keeps the base model |
 | `--draft` | found by itself | draft head: a folder for NemoChonk, a file for Qwen4 and Muse, or `off` |
 | `--eyes` | found by itself | picture reader file, or `off` |
 
@@ -308,18 +310,35 @@ Clients reading the stream line by line should ignore lines starting with `:`. T
 
 | Setting | Notes |
 | --- | --- |
-| `temperature`, `top_p`, `min_p`, `top_k`, `seed` | choosing words |
-| `max_tokens`, `stop` | ending an answer |
+| `temperature`, `top_p`, `min_p`, `top_k`, `seed` | choosing words. What you leave out is set [as the model's makers recommend](#how-words-are-chosen) |
+| `max_tokens`, `stop` | ending an answer. Thoughts count as well: see [below](#thoughts-and-max_tokens) |
 | `reasoning_effort` | `none`, `low`, `high`, `max` |
-| `reasoning_budget_tokens` | ends the model's thoughts after so many tokens, so that `max_tokens` leaves room for the answer. 0 = no thoughts, -1 = no limit. A thought cut short can make the answer worse. `thinking_budget_tokens` means the same. Muse Glimmer cannot stop a thought: there it only chooses the effort (up to 512 `low`, up to 2,048 `medium`, above `high`), unless `reasoning_effort` is given |
+| `reasoning_budget_tokens` | ends the model's thoughts after so many tokens, so that `max_tokens` leaves room for the answer. 0 = no thoughts, -1 = no limit. A thought cut short can make the answer worse. `thinking_budget_tokens` means the same. With Muse Glimmer it only chooses the effort (up to 512 `low`, up to 2,048 `medium`, above `high`), unless `reasoning_effort` is given |
 | `tools`, `tool_choice` | function calls |
 | `response_format` | `json_object` or `json_schema`. The model does not see the schema, so describe what you want in the prompt. Refused with error 400: `not`, `patternProperties`, `uniqueItems`, `contains`, `multipleOf`, `if`. `oneOf` counts as `anyOf`. |
 | `frequency_penalty`, `presence_penalty` | over the answer so far |
 | `repeat_penalty` with `repeat_last_n` | as in llama.cpp, over the last 64 tokens |
 | `repetition_penalty` | as in vLLM, over everything |
 
-Muse Glimmer also takes `medium` and `xhigh` as `reasoning_effort`; without it, it thinks at `xhigh`, as its own template does. Its makers recommend `temperature` 1.0,
-`top_p` 0.95 and `top_k` 64.
+Muse Glimmer also takes `medium` and `xhigh` as `reasoning_effort`; without it, it thinks at `xhigh`, as its own template does.
+
+<a id="how-words-are-chosen"></a>
+**How words are chosen** if your program does not say it. These are the values from the model cards. What your program sends always counts instead, each value by itself.
+
+| Model | `temperature` | `top_p` | `min_p` | `top_k` |
+| --- | ---: | ---: | ---: | ---: |
+| [NemoChonk Nano 95B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) (before 0.6.7: 0.7 and 0.95) | 1.0 | 1.0 | 0.005 | off |
+| [Qwen4 35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) and [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) | 1.0 | 0.95 | off | 20 |
+| The same without thinking (before 0.6.7 as with thinking) | 0.7 | 0.8 | off | 20 |
+| [Muse Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) | 1.0 | 0.95 | off | 64 |
+| [DeepSeek V4.1 Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash) | 1.0 | 1.0 | off | off |
+
+For Qwen without thinking the makers also name a `presence_penalty` of 1.5 against endless repetition. Pyroclast does not set it by itself, because they warn that it can mix languages and make answers slightly worse.
+
+<a id="thoughts-and-max_tokens"></a>
+**Thoughts and `max_tokens`.** A model that thinks for long can use up `max_tokens` before it answers. If your request says nothing about thinking, Pyroclast keeps the last quarter of `max_tokens` (64 to 1,024 tokens) for
+the answer: a model that is still thinking then has to stop and answer. With 1,280 that is after 960 tokens. An answer that begins earlier stays as it is. A thought cut short can make the answer worse, so give hard questions plenty of
+`max_tokens`, or choose a lower `reasoning_effort`. A request with `reasoning_effort` or `reasoning_budget_tokens` is left alone: there the thoughts may take everything, and `content` stays empty. `reasoning_budget_tokens: -1` switches this off.
 
 **Thoughts** come as `reasoning_content`. The model remembers them only if the program sends them back with its next request, in `reasoning_content` or `reasoning` of that answer; the chat on the page does.
 

@@ -124,7 +124,6 @@ impl Cache {
     }
 }
 
-/// How a token is drawn: 0 among the likeliest, 1 the best one, 2 among all (s_gum).
 /// Why an answer is broken off, for whoever asked. What was sent of it is right; its chat may not be, and is forgotten.
 const NO_SCORES: &str = "the calculation went wrong: the model's scores are no numbers any more. The answer was stopped here instead of going on with nonsense. Please send the request again: the chat is then read from its start";
 const TOO_LATE: &str = "the drive with the model file did not deliver an expert in time, so the answer was stopped. Please send the request again. If this happens often, another program may keep the drive busy";
@@ -134,6 +133,7 @@ const LATE_AFTER: &str = "an expert from the SSD came too late for what follows 
 fn is_score(best: f32) -> bool { best.abs() < 3e38 }
 /// Whether these bytes of a recurrent state are all finite numbers.
 fn sound(v: &[u8]) -> bool { v.chunks(4096).all(|c| !c.chunks_exact(4).fold(false, |bad, x| bad | (u32::from_le_bytes([x[0], x[1], x[2], x[3]]) & 0x7F80_0000 == 0x7F80_0000))) }
+/// How a token is drawn: 0 among the likeliest, 1 the best one, 2 among all (s_gum).
 fn draw_mode(sp: &Sampling) -> i32 { if sp.temp <= 0.0 { 1 } else if sp.top_p >= 1.0 && sp.top_k <= 0 { 2 } else { 0 } }
 /// If slots have classes, a prompt's staging ring cannot borrow any slot: the ones beyond `PARTS` get so many bytes beside the buffers
 /// of a chunk of `t` tokens.
