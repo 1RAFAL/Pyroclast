@@ -88,7 +88,8 @@ On Linux a script starts a model in the background and opens the page:
 
 ```sh
 ./pyroclast.sh start qwen4-4bit     # the other names: nemochonk, qwen4, qwen4-3bit, qwen4-unbound, flash-next, deepseek, muse, muse-int4, muse-3bit
-./pyroclast.sh stop                 # also: status, restart
+./pyroclast.sh start --model /models/x.gguf --port 8080 --kv int8   # any model name or file, and any option of the engine
+./pyroclast.sh stop                 # also: status, restart (with the model and options of the last start)
 ```
 
 ## Programs that can use it
