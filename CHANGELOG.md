@@ -2,6 +2,12 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
+## Not released yet
+
+**Faster**
+- **NemoChonk in 2 and 3 bits** (GSQ-RCO) writes 7 to 27% faster where a part of the experts is calculated by the processor, most of all code and JSON, and reads up to 2% faster. The numbers are calculated as exactly as before.
+  Measured with IQ3_S on a Ryzen 7 5800X3D. [Measurements](docs/bench-results/2026-12-29-nemochonk-iq-faster/README.md).
+
 ## 0.6.4 - 2026-12-29
 
 Same quality: nothing here uses fewer bits, leaves something out or approximates more than before.
