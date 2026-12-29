@@ -304,6 +304,31 @@ struct TekkenCall {
     started: bool, // the first fragment has gone out
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum QwenStage { BeforeFunction, FunctionName, AfterFunction, ParamName, Value, AfterParam, Junk }
+
+/// A Qwen4 call being written as JSON fragments. String-only values can go
+/// out as they arrive; other values stay buffered for schema coercion.
+struct QwenCall {
+    stage: QwenStage,
+    buf: String, // raw text not yet decided
+    value: String, // the complete value text, including text already sent
+    sent: usize, // raw bytes of `value` already handed out
+    name: Option<String>,
+    need_open: Option<String>, // a name whose "{" fragment waits for the next feed
+    started: bool,
+    first_param: bool,
+    kinds: Vec<&'static str>,
+    streaming: bool,
+    done: bool, // closed, or found invalid and not worth a whole-call fallback
+}
+
+impl QwenCall {
+    fn new() -> QwenCall { QwenCall { stage: QwenStage::BeforeFunction, buf: String::new(), value: String::new(), sent: 0, name: None, need_open: None, started: false, first_param: true, kinds: vec![], streaming: false, done: false } }
+    fn forced(name: String) -> QwenCall { QwenCall { stage: QwenStage::AfterFunction, name: Some(name.clone()), need_open: Some(name), ..QwenCall::new() } }
+    fn reset(&mut self) { *self = QwenCall::new(); }
+}
+
 #[derive(PartialEq, Clone, Copy, Debug)]
 enum Mode { Text, Think, Name, Id, Args, /// a tool call of Qwen4, from tag to tag
     Tags }
@@ -314,6 +339,7 @@ pub struct Answer { mode: Mode, bytes: Vec<u8>, held: String, name: String, args
     muse: Option<(bool, bool)>, /// Muse: whether thoughts and text have been handed out
     muse_call: Option<MuseCall>, /// the Muse call being written, if any
     tekken_call: Option<TekkenCall>, /// the Tekken call being written, if any
+    qwen_call: Option<QwenCall>, /// the Qwen4 call being written, if any
     deep: bool, /// an answer of DeepSeek
     fresh: bool, /// nothing but white space since the thoughts or the last call
     /// the model ended the answer itself
@@ -322,12 +348,13 @@ pub struct Answer { mode: Mode, bytes: Vec<u8>, held: String, name: String, args
 impl Answer {
     pub fn new(start: &Start, stops: Vec<String>, one_call: bool, tools: Vec<String>) -> Answer {
         let (mode, name) = match start { Start::Text => (Mode::Text, String::new()), Start::ToolName => (Mode::Name, String::new()), Start::ToolArgs(n) => (Mode::Args, n.clone()) };
-        Answer { mode, bytes: vec![], held: String::new(), name, args: String::new(), stops, one_call, tools, calls: 0, qwen: None, muse: None, muse_call: None, tekken_call: None, deep: false, fresh: false, ended: false }
+        Answer { mode, bytes: vec![], held: String::new(), name, args: String::new(), stops, one_call, tools, calls: 0, qwen: None, muse: None, muse_call: None, tekken_call: None, qwen_call: None, deep: false, fresh: false, ended: false }
     }
     /// An answer of Qwen4. `think`: it begins in the middle of a thought.
     pub fn qwen(start: &Start, stops: Vec<String>, one_call: bool, tools: Vec<String>, schemas: Vec<(String, J)>, think: bool) -> Answer {
         let mode = if think { Mode::Think } else if *start == Start::Text { Mode::Text } else { Mode::Tags };
-        Answer { mode, args: crate::qwen4::chat::begin(start), name: String::new(), qwen: Some(schemas), fresh: true, ..Answer::new(&Start::Text, stops, one_call, tools) }
+        let qwen_call = match start { Start::ToolArgs(n) => QwenCall::forced(n.clone()), _ => QwenCall::new() };
+        Answer { mode, args: crate::qwen4::chat::begin(start), name: String::new(), qwen: Some(schemas), qwen_call: Some(qwen_call), fresh: true, ..Answer::new(&Start::Text, stops, one_call, tools) }
     }
     /// An answer of Muse Glimmer. `within`: it begins within a message, not with who it is for.
     pub fn muse(start: &Start, stops: Vec<String>, one_call: bool, tools: Vec<String>, schemas: Vec<(String, J)>, within: bool) -> Answer {
@@ -339,7 +366,7 @@ impl Answer {
     }
     /// An answer of DeepSeek. `think`: it begins in the middle of a thought.
     pub fn deepseek(start: &Start, stops: Vec<String>, one_call: bool, tools: Vec<String>, schemas: Vec<(String, J)>, think: bool) -> Answer {
-        Answer { args: crate::deepseek::chat::begin(start), deep: true, ..Answer::qwen(start, stops, one_call, tools, schemas, think) }
+        Answer { args: crate::deepseek::chat::begin(start), deep: true, qwen_call: None, ..Answer::qwen(start, stops, one_call, tools, schemas, think) }
     }
     /// A control token of DeepSeek. The tags of its calls are text with a token of their own in it: "<", the token, " calls>".
     fn deep_token(&mut self, id: u32, out: &mut Vec<Piece>) -> bool {
@@ -409,6 +436,7 @@ impl Answer {
                     self.end_call(out, true);
                     if self.one_call && self.calls > 0 { return false; }
                     self.mode = Mode::Tags;
+                    if self.qwen_answer() { self.qwen_call = Some(QwenCall::new()); }
                 }
                 CALL_END => { self.end_call(out, true); self.fresh = true; }
                 _ => {}
@@ -442,7 +470,8 @@ impl Answer {
                     self.open_tekken();
                     if self.tekken_call.is_some() { self.tekken_feed(s, out); }
                 }
-                if self.muse.is_some() && self.mode == Mode::Tags { self.muse_feed(s, out); }
+                if self.qwen_answer() && self.mode == Mode::Tags { self.qwen_feed(s, out, false); }
+                else if self.muse.is_some() && self.mode == Mode::Tags { self.muse_feed(s, out); }
                 else if self.deep && s.contains('>') && crate::deepseek::chat::over(&self.args, self.one_call) { self.end_call(out, true); self.fresh = true; return !self.one_call; }
             }
             Mode::Id => {}
@@ -615,6 +644,230 @@ impl Answer {
         }
         if let Some(c) = &mut self.muse_call { c.reset(); }
     }
+    fn qwen_answer(&self) -> bool { self.qwen.is_some() && self.muse.is_none() && !self.deep }
+    fn qwen_open(&mut self, out: &mut Vec<Piece>) {
+        if let Some(name) = self.qwen_call.as_mut().and_then(|c| c.need_open.take()) {
+            if let Some(c) = &mut self.qwen_call { c.started = true; }
+            out.push(Piece::CallDelta { name: Some(name), args: "{".into(), end: false });
+        }
+    }
+    fn qwen_close(&mut self, out: &mut Vec<Piece>) {
+        let Some(c) = &mut self.qwen_call else { return };
+        c.started = false;
+        c.stage = QwenStage::BeforeFunction;
+        c.name = None;
+        c.need_open = None;
+        c.buf.clear();
+        c.value.clear();
+        c.sent = 0;
+        c.first_param = true;
+        c.kinds.clear();
+        c.streaming = false;
+        c.done = true;
+        self.calls += 1;
+        out.push(Piece::CallDelta { name: None, args: "}".into(), end: true });
+    }
+    /// The whole parser removes one line break at each edge of a value.
+    fn qwen_value_text(v: &str) -> &str {
+        let v = v.strip_prefix('\n').unwrap_or(v);
+        v.strip_suffix('\n').unwrap_or(v)
+    }
+    /// The raw-byte end of that value, including a suppressed leading `\n`.
+    fn qwen_value_end(v: &str) -> usize {
+        (if v.starts_with('\n') { 1 } else { 0 }) + Self::qwen_value_text(v).len()
+    }
+    /// Send a raw value prefix, suppressing its one optional leading line break.
+    fn qwen_emit(c: &mut QwenCall, end: usize, out: &mut Vec<Piece>) {
+        if c.sent == 0 && c.value.starts_with('\n') { c.sent = 1; }
+        if end > c.sent {
+            out.push(Piece::CallDelta { name: None, args: Self::escaped(&c.value[c.sent..end]), end: false });
+            c.sent = end;
+        }
+    }
+    /// Feed Qwen4 tags. `finalizing` is the whole parser's `whole=true` case:
+    /// an empty suffix after a closing tag, or an unfinished value, is decided now.
+    fn qwen_feed(&mut self, s: &str, out: &mut Vec<Piece>, finalizing: bool) {
+        const OPEN: &str = "<function=";
+        const PARAMETER: &str = "<parameter=";
+        const CLOSE: &str = "</parameter>";
+        const END: &str = "</function>";
+        if let Some(c) = &mut self.qwen_call {
+            if c.done { return; }
+            if c.stage == QwenStage::Value { c.value.push_str(s); } else { c.buf.push_str(s); }
+        }
+        'outer: loop {
+            self.qwen_open(out);
+            let Some(c) = &mut self.qwen_call else { return };
+            if c.done { return; }
+            match c.stage {
+                QwenStage::BeforeFunction => {
+                    if let Some(at) = c.buf.find(OPEN) {
+                        c.buf.drain(..at + OPEN.len());
+                        c.stage = QwenStage::FunctionName;
+                        continue 'outer;
+                    }
+                    let drop = c.buf.len() - Self::held_prefix(&c.buf, OPEN);
+                    c.buf.drain(..drop);
+                    return;
+                }
+                QwenStage::FunctionName => {
+                    let Some(at) = c.buf.find('>') else {
+                        if finalizing { c.done = true; }
+                        return;
+                    };
+                    let name = c.buf[..at].trim().to_string();
+                    c.buf.drain(..at + 1);
+                    if name.is_empty() { c.done = true; return; }
+                    c.name = Some(name.clone());
+                    c.need_open = Some(name);
+                    c.first_param = true;
+                    c.stage = QwenStage::AfterFunction;
+                    continue 'outer;
+                }
+                QwenStage::AfterFunction | QwenStage::AfterParam => {
+                    let ws = c.buf.len() - c.buf.trim_start().len();
+                    if ws > 0 { c.buf.drain(..ws); continue 'outer; }
+                    if c.buf.starts_with(PARAMETER) {
+                        c.buf.drain(..PARAMETER.len());
+                        c.stage = QwenStage::ParamName;
+                        continue 'outer;
+                    }
+                    if c.buf.starts_with(END) {
+                        self.qwen_close(out);
+                        return;
+                    }
+                    if finalizing {
+                        self.qwen_close(out);
+                        return;
+                    }
+                    if (c.buf.len() < PARAMETER.len() && PARAMETER.starts_with(&c.buf))
+                        || (c.buf.len() < END.len() && END.starts_with(&c.buf)) {
+                        return;
+                    }
+                    c.stage = QwenStage::Junk;
+                    return;
+                }
+                QwenStage::ParamName => {
+                    let Some(at) = c.buf.find('>') else {
+                        if finalizing { self.qwen_close(out); }
+                        return;
+                    };
+                    let key = c.buf[..at].trim().to_string();
+                    c.buf.drain(..at + 1);
+                    let schema = c.name.as_deref().and_then(|n| self.qwen.as_deref().and_then(|q| q.iter().find(|t| t.0 == n).map(|t| &t.1)));
+                    c.kinds = schema.map_or(vec![], |s| s.get("properties").and_then(|p| p.get(&key)).map_or(vec![], |p| crate::qwen4::chat::kinds(p, s, 0)));
+                    let head = format!("{}{}: ", if c.first_param { "" } else { ", " }, crate::json::q(&key));
+                    c.first_param = false;
+                    c.streaming = c.kinds.len() == 1 && c.kinds[0] == "string";
+                    out.push(Piece::CallDelta { name: None, args: if c.streaming { head + "\"" } else { head }, end: false });
+                    c.value = std::mem::take(&mut c.buf);
+                    c.sent = 0;
+                    c.stage = QwenStage::Value;
+                    continue 'outer;
+                }
+                QwenStage::Value => {
+                    let mut search = c.sent;
+                    loop {
+                        let Some(rel) = c.value[search..].find(CLOSE) else {
+                            if finalizing {
+                                let end = {
+                                    let trimmed = c.value.trim_end();
+                                    let raw = trimmed.strip_suffix(END).unwrap_or(&c.value);
+                                    Self::qwen_value_end(raw)
+                                };
+                                if c.streaming {
+                                    Self::qwen_emit(c, end, out);
+                                    out.push(Piece::CallDelta { name: None, args: "\"".into(), end: false });
+                                } else {
+                                    let trimmed = c.value.trim_end();
+                                    let raw = trimmed.strip_suffix(END).unwrap_or(&c.value);
+                                    let v = Self::qwen_value_text(raw);
+                                    out.push(Piece::CallDelta { name: None, args: crate::qwen4::chat::value(v, &c.kinds).python(), end: false });
+                                }
+                                self.qwen_close(out);
+                                return;
+                            }
+                            if c.streaming {
+                                // A '<' may still become either tag. Holding all
+                                // trailing whitespace also protects the one `\n`
+                                // that the whole parser removes at the value's end.
+                                let at = c.value.rfind('<').filter(|&at| at >= c.sent).unwrap_or(c.value.len());
+                                let end = c.value[..at].trim_end().len();
+                                Self::qwen_emit(c, end, out);
+                            }
+                            return;
+                        };
+                        let at = search + rel;
+                        let after = &c.value[at + CLOSE.len()..];
+                        let trimmed = after.trim_start();
+                        let real = trimmed.starts_with(PARAMETER) || trimmed.starts_with(END) || (finalizing && trimmed.is_empty());
+                        let wait = !finalizing && !real && (trimmed.is_empty() || (trimmed.len() < PARAMETER.len() && PARAMETER.starts_with(trimmed)) || (trimmed.len() < END.len() && END.starts_with(trimmed)));
+                        if wait {
+                            if c.streaming {
+                                let end = c.value[..at].trim_end().len();
+                                Self::qwen_emit(c, end, out);
+                            }
+                            return;
+                        }
+                        if real {
+                            let end = Self::qwen_value_end(&c.value[..at]);
+                            if c.streaming {
+                                Self::qwen_emit(c, end, out);
+                                out.push(Piece::CallDelta { name: None, args: "\"".into(), end: false });
+                            } else {
+                                let v = Self::qwen_value_text(&c.value[..at]);
+                                out.push(Piece::CallDelta { name: None, args: crate::qwen4::chat::value(v, &c.kinds).python(), end: false });
+                            }
+                            c.value.drain(..at + CLOSE.len());
+                            c.buf = std::mem::take(&mut c.value);
+                            c.sent = 0;
+                            c.stage = QwenStage::AfterParam;
+                            continue 'outer;
+                        }
+                        // This closing tag is value text, not the real close.
+                        let end = at + CLOSE.len();
+                        if c.streaming { Self::qwen_emit(c, end, out); }
+                        search = end;
+                    }
+                }
+                QwenStage::Junk => {
+                    if finalizing || c.buf.find(END).is_some() {
+                        self.qwen_close(out);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+    /// Finish the held-back part of a Qwen4 call. With no fragment sent, keep
+    /// the old whole-call fallback; a cut-off streamed call stays open.
+    fn qwen_flush(&mut self, out: &mut Vec<Piece>, whole: bool, raw: &str) {
+        let Some(c) = &mut self.qwen_call else { return };
+        if c.done {
+            c.reset();
+            return;
+        }
+        if !c.started && c.need_open.is_none() {
+            if let Some((name, args)) = crate::qwen4::chat::call(raw, self.qwen.as_deref().unwrap_or(&[]), whole) {
+                self.calls += 1;
+                out.push(Piece::Call { name, args });
+            }
+            c.reset();
+            return;
+        }
+        if !whole {
+            c.reset();
+            return;
+        }
+        self.qwen_feed("", out, true);
+        let close = self.qwen_call.as_ref().is_some_and(|c| !c.done && c.name.is_some() && !matches!(c.stage, QwenStage::FunctionName | QwenStage::BeforeFunction));
+        if close {
+            self.qwen_open(out);
+            self.qwen_close(out);
+        }
+        if let Some(c) = &mut self.qwen_call { c.reset(); }
+    }
+
     /// Whether this is the plain Tekken answer parser, rather than another family's tagged parser.
     fn tekken_answer(&self) -> bool { self.qwen.is_none() && self.muse.is_none() && !self.deep }
     /// The name is complete at ARGS. Keep any thought before it until a fragment is actually sent.
@@ -696,10 +949,14 @@ impl Answer {
             self.open_tekken();
             if self.tekken_call.is_some() { self.end_tekken(out, whole); return; }
         }
-        if self.mode == Mode::Tags {
-            self.mode = Mode::Text;
-            let raw = std::mem::take(&mut self.args);
-            if self.muse.is_some() {
+            if self.mode == Mode::Tags {
+                self.mode = Mode::Text;
+                let raw = std::mem::take(&mut self.args);
+                if self.qwen_answer() {
+                    self.qwen_flush(out, whole, &raw);
+                    return;
+                }
+                if self.muse.is_some() {
                 // the call went out as fragments while it was written; only
                 // what was held back is left. A call ended by the model is
                 // completed from there; a cut-off call is left open.
@@ -808,12 +1065,106 @@ mod tests {
         let mut p = vec![];
         for (id, b) in [(T, &b"hm"[..]), (THINK_END, b""), (T, b"\n\n"), (T, b" Ok."), (CALL, b""), (T, b"\n<function=l"), (T, b"s>\n<parameter=n>\n3\n</parameter>\n</function>\n"), (CALL_END, b""), (T, b"\n"), (CALL, b""), (T, b"\n<function=ls>\n</function>\n"), (CALL_END, b"")] { assert!(a.token(id, b, id >= END_OF_TEXT, &mut p)); }
         assert!(!a.token(END, b"", true, &mut p) && a.ended);
-        assert_eq!(p, vec![Piece::Think("hm".into()), Piece::Text("Ok.".into()), Piece::Call { name: "ls".into(), args: "{\"n\": 3}".into() }, Piece::Call { name: "ls".into(), args: "{}".into() }]);
+        assert_eq!(joined(p), vec![Piece::Think("hm".into()), Piece::Text("Ok.".into()), Piece::Call { name: "ls".into(), args: "{\"n\": 3}".into() }, Piece::Call { name: "ls".into(), args: "{}".into() }]);
         let mut a = Answer::qwen(&Start::ToolName, vec![], false, vec!["ls".into()], schemas, false);
         let mut p = vec![];
         a.token(T, b"\n<function=ls>\n</function>\n", false, &mut p); a.token(CALL_END, b"", true, &mut p);
-        assert_eq!(p, vec![Piece::Call { name: "ls".into(), args: "{}".into() }]);
+        assert_eq!(joined(p), vec![Piece::Call { name: "ls".into(), args: "{}".into() }]);
     }
+    #[test] fn qwen_streams_tagged_calls() {
+        use tok::qwen::*;
+        let schemas = vec![("f".to_string(), J::parse(r#"{"properties":{"path":{"type":"string"},"n":{"type":"integer"},"on":{"type":"boolean"},"tags":{"type":"array"},"who":{"type":"object"}}}"#).unwrap())];
+        let raw = "\n<function=f>\n<parameter=path>\n\n  a·b</parameter> b\n\n</parameter>\n<parameter=n>\n12\n</parameter>\n<parameter=on>\nTrue\n</parameter>\n<parameter=tags>[1, \"a\"]</parameter>\n<parameter=who>{\"a\": 1}</parameter>\n</function>\n";
+        let mut a = Answer::qwen(&Start::ToolName, vec![], false, vec!["f".into()], schemas.clone(), false);
+        let mut p = vec![];
+        // Stop after the UTF-8 value: its fragments must precede the close tag.
+        let split = raw.find("a·b").unwrap() + "a·b".len();
+        for chunk in raw.as_bytes()[..split].chunks(3) { assert!(a.token(T, chunk, false, &mut p)); }
+        let streamed: String = p.iter().filter_map(|x| if let Piece::CallDelta { args, .. } = x { Some(args.as_str()) } else { None }).collect();
+        assert!(streamed.contains("a·b") && !p.iter().any(|x| matches!(x, Piece::CallDelta { end: true, .. })));
+        for chunk in raw.as_bytes()[split..].chunks(3) { assert!(a.token(T, chunk, false, &mut p)); }
+        assert!(a.token(CALL_END, b"", true, &mut p));
+        let want = crate::qwen4::chat::call(raw, &schemas, true).unwrap().1;
+        assert_eq!(joined(p), vec![Piece::Call { name: "f".into(), args: want }]);
+        assert_eq!(a.calls, 1);
+    }
+    #[test] fn qwen_streaming_matches_the_whole_parser() {
+        use tok::qwen::*;
+        let schemas = vec![("f".to_string(), J::parse(r#"{"properties":{"path":{"type":"string"},"n":{"type":"integer"},"on":{"type":"boolean"},"tags":{"type":"array"},"who":{"type":"object"},"or":{"anyOf":[{"type":"string"},{"type":"null"}]}},"$defs":{"who":{"type":"object"}}}"#).unwrap())];
+        let check = |raw: &str| {
+            let mut a = Answer::qwen(&Start::ToolName, vec![], false, vec!["f".into()], schemas.clone(), false);
+            let mut p = vec![];
+            for b in raw.as_bytes() { assert!(a.token(T, std::slice::from_ref(b), false, &mut p), "byte {b:?} in {raw:?}"); }
+            assert!(a.token(CALL_END, b"", true, &mut p));
+            let (name, args) = crate::qwen4::chat::call(raw, &schemas, true).unwrap();
+            assert_eq!(joined(p), vec![Piece::Call { name, args }], "{raw:?}");
+        };
+        check("\n<function=f>\n<parameter=path>\n12\n</parameter>\n<parameter=n>\n12\n</parameter>\n<parameter=on>\nTrue\n</parameter>\n</function>\n");
+        check("<function=f><parameter=tags>[1, \"a\"]</parameter><parameter=who>{\"a\": 1}</parameter><parameter=or>null</parameter></function>");
+        check("\n<function=f>\n<parameter=path>\n\n  a</parameter> b\n\n</parameter>\n</function>\n");
+        check("\n<function=f>\n<parameter=other>\n{\"k\": 2}\n</parameter>\n<parameter=more>\nplain\n</parameter>\n</function>");
+        check("<function=f><parameter=path>abc");
+        check("<function=f><parameter=path>abc\n</function>\n");
+        check("<function=f></function>");
+        for value in ["", "\n", "\n\n", "abc\n", "abc\n\n", "\nabc", "\nabc\n", "\r\nabc\r\n", "a < b", "q\\\"\t\u{1}·😀"] {
+            check(&format!("<function=f><parameter=path>{value}</parameter></function>"));
+        }
+        // A partial next tag is value text when the whole parser finalizes.
+        check("<function=f><parameter=path>a</parameter><param");
+    }
+
+    #[test] fn qwen_forced_and_cut_off_streams() {
+        use tok::qwen::*;
+        let schemas = vec![("f".to_string(), J::parse(r#"{"properties":{"path":{"type":"string"}}}"#).unwrap())];
+        let mut a = Answer::qwen(&Start::ToolArgs("f".into()), vec![], false, vec!["f".into()], schemas.clone(), false);
+        let mut p = vec![];
+        for chunk in b"<parameter=path>\nunfin".chunks(3) { assert!(a.token(T, chunk, false, &mut p)); }
+        assert!(p.iter().any(|x| matches!(x, Piece::CallDelta { .. })));
+        a.finish(&mut p);
+        assert!(!p.iter().any(|x| matches!(x, Piece::CallDelta { end: true, .. })));
+        assert_eq!(a.calls, 0);
+        // A forced call with no argument tokens still produces an empty object.
+        let mut a = Answer::qwen(&Start::ToolArgs("f".into()), vec![], false, vec!["f".into()], schemas.clone(), false);
+        let mut p = vec![];
+        assert!(!a.token(END, b"", true, &mut p));
+        assert_eq!(joined(p), vec![Piece::Call { name: "f".into(), args: "{}".into() }]);
+        assert_eq!(a.calls, 1);
+        // With no fragment sent, a length-limited forced call is dropped.
+        let mut a = Answer::qwen(&Start::ToolArgs("f".into()), vec![], false, vec!["f".into()], schemas, false);
+        let mut p = vec![];
+        a.finish(&mut p);
+        assert!(p.is_empty() && a.calls == 0);
+    }
+    #[test] fn qwen_duplicate_parameters_keep_stream_order() {
+        use tok::qwen::*;
+        let schemas = vec![("f".to_string(), J::parse(r#"{"properties":{"n":{"type":"integer"}}}"#).unwrap())];
+        let raw = "<function=f><parameter=n>1</parameter><parameter=n>2</parameter></function>";
+        let mut a = Answer::qwen(&Start::ToolName, vec![], false, vec!["f".into()], schemas.clone(), false);
+        let mut p = vec![];
+        for chunk in raw.as_bytes().chunks(2) { assert!(a.token(T, chunk, false, &mut p)); }
+        assert!(a.token(CALL_END, b"", true, &mut p));
+        assert_eq!(joined(p), vec![Piece::Call { name: "f".into(), args: "{\"n\": 1, \"n\": 2}".into() }]);
+        assert_eq!(crate::qwen4::chat::call(raw, &schemas, true).unwrap().1, "{\"n\": 2}");
+        assert_eq!(a.calls, 1);
+    }
+    #[test] fn qwen_one_call_and_no_call_fallback() {
+        use tok::qwen::*;
+        let schemas = vec![("f".to_string(), J::parse(r#"{"properties":{}}"#).unwrap())];
+        let mut a = Answer::qwen(&Start::Text, vec![], true, vec!["f".into()], schemas.clone(), false);
+        let mut p = vec![];
+        assert!(a.token(CALL, b"", true, &mut p));
+        for chunk in b"<function=f></function>".chunks(2) { assert!(a.token(T, chunk, false, &mut p)); }
+        assert!(a.token(CALL_END, b"", true, &mut p));
+        assert!(!a.token(CALL, b"", true, &mut p));
+        assert_eq!(joined(p), vec![Piece::Call { name: "f".into(), args: "{}".into() }]);
+        assert_eq!(a.calls, 1);
+        let mut a = Answer::qwen(&Start::ToolName, vec![], false, vec!["f".into()], schemas, false);
+        let mut p = vec![];
+        for chunk in b"no call".chunks(2) { assert!(a.token(T, chunk, false, &mut p)); }
+        assert!(a.token(CALL_END, b"", true, &mut p));
+        assert!(p.is_empty() && a.calls == 0);
+    }
+
     #[test] fn deepseek_answers() {
         use tok::deepseek::*;
         let schemas = vec![("ls".to_string(), J::parse(r#"{"properties": {"n": {"type": "integer"}}}"#).unwrap())];
