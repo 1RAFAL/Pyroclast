@@ -38,7 +38,7 @@ Layout:
   GPU some of a token's missing experts, which `d_ffn1_both` and `d_ffn2_both` read from page-locked RAM. The choice may depend on that token only, never on the others in the
   pass: GPU and CPU round differently, and `check` must stay identical to the last bit. `share-test` checks the kernels alone
 - `src/run.rs` what commands and the server need from either engine; `src/cpu.rs` the thread pool; `src/mem.rs` VRAM and page-locked RAM;
-  `src/fetch.rs` reads experts that stay on the SSD
+  `src/fetch.rs` reads experts that stay on the SSD, `src/habit.rs` keeps which ones the chats use
 - `src/server.rs` OpenAI-compatible HTTP server (`/v1/chat/completions`, `/health`, `/stats`, `/props`);
   `src/prompt.rs` chat layout and tool calls; `src/tok.rs` tokenizer; `src/json.rs` JSON
 - `src/ui/` the page in the browser (`pyroclast ui`): it loads no model and never touches the card. `mod.rs` serves it and refuses everybody but the
@@ -102,6 +102,7 @@ Rules of the road:
   A `Stream::new()` while loading made the copy of the experts' inputs hold up the main queue, and Qwen4 read prompts 5 to 16% slower with the very same kernels.
   So after changes to loading or streams, compare the reading speed of 8-bit Qwen4 with the version before (step "router, route" of `PYROCLAST_STAMPS=1`).
 - RDNA 2 and RDNA 4 changes must not touch RDNA 3: compare the disassembly of the gfx1100 code object before and after.
+- Changes to the code for the processor or to how it is built (`[profile.release]`, `build.rs`): compare the microseconds per expert that `PYROCLAST_PACE=1` prints, with `--simd avx2` too and for every format of experts. 0.6.3 checked only AVX-512 and made 4-bit Qwen4 up to 29% slower (#130)
   Test RDNA 4 code with `--features as-rdna4`: logits should be bit-identical to the normal build's. Since 0.2.2 or earlier they are not (Qwen4 4-bit: mean KL
   0.009, cause unknown), so compare with the as-rdna4 build of the version before until that is found.
   Test RDNA 2 code with `--features as-rdna2`: `check`, `same` and the server test must pass (its sums round differently).
@@ -114,6 +115,7 @@ Rules of the road:
   touch them. `PYROCLAST_SUMS=1` makes `bench`, `same` and `check` compare every expert's bytes with the file at the end; `PYROCLAST_LOCK=GIB`
   imitates a lower page-lock limit. The draft head's experts can fill every slot that may give way, so `idlest` takes them last.
 - Third place for experts (`Store::on_ssd`, `--ssd`): those that fit in neither VRAM nor RAM are only in the model file. `src/fetch.rs` reads them with the loader's own code
+- What earlier chats needed (`src/habit.rs`, `--learn`): only `serve` counts, only with experts on the SSD, and only counts are written, never words. It may decide where an expert begins, never who calculates it or whether it is used. Runs that are compared need `--learn off` or the same file in `expert-use`
   (`Model::load_part`) into RAM, never straight to the GPU. The service thread waits for them (`read_in`) while the GPU waits for it, so it gives up after `PATIENCE`, before Windows resets the
   driver, and the engine stops rather than hand out a wrong token (never tested with a drive that hangs). In prompts they come last in `experts` (`FromSsd`). The rules, each learned from a fault:
   - A place in RAM may only be given away when nobody can read it any more. `Store::pin` marks those a swap is about to read or has as the only copy; release first, unpin after.

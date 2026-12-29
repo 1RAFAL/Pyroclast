@@ -192,6 +192,7 @@ For `pyroclast serve`, `chat` and the other commands. Most of them are also on t
 | `--keep-chats` | 0 (off) | GiB on the SSD for long chats, so that they need not be read again after a restart. [More](#chats-that-outlast-a-restart) |
 | `--slot-save-path` | off | a folder for chats that a program saves and restores by request. [More](#chats-that-outlast-a-restart) |
 | `--ram` | what is free | GiB of RAM Pyroclast may use. If the experts do not fit, some are kept in graphics memory only, and the rarest on the SSD |
+| `--learn` | on | only with experts on the SSD: `serve` counts which experts your chats use, and the next start has those in memory first. The first answer after a start came 1 to 15% faster. The folder `expert-use` beside the program holds these counts and no words; delete it to start afresh. `off`: neither counts nor looks |
 | `--ssd` | auto | whether the experts that are needed least may stay on the SSD (NemoChonk and Qwen4). `auto`: only if the model would not start otherwise. `on`: also if the longest chat would be under 65,536 tokens otherwise. `off`: never. The answers are as good either way, but prompts are read slower. [More](HARDWARE.md#nemochonk-and-8-bit-qwen4-with-32-gb-of-ram) |
 | `--table` | auto | Qwen4 only: where its word table for the layers is (4-bit file 10.7 GiB, 8-bit 20.3). `ram`, or `disk`: it stays on the SSD, and only the rows that are needed get read. The answers are the same. `auto` takes the SSD if RAM is so short that Pyroclast would not start or the longest chat would be under 65,536 tokens. [More](HARDWARE.md#qwen4-with-32-gb-of-ram) |
 | `--belt` | auto | how many batches of experts move between RAM and the graphics card at once. More than 1 also lets the card calculate some experts straight from RAM (Qwen4 only). `auto` is 4 where few experts fit on the card, otherwise 1. The answers are as good either way |
@@ -281,6 +282,17 @@ Good to know:
 - **How fast:** a chat of 40,000 tokens was back in 0.1 to 0.4 seconds; reading it took 7 to 29. [Measurements](bench-results/2026-12-28-turns-and-saved-chats/README.md).
 - **They only fit** the same model file, version of Pyroclast and `--kv`, `--kv-spill` and `--draft`. Others are not used, and the chat is read as usual.
 - **The room:** a chat of 41,000 tokens took 0.5 GiB with NemoChonk, one of 44,000 took 1.2 GiB with 4-bit Qwen4, and one of 40,000 took 0.9 GiB with Muse Glimmer INT4. Pyroclast keeps 4 GiB of the drive free. A chat must also fit into the RAM for other chats (`--park`, 8 GiB).
+
+## Experts that your chats use
+
+If a model has more experts than graphics memory and RAM can hold, the rest stay on the SSD, and an answer that needs one of them waits for it. Which ones those are at the start follows from a list that is built in, the average of
+many texts. So `serve` counts which experts your chats really use, and the next start has those in memory first.
+
+- **On the Status page** a fire shows what is learnt: the bigger it is, the more. Its outline is real, a place along it for each layer of the model, and the height for how many of the layer's experts your chats need. Below it stands how much of what earlier chats needed was in memory at this start, and how much it would have been without learning.
+- **What it brings:** with Qwen3.8-Flash-Next and `--ram 50`, the first 300 tokens after a start came 8 to 12% faster for code and 3 to 6% faster for everyday questions, also when the chats before were about something else.
+  Pyroclast notices new topics by itself after some 160 tokens, so the difference then gets smaller.
+- **What is noted:** how often each expert was used, in a file of about 100 KB for each model, in the folder `expert-use` beside the program. No words, nothing about what was said. Older counts fade. Delete the folder to start afresh.
+- **Off:** **Learn from your chats** in the settings, or `--learn off`. The other commands, such as `bench` and `check`, never learn or look.
 
 ## API
 

@@ -19,6 +19,7 @@ MODELS = {  # folder or first file, context, quantization
     "muse-int4": ("Muse-Glimmer-1.5-30B-INT4/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", 40960, "INT4"),
     "muse-3bit": ("Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf", 40960, "GSQ-RCO IQ3_XXS"),
     "flash-next": ("Qwen3.8-Flash-Next-UD-Q4_K_XL-GGUF/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf", 262144, "UD-Q4_K_XL"),
+    "flash-next-iq4xs": ("Qwen3.8-Flash-Next-GGUF/UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf", 262144, "UD-IQ4_XS"),
     "deepseek": ("DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00005.gguf", 1048576, "GSQ-RCO IQ2_XXS"),
 }
 PORT = 8083
@@ -43,7 +44,9 @@ def main():
     for name in a.only.split(","):
         where, ctx, quant = MODELS[name]
         log = Path(tempfile.gettempdir()) / f"pyroclast-bench-{name}.log"
-        with open(log, "w") as f: p = subprocess.Popen([a.exe, "serve", "--model", a.models / where, "--ctx", str(ctx)], stdout=f, stderr=subprocess.STDOUT)
+        # what earlier runs needed must not help: "--learn off", which versions before 0.6.4 do not know
+        plain = [] if [int(x) for x in version.split(".")] < [0, 6, 4] else ["--learn", "off"]
+        with open(log, "w") as f: p = subprocess.Popen([a.exe, "serve", "--model", a.models / where, "--ctx", str(ctx), *plain], stdout=f, stderr=subprocess.STDOUT)
         try:
             t, health = time.time(), {}
             while health.get("status") != "ok":

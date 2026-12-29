@@ -11,7 +11,8 @@
 
 | Version | In short | Speed on this PC |
 | --- | --- | --- |
-| **0.6.3** | [faster prompts and better guesses](../bench-results/v0.6.3/README.md); [much shorter builds](../DEVELOPMENT.md) | reads Qwen4 4 to 11% faster and writes it 4 to 8% faster; writes Muse Glimmer 2 to 7% faster |
+| **0.6.4** | [faster with experts on the SSD](../bench-results/v0.6.4/README.md#experts-on-the-ssd), [learns which experts your chats use](../USAGE.md#experts-that-your-chats-use), and [Qwen4 in 3 and 4 bits is as fast as before 0.6.3 again](../bench-results/v0.6.4/README.md#the-slowdown-of-063) on processors without AVX-512 | writes Qwen4 1 to 3%, Qwen3.8-Flash-Next 5% and DeepSeek 4% faster; Qwen3.8-Flash-Next as with 64 GB of RAM 29% faster |
+| 0.6.3 | [faster prompts and better guesses](../bench-results/v0.6.3/README.md); [much shorter builds](../DEVELOPMENT.md) | reads Qwen4 4 to 11% faster and writes it 4 to 8% faster; writes Muse Glimmer 2 to 7% faster |
 | 0.6.2 | [NemoChonk in 2 and 3 bits](../MODELS.md#nemochonk-in-2-and-3-bits-gsq-rco), a fix for short questions in NemoChonk chats of more than 163,000 tokens, old parts of a Muse Glimmer chat in RAM | [writes NemoChonk 2% faster](../bench-results/v0.6.2/README.md) |
 | 0.6.1 | [a page in the browser](../USAGE.md#page-in-the-browser), [several agents at once](../USAGE.md#several-agents-at-once), any finetune of three model families, downloads | [the same with one chat](../bench-results/2026-12-26-page-and-downloads/README.md); six agents get about twice as much in total; Muse Glimmer [on a full card](../bench-results/2026-12-26-muse-full-card/README.md) writes 46% faster after 40,000 tokens and reads large pictures 7 to 9 times as fast |
 | 0.5.12 | [a faster search in very long chats](../bench-results/2026-12-25-nemochonk-deep-search/README.md) and [a faster start](../bench-results/2026-12-25-nemochonk-first-words/README.md) for NemoChonk | writes NemoChonk 5% faster; reads it 23 to 28% faster in chats of more than 284,000 tokens |
@@ -40,6 +41,8 @@ Everything in detail: [changelog](../../CHANGELOG.md). `pyroclast --version` tel
 
 Tokens per second, in brackets the change against the measured version before. Versions 0.4.0 to 0.5.1 run the same code on the graphics card as 0.3.0
 for the models that were there before, so they were not measured. 0.5.3 runs the same as 0.5.2; NemoChonk and 4-bit Qwen4 were compared side by side and are as fast.
+
+0.6.4 has not been run with BetterBench yet, so the chart and the tables show 0.6.3. The speeds in the list above come from [direct comparisons](../bench-results/v0.6.4/README.md).
 
 0.6.3 came after 0.6.25 and was run against it on the same day, with all files but those of Qwen3.8-Flash-Next and DeepSeek V4.1 Flash. For these two, the numbers of 0.5.8 and 0.5.11 stay.
 Of NemoChonk the middle one of three runs is shown.

@@ -166,7 +166,10 @@ RX 7900 XTX limited with `--card`, with 8 threads and AVX2. Of the 25 GiB that a
 ### Qwen3.8-Flash-Next and DeepSeek V4.1 Flash
 
 Both were made for and tested on one PC only: RX 7900 XTX, Ryzen 9 9950X3D, 96 GB of RAM and a WD_BLACK SN850X. Qwen3.8-Flash-Next keeps 73 GiB of experts in RAM. DeepSeek fills what RAM there is and
-reads the rarest third of its experts from the SSD, so a slower drive or less RAM makes it slower. Neither has been tried with 64 GB.
+reads the rarest third of its experts from the SSD, so a slower drive or less RAM makes it slower.
+
+**Qwen3.8-Flash-Next with 64 GB of RAM**, imitated on that PC with `--ram 50`: with 0.6.4 the 4-bit file UD-IQ4_XS writes about 98 tokens per second and reads a prompt of 16,000 tokens with 2,900; the smaller GSQ-RCO IQ3_S
+writes about 102 and reads 3,200. The first answer after a start is slower. [The runs](bench-results/v0.6.4/README.md#experts-on-the-ssd). A real PC with 64 GB has not been measured; its drive and its processor count as well.
 
 ### NemoChonk and 8-bit Qwen4 with 32 GB of RAM
 
