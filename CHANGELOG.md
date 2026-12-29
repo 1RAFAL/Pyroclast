@@ -2,6 +2,34 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
+## 0.6.5 - 2026-12-29
+
+Almost everything in this version comes from other people. Thank you! Same quality as before: nothing here uses fewer bits, leaves something out or approximates more.
+
+**New**
+- **LAN access can be switched while a model runs,** on the Status page under **For other programs**: phones and other PCs in your network can then use the model. It is off at first, and while it is off Pyroclast does not listen on the
+  network at all. There is no password and no encryption, so switch it on only in a network you trust. By [1RAFAL](https://github.com/1RAFAL) (#133). [More](docs/USAGE.md#start-options)
+- **Docker on Linux,** without ROCm or Rust on the PC itself. By [Fluorax](https://github.com/Fluorax) (#103, #84). [More](docs/DOCKER.md)
+- **Arch Linux:** how to install Pyroclast from the AUR. By [ponleou](https://github.com/ponleou) (#121). [More](docs/LINUX-PORT.md)
+
+**Faster**
+- **Muse Glimmer** reads short messages faster: 20 to 30 tokens about 60%, 45 tokens 20%. Longer prompts are read as fast as before. From the work of [NickyADuck](https://github.com/NickyADuck) (#90).
+- **RX 6000:** Muse Glimmer files in mixed formats are read about 80% faster, measured on an RX 6800 XT by [douggreer](https://github.com/douggreer) (#119).
+- **RX 9000:** prompts of Qwen4 and Muse Glimmer are read 2.6% faster, measured on an RX 9060 XT by [sonjek](https://github.com/sonjek) (#131).
+- **Experts on the SSD:** `--chunk` takes up to 32768 now. With 32 GB of RAM and an RX 7900 XT, NemoChonk read a prompt of 134,000 tokens 51% faster that way. It stays at 8192 if you do not ask for more.
+  By [calebrio02](https://github.com/calebrio02) (#112).
+- **NemoChonk** writes about 1% faster. By [NickyADuck](https://github.com/NickyADuck) (#132).
+- **NemoChonk on processors without AVX-512:** experts that several words of a prompt share are calculated 5 to 8% faster, measured on a Ryzen 7 5700X by [tuukka-miettinen](https://github.com/tuukka-miettinen) (#98).
+
+**Better**
+- **Progress of a prompt for other programs** (`prompt_progress`) counts only what has really been read, and only the time spent reading. The page still moves smoothly in between. By [kraptor](https://github.com/kraptor) (#123).
+- `tools/bench.py --pause-seconds` lets a hot graphics card rest between requests. By [tuukka-miettinen](https://github.com/tuukka-miettinen) (#92).
+
+**Corrected**
+- The notes for 0.6.4 say that Qwen4 writes 1 to 3% faster. That was measured in direct comparisons with prescribed texts. BetterBench showed no clear difference to 0.6.3.
+
+[What was measured and checked](docs/bench-results/v0.6.5/README.md)
+
 ## 0.6.4 - 2026-12-29
 
 Same quality: nothing here uses fewer bits, leaves something out or approximates more than before.

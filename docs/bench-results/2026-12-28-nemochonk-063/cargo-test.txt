@@ -1,4 +1,4 @@
-   Compiling pyroclast v0.6.3 (/home/nicky/Desktop/LocalAI/Pyroclast-pr-nemochonk)
+   Compiling pyroclast v0.6.3 (Pyroclast-pr-nemochonk)
 warning: field `0` is never read
    --> src/nemochonk/any.rs:171:55
     |

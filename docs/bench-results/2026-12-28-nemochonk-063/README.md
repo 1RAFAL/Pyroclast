@@ -1,5 +1,7 @@
 # NemoChonk MXFP4 optimizations on Pyroclast 0.6.3
 
+> By [NickyADuck](https://github.com/NickyADuck), for #132. Pyroclast 0.6.5 has the first change below, the attention kernels. The other two were slower on another PC: [why](../v0.6.5/README.md#nemochonk-what-was-taken-from-132).
+
 Measured on 28 December 2026. One Pyroclast engine ran at a time. No commits or pushes were made for this validation before the PR branch.
 
 ## Setup
@@ -7,7 +9,7 @@ Measured on 28 December 2026. One Pyroclast engine ran at a time. No commits or 
 - Hardware: AMD Radeon RX 7900 XTX (24 GiB, gfx1100, RDNA 3, 275 W cap), AMD Ryzen 7 3700X (8 cores, AVX2), 64 GB DDR4 3600 MT/s, Ubuntu 26.04.1 LTS, Linux 7.0.0-48-generic.
 - Tree: upstream `origin/main` `4342abb` (Pyroclast 0.6.3), with the NemoChonk changes in this PR.
 - Build: `PYROCLAST_ROCM=/tmp/rocm-compat PYROCLAST_CHIPS=gfx1100 cargo build --release --offline`.
-- Model: `/home/nicky/Downloads/NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE-00001-of-00002.gguf` and draft `/home/nicky/Downloads/mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf`.
+- Model: `NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE-00001-of-00002.gguf` and draft `mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf`.
 - The benchmark text is the 1,783,728-byte `long-text.txt` from the 2026-12-28 combined validation (three copies of five Rust source files; 573,724 tokens). It is not copied here to keep the tree small.
 
 ## Changes

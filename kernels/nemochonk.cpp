@@ -557,7 +557,7 @@ KERNEL WG(32) void p_route(PRouteArgs a) {
         for (int k = 0; k < KX; ++k) { a.ids[t * KX + k] = ids[k]; a.wts[t * KX + k] = wts[k]; }
 }
 
-#define FEW_ROWS false                      // empty-group skip measured slower here on long NemoChonk prompts; see docs/bench-results/2026-12-28-nemochonk-063/README.md
+#define FEW_ROWS (!RDNA2)                   // most groups are not full: see gemm.h. On RDNA 2 it would take hundreds of registers too many
 // Routed experts in prefill: up to 64 tokens of one expert per group. task = token * 10 + rank.
 struct Group { const u8* expert; u32 off; u32 cnt; };
 struct ExpertArgs {
