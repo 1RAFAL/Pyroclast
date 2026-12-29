@@ -68,6 +68,7 @@ Common: --model nemochonk|qwen4|muse|gemma-31b|gemma-26b-qat|DIR  --ple FILE (Qw
         --gpu N (which graphics card, if there are several)  --card GIB (use no more VRAM than a card of this size has)  --ram GIB (use no more RAM than this)
         --ssd auto|on|off (whether the rarest experts may stay on the SSD: if they fit nowhere else, for a longer context too, or never)
         --table auto|ram|disk (Qwen4: whether its word table for the layers lies in RAM or stays on the SSD)
+        --eyes-memory auto|ram|file (picture reader in RAM by default; file streams it from the GGUF when RAM is short)
         --threads N (default: the processor's cores, at most 16; more only if there are more cores)  --simd avx2|avx512 (default: the best the processor has)
 Prefill: --prefill-cpu-cost 1  [--prefill-cpu-cost-1k N]            CPU cost relative to the model estimate
         --kv f16|int8|nvfp4|q4_0 (Qwen4: keys and values of the context in 16 bits, or in 8 or 4: not exact, 1.7 or 2.6 times as many tokens fit; Muse and Gemma: f16|int8|k6v4|q4_0, not exact, 1.9, 2.9 or 3.6 times as many)
@@ -254,6 +255,7 @@ fn table_fits(g: &gguf::Gguf) -> bool {
 
 fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     let t0 = Instant::now();
+    let eyes_memory = picture::EyesMemory::parse(a.str("eyes-memory").unwrap_or("auto"))?;
     cpu::choose(a.str("simd"))?;
     if a.str("lora").is_none() && a.str("lora-scale").is_some() { return Err("--lora-scale needs --lora FILE".into()); }
     let lora_scale = match a.str("lora") {
@@ -377,7 +379,7 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     let asked = a.str("threads").map(|_| a.num("threads", 16usize)).transpose()?;
     let threads = threads_for(cpu::cores().len(), asked);
     if let Some(n) = asked.filter(|&n| n > threads) { eprintln!("  --threads {n} is more than this processor can use: it gets {threads}"); }
-    let opt = Options { ssd, ram, cpu_pace, cpu_times: None, prefill_cpu_cost, prefill_cpu_cost_1k,
+    let opt = Options { ssd, ram, eyes_memory, cpu_pace, cpu_times: None, prefill_cpu_cost, prefill_cpu_cost_1k,
         chunk: a.num("chunk", 16384usize)?.clamp(256, if alone { 16384 } else { 32768 }).next_multiple_of(128), chunk_asked: a.str("chunk").is_some(), reserve, card: (card * (1u64 << 30) as f64) as usize, threads, ctx: a.num("ctx", LONGEST)?, ctx_asked: a.str("ctx").is_some() || deepseek /* its context is small: a million tokens cost 0.5% of the places for experts */,
         swaps: a.num("swaps", busy)?, belt: a.str("belt").map(|_| a.num("belt", 1)).transpose()?, guess: a.num("guess", if deepseek { deepseek::args::GT } else if matches!(m, Loaded::Q(_) | Loaded::F(_)) { 5 } else if matches!(m, Loaded::G(..)) { gemma::draft::MOST } else { 3 })?, copy: a.num("copy", if dense { 15 } else { 7 })?, bar: a.num("bar", if deepseek || matches!(m, Loaded::F(_)) { 0.45 } else { 0.35 })?, memory: a.num("memory", 160.0)?, checkpoints: a.num("checkpoints", 16)?, park: (a.num("park", 8.0f64)? * (1u64 << 30) as f64) as usize, kv: a.str("kv").map_or(Ok(run::Kv::F16), run::Kv::parse)?, profile: Some(g.dir.join(if qwen { "qwen4.eprof" } else if deepseek { "deepseek.eprof" } else { "nemochonk.eprof" })),
         slots: a.num("slots", 1usize)?.clamp(1, server::MOST_SLOTS), kv_spill: (kv_spill_gib * (1u64 << 30) as f64) as usize, kv_window: a.num("kv-window", 0usize)?,
@@ -889,7 +891,10 @@ fn main() {
             }
             Ok(())
         }
-        Some("see") => eyes_file(&a).ok_or("no picture reader found: use --eyes FILE".to_string()).and_then(|f| picture::see(&f, a.pos.get(1).ok_or("see needs a file")?, a.str("out"), gpu_wanted(&a)?)),
+        Some("see") => {
+            let memory = picture::EyesMemory::parse(a.str("eyes-memory").unwrap_or("auto"))?;
+            eyes_file(&a).ok_or("no picture reader found: use --eyes FILE".to_string()).and_then(|f| picture::see(&f, a.pos.get(1).ok_or("see needs a file")?, a.str("out"), gpu_wanted(&a)?, memory))
+        }
         Some("bench") => bench(&a),
         Some("logits") => logits(&a),
         Some("plain") => plain(&a),

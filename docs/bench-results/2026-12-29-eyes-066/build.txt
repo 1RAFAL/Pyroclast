@@ -19,4 +19,4 @@ warning: field `first` is never read
     = note: `Plan` has a derived impl for the trait `Clone`, but this is intentionally ignored during dead code analysis
 
 warning: `pyroclast` (bin "pyroclast") generated 2 warnings
-    Finished `release` profile [optimized + debuginfo] target(s) in 39.10s
+    Finished `release` profile [optimized + debuginfo] target(s) in 36.54s

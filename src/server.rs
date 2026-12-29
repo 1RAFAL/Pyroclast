@@ -355,7 +355,6 @@ impl Server {
                         }
                     }
                 }
-                }
             }
             if let Some((x, slot)) = failure {
                 println!("{} {x}", clock());

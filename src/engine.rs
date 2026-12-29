@@ -1299,23 +1299,28 @@ impl Engine {
         const N: usize = 24;
         let sp = Sampling { temp: 0.0, top_p: 1.0, min_p: 0.0, top_k: 0, seed: 1, penalty: Default::default() };
         let swaps = std::mem::replace(&mut self.opt.swaps, 0);
-        let write = |e: &mut Engine, harm: usize| {
+        let write = |e: &mut Engine, harm: usize| -> Result<(Vec<u32>, Option<&'static str>, usize), String> {
             if harm == 0 { e.reset(); }
-            e.prepare(ids);
+            e.prepare(ids)?;
             if harm == 1 { let bad = vec![f32::NAN; STATE / 4]; e.main.copy_h2d(e.state[e.ring], bad.as_ptr() as _, STATE); e.main.sync(); }
             if harm == 2 { e.svc.lost.store(true, Release); }
             let mut out = vec![];
             e.generate(*ids.last().unwrap(), N, &sp, None, &mut |t| { out.push(t); true });
-            (out, e.fault.take(), e.tokens.len())
+            Ok((out, e.fault.take(), e.tokens.len()))
         };
         let mut told = vec![];
+        let mut failed = None;
         for (harm, name, why) in [(1, "a state without numbers", NO_SCORES), (2, "an expert that is late", TOO_LATE)] {
-            let (bad, after) = (write(self, harm), write(self, 0));
-            if bad != (vec![], Some(why), 0) { self.opt.swaps = swaps; return Err(format!("{name}: {} tokens went out, {} are kept, and the reason is {:?}", bad.0.len(), bad.2, bad.1)); }
-            if after.1.is_some() || after.0.len() != N { self.opt.swaps = swaps; return Err(format!("{name}: the next answer has {} tokens and ends with {:?}", after.0.len(), after.1)); }
+            let (bad, after) = match write(self, harm) {
+                Ok(bad) => match write(self, 0) { Ok(after) => (bad, after), Err(x) => { failed = Some(x); break; } },
+                Err(x) => { failed = Some(x); break; }
+            };
+            if bad != (vec![], Some(why), 0) { failed = Some(format!("{name}: {} tokens went out, {} are kept, and the reason is {:?}", bad.0.len(), bad.2, bad.1)); break; }
+            if after.1.is_some() || after.0.len() != N { failed = Some(format!("{name}: the next answer has {} tokens and ends with {:?}", after.0.len(), after.1)); break; }
             told.push(format!("{name}: noticed at once, and the next answer is whole"));
         }
         self.opt.swaps = swaps;
+        if let Some(x) = failed { return Err(x); }
         Ok(told.join("; "))
     }
     /// Where the logits of token `t` of a pass go. Single tokens are run ahead, so they take turns.
@@ -2265,7 +2270,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
             let kv = if self.win > 0 { self.win * self.kvkvb + blocks * self.kv_idxb + 2 * blocks.saturating_sub(self.win) * self.kv_stage } else { blocks * self.kvb };
             if Eyes::room(p) + kv + self.sizes.at(self.fewest()) > self.arena_len { return Err("this picture needs more VRAM than this graphics card can spare: send a smaller one".into()); }
         }
-        if self.eyes.is_none() { self.eyes = Some(Eyes::load(file.ok_or("there is no picture reader")?)?); }
+        if self.eyes.is_none() { self.eyes = Some(Eyes::load_with(file.ok_or("there is no picture reader")?, self.opt.eyes_memory)?); }
         Ok(())
     }
     /// Some experts give way while the picture is read; reading the prompt right after brings them back.
