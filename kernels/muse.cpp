@@ -1085,6 +1085,85 @@ KERNEL WG(32 * PA) ATTN_W6 void p_attn(AttnArgs a) { LDS f32x8 ex[PA][PA][32]; f
 #undef KIND
 KERNEL WG(128) void p_sum(AttnArgs a) { join(a, PA_SPLIT); }
 
+// ================================================================ LoRA adapters (rank 16, attn_output and ffn_down)
+// A is [K/16][16][16] in 16 x 16 blocks (see src/muse/lora.rs), B is [N][16] row by row in f16; Z is [T][16] in f16.
+constexpr int LORA_TILE = 16;
+struct LoraAArgs { const f16* x; const f16* a; f16* z; i32 T, K; };
+struct LoraBArgs { const f16* z; const f16* b; f32* y; f32 scale; i32 T, N, stride; };
+DEV Operand lora_zero() {
+#if RDNA4
+    return (f16x8){0, 0, 0, 0, 0, 0, 0, 0};
+#else
+    return (f16x16){0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+#endif
+}
+DEV f32x8 lora_zero8() { return (f32x8){0, 0, 0, 0, 0, 0, 0, 0}; }
+// One operand tile: lane n holds row n % 16 and columns k0 + fa_col(n, 0) .. + FA_OP.
+DEV Operand lora_load(const f16* mat, i64 stride, int row, int k0) {
+    const int n = tid() & 31;
+    const f16* p = mat + (i64)row * stride + k0 + fa_col(n, 0);
+#if RDNA4
+    return *(const f16x8*)p;
+#else
+    Operand o;
+    o.lo = *(const f16x8*)p;
+    o.hi = *(const f16x8*)(p + 8);
+    return o;
+#endif
+}
+// Z = X A^T: up to 16 tokens per workgroup, the 16 rows of A are the rank. Four waves split K.
+KERNEL WG(128) void m_lora_a(LoraAArgs a) {
+    LDS f32 part[4][32][8];
+    const int l = tid(), wave = l >> 5, n = l & 31, row = n & 15;
+    const int t0 = gid() * 16;
+    const int steps = a.K >> 4, per = (steps + 3) >> 2;
+    const int from = wave * per, to = from + per < steps ? from + per : steps;
+    const int xrow = t0 + row < a.T ? t0 + row : a.T - 1;
+    f32x8 acc = lora_zero8();
+    auto load = [&](int s, Operand& fx, Operand& fa) {
+        fx = lora_load(a.x, a.K, xrow, s * 16);
+        fa = lora_load(a.a, LORA_TILE, row, s * LORA_TILE * LORA_TILE);
+    };
+    int s = from;
+    for (; s + 7 < to; s += 8) {
+        Operand fx[8], fa[8];
+#pragma unroll
+        for (int u = 0; u < 8; ++u) load(s + u, fx[u], fa[u]);
+#pragma unroll
+        for (int u = 0; u < 8; ++u) acc = mmul(fx[u], fa[u], acc);
+    }
+    for (; s < to; ++s) {
+        Operand fx, fa;
+        load(s, fx, fa);
+        acc = mmul(fx, fa, acc);
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) part[wave][n][i] = acc[i];
+    barrier();
+    if (wave == 0)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const f32 v = part[0][n][i] + part[1][n][i] + part[2][n][i] + part[3][n][i];
+            const int t = mm_token(t0, n, i);
+            if (t < a.T) a.z[(i64)t * 16 + row] = (f16)v;
+        }
+}
+// Y += scale Z B^T: one wave for 16 tokens and 16 output rows.
+KERNEL WG(128) void m_lora_b(LoraBArgs a) {
+    const int l = tid(), wave = l >> 5, n = l & 31, row = n & 15;
+    const int tile = gid() * 4 + wave, t0 = gidy() * 16;
+    const bool ok = tile * 16 < a.N;
+    const int out_row = tile * 16 + row, tt = t0 + row;
+    const Operand fz = tt < a.T ? lora_load(a.z, 16, tt, 0) : lora_zero();
+    const Operand fb = (ok && out_row < a.N) ? lora_load(a.b, 16, out_row, 0) : lora_zero();
+    const f32x8 acc = mmul(fz, fb, lora_zero8());
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int t = mm_token(t0, n, i);
+        if (t < a.T && ok && out_row < a.N) a.y[(i64)t * a.stride + out_row] += acc[i] * a.scale;
+    }
+}
+
 // ================================================================ streamed full-context KV
 // Separate twins of a_flash and p_attn: the window ring holds the newest blocks, `old` holds the older blocks
 // (a staging buffer for prompts and writing). Existing kernels and AttnArgs stay untouched.

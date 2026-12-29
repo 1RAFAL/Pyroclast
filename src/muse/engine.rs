@@ -6,6 +6,7 @@
 // Three of four blocks see the last WINDOW tokens only and keep them in a ring; going back further takes a checkpoint in RAM.
 use super::draft::{Draft, BLOCK, DKEYS, QKV, RANK, TAPS};
 use super::kvq::Form;
+use super::lora::Lora;
 use super::model::*;
 use crate::grammar::Rules;
 use crate::hip::{self, Event, Kernel, Module, Ptr, Relay, Stream};
@@ -81,12 +82,14 @@ fn full_index(layer: usize) -> usize { layer / 4 }
 #[repr(C)] #[derive(Clone, Copy)] struct Top { v: Ptr, hist: Ptr, meta: Ptr, cnt: Ptr, out: Ptr, stride: i32, n0: i32, inc: i32, level: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Sample { logits: Ptr, red: Ptr, list: Ptr, token: Ptr, out: Ptr, seq: u32, mode: i32, top_k: i32, inv_temp: f32, top_p: f32, min_p: f32, u: [f32; DRAWN] }
 #[repr(C)] #[derive(Clone, Copy)] struct Adjust { logits: Ptr, list: Ptr, n: [i32; DRAWN], rep: f32 }
+#[repr(C)] #[derive(Clone, Copy)] struct LoraA { x: Ptr, a: Ptr, z: Ptr, t: i32, k: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct LoraB { z: Ptr, b: Ptr, y: Ptr, scale: f32, t: i32, n: i32, stride: i32 }
 #[repr(C, align(64))] struct Out { seq: AtomicU32, token: u32, overflow: u32, max_logit: f32 }
 
 static STAMPS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
 static STAMPED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(vec![]);
 macro_rules! kernels { ($($n:ident)*) => { struct Kernels { $($n: Kernel,)* } impl Kernels { fn new(m: &Module) -> Kernels { Kernels { $($n: m.get(stringify!($n)),)* } } } } }
-kernels! { d_stamp d_mul_q8 d_mul_k4 d_mul_k4_p d_mul_k6 d_head d_head_k4 d_ffn1 p_mul_q8 p_mul_k4 p_mul_k6 p_mul_z4 p_ffn1 p_mul_q8_tall p_mul_k4_tall p_mul_k6_tall p_ffn1_tall p_mul_q8_short p_mul_k4_short p_mul_k6_short p_ffn1_short d_mix d_mix_ffn d_mix8 d_mix8_ffn p_mix p_mix_ffn m_embed_bf16 m_embed_mix p_turn p_attn p_attn_s p_sum m_embed m_embed_k4 m_sums m_turn a_prep a_flash a_flash_s a_sum a_long a_long_sum m_move t_hist t_pick t_count t_emit s_adjust s_max s_gum s_sum s_pick f_mul f_mul_wide f_ffn f_mul_k4 f_mul_wide_k4 f_ffn_k4 f_head f_head_k4 f_mul_bf16 f_conv f_turn f_prep f_attn f_join f_top f_pick f_score f_score_bf16 d_flag v_put }
+kernels! { d_stamp d_mul_q8 d_mul_k4 d_mul_k4_p d_mul_k6 d_head d_head_k4 d_ffn1 p_mul_q8 p_mul_k4 p_mul_k6 p_mul_z4 p_ffn1 p_mul_q8_tall p_mul_k4_tall p_mul_k6_tall p_ffn1_tall p_mul_q8_short p_mul_k4_short p_mul_k6_short p_ffn1_short d_mix d_mix_ffn d_mix8 d_mix8_ffn p_mix p_mix_ffn m_embed_bf16 m_embed_mix p_turn p_attn p_attn_s p_sum m_embed m_embed_k4 m_sums m_turn a_prep a_flash a_flash_s a_sum a_long a_long_sum m_move t_hist t_pick t_count t_emit s_adjust s_max s_gum s_sum s_pick f_mul f_mul_wide f_ffn f_mul_k4 f_mul_wide_k4 f_ffn_k4 f_head f_head_k4 f_mul_bf16 f_conv f_turn f_prep f_attn f_join f_top f_pick f_score f_score_bf16 d_flag v_put m_lora_a m_lora_b }
 
 /// The kernels for keys and values with fewer bits, in the blocks that see everything.
 struct Less { prep: Kernel, long: Kernel, long_sum: Kernel, prompt: Kernel, prompt_sum: Kernel, flash_s: Kernel, sum: Kernel, prompt_s: Kernel, moves: Kernel }
@@ -168,6 +171,7 @@ pub struct Engine {
     after: usize,     // tokens of the prompt that are left for later portions
     pool: usize,      // checkpoints that stay in use
     flash: Option<Flash>,
+    lora: Option<Lora>,
     m: Model,
     k: Kernels,
     _module: Module,
@@ -251,7 +255,7 @@ fn wait(o: &Out, seq: u32) {
 }
 
 impl Engine {
-    pub fn new(m: Model, draft: Option<Draft>, opt: Options) -> Result<Engine, String> {
+    pub fn new(m: Model, draft: Option<Draft>, opt: Options, mut lora: Option<Lora>) -> Result<Engine, String> {
         let form = Form::of(opt.kv)?;
         if opt.kv_spill > 0 && opt.slots > 1 { eprintln!("  --slots {}: not together with --kv-spill; one chat at a time", opt.slots); }
         let slots = if opt.kv_spill > 0 { 1 } else { opt.slots.clamp(1, WIDEST) };
@@ -259,13 +263,14 @@ impl Engine {
         if crate::hip::gpu().rdna4() || crate::hip::gpu().rdna2() { crate::probe::matrix_units()?; } // rather no answer than a wrong one
         let module = Module::load(hip::gpu().muse())?;
         let k = Kernels::new(&module);
-        let own = std::cell::Cell::new(m.vram + draft.as_ref().map_or(0, |d| d.vram));
+        let own = std::cell::Cell::new(m.vram + draft.as_ref().map_or(0, |d| d.vram) + lora.as_ref().map_or(0, |l| l.vram));
         let budget = opt.card.saturating_sub((opt.reserve * (1u64 << 30) as f64) as usize);
         let each = MIDDLE * 2 + H * 6 + QKGV * 4 + slots * 2 * SLIDING * SLOT + draft.as_ref().map_or(0, |d| TAPS.len() * H * 2 + slots * 2 * d.layers.len() * DSLOT); // what a token of a chunk takes
         let left = budget.saturating_sub(own.get()).min(hip::mem_info().0.saturating_sub(256 << 20)).saturating_sub((64 << 20) + (WINDOW + LONG_CHUNK) * each);
         let roomy = left / (FULL_LAYERS * form.both()) >= ROOMY.min(opt.ctx).min(m.ctx);
         let chunk = opt.chunk.clamp(256, if roomy && slots == 1 { LONG_CHUNK } else { CHUNK });
         let get = |n: usize| -> Result<Ptr, String> { let n = n.next_multiple_of(256); own.set(own.get() + n); hip::try_malloc(n).map_err(|e| format!("not enough VRAM: {e}")) };
+        if let Some(l) = &mut lora { l.z = get(chunk * super::lora::RANK * 2)?; }
         // queries and the attention's result are done with when the middle of the feed-forward is written: they share its memory
         let mid = get(chunk * MIDDLE * 2)?;
         let sc = Scratch {
@@ -375,7 +380,7 @@ impl Engine {
         let home = Home { kv: kv.clone(), draft: flash.as_ref().map_or(vec![], |f| f.kv.clone()), kept: kept_at, less: less_at, table, said, list: kept, list_less: kept_less };
         let mut e = Engine {
             chats: (0..slots).map(|_| Chat::new(if slots == 1 { ctx } else { 0 })).collect(), cur: 0, joint: JointKernels::new(&module), pays: std::array::from_fn(Pays::new), pause: None, after: 0, pool,
-            flash,
+            flash, lora,
             k, main, sc, kv, ctx, ring, win, win_mask, first: 0, spill_host, spill_blocks, spill_per_layer, spill_copy, spill_src: Relay::new(), spill_dst: Relay::new(), stage_bufs, stage_ready: [Relay::new(), Relay::new()], stage_free: [Relay::new(), Relay::new()], stage_parity: 0, stage_prefetched: NO_PREFETCH, tree: LINE, kept: (kept_at, home.list.len() as u32), kept_less: (less_at, home.list_less.len() as u32), home, form, less: Less::new(&module, opt.kv), _module: module, held: (0, 0), tokens: vec![], marks: vec![], spare, parked: vec![], clock: 0, pictures: vec![], eyes: None, weights_copy: std::ptr::null_mut(), splits: vec![],
             h_ids: hip::try_host_alloc((ctx + WIDEST) * 4, true)? as _, outs: hip::try_host_alloc(WIDEST * 64, true)? as _, h_adjust: std::ptr::null_mut(),
             step: 0, ev: std::array::from_fn(|_| Event::new()), look: Lookup::default(), pace: Pace::default(), usual: 0..VOCAB as u32, cancel: Arc::default(), progress: None, progress_cache: 0,
@@ -460,9 +465,19 @@ impl Engine {
             if let Some(v) = v { self.mix(&[*v], sc.x, sc.y + ((QKGV - KEYS) * 4) as Ptr, QKGV, n, 1.0, prompt, false); }
         } }
     }
-    fn mul_out(&self, b: &Block, sums: bool, n: usize, prompt: bool) {
+    /// Adds the LoRA adapter of block `layer` to y: delta = scale * factor * B A x, with x f16 [n][k] and y f32 [n][H].
+    fn lora(&self, layer: usize, down: bool, x: Ptr, y: Ptr, n: usize, factor: f32) {
+        let Some(l) = &self.lora else { return; };
+        let scale = l.scale * factor;
+        if scale == 0.0 || n == 0 { return; }
+        let (p, k) = if down { (l.layers[layer].down, MIDDLE) } else { (l.layers[layer].out, ATT) };
+        self.main.launch(self.k.m_lora_a, (groups(n, 16), 1), 128, &LoraA { x, a: p.a, z: l.z, t: n as i32, k: k as i32 });
+        self.main.launch(self.k.m_lora_b, (groups(H, 64), groups(n, 16)), 128, &LoraB { z: l.z, b: p.b, y, scale, t: n as i32, n: H as i32, stride: H as i32 });
+    }
+    fn mul_out(&self, layer: usize, b: &Block, sums: bool, n: usize, prompt: bool) {
         let sc = &self.sc;
         match &b.mats { Mats::Same { out, .. } => self.mul(out, sc.att, if sums && out.ty == crate::gguf::Q4_K { sc.sx } else { 0 }, sc.y, n, 1.0, prompt), Mats::Mixed { out, .. } => self.mix(&[*out], sc.att, sc.y, H, n, 1.0, prompt, false) }
+        self.lora(layer, false, sc.att, sc.y, n, 1.0);
     }
     fn mul_pair(&self, b: &Block, n: usize, prompt: bool) {
         let sc = &self.sc;
@@ -471,9 +486,10 @@ impl Engine {
             Mats::Mixed { pair, .. } => self.mix_ffn(pair, sc.x, sc.mid, n, prompt),
         }
     }
-    fn mul_down(&self, b: &Block, n: usize, prompt: bool) {
+    fn mul_down(&self, layer: usize, b: &Block, n: usize, prompt: bool) {
         let sc = &self.sc;
         match &b.mats { Mats::Same { down, .. } => self.mul(down, sc.mid, sc.sums, sc.y, n, MIDDLE_SCALE, prompt), Mats::Mixed { down, .. } => self.mix(&[*down], sc.mid, sc.y, H, n, MIDDLE_SCALE, prompt, false) }
+        self.lora(layer, true, sc.mid, sc.y, n, MIDDLE_SCALE);
     }
     fn launch_mul(&self, k: Kernel, m: &Mat, a: Mul, prompt: bool) {
         if prompt { // `parts`, of use to the other kernels, is 2 if the groups go along the rows first
@@ -533,13 +549,13 @@ impl Engine {
                 self.look(&a, i, n, prompt, old);
                 mark!(if full(i) { "3 attention, all" } else { "3 attention, window" });
             }
-            self.mul_out(b, !prompt, n, prompt);
+            self.mul_out(i, b, !prompt, n, prompt);
             mark!("4 attention output");
             turn(sc.y, b.post, b.ffn_norm, !b.mats.mixed(), if b.mats.mixed() { 1 } else { OUT_PARTS }, 0);
             mark!("7 norms");
             self.mul_pair(b, n, prompt);
             mark!("5 feed-forward, up");
-            self.mul_down(b, n, prompt);
+            self.mul_down(i, b, n, prompt);
             mark!("6 feed-forward, down");
             let tap = match (&self.flash, TAPS.iter().position(|&l| l == i + 1)) { (Some(f), Some(at)) => f.taps + (at * H * 2) as Ptr, _ => 0 };
             let next_sums = if i + 1 < LAYERS { m.blocks[i + 1].mats.sums() } else { m.head.ty == Q4_K && !m.head.mix };
@@ -987,9 +1003,9 @@ impl Engine {
             };
             let sum = |i: usize| m.blocks.iter().map(|b| sizes(b)[i]).sum::<usize>();
             time("QKGV", sum(0), &|| for b in &m.blocks { self.mul_qkgv(b, true, n, false); });
-            time("attention out", sum(1), &|| for b in &m.blocks { self.mul_out(b, true, n, false); });
+            time("attention out", sum(1), &|| for (i, b) in m.blocks.iter().enumerate() { self.mul_out(i, b, true, n, false); });
             time("gate and up", sum(2), &|| for b in &m.blocks { self.mul_pair(b, n, false); });
-            time("down", sum(3), &|| for b in &m.blocks { self.mul_down(b, n, false); });
+            time("down", sum(3), &|| for (i, b) in m.blocks.iter().enumerate() { self.mul_down(i, b, n, false); });
             time("head", bytes(&m.head), &|| self.head_ready(sc.x, n));
             let pos = self.tokens.len().max(1);
             time("attention", 0, &|| for i in 0..LAYERS {
@@ -1052,9 +1068,9 @@ impl Engine {
             told.push(if size > 0 { format!("{name} {ms:.1} ms ({:.1} T/s)", (size * n) as f64 / ms / 1e9) } else { format!("{name} {ms:.1} ms") });
         };
         time("QKGV", LAYERS * QKGV * H, &|| for b in &m.blocks { self.mul_qkgv(b, false, n, true); });
-        time("attention out", LAYERS * H * ATT, &|| for b in &m.blocks { self.mul_out(b, false, n, true); });
+        time("attention out", LAYERS * H * ATT, &|| for (i, b) in m.blocks.iter().enumerate() { self.mul_out(i, b, false, n, true); });
         time("gate and up", LAYERS * 2 * MIDDLE * H, &|| for b in &m.blocks { self.mul_pair(b, n, true); });
-        time("down", LAYERS * H * MIDDLE, &|| for b in &m.blocks { self.mul_down(b, n, true); });
+        time("down", LAYERS * H * MIDDLE, &|| for (i, b) in m.blocks.iter().enumerate() { self.mul_down(i, b, n, true); });
         let pos = (self.tokens.len().max(n) - n) / 16 * 16;
         let look = |i: usize| {
             let b = &m.blocks[i];
@@ -1462,7 +1478,7 @@ impl crate::run::Engine for Engine {
     fn verify_experts(&mut self) -> Result<String, String> { Ok("no experts in this model".into()) }
     fn profile(&mut self) { println!("not available for this model"); }
     fn timeline(&mut self) { Engine::timeline(self) }
-    fn shape(&self) -> String { format!("kv {} {} of {FULL_LAYERS} held {}{}", self.opt.kv.name(), self.form.both(), self.held_bytes(), if self.flash.is_some() { " with a draft model" } else { "" }) }
+    fn shape(&self) -> String { format!("kv {} {} of {FULL_LAYERS} held {}{}{}", self.opt.kv.name(), self.form.both(), self.held_bytes(), if self.flash.is_some() { " with a draft model" } else { "" }, self.lora.as_ref().map_or(String::new(), |l| format!(" lora scale {}", l.scale))) }
     fn known(&self) -> Vec<&[u32]> { self.known_chats() }
     fn knows(&self, ids: &[u32]) -> usize { self.knows_of(ids) }
     fn hand_out(&mut self, i: usize, out: &mut dyn FnMut(crate::run::Part) -> bool) -> Result<bool, String> { self.hand_out_chat(i, out) }
