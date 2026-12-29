@@ -77,6 +77,8 @@ struct Cache {
     stage: Vec<Vec<u32>>,
     staged: Vec<Vec<i32>>, // the expert each of those slots holds, or -1
     ahead: Vec<u32>, // slots for experts of the next layer of a prompt, fetched before anyone asked for them
+    /// By size, the experts whose places in RAM are missed least, those first, with what they are worth (`order`). Empty: nobody has looked.
+    idle: Vec<Vec<(f32, u32)>>,
     /// Slots whose experts have no copy in RAM, if that is short (store.rs); otherwise empty. Always the same slots: who moves in gives
     /// up its copy, who moves out gets one first. Only `swap_in` does that; everything else leaves these slots alone.
     lone: std::ops::Range<usize>,
@@ -640,7 +642,7 @@ impl Engine {
         load(&mut m, (seats, places), direct, &skip)?;
         if held < m.all() { eprintln!("  the {} rarest of {} experts stay on the SSD", m.all() - held, m.all()); }
         if alone > 0 { eprintln!("  RAM is short: {alone} experts stay in VRAM only, {} others take {:.1} GiB of RAM", held - alone, taken as f64 / g); }
-        let mut cache = Cache { table: vec![-1; ALL], slots: vec![-1; n_slots], heat: vec![0.0; ALL], prior, counted: habit.as_ref().map(|_| Habit::new(ALL)), last: vec![0; ALL], pass: 1, stage: vec![vec![]; PARTS], staged: vec![vec![-1; STAGE]; PARTS], ahead: vec![], lone: lone.clone() };
+        let mut cache = Cache { table: vec![-1; ALL], slots: vec![-1; n_slots], heat: vec![0.0; ALL], prior, counted: habit.as_ref().map(|_| Habit::new(ALL)), last: vec![0; ALL], pass: 1, stage: vec![vec![]; PARTS], staged: vec![vec![-1; STAGE]; PARTS], ahead: vec![], idle: vec![], lone: lone.clone() };
         for &(e, s) in &first { cache.slots[s] = e as i32; cache.table[e] = s as i32; }
         for i in 0..PARTS * STAGE { cache.slots[i] = -2; cache.stage[i / STAGE].push(i as u32); }
         let svc = Arc::new(Service {
@@ -1741,6 +1743,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
                     c.pass += 1;
                     for &e in &used { c.heat[e as usize] += 1.0 - decay; c.last[e as usize] = c.pass; }
                     if let Some(h) = &mut c.counted { h.tokens += batch as f32; for &e in &used { h.uses[e as usize] += 1.0; } }
+                    if m.store.on_ssd { order(c, &m.store); }
                     s.lookups += st.lookups; s.cold += st.cold; s.reads += st.reads; s.cpu_us += st.cpu_us; s.ssd += st.ssd; s.ssd_us += st.ssd_us;
                     st = Stats::default();
                     used.clear();
@@ -2656,6 +2659,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         let (c, st) = &mut *g;
         let lay = mi * EXPERTS;
         let keep = (1.0 - 1.0 / 160.0f32).powi(t as i32);
+        c.idle.clear();
         for e in 0..EXPERTS { c.heat[lay + e] = c.heat[lay + e] * keep + (1.0 - keep) * count(e) as f32 / t as f32; if count(e) > 0 { c.last[lay + e] = c.pass; } }
         if self.last_chunk {
             // What comes next resembles the end of the prompt more than its average.
@@ -2907,10 +2911,39 @@ impl crate::run::Engine for Engine {
     }
 }
 
+/// How many of each size `order` keeps. More than give way in one pass; if not, `coldest` looks at all of them.
+const LISTED: usize = 512;
+/// Notes which experts will give up their places in RAM next. What a place is worth changes only at the end of a pass, so once a pass is
+/// enough: to look at all of them for every expert that the SSD has to deliver took several milliseconds a pass.
+fn order(c: &mut Cache, st: &crate::store::Store) {
+    let mut idle = std::mem::take(&mut c.idle);
+    idle.resize(st.sizes.classes(), vec![]);
+    for v in &mut idle { v.clear(); }
+    for e in 0..MOE * EXPERTS {
+        let v = match c.table[e] { -1 => c.worth(e), -2 => continue, _ => -1.0 };
+        if st.has(e) { idle[st.class(e) as usize].push((v, e as u32)); }
+    }
+    for v in &mut idle { lowest(v, LISTED); }
+    c.idle = idle;
+}
+/// Keeps the `n` lowest, in order.
+fn lowest(v: &mut Vec<(f32, u32)>, n: usize) {
+    let by = |a: &(f32, u32), b: &(f32, u32)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
+    if v.len() > n { v.select_nth_unstable_by(n, by); v.truncate(n); }
+    v.sort_unstable_by(by);
+}
 /// The `n` experts of a class whose places in RAM are missed least, the first one least of all: those that VRAM has as well, then by use. None of `busy`.
 fn coldest(c: &Cache, st: &crate::store::Store, n: usize, class: u8, busy: &dyn Fn(usize) -> bool) -> Vec<(f32, usize)> {
     let mut out: Vec<(f32, usize)> = Vec::with_capacity(n + 1);
     if n == 0 { return out; }
+    for &(v, e) in c.idle.get(class as usize).into_iter().flatten() {
+        let e = e as usize;
+        // one that has left VRAM since is worth more than was noted
+        if c.table[e] == -2 || c.table[e] == -1 && v < 0.0 || st.pinned(e) || !st.has(e) || busy(e) { continue; }
+        out.push((v, e));
+        if out.len() == n { return out; }
+    }
+    out.clear();
     for e in 0..MOE * EXPERTS {
         let v = match c.table[e] { -1 => c.worth(e), -2 => continue, _ => -1.0 };
         if out.len() == n && out.last().is_none_or(|x| v >= x.0) { continue; }
@@ -3213,9 +3246,16 @@ mod tests {
         assert!(p[0].1.1 < p[1].1.1); // the hottest gets the coldest
         assert_eq!((lent(&s, 100), lent(&s, 1 << 20)), (0, (MAX_PARTS - PARTS) * STAGE * 8192));
     }
+    #[test] fn the_lowest_come_first() {
+        let of = |n: usize| { let mut v: Vec<(f32, u32)> = (0..1000u32).map(|i| ((i * 37 % 101) as f32 - 1.0, i)).collect(); lowest(&mut v, n); v };
+        let all = of(2000);
+        assert!(all.len() == 1000 && all.windows(2).all(|w| w[0].0 < w[1].0 || w[0].0 == w[1].0 && w[0].1 < w[1].1));
+        assert_eq!(of(120), all[..120]);
+        assert_eq!(of(1000), all);
+    }
     #[test] fn draft_experts_give_way_last() {
         let main = MOE * EXPERTS;
-        let mut c = Cache { table: vec![-1; ALL], slots: vec![-2, 0, 1, main as i32, main as i32 + 1], heat: vec![0.0; ALL], prior: vec![0.0; ALL], counted: None, last: vec![0; ALL], pass: 1, stage: vec![], staged: vec![], ahead: vec![], lone: 1..2 };
+        let mut c = Cache { table: vec![-1; ALL], slots: vec![-2, 0, 1, main as i32, main as i32 + 1], heat: vec![0.0; ALL], prior: vec![0.0; ALL], counted: None, last: vec![0; ALL], pass: 1, stage: vec![], staged: vec![], ahead: vec![], idle: vec![], lone: 1..2 };
         c.heat[1] = 0.9; // busy, but the only one of the model that may go
         c.heat[main] = 0.2;
         assert_eq!(c.idlest().unwrap().0, 2);
