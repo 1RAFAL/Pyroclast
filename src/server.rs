@@ -430,7 +430,7 @@ impl Talk {
         println!("{} {}read {} of {} tokens in {:.2} s{} | wrote {n} at {:.1} tok/s, {:.2} per pass{}{}{} | {}", clock(), self.slot.map_or(String::new(), |s| format!("[{s}] ")), r.prompt - r.cached, r.prompt, r.read_ms / 1000.0,
             if self.swapped { " (conversation restored)" } else { "" }, n.saturating_sub(1) as f64 / (r.write_ms / 1000.0).max(1e-9), n as f64 / told.passes.max(1) as f64,
             if experts { format!(", {:.0}% of experts in VRAM", 100.0 * (1.0 - told.cold as f64 / told.lookups.max(1) as f64)) } else { String::new() },
-            if self.pictures > 0 { format!(" | {} picture(s)", self.pictures) } else { String::new() }, rules.map_or(String::new(), |r| format!(" | {}, {} tokens redrawn", if r.free { "limited thought" } else { "JSON" }, r.redrawn)), if job.cancel.load(SeqCst) { "cancelled" } else { finish });
+            if self.pictures > 0 { format!(" | {} picture(s)", self.pictures) } else { String::new() }, rules.map_or(String::new(), |r| r.told()), if job.cancel.load(SeqCst) { "cancelled" } else { finish });
         let _ = job.to.send(Event::Done(r));
     }
 }
@@ -738,9 +738,15 @@ fn plan(b: &J, tk: &Arc<Tokenizer>, ctx: usize, sh: &Shared) -> Result<Plan, (&'
         }
         (r, None) => r,
     };
+    let max = match b.get("max_completion_tokens").or(b.get("max_tokens")) { None => usize::MAX, Some(v) => v.num().filter(|&n| n >= 1.0).ok_or_else(|| bad("'max_tokens' must be at least 1".into()))? as usize };
+    // nobody has said how long the model may think: its thoughts must not take all of `max_tokens`, or there is no answer (#141)
+    let begun = tk.family == Family::Muse && crate::muse::chat::within(&p.ids); // Muse's answer has begun already
+    let rules = if max == usize::MAX || !prompt::thoughts_open(b) || rules.is_none() && (begun || p.start != prompt::Start::Text) { rules } else {
+        let r = match rules { Some(r) => r, None => Rules::open(tk.clone(), &p.tools, within_thought(&p.ids, &p.begun, tk)).map_err(bad)? };
+        Some(r.answer_by(prompt::thoughts_until(max)))
+    };
     // room for at least a short answer; the wording is the one clients know from llama.cpp
     if p.ids.len() + 64 > ctx { return Err(("exceed_context_size_error", format!("request ({} tokens) exceeds the available context size ({ctx} tokens), try increasing it", p.ids.len()))); }
-    let max = match b.get("max_completion_tokens").or(b.get("max_tokens")) { None => usize::MAX, Some(v) => v.num().filter(|&n| n >= 1.0).ok_or_else(|| bad("'max_tokens' must be at least 1".into()))? as usize };
     Ok((p, sp, stops.into_iter().filter(|s| !s.is_empty()).collect(), max, rules))
 }
 

@@ -309,9 +309,9 @@ Clients reading the stream line by line should ignore lines starting with `:`. T
 | Setting | Notes |
 | --- | --- |
 | `temperature`, `top_p`, `min_p`, `top_k`, `seed` | choosing words |
-| `max_tokens`, `stop` | ending an answer |
+| `max_tokens`, `stop` | ending an answer. Thoughts count as well: see [below](#thoughts-and-max_tokens) |
 | `reasoning_effort` | `none`, `low`, `high`, `max` |
-| `reasoning_budget_tokens` | ends the model's thoughts after so many tokens, so that `max_tokens` leaves room for the answer. 0 = no thoughts, -1 = no limit. A thought cut short can make the answer worse. `thinking_budget_tokens` means the same. Muse Glimmer cannot stop a thought: there it only chooses the effort (up to 512 `low`, up to 2,048 `medium`, above `high`), unless `reasoning_effort` is given |
+| `reasoning_budget_tokens` | ends the model's thoughts after so many tokens, so that `max_tokens` leaves room for the answer. 0 = no thoughts, -1 = no limit. A thought cut short can make the answer worse. `thinking_budget_tokens` means the same. With Muse Glimmer it only chooses the effort (up to 512 `low`, up to 2,048 `medium`, above `high`), unless `reasoning_effort` is given |
 | `tools`, `tool_choice` | function calls |
 | `response_format` | `json_object` or `json_schema`. The model does not see the schema, so describe what you want in the prompt. Refused with error 400: `not`, `patternProperties`, `uniqueItems`, `contains`, `multipleOf`, `if`. `oneOf` counts as `anyOf`. |
 | `frequency_penalty`, `presence_penalty` | over the answer so far |
@@ -320,6 +320,11 @@ Clients reading the stream line by line should ignore lines starting with `:`. T
 
 Muse Glimmer also takes `medium` and `xhigh` as `reasoning_effort`; without it, it thinks at `xhigh`, as its own template does. Its makers recommend `temperature` 1.0,
 `top_p` 0.95 and `top_k` 64.
+
+<a id="thoughts-and-max_tokens"></a>
+**Thoughts and `max_tokens`.** A model that thinks for long can use up `max_tokens` before it answers. If your request says nothing about thinking, Pyroclast keeps the last quarter of `max_tokens` (64 to 1,024 tokens) for
+the answer: a model that is still thinking then has to stop and answer. With 1,280 that is after 960 tokens. An answer that begins earlier stays as it is. A thought cut short can make the answer worse, so give hard questions plenty of
+`max_tokens`, or choose a lower `reasoning_effort`. A request with `reasoning_effort` or `reasoning_budget_tokens` is left alone: there the thoughts may take everything, and `content` stays empty. `reasoning_budget_tokens: -1` switches this off.
 
 **Thoughts** come as `reasoning_content`. The model remembers them only if the program sends them back with its next request, in `reasoning_content` or `reasoning` of that answer; the chat on the page does.
 
