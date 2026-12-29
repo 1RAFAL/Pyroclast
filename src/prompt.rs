@@ -329,6 +329,39 @@ impl QwenCall {
     fn reset(&mut self) { *self = QwenCall::new(); }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum DeepStage { BeforeInvoke, InvokeName, AfterInvoke, ParamName, Value, Junk }
+
+const DEEP_OPEN: &str = "<｜DSML｜ invoke name=\"";
+const DEEP_PARAMETER: &str = "<｜DSML｜ parameter name=\"";
+const DEEP_CLOSE: &str = "</｜DSML｜ parameter>";
+const DEEP_END: &str = "</｜DSML｜ invoke>";
+const DEEP_CALLS_END: &str = "</｜DSML｜ calls>";
+
+/// A DeepSeek DSML call being written as JSON fragments. The `string`
+/// attribute, rather than the schema alone, decides whether a value can go out
+/// before its closing tag is known.
+struct DeepCall {
+    stage: DeepStage,
+    buf: String, // raw text not yet decided
+    value: String, // the complete value text, including text already sent
+    sent: usize, // raw bytes of `value` already handed out
+    name: Option<String>,
+    need_open: Option<String>, // a name whose "{" fragment waits for the next feed
+    started: bool,
+    first_param: bool,
+    kinds: Vec<&'static str>,
+    string: Option<bool>,
+    streaming: bool,
+    done: bool,
+}
+
+impl DeepCall {
+    fn new() -> DeepCall { DeepCall { stage: DeepStage::BeforeInvoke, buf: String::new(), value: String::new(), sent: 0, name: None, need_open: None, started: false, first_param: true, kinds: vec![], string: None, streaming: false, done: false } }
+    fn forced(name: String) -> DeepCall { DeepCall { stage: DeepStage::AfterInvoke, name: Some(name.clone()), need_open: Some(name), ..DeepCall::new() } }
+    fn reset(&mut self) { *self = DeepCall::new(); }
+}
+
 #[derive(PartialEq, Clone, Copy, Debug)]
 enum Mode { Text, Think, Name, Id, Args, /// a tool call of Qwen4, from tag to tag
     Tags }
@@ -340,6 +373,8 @@ pub struct Answer { mode: Mode, bytes: Vec<u8>, held: String, name: String, args
     muse_call: Option<MuseCall>, /// the Muse call being written, if any
     tekken_call: Option<TekkenCall>, /// the Tekken call being written, if any
     qwen_call: Option<QwenCall>, /// the Qwen4 call being written, if any
+    deep_call: Option<DeepCall>, /// the DeepSeek DSML call being written, if any
+    deep_streamed: bool, /// a DeepSeek fragment has gone out, so no whole-call fallback
     deep: bool, /// an answer of DeepSeek
     fresh: bool, /// nothing but white space since the thoughts or the last call
     /// the model ended the answer itself
@@ -348,7 +383,7 @@ pub struct Answer { mode: Mode, bytes: Vec<u8>, held: String, name: String, args
 impl Answer {
     pub fn new(start: &Start, stops: Vec<String>, one_call: bool, tools: Vec<String>) -> Answer {
         let (mode, name) = match start { Start::Text => (Mode::Text, String::new()), Start::ToolName => (Mode::Name, String::new()), Start::ToolArgs(n) => (Mode::Args, n.clone()) };
-        Answer { mode, bytes: vec![], held: String::new(), name, args: String::new(), stops, one_call, tools, calls: 0, qwen: None, muse: None, muse_call: None, tekken_call: None, qwen_call: None, deep: false, fresh: false, ended: false }
+        Answer { mode, bytes: vec![], held: String::new(), name, args: String::new(), stops, one_call, tools, calls: 0, qwen: None, muse: None, muse_call: None, tekken_call: None, qwen_call: None, deep_call: None, deep_streamed: false, deep: false, fresh: false, ended: false }
     }
     /// An answer of Qwen4. `think`: it begins in the middle of a thought.
     pub fn qwen(start: &Start, stops: Vec<String>, one_call: bool, tools: Vec<String>, schemas: Vec<(String, J)>, think: bool) -> Answer {
@@ -366,7 +401,8 @@ impl Answer {
     }
     /// An answer of DeepSeek. `think`: it begins in the middle of a thought.
     pub fn deepseek(start: &Start, stops: Vec<String>, one_call: bool, tools: Vec<String>, schemas: Vec<(String, J)>, think: bool) -> Answer {
-        Answer { args: crate::deepseek::chat::begin(start), deep: true, qwen_call: None, ..Answer::qwen(start, stops, one_call, tools, schemas, think) }
+        let call = match start { Start::ToolArgs(n) => DeepCall::forced(n.clone()), _ => DeepCall::new() };
+        Answer { args: crate::deepseek::chat::begin(start), deep: true, qwen_call: None, deep_call: Some(call), ..Answer::qwen(start, stops, one_call, tools, schemas, think) }
     }
     /// A control token of DeepSeek. The tags of its calls are text with a token of their own in it: "<", the token, " calls>".
     fn deep_token(&mut self, id: u32, out: &mut Vec<Piece>) -> bool {
@@ -379,6 +415,7 @@ impl Answer {
                 if self.one_call && self.calls > 0 { return false; }
                 self.mode = Mode::Tags;
                 self.args.push('<');
+                self.deep_feed("<", out, false);
             }
             return self.add(crate::deepseek::chat::MARK, out);
         }
@@ -470,9 +507,12 @@ impl Answer {
                     self.open_tekken();
                     if self.tekken_call.is_some() { self.tekken_feed(s, out); }
                 }
-                if self.qwen_answer() && self.mode == Mode::Tags { self.qwen_feed(s, out, false); }
+                if self.deep {
+                    self.deep_feed(s, out, false);
+                    if self.one_call && self.calls > 0 { self.end_call(out, true); return false; }
+                    if s.contains('>') && crate::deepseek::chat::over(&self.args, self.one_call) { self.end_call(out, true); self.fresh = true; return !self.one_call; }
+                } else if self.qwen_answer() && self.mode == Mode::Tags { self.qwen_feed(s, out, false); }
                 else if self.muse.is_some() && self.mode == Mode::Tags { self.muse_feed(s, out); }
-                else if self.deep && s.contains('>') && crate::deepseek::chat::over(&self.args, self.one_call) { self.end_call(out, true); self.fresh = true; return !self.one_call; }
             }
             Mode::Id => {}
             Mode::Text => {
@@ -514,7 +554,7 @@ impl Answer {
     }
     /// The longest suffix of `s` that is a prefix of `pat`, held for the next feed.
     fn held_prefix(s: &str, pat: &str) -> usize {
-        (0..=s.len().min(pat.len())).rev().find(|&k| k < pat.len() && s.is_char_boundary(s.len() - k) && s[s.len() - k..] == pat[..k]).unwrap_or(0)
+        (0..=s.len().min(pat.len())).rev().find(|&k| k < pat.len() && s.is_char_boundary(s.len() - k) && pat.is_char_boundary(k) && s[s.len() - k..] == pat[..k]).unwrap_or(0)
     }
     fn muse_open(&mut self, out: &mut Vec<Piece>) {
         if let Some(name) = self.muse_call.as_mut().and_then(|c| c.need_open.take()) {
@@ -644,6 +684,241 @@ impl Answer {
         }
         if let Some(c) = &mut self.muse_call { c.reset(); }
     }
+    fn deep_open(&mut self, out: &mut Vec<Piece>) {
+        let name = self.deep_call.as_mut().and_then(|c| c.need_open.take());
+        if let Some(name) = name {
+            if let Some(c) = &mut self.deep_call { c.started = true; }
+            self.deep_streamed = true;
+            out.push(Piece::CallDelta { name: Some(name), args: "{".into(), end: false });
+        }
+    }
+    fn deep_close(&mut self, out: &mut Vec<Piece>) {
+        let Some(c) = &mut self.deep_call else { return };
+        // Keep text after the invoke end for the next call in the same token.
+        let buf = std::mem::take(&mut c.buf);
+        c.reset();
+        c.buf = buf;
+        self.calls += 1;
+        out.push(Piece::CallDelta { name: None, args: "}".into(), end: true });
+    }
+    fn deep_emit(c: &mut DeepCall, end: usize, out: &mut Vec<Piece>) {
+        if end > c.sent {
+            out.push(Piece::CallDelta { name: None, args: Self::escaped(&c.value[c.sent..end]), end: false });
+            c.sent = end;
+        }
+    }
+    fn deep_coerce(c: &DeepCall, raw: &str) -> String {
+        match (c.string, J::parse(raw)) {
+            (Some(true), _) => J::Str(raw.into()).python(),
+            (Some(false), Ok(j)) => j.python(),
+            _ => crate::qwen4::chat::value(raw, &c.kinds).python(),
+        }
+    }
+    /// The first tag-like suffix that may still decide how a value ends.
+    /// Ordinary '<' characters are safe to emit; a possible DSML tag is held.
+    fn deep_potential(s: &str, from: usize, to: usize) -> Option<usize> {
+        s[from..to].match_indices('<').map(|(i, _)| from + i).find(|&at| {
+            let tail = &s[at..to];
+            [DEEP_OPEN, DEEP_PARAMETER, DEEP_CLOSE, DEEP_END, DEEP_CALLS_END].iter().any(|tag| tag.starts_with(tail) || tail.starts_with(tag))
+        })
+    }
+    /// Feed DeepSeek DSML tags. `finalizing` is the whole parser's `whole=true`
+    /// case: an unfinished value is decided from the available text now.
+    fn deep_feed(&mut self, s: &str, out: &mut Vec<Piece>, finalizing: bool) {
+        if let Some(c) = &mut self.deep_call {
+            if c.done { return; }
+            if c.stage == DeepStage::Value { c.value.push_str(s); } else { c.buf.push_str(s); }
+        }
+        'outer: loop {
+            self.deep_open(out);
+            let Some(c) = &mut self.deep_call else { return };
+            if c.done { return; }
+            match c.stage {
+                DeepStage::BeforeInvoke => {
+                    if let Some(at) = c.buf.find(DEEP_OPEN) {
+                        c.buf.drain(..at + DEEP_OPEN.len());
+                        c.stage = DeepStage::InvokeName;
+                        continue 'outer;
+                    }
+                    let drop = c.buf.len() - Self::held_prefix(&c.buf, DEEP_OPEN);
+                    c.buf.drain(..drop);
+                    return;
+                }
+                DeepStage::InvokeName => {
+                    let Some(at) = c.buf.find("\">") else {
+                        if finalizing { c.done = true; }
+                        return;
+                    };
+                    let name = c.buf[..at].to_string();
+                    c.buf.drain(..at + 2);
+                    c.name = Some(name.clone());
+                    c.need_open = Some(name);
+                    c.first_param = true;
+                    c.stage = DeepStage::AfterInvoke;
+                    continue 'outer;
+                }
+                DeepStage::AfterInvoke => {
+                    let ws = c.buf.len() - c.buf.trim_start().len();
+                    if ws > 0 { c.buf.drain(..ws); continue 'outer; }
+                    if c.buf.starts_with(DEEP_PARAMETER) {
+                        c.buf.drain(..DEEP_PARAMETER.len());
+                        c.stage = DeepStage::ParamName;
+                        continue 'outer;
+                    }
+                    if c.buf.starts_with(DEEP_END) {
+                        c.buf.drain(..DEEP_END.len());
+                        self.deep_close(out);
+                        if self.one_call { return; }
+                        continue 'outer;
+                    }
+                    if finalizing {
+                        self.deep_close(out);
+                        if self.one_call { return; }
+                        continue 'outer;
+                    }
+                    if (c.buf.len() < DEEP_PARAMETER.len() && DEEP_PARAMETER.starts_with(&c.buf))
+                        || (c.buf.len() < DEEP_END.len() && DEEP_END.starts_with(&c.buf))
+                        || (c.buf.len() < DEEP_CALLS_END.len() && DEEP_CALLS_END.starts_with(&c.buf)) {
+                        return;
+                    }
+                    c.stage = DeepStage::Junk;
+                    return;
+                }
+                DeepStage::ParamName => {
+                    let Some(at) = c.buf.find("\">") else {
+                        if finalizing {
+                            self.deep_close(out);
+                            if self.one_call { return; }
+                            continue 'outer;
+                        }
+                        return;
+                    };
+                    let head = c.buf[..at].to_string();
+                    c.buf.drain(..at + 2);
+                    let (key, text) = match head.split_once("\" string=\"") { Some((k, t)) => (k, Some(t == "true")), None => (head.as_str(), None) };
+                    let schema = c.name.as_deref().and_then(|n| self.qwen.as_deref().and_then(|q| q.iter().find(|t| t.0 == n).map(|t| &t.1)));
+                    let kinds = schema.map_or(vec![], |s| s.get("properties").and_then(|p| p.get(key)).map_or(vec![], |p| crate::qwen4::chat::kinds(p, s, 0)));
+                    let streaming = text == Some(true) || (text.is_none() && kinds.len() == 1 && kinds[0] == "string");
+                    let head = format!("{}{}: ", if c.first_param { "" } else { ", " }, crate::json::q(key));
+                    c.first_param = false;
+                    c.string = text;
+                    c.kinds = kinds;
+                    c.streaming = streaming;
+                    c.value = std::mem::take(&mut c.buf);
+                    c.sent = 0;
+                    out.push(Piece::CallDelta { name: None, args: if streaming { head + "\"" } else { head }, end: false });
+                    c.stage = DeepStage::Value;
+                    continue 'outer;
+                }
+                DeepStage::Value => {
+                    if finalizing {
+                        // This is the whole parser's choice of the real closing
+                        // tag, including its last-invoke-end recovery.
+                        let end = c.value.match_indices(DEEP_CLOSE).map(|x| x.0).find(|&at| {
+                            let t = c.value[at + DEEP_CLOSE.len()..].trim_start();
+                            t.is_empty() || t.starts_with(DEEP_PARAMETER) || t.starts_with(DEEP_END)
+                        });
+                        let (end, after) = match end {
+                            Some(at) => (at, at + DEEP_CLOSE.len()),
+                            None => match c.value.rfind(DEEP_END) {
+                                Some(at) => (at, at),
+                                None => (c.value.len(), c.value.len()),
+                            },
+                        };
+                        if c.streaming {
+                            Self::deep_emit(c, end, out);
+                            out.push(Piece::CallDelta { name: None, args: "\"".into(), end: false });
+                        } else {
+                            out.push(Piece::CallDelta { name: None, args: Self::deep_coerce(c, &c.value[..end]), end: false });
+                        }
+                        c.buf = c.value[after..].to_string();
+                        c.value.clear();
+                        c.sent = 0;
+                        c.stage = DeepStage::AfterInvoke;
+                        continue 'outer;
+                    }
+                    let mut search = c.sent;
+                    loop {
+                        let Some(rel) = c.value[search..].find(DEEP_CLOSE) else {
+                            if c.streaming {
+                                let end = Self::deep_potential(&c.value, c.sent, c.value.len()).unwrap_or(c.value.len());
+                                Self::deep_emit(c, end, out);
+                            }
+                            return;
+                        };
+                        let at = search + rel;
+                        let after = &c.value[at + DEEP_CLOSE.len()..];
+                        let trimmed = after.trim_start();
+                        let real = trimmed.starts_with(DEEP_PARAMETER) || trimmed.starts_with(DEEP_END);
+                        let partial = |tag: &str| trimmed.len() < tag.len() && tag.starts_with(trimmed);
+                        let wait = !real && (trimmed.is_empty() || partial(DEEP_PARAMETER) || partial(DEEP_END));
+                        if real {
+                            if c.streaming {
+                                Self::deep_emit(c, at, out);
+                                out.push(Piece::CallDelta { name: None, args: "\"".into(), end: false });
+                            } else {
+                                out.push(Piece::CallDelta { name: None, args: Self::deep_coerce(c, &c.value[..at]), end: false });
+                            }
+                            let rest = c.value[at + DEEP_CLOSE.len()..].to_string();
+                            c.buf = rest;
+                            c.value.clear();
+                            c.sent = 0;
+                            c.stage = DeepStage::AfterInvoke;
+                            continue 'outer;
+                        }
+                        let before = Self::deep_potential(&c.value, c.sent, c.value.len().min(at));
+                        if wait {
+                            let end = before.unwrap_or(at);
+                            if c.streaming { Self::deep_emit(c, end, out); }
+                            return;
+                        }
+                        if let Some(at) = before {
+                            // An earlier possible tag may still be the one the
+                            // whole parser uses to recover an unfinished value.
+                            if c.streaming { Self::deep_emit(c, at, out); }
+                            return;
+                        }
+                        // This closing tag is value text, not the real close.
+                        let end = at + DEEP_CLOSE.len();
+                        if c.streaming { Self::deep_emit(c, end, out); }
+                        search = end;
+                    }
+                }
+                DeepStage::Junk => {
+                    if finalizing {
+                        self.deep_close(out);
+                        if self.one_call { return; }
+                        continue 'outer;
+                    }
+                    return;
+                }
+            }
+        }
+    }
+    /// Finish a DeepSeek call. With no fragment sent, retain the old whole-call
+    /// fallback; a cut-off streamed call stays open.
+    fn deep_flush(&mut self, out: &mut Vec<Piece>, whole: bool, raw: &str) {
+        let (active, done) = match self.deep_call.as_ref() {
+            Some(c) => (c.started || c.need_open.is_some() || !matches!(c.stage, DeepStage::BeforeInvoke), c.done),
+            None => return,
+        };
+        if done { if let Some(c) = &mut self.deep_call { c.reset(); } return; }
+        if !active {
+            if self.calls == 0 && !self.deep_streamed {
+                let one = if self.one_call { 1 } else { usize::MAX };
+                for (name, args) in crate::deepseek::chat::calls(raw, self.qwen.as_deref().unwrap_or(&[]), whole).into_iter().take(one) {
+                    self.calls += 1;
+                    out.push(Piece::Call { name, args });
+                }
+            }
+            if let Some(c) = &mut self.deep_call { c.reset(); }
+            return;
+        }
+        if !whole { if let Some(c) = &mut self.deep_call { c.reset(); } return; }
+        self.deep_feed("", out, true);
+        if let Some(c) = &mut self.deep_call { c.reset(); }
+    }
+
     fn qwen_answer(&self) -> bool { self.qwen.is_some() && self.muse.is_none() && !self.deep }
     fn qwen_open(&mut self, out: &mut Vec<Piece>) {
         if let Some(name) = self.qwen_call.as_mut().and_then(|c| c.need_open.take()) {
@@ -965,8 +1240,7 @@ impl Answer {
                 return;
             }
             if self.deep {
-                let one = if self.one_call { 1 } else { usize::MAX };
-                for (name, args) in crate::deepseek::chat::calls(&raw, self.qwen.as_deref().unwrap_or(&[]), whole).into_iter().take(one) { self.calls += 1; out.push(Piece::Call { name, args }); }
+                self.deep_flush(out, whole, &raw);
                 return;
             }
             if let Some((name, args)) = crate::qwen4::chat::call(&raw, self.qwen.as_deref().unwrap_or(&[]), whole) { self.calls += 1; out.push(Piece::Call { name, args }); }
@@ -1028,6 +1302,21 @@ mod tests {
         (out, true)
     }
     const T: u32 = 5000;
+    /// Feed DeepSeek text with its DSML control tokens, in small byte chunks.
+    fn deep_feed(a: &mut Answer, raw: &str, p: &mut Vec<Piece>, chunk: usize) -> bool {
+        let mut rest = raw;
+        while let Some(at) = rest.find(crate::deepseek::chat::MARK) {
+            for b in rest[..at].as_bytes().chunks(chunk) {
+                if !a.token(T, b, false, p) { return false; }
+            }
+            if !a.token(tok::deepseek::DSML, b"", true, p) { return false; }
+            rest = &rest[at + crate::deepseek::chat::MARK.len()..];
+        }
+        for b in rest.as_bytes().chunks(chunk) {
+            if !a.token(T, b, false, p) { return false; }
+        }
+        true
+    }
     /// Join fragments for assertions about the old whole-call result.
     fn joined(p: Vec<Piece>) -> Vec<Piece> {
         let mut out = vec![];
@@ -1175,13 +1464,16 @@ mod tests {
         all.extend(call); all.extend(call); all.extend([(T, "</"), M, (T, " calls"), (T, ">"), (END, "")]);
         let ls = Piece::Call { name: "ls".into(), args: "{\"n\": 3}".into() };
         let mut a = Answer::deepseek(&Start::Text, vec![], false, vec!["ls".into()], schemas.clone(), true);
-        assert_eq!(say(&mut a, &all), (vec![Piece::Think("hm".into()), Piece::Text("a".into()), Piece::Text(" < b".into()), Piece::Text(".".into()), ls.clone(), ls.clone()], false));
+        let (p, go) = say(&mut a, &all);
+        assert!(!go);
+        assert_eq!(joined(p), vec![Piece::Think("hm".into()), Piece::Text("a".into()), Piece::Text(" < b".into()), Piece::Text(".".into()), ls.clone(), ls.clone()]);
         assert!(a.ended && a.calls == 2);
         // one call is enough; a forced one has begun already
         let mut a = Answer::deepseek(&Start::Text, vec![], true, vec!["ls".into()], schemas.clone(), true);
-        assert_eq!(say(&mut a, &all).0.len(), 5);
+        let (p, _) = say(&mut a, &all);
+        assert_eq!(joined(p), vec![Piece::Think("hm".into()), Piece::Text("a".into()), Piece::Text(" < b".into()), Piece::Text(".".into()), ls.clone()]);
         let mut a = Answer::deepseek(&Start::ToolName, vec![], true, vec!["ls".into()], schemas.clone(), false);
-        assert_eq!(say(&mut a, &call), (vec![ls], false));
+        assert_eq!(joined(say(&mut a, &call).0), vec![ls]);
         let mut a = Answer::deepseek(&Start::Text, vec![], false, vec![], vec![], false);
         assert_eq!(say(&mut a, &[(T, "1 <"), (END, "")]), (vec![Piece::Text("1".into()), Piece::Text(" <".into())], false));
     }
@@ -1191,6 +1483,92 @@ mod tests {
             (r#"{"reasoning_budget_tokens":100}"#, false), (r#"{"messages":[{"role":"system","content":"Reasoning Effort: 32"}]}"#, false)] { assert_eq!(thoughts_open(&J::parse(b).unwrap()), want, "{b}"); }
         assert_eq!([1, 64, 100, 1024, 1280, 4096, 32768].map(thoughts_until), [0, 0, 36, 768, 960, 3072, 31744]);
     }
+    #[test] fn deepseek_streams_tagged_calls() {
+        use tok::deepseek::*;
+        use crate::deepseek::chat::MARK;
+        let schemas = vec![("f".to_string(), J::parse(r#"{"properties":{"path":{"type":"string"},"n":{"type":"integer"},"on":{"type":"boolean"},"tags":{"type":"array"},"who":{"type":"object"},"other":{"type":"string"}}}"#).unwrap())];
+        let raw = format!("<{MARK} calls>\n<{MARK} invoke name=\"f\">\n<{MARK} parameter name=\"path\" string=\"true\">  a·b</{MARK} parameter> b</{MARK} parameter>\n<{MARK} parameter name=\"n\" string=\"false\">12</{MARK} parameter>\n<{MARK} parameter name=\"on\" string=\"false\">True</{MARK} parameter>\n<{MARK} parameter name=\"tags\" string=\"false\">[1, \"a\"]</{MARK} parameter>\n<{MARK} parameter name=\"who\" string=\"false\">{{\"a\": 1}}</{MARK} parameter>\n<{MARK} parameter name=\"other\">7</{MARK} parameter>\n</{MARK} invoke>\n</{MARK} calls>");
+        let want = crate::deepseek::chat::calls(&raw, &schemas, true);
+        assert_eq!(want.len(), 1);
+        let mut a = Answer::deepseek(&Start::Text, vec![], false, vec!["f".into()], schemas.clone(), false);
+        let mut p = vec![];
+        let split = raw.find("a·b").unwrap() + "a·b".len();
+        assert!(deep_feed(&mut a, &raw[..split], &mut p, 1));
+        let streamed: String = p.iter().filter_map(|x| if let Piece::CallDelta { args, .. } = x { Some(args.as_str()) } else { None }).collect();
+        assert!(streamed.contains("a·b") && !p.iter().any(|x| matches!(x, Piece::CallDelta { end: true, .. })));
+        assert!(deep_feed(&mut a, &raw[split..], &mut p, 1));
+        assert!(!a.token(END, b"", true, &mut p));
+        assert_eq!(joined(p), vec![Piece::Call { name: "f".into(), args: want[0].1.clone() }]);
+        assert_eq!(a.calls, 1);
+    }
+
+    #[test] fn deepseek_streaming_matches_whole_parser() {
+        use tok::deepseek::*;
+        use crate::deepseek::chat::MARK;
+        let schemas = vec![("f".to_string(), J::parse(r#"{"properties":{"path":{"type":"string"},"n":{"type":"integer"},"maybe":{"anyOf":[{"type":"string"},{"type":"null"}]}}}"#).unwrap())];
+        let block = |body: &str| format!("<{MARK} calls>\n<{MARK} invoke name=\"f\">\n{}\n</{MARK} invoke>\n</{MARK} calls>", body.replace('~', MARK));
+        let check = |raw: String| {
+            let want = crate::deepseek::chat::calls(&raw, &schemas, true);
+            let mut a = Answer::deepseek(&Start::Text, vec![], false, vec!["f".into()], schemas.clone(), false);
+            let mut p = vec![];
+            assert!(deep_feed(&mut a, &raw, &mut p, 1), "{raw}");
+            assert!(!a.token(END, b"", true, &mut p), "{raw}");
+            let expected = want.into_iter().map(|(name, args)| Piece::Call { name, args }).collect::<Vec<_>>();
+            assert_eq!(joined(p), expected, "{raw}");
+        };
+        check(block("<~ parameter name=\"path\" string=\"true\">a < b · 😀\n</~ parameter>"));
+        check(block("<~ parameter name=\"path\" string=\"true\">a</~ invoke> b</~ parameter>"));
+        check(block("<~ parameter name=\"path\" string=\"true\">a</~ parameter> b</~ parameter>"));
+        check(block("<~ parameter name=\"path\" string=\"true\">abc</~ parameter><~ param"));
+        check(block("<~ parameter name=\"n\" string=\"false\">{\"a\": 1}</~ parameter>"));
+        check(block("<~ parameter name=\"maybe\">null</~ parameter>"));
+        // With no parameter close, the whole parser recovers at the last invoke end.
+        check(format!("<{MARK} calls>\n<{MARK} invoke name=\"f\">\n<{MARK} parameter name=\"path\" string=\"true\">abc</{MARK} invoke>\n</{MARK} calls>"));
+        check(format!("<{MARK} calls>\n<{MARK} invoke name=\"f\">\n<{MARK} parameter name=\"path\" string=\"true\">abc</{MARK} invoke> def</{MARK} parameter> x\n</{MARK} calls>"));
+    }
+
+    #[test] fn deepseek_forced_duplicate_and_one_call_streams() {
+        use tok::deepseek::*;
+        use crate::deepseek::chat::MARK;
+        let schemas = vec![("f".to_string(), J::parse(r#"{"properties":{"path":{"type":"string"},"n":{"type":"integer"}}}"#).unwrap())];
+        // A forced call with no argument tokens still produces an empty object.
+        let mut a = Answer::deepseek(&Start::ToolArgs("f".into()), vec![], true, vec!["f".into()], schemas.clone(), false);
+        let mut p = vec![];
+        assert!(!deep_feed(&mut a, &format!("</{MARK} invoke>"), &mut p, 2));
+        assert_eq!(joined(p), vec![Piece::Call { name: "f".into(), args: "{}".into() }]);
+        assert_eq!(a.calls, 1);
+        // A cut-off forced call that has sent fragments stays open.
+        let mut a = Answer::deepseek(&Start::ToolArgs("f".into()), vec![], false, vec!["f".into()], schemas.clone(), false);
+        let mut p = vec![];
+        assert!(deep_feed(&mut a, &format!("<{MARK} parameter name=\"path\" string=\"true\">unfin"), &mut p, 2));
+        assert!(p.iter().any(|x| matches!(x, Piece::CallDelta { .. })));
+        a.finish(&mut p);
+        assert!(!p.iter().any(|x| matches!(x, Piece::CallDelta { end: true, .. })));
+        assert_eq!(a.calls, 0);
+        // Duplicate names stay in occurrence order, unlike the whole parser.
+        let raw = format!("<{MARK} calls>\n<{MARK} invoke name=\"f\">\n<{MARK} parameter name=\"n\" string=\"false\">1</{MARK} parameter>\n<{MARK} parameter name=\"n\" string=\"false\">2</{MARK} parameter>\n</{MARK} invoke>\n</{MARK} calls>");
+        let mut a = Answer::deepseek(&Start::Text, vec![], false, vec!["f".into()], schemas.clone(), false);
+        let mut p = vec![];
+        assert!(deep_feed(&mut a, &raw, &mut p, 2));
+        assert!(!a.token(END, b"", true, &mut p));
+        assert_eq!(joined(p), vec![Piece::Call { name: "f".into(), args: "{\"n\": 1, \"n\": 2}".into() }]);
+        assert_eq!(crate::deepseek::chat::calls(&raw, &schemas, true)[0].1, "{\"n\": 2}");
+        // one_call stops at the first invoke even when both arrive in one token.
+        let raw = format!("<{MARK} invoke name=\"f\">\n</{MARK} invoke>\n<{MARK} invoke name=\"f\">\n</{MARK} invoke>\n</{MARK} calls>");
+        let mut a = Answer::deepseek(&Start::ToolName, vec![], true, vec!["f".into()], schemas.clone(), false);
+        let mut p = vec![];
+        assert!(!a.token(T, raw.as_bytes(), false, &mut p));
+        assert_eq!(joined(p), vec![Piece::Call { name: "f".into(), args: "{}".into() }]);
+        assert_eq!(a.calls, 1);
+        // Without one_call, both invokes in the same input chunk are emitted.
+        let mut a = Answer::deepseek(&Start::ToolName, vec![], false, vec!["f".into()], schemas, false);
+        let mut p = vec![];
+        assert!(a.token(T, raw.as_bytes(), false, &mut p));
+        assert!(!a.token(END, b"", true, &mut p));
+        assert_eq!(joined(p), vec![Piece::Call { name: "f".into(), args: "{}".into() }, Piece::Call { name: "f".into(), args: "{}".into() }]);
+        assert_eq!(a.calls, 2);
+    }
+
     #[test] fn muse_answers() {
         use tok::muse::*;
         let schemas = vec![("ls".to_string(), J::parse(r#"{"properties": {"n": {"type": "integer"}}}"#).unwrap())];
