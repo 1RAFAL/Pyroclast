@@ -2,6 +2,13 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
+## 0.6.8 - 2026-12-29
+
+**Changed**
+- **Pyroclast is open source now, under the [MIT license](LICENSE).** Everyone may use, change and sell it, companies too. Before, only noncommercial use was allowed. Thank you to everyone who agreed to this for their code (#106).
+- A few parts were written anew for this: loading weights in BF16 and F16, `--bind`, `/status` and `/metrics`. The weights are the same to the last bit, and `/status` and `/metrics` keep their names. Only the descriptions in `/metrics` are worded
+  differently.
+
 ## 0.6.7 - 2026-12-29
 
 **Changed**
