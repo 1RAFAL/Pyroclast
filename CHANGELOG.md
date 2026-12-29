@@ -25,6 +25,7 @@ Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from versio
 
 **New**
 - **LoRA adapters for Muse Glimmer:** `--lora FILE` adds an adapter (GGUF, rank 16) to the model, `--lora-scale` sets its strength. By [NickyADuck](https://github.com/NickyADuck) (#146). [More](docs/MODELS.md#muse-glimmer-15-30b)
+- **`--progress SEC`** prints the speed in the terminal every so many seconds while the model reads and writes. Off if you do not ask for it. By [ppkrol](https://github.com/ppkrol) (#142, #124).
 - **`--threads` above 16** for processors with more cores. On a Threadripper with 32 cores, NemoChonk read prompts 2 to 10% faster with all of them, measured by [tbocek](https://github.com/tbocek) (#156). By itself Pyroclast still takes
   16 at most.
 - **`--model muse-ora`** is a short name for Muse Glimmer Ora 3.1 bpw. By [NickyADuck](https://github.com/NickyADuck) (#145).
