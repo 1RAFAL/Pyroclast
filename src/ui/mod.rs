@@ -18,6 +18,7 @@ mod sensors;
 mod settings;
 mod watch;
 mod web;
+pub use pc::lan_ips;
 
 use crate::json::{q, J};
 use crate::server::{gone, read_request, reason, Request};
@@ -297,6 +298,7 @@ fn answer(ui: &Arc<Ui>, method: &str, path: &str, body: &[u8]) -> Option<Result<
         ("GET", "/api/checks") => Ok(format!("[{}]", pc::checks(&ui.folders(), &ui.store()).iter().map(|c| c.json()).collect::<Vec<_>>().join(","))),
         ("GET", "/api/opencode") => Ok(connect::state(ui)),
         ("POST", "/api/opencode") => done(sent().and_then(|b| connect::switch(ui, b.get("on").is_some_and(J::is_true)))),
+        ("GET", "/api/network") => Ok(format!("{{\"ips\":[{}]}}", pc::lan_ips().iter().map(|ip| q(&ip.to_string())).collect::<Vec<_>>().join(","))),
         ("GET", "/api/log") => { let l = |n: &str| keeper::tail(&ui.root, n, 200).iter().map(|x| q(x)).collect::<Vec<_>>().join(","); Ok(format!("{{\"engine\":[{}],\"server\":[{}]}}", l("engine.log"), l("server.log"))) }
         ("POST", "/api/web/search") => sent().and_then(|b| web::search(&b)),
         ("POST", "/api/web/open") => sent().and_then(|b| web::open(&b)),
@@ -322,6 +324,18 @@ fn answer(ui: &Arc<Ui>, method: &str, path: &str, body: &[u8]) -> Option<Result<
             let new = settings::check(b.get("values").unwrap_or(&J::Null), f.verdict.kind.who(), &old, &ui.limits())?;
             settings::save(&ui.root, f.key(), &new)?;
             if b.get("restart").is_some_and(J::is_true) && ui.runs(&f) { ui.start(&f, Some(old)) } else { Ok(()) }
+        })),
+        ("POST", "/api/lan") => done(sent().and_then(|b| {
+            let f = ui.found(&b)?;
+            let on = b.get("on").is_some_and(J::is_true);
+            let s = J::parse(&watch::state(ui)).unwrap_or(J::Null);
+            let is = |k: &str| s.get(k).is_some_and(J::is_true);
+            // a running model is switched at once; what is saved counts for the next start
+            if s.get("engine").and_then(J::str) == Some("ready") && is("lan") != on {
+                if !is("own") { return Err("This model was started by another program.".into()); }
+                watch::set_lan(ui, on)?;
+            }
+            settings::set_lan(&ui.root, f.key(), on)
         })),
         _ => return None,
     })
