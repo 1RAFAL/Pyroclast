@@ -72,10 +72,10 @@ pub struct Block { pub mixer: Mixer, pub ffn: Ffn, pub aread: ReadOp, pub awrite
 
 /// The draft head ("MTP"): one more attention + MoE block that guesses the next token from the model's last hidden state.
 pub struct Draft { pub e_norm: Ptr, pub h_norm: Ptr, pub join: Mat, pub attn_norm: Ptr, pub attn: Attn, pub ffn_norm: Ptr, pub moe: Moe, pub norm: Ptr,
-    /// Where the output head is plain Q8_0: its first `FEW` rows, mostly as signs. Only for guesses, which the model checks: an eighth of the bits.
+    /// Where the output head is plain Q8_0, and in files with i-quants: its first `FEW` rows, mostly as signs. Only for guesses, which the model checks: an eighth of the bits.
     /// In ten chats as many guesses were right as with 4 bits per weight (62.1 and 62.0%), in 106 instead of 266 us.
     pub signs: Option<Signs>,
-    /// For other formats of the head, on cards with room for it: weights and scales of those rows in MXFP4.
+    /// In files with any other formats, on cards with room for it: weights and scales of those rows in MXFP4.
     pub few: Option<(Ptr, Ptr)> }
 /// SignsArgs in kernels/nemochonk.cpp: the first `FEW` rows of the output head as signs, and `BIG` columns in 8 bits.
 #[repr(C)] #[derive(Clone, Copy)] pub struct Signs { pub signs: Ptr, pub big: Ptr, pub by: Ptr, pub rest: Ptr, pub which: Ptr, pub unit: Ptr }
@@ -389,7 +389,8 @@ impl Model {
         let mut later = [l.run(threads, embed)?, vec![]];
         let mut vram = l.v.total;
         let draft = match draft { None => None, Some(g) => { let (mut d, n, jobs, kinds) = Draft::load(g, threads, way, l.round)?; l.kinds.extend(kinds); vram += n; later[1] = jobs; 
-            if any || few_bits && head.s & FEW_BITS != 0 { if roomy { d.few = Some(few_of(&l.s, l.g, threads, &mut vram)?); } }
+            if any { if roomy { d.few = Some(few_of(&l.s, l.g, threads, &mut vram)?); } }
+            else if head.s & FEW_BITS != 0 { d.signs = Some(signs_of_file(&l.s, l.g, head_read.norm, threads, &mut vram)?); }
             else { d.signs = Some(signs(&l.s, &head, head_read.norm, threads, &mut vram)); }
             Some(d) } };
         let eps = match g.meta.get("nemochonk.attention.layer_norm_rms_epsilon") { Some(gguf::Value::Float(f)) => *f as f32, _ => 1e-5 };
@@ -564,19 +565,34 @@ fn four_bits(q: &[i8], unit: f32) -> ([u8; 16], u8) {
 /// `Draft::signs`, made from the head as it lies in VRAM. `s`: the loader's stream, since one more would share a queue with the others. What all rows have in common changes no choice, so it is taken off first. The columns
 /// that differ most between the rows, times what the model's last norm makes of the state there, keep 8 bits.
 pub fn signs(s: &Stream, head: &Mat, norm: Ptr, threads: usize, vram: &mut usize) -> Signs {
-    let (mut w, mut sc, mut by_col) = (vec![0i8; FEW * H], vec![0u16; FEW * H / 32], vec![0f32; H]);
+    let (mut w, mut sc) = (vec![0i8; FEW * H], vec![0u16; FEW * H / 32]);
     s.copy_d2h(w.as_mut_ptr() as _, head.w, w.len());
     s.copy_d2h(sc.as_mut_ptr() as _, head.s, sc.len() * 2);
+    s.sync();
+    signs_by(s, norm, threads, vram, &|r: usize, to: &mut [f32]| for (b, to) in to.chunks_exact_mut(32).enumerate() {
+        let unit = gguf::f16_to_f32(sc[r * H / 32 + b]);
+        for (t, &q) in to.iter_mut().zip(&w[r * H + b * 32..][..32]) { *t = q as f32 * unit; }
+    })
+}
+/// The same from the file, for a head that is no plain Q8_0 on the card.
+fn signs_of_file(s: &Stream, g: &Gguf, norm: Ptr, threads: usize, vram: &mut usize) -> Result<Signs, String> {
+    let t = g.tensor("output.weight")?;
+    let mut buf = Aligned::new();
+    Ok(signs_of(s, t.ty, g.read(t, 0, FEW * H, &mut buf)?, norm, threads, vram))
+}
+/// `d`: `FEW` rows in the format `ty`, as files have them.
+pub fn signs_of(s: &Stream, ty: u32, d: &[u8], norm: Ptr, threads: usize, vram: &mut usize) -> Signs {
+    let one = d.len() / FEW;
+    signs_by(s, norm, threads, vram, &|r, to| to.copy_from_slice(&numbers(ty, &d[r * one..][..one])))
+}
+/// `row(r, to)`: the numbers of row r.
+fn signs_by(s: &Stream, norm: Ptr, threads: usize, vram: &mut usize, row: &(dyn Fn(usize, &mut [f32]) + Sync)) -> Signs {
+    let mut by_col = vec![0f32; H];
     s.copy_d2h(by_col.as_mut_ptr() as _, norm, H * 4);
     s.sync();
     let rows = FEW.div_ceil(threads.max(1));
-    let row = |r: usize, to: &mut [f32]| for (b, to) in to.chunks_exact_mut(32).enumerate() {
-        let unit = gguf::f16_to_f32(sc[r * H / 32 + b]);
-        for (t, &q) in to.iter_mut().zip(&w[r * H + b * 32..][..32]) { *t = q as f32 * unit; }
-    };
     let (mut sum, mut sq) = (vec![0f64; H], vec![0f64; H]);
     std::thread::scope(|t| {
-        let row = &row;
         let parts: Vec<_> = (0..FEW).step_by(rows).map(|a| t.spawn(move || {
             let (mut sum, mut sq, mut v) = (vec![0f64; H], vec![0f64; H], vec![0f32; H]);
             for r in a..(a + rows).min(FEW) { row(r, &mut v); for i in 0..H { sum[i] += v[i] as f64; sq[i] += (v[i] * v[i]) as f64; } }
@@ -593,7 +609,7 @@ pub fn signs(s: &Stream, head: &Mat, norm: Ptr, threads: usize, vram: &mut usize
     for &i in &which { rest[i as usize / 32] &= !(1 << (i % 32)); }
     let (mut bits, mut big, mut by, mut most) = (vec![0u32; FEW * H / 32], vec![0f32; FEW * BIG], vec![[0f32; 2]; FEW], [0f32; BIG]);
     std::thread::scope(|t| for (i, ((bits, big), by)) in bits.chunks_mut(rows * H / 32).zip(big.chunks_mut(rows * BIG)).zip(by.chunks_mut(rows)).enumerate() {
-        let (row, mean, rest, which) = (&row, &mean, &rest, &which);
+        let (mean, rest, which) = (&mean, &rest, &which);
         t.spawn(move || {
             let mut v = vec![0f32; H];
             for (j, ((bits, big), by)) in bits.chunks_exact_mut(H / 32).zip(big.chunks_exact_mut(BIG)).zip(by).enumerate() {
