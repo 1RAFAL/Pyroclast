@@ -57,7 +57,7 @@ Then run `docker compose up -d --build`. The picture reader needs up to its own 
 
 ## Network
 
-**Pyroclast has no password and no encryption.** Everyone who can reach its port can use the model. As it comes, only programs on your PC can.
+**Pyroclast has no encryption, and no password unless you set one.** Everyone who can reach its port can use the model. As it comes, only programs on your PC can. With `API_KEY=` and a long key in `.env`, programs have to send [that key](USAGE.md#a-key-for-page-and-api).
 
 To give the container a network of its own, for example so that other containers can reach it, add this to `.env` and run `docker compose up -d` again:
 

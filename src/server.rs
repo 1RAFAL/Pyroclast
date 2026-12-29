@@ -4,6 +4,7 @@ use crate::run::{Engine, Pen, Penalty, ProgressCallback, Sampling, Told};
 use crate::grammar::{Rules, Words};
 use crate::json::{q, J};
 use crate::keep::{Ask, Keeper};
+use crate::key::Key;
 use crate::picture::{Album, Kind, Picture};
 use crate::prompt::{self, Answer, Piece};
 use crate::tok::{Family, Tokenizer};
@@ -77,10 +78,11 @@ pub struct Shared {
     ports: Vec<u16>,
     open: AtomicBool,        // whether devices other than this PC may use the server
     lan: Option<Mutex<Vec<Door>>>, // the doors to the network, which the page opens and closes; None: --bind has decided
+    key: Option<Key>, // --api-key
 }
 impl Shared {
     fn new(name: String, kind: usize, hosts: Vec<String>, https_host: Option<String>, ports: Vec<u16>, open: bool) -> Shared {
-        Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), reading: AtomicUsize::new(0), slots: AtomicUsize::new(1), lanes: Default::default(), front: AtomicUsize::new(0), tokens: AtomicU64::new(0), read_tokens: AtomicU64::new(0), read_us: AtomicU64::new(0), wrote_tokens: AtomicU64::new(0), wrote_us: AtomicU64::new(0), cached: AtomicU64::new(0), just_read: AtomicU64::new(0), just_wrote: AtomicU64::new(0), last: Mutex::new("null".into()), read: Mutex::default(), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind), name, album: Album::default(), words: OnceLock::new(), asks: Mutex::default(), files: AtomicBool::new(false), hosts, https_host, ports, open: AtomicBool::new(open), lan: (!open).then(Mutex::default) }
+        Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), reading: AtomicUsize::new(0), slots: AtomicUsize::new(1), lanes: Default::default(), front: AtomicUsize::new(0), tokens: AtomicU64::new(0), read_tokens: AtomicU64::new(0), read_us: AtomicU64::new(0), wrote_tokens: AtomicU64::new(0), wrote_us: AtomicU64::new(0), cached: AtomicU64::new(0), just_read: AtomicU64::new(0), just_wrote: AtomicU64::new(0), last: Mutex::new("null".into()), read: Mutex::default(), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind), name, album: Album::default(), words: OnceLock::new(), asks: Mutex::default(), files: AtomicBool::new(false), hosts, https_host, ports, open: AtomicBool::new(open), lan: (!open).then(Mutex::default), key: None }
     }
     /// The slots as JSON; none with one slot, where the other numbers say it all.
     fn agents(&self) -> String {
@@ -163,21 +165,31 @@ struct Count<'a>(&'a AtomicUsize);
 impl<'a> Count<'a> { fn new(c: &'a AtomicUsize) -> Count<'a> { c.fetch_add(1, SeqCst); Count(c) } }
 impl Drop for Count<'_> { fn drop(&mut self) { self.0.fetch_sub(1, SeqCst); } }
 
-/// The address of --bind. By default this PC only: nothing is reachable from the network. --bind lifts that, and there is no password.
-/// `more`: what else can be done there.
-pub fn address(bind: &str, more: &str) -> Result<std::net::IpAddr, String> {
-    let ip: std::net::IpAddr = bind.parse().map_err(|e| format!("bind {bind}: {e}"))?;
-    if !ip.is_loopback() { eprintln!("  warning: --bind {ip}: every device that reaches this address can use the model and read its answers{more}; there is no password and no encryption"); }
+/// The address of --bind. By default this PC only: nothing is reachable from the network. --bind and --lan lift that. `can`: what others can do there then.
+pub fn address(bind: &str, can: &str, key: bool) -> Result<std::net::IpAddr, String> {
+    let ip = bind.parse::<std::net::IpAddr>().map_err(|_| format!("--bind {bind}: this is not an IP address"))?;
+    if !ip.is_loopback() { eprintln!("  warning: --bind {ip}: every device that reaches this address{}", others(can, key)); }
     Ok(ip)
 }
+/// What those in the network can do, and what stands in their way.
+pub fn others(can: &str, key: bool) -> String {
+    if key { format!(" can {can} if it knows the key; there is no encryption, so the key can be read on the way") } else { format!(" can {can}; there is no password (--api-key KEY sets one) and no encryption") }
+}
+const CAN: &str = "use the model and read its answers";
+/// Whether this is the engine behind `serve --ui`. Then that program alone decides who gets in: this one is for this PC, and nobody can open it to the network.
+pub fn behind() -> bool { std::env::var_os(BEHIND).is_some() }
+pub const BEHIND: &str = "PYROCLAST_BEHIND_UI";
 
 pub struct Server { shared: Arc<Shared>, jobs: Receiver<Job> }
 
 impl Server {
     /// Takes the ports. Requests that come in while the model is loading wait for it.
-    pub fn open(ports: &[u16], family: Family, name: String, hosts: Vec<String>, https_host: Option<String>, bind: &str, lan: bool) -> Result<Server, String> {
-        let ip = address(bind, "")?;
-        let shared = Arc::new(Shared::new(name, kind(family), hosts, https_host, ports.to_vec(), !ip.is_loopback()));
+    pub fn open(ports: &[u16], family: Family, name: String, hosts: Vec<String>, https_host: Option<String>, bind: &str, lan: bool, key: Option<Key>) -> Result<Server, String> {
+        let ip = address(bind, CAN, key.is_some())?;
+        let mut shared = Shared::new(name, kind(family), hosts, https_host, ports.to_vec(), !ip.is_loopback());
+        shared.key = key;
+        if behind() { shared.lan = None; }
+        let shared = Arc::new(shared);
         let (tx, jobs) = channel();
         let mut open = vec![]; // all of them, before the first one answers
         for &p in ports { open.push(TcpListener::bind((ip, p)).map_err(|e| format!("port {p}: {e}"))?); }
@@ -481,7 +493,8 @@ fn clock() -> String { let s = now() as u64; format!("{:02}:{:02}:{:02}Z", s / 3
 
 // ---------------------------------------------------------------- HTTP
 pub struct Request { pub method: String, pub path: String, /// what follows the question mark
-    pub query: String, pub origin: Option<String>, pub host: String, pub keep: bool, pub body: Vec<u8> }
+    pub query: String, pub origin: Option<String>, pub host: String, /// the key it carries
+    pub bearer: Option<String>, pub cookie: String, pub keep: bool, pub body: Vec<u8> }
 
 fn line(r: &mut impl BufRead, left: &mut usize) -> std::io::Result<String> {
     let mut b = vec![];
@@ -497,7 +510,7 @@ pub fn read_request(r: &mut BufReader<TcpStream>) -> std::io::Result<Result<Requ
     let mut w = first.split(' ');
     let (method, at) = (w.next().unwrap_or("").to_string(), w.next().unwrap_or(""));
     let (path, query) = at.split_once('?').map_or((at.to_string(), String::new()), |x| (x.0.into(), x.1.into()));
-    let mut q = Request { method, path, query, origin: None, host: String::new(), keep: !first.ends_with("HTTP/1.0"), body: vec![] };
+    let mut q = Request { method, path, query, origin: None, host: String::new(), bearer: None, cookie: String::new(), keep: !first.ends_with("HTTP/1.0"), body: vec![] };
     let (mut len, mut go_on) = (0usize, false);
     loop {
         let l = line(r, &mut left)?;
@@ -511,6 +524,8 @@ pub fn read_request(r: &mut BufReader<TcpStream>) -> std::io::Result<Result<Requ
             "expect" => go_on = true,
             "origin" => q.origin = Some(v.into()),
             "host" => q.host = v.into(),
+            "authorization" => q.bearer = v.split_once(' ').filter(|x| x.0.eq_ignore_ascii_case("bearer")).map(|x| x.1.trim().into()),
+            "cookie" => q.cookie = v.into(),
             _ => {}
         }
     }
@@ -544,15 +559,27 @@ pub fn welcome(host: &str, origin: Option<&str>, hosts: &[String], https_host: O
     };
     Err(format!("only programs on this PC may use this server; if '{who}' is a proxy of yours, start Pyroclast with --hosts {who}"))
 }
-pub fn reason(code: u16) -> &'static str { match code { 200 => "OK", 204 => "No Content", 400 => "Bad Request", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 411 => "Length Required", 413 => "Content Too Large", 501 => "Not Implemented", 507 => "Insufficient Storage", 503 => "Service Unavailable", _ => "Error" } }
+pub fn reason(code: u16) -> &'static str { match code { 200 => "OK", 204 => "No Content", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 411 => "Length Required", 413 => "Content Too Large", 501 => "Not Implemented", 507 => "Insufficient Storage", 503 => "Service Unavailable", _ => "Error" } }
 fn cors(q: Option<&Request>) -> String {
     q.and_then(|q| q.origin.as_ref()).map_or(String::new(), |o| format!("Access-Control-Allow-Origin: {o}\r\nVary: Origin\r\nAccess-Control-Allow-Headers: content-type, authorization\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n"))
 }
-fn reply(s: &mut TcpStream, q: Option<&Request>, code: u16, body: &str) -> std::io::Result<()> {
+pub fn reply(s: &mut TcpStream, q: Option<&Request>, code: u16, body: &str) -> std::io::Result<()> {
     let keep = q.is_some_and(|q| q.keep);
     s.write_all(format!("HTTP/1.1 {code} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}Connection: {}\r\n\r\n{body}", reason(code), body.len(), cors(q), if keep { "keep-alive" } else { "close" }).as_bytes())
 }
 pub fn fail(kind: &str, msg: &str) -> String { format!("{{\"error\":{{\"message\":{},\"type\":{},\"code\":null,\"param\":null}}}}", q(msg), q(kind)) }
+
+/// What nobody needs the key for: the question a browser asks beforehand, which never carries it, and /health, which tells scripts and containers whether
+/// Pyroclast runs and with which model.
+pub fn free(q: &Request) -> bool { q.method == "OPTIONS" || q.method == "GET" && matches!(q.path.as_str(), "/health" | "/v1/health") }
+/// Whether a request may go on. If not, it has been answered; a wrong key only after a while, so that not many can be tried.
+pub fn knows(s: &mut TcpStream, q: &Request, key: Option<&Key>) -> std::io::Result<bool> {
+    if free(q) || key.is_none_or(|k| k.sent(q)) { return Ok(true); }
+    if q.bearer.is_some() { std::thread::sleep(WRONG); }
+    reply(s, Some(q), 401, &fail("authentication_error", if q.bearer.is_some() { "this is not the key that Pyroclast was started with (--api-key)" } else { "Pyroclast was started with --api-key: send that key as the API key (Authorization: Bearer KEY)" })).map(|_| false)
+}
+/// How long a wrong key waits for its answer.
+pub const WRONG: Duration = Duration::from_secs(1);
 
 /// Has the other side closed the connection?
 pub fn gone(s: &TcpStream) -> bool {
@@ -564,34 +591,44 @@ pub fn gone(s: &TcpStream) -> bool {
 }
 
 /// A port that is open to the network for as long as the user wants.
-struct Door { at: std::net::SocketAddr, shut: Arc<AtomicBool>, thread: std::thread::JoinHandle<()> }
-/// Answers whoever comes to this port, until `shut` is set and someone knocks.
-fn listen(l: TcpListener, shared: Arc<Shared>, tx: Sender<Job>, shut: Option<Arc<AtomicBool>>) -> Result<std::thread::JoinHandle<()>, String> {
+pub struct Door { at: std::net::SocketAddr, shut: Arc<AtomicBool>, thread: std::thread::JoinHandle<()> }
+/// Hands on whoever comes to this port, until `shut` is set and someone knocks.
+pub fn attend(l: TcpListener, shut: Option<Arc<AtomicBool>>, to: impl Fn(TcpStream) + Send + 'static) -> Result<std::thread::JoinHandle<()>, String> {
     std::thread::Builder::new().name("http accept".into()).spawn(move || for s in l.incoming() {
         if shut.as_ref().is_some_and(|x| x.load(SeqCst)) { return; } // closes the port
         let Ok(s) = s else { std::thread::sleep(Duration::from_millis(50)); continue };
-        let (shared, tx) = (shared.clone(), tx.clone());
-        if shared.connections.load(SeqCst) >= MAX_CONNECTIONS { continue; } // dropping it closes it
-        let _ = std::thread::Builder::new().name("http".into()).spawn(move || { let _n = Count::new(&shared.connections); let _ = serve(s, &shared, &tx); });
+        to(s);
     }).map_err(|e| e.to_string())
+}
+fn listen(l: TcpListener, shared: Arc<Shared>, tx: Sender<Job>, shut: Option<Arc<AtomicBool>>) -> Result<std::thread::JoinHandle<()>, String> { attend(l, shut, move |s| meet(s, &shared, &tx)) }
+/// Every connection has its own thread.
+fn meet(s: TcpStream, shared: &Arc<Shared>, tx: &Sender<Job>) {
+    let (shared, tx) = (shared.clone(), tx.clone());
+    if shared.connections.load(SeqCst) >= MAX_CONNECTIONS { return; } // dropping it closes it
+    let _ = std::thread::Builder::new().name("http".into()).spawn(move || { let _n = Count::new(&shared.connections); let _ = serve(s, &shared, &tx); });
 }
 /// Opens the ports on this PC's addresses in its network, or closes them again. While it is off nothing listens there, so there is
 /// nothing to reach and no firewall asks.
 fn switch_lan(sh: &Arc<Shared>, tx: &Sender<Job>, on: bool) -> Result<(), String> { switch_doors(sh, tx, on, crate::ui::lan_ips) }
 fn switch_doors(sh: &Arc<Shared>, tx: &Sender<Job>, on: bool, ips: impl Fn() -> Vec<std::net::Ipv4Addr>) -> Result<(), String> {
-    let Some(lan) = &sh.lan else { return Err("Pyroclast was started with --bind, which decides this".into()) };
+    let (to, jobs) = (sh.clone(), tx.clone());
+    switch_ports(&sh.lan, &sh.open, &sh.ports, on, ips, &others(CAN, sh.key.is_some()), move |s| meet(s, &to, &jobs))
+}
+/// The same for whoever has such doors: `open` says whether they are, `told` what that means, and `to` gets those who come through them.
+pub fn switch_ports(lan: &Option<Mutex<Vec<Door>>>, open: &AtomicBool, ports: &[u16], on: bool, ips: impl Fn() -> Vec<std::net::Ipv4Addr>, told: &str, to: impl Fn(TcpStream) + Clone + Send + 'static) -> Result<(), String> {
+    let Some(lan) = lan else { return Err("Pyroclast was started with --bind, which decides this".into()) };
     let mut doors = lan.lock().unwrap();
     if on == !doors.is_empty() { return Ok(()); }
     if on {
         let ips = ips();
         if ips.is_empty() { return Err("this PC has no address in a network".into()); }
-        let all = ips.iter().flat_map(|&ip| sh.ports.iter().map(move |&p| std::net::SocketAddr::from((ip, p))));
-        let open = all.map(|at| TcpListener::bind(at).map(|l| (at, l)).map_err(|e| format!("{at}: {e}"))).collect::<Result<Vec<_>, _>>()?;
-        sh.open.store(true, SeqCst);
-        for (at, l) in open { let shut = Arc::new(AtomicBool::new(false)); doors.push(Door { at, thread: listen(l, sh.clone(), tx.clone(), Some(shut.clone()))?, shut }); }
-        eprintln!("  LAN access on: every device in this network can use the model and read its answers; there is no password and no encryption");
+        let all = ips.iter().flat_map(|&ip| ports.iter().map(move |&p| std::net::SocketAddr::from((ip, p))));
+        let new = all.map(|at| TcpListener::bind(at).map(|l| (at, l)).map_err(|e| format!("{at}: {e}"))).collect::<Result<Vec<_>, _>>()?;
+        open.store(true, SeqCst);
+        for (at, l) in new { let shut = Arc::new(AtomicBool::new(false)); doors.push(Door { at, thread: attend(l, Some(shut.clone()), to.clone())?, shut }); }
+        eprintln!("  LAN access on: every device in this network{told}");
     } else {
-        sh.open.store(false, SeqCst); // connections that are still there get no more answers either
+        open.store(false, SeqCst); // connections that are still there get no more answers either
         for d in doors.drain(..) {
             d.shut.store(true, SeqCst);
             // if the address is gone, its port has gone with it, and nobody can knock
@@ -602,10 +639,13 @@ fn switch_doors(sh: &Arc<Shared>, tx: &Sender<Job>, on: bool, ips: impl Fn() -> 
     Ok(())
 }
 /// Whether this connection comes from this very PC: over loopback, or over one of this PC's own addresses.
-fn local_peer(s: &TcpStream) -> bool {
+pub fn local_peer(s: &TcpStream) -> bool {
     let (Ok(peer), Ok(local)) = (s.peer_addr(), s.local_addr()) else { return false };
     peer.ip().is_loopback() || peer.ip() == local.ip()
 }
+/// Whether somebody at this PC asks. Not a proxy on this PC, which passes on what strangers send: it calls the server by another name.
+pub fn at_home(local: bool, q: &Request) -> bool { local && matches!(bare(&q.host).as_str(), "127.0.0.1" | "localhost" | "[::1]") }
+pub const CLOSED: &str = "LAN access is off. Turn it on in Pyroclast on this PC.";
 
 fn serve(mut s: TcpStream, sh: &Arc<Shared>, jobs: &Sender<Job>) -> std::io::Result<()> {
     s.set_nodelay(true)?;
@@ -615,14 +655,14 @@ fn serve(mut s: TcpStream, sh: &Arc<Shared>, jobs: &Sender<Job>) -> std::io::Res
     let mut r = BufReader::new(s.try_clone()?);
     loop {
         let rq = match read_request(&mut r)? { Ok(q) => q, Err((code, why)) => return reply(&mut s, None, code, &fail("invalid_request_error", why)) };
-        if !local && !sh.open.load(SeqCst) { return reply(&mut s, None, 403, &fail("forbidden", "LAN access is off. Turn it on in Pyroclast on this PC.")); }
+        if !local && !sh.open.load(SeqCst) { return reply(&mut s, None, 403, &fail("forbidden", CLOSED)); }
         if let Err(why) = welcome(&rq.host, rq.origin.as_deref(), &sh.hosts, sh.https_host.as_deref()) { return reply(&mut s, None, 403, &fail("forbidden", &why)); }
+        if !knows(&mut s, &rq, sh.key.as_ref())? { if rq.keep { continue; } return Ok(()); }
         let path = rq.path.strip_prefix("/v1").unwrap_or(&rq.path);
         match (rq.method.as_str(), path) {
             ("OPTIONS", _) => reply(&mut s, Some(&rq), 204, "")?,
-            // Not for a proxy on this PC, which passes on what strangers send: it calls the server by another name.
             ("POST", "/_pyroclast/lan") => {
-                let mine = local && matches!(bare(&rq.host).as_str(), "127.0.0.1" | "localhost" | "[::1]");
+                let mine = at_home(local, &rq);
                 let on = std::str::from_utf8(&rq.body).ok().and_then(|t| J::parse(t).ok()).and_then(|b| match b.get("on") { Some(J::Bool(x)) => Some(*x), _ => None });
                 match on {
                     _ if !mine => reply(&mut s, Some(&rq), 403, &fail("forbidden", "only this PC can switch LAN access"))?,
@@ -1121,6 +1161,29 @@ mod tests {
         for o in ["http://localhost:3000", "http://127.0.0.1", "https://llm.lan"] { assert!(ok("127.0.0.1:8083", Some(o)), "{o}"); }
         for o in ["https://evil.example", "null", "http://192.168.1.5:8080", "http://6.6.6.6"] { assert!(!ok("127.0.0.1:8083", Some(o)), "{o}"); }
         assert!(welcome("llm.lan", None, &[], None).is_err());
+    }
+    #[test]
+    fn with_a_key_only_who_sends_it() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap();
+        let (tx, _rx) = channel();
+        let mut sh = Shared::new("x".into(), 0, vec![], None, vec![at.port()], false);
+        sh.key = Some(crate::key::Key::new("the-right-key".into()).unwrap());
+        super::listen(l, Arc::new(sh), tx, None).unwrap();
+        let ask = |method: &str, path: &str, more: &str| {
+            let mut s = std::net::TcpStream::connect(at).unwrap();
+            write!(s, "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{more}Content-Length: 2\r\nConnection: close\r\n\r\n{{}}").unwrap();
+            let mut t = String::new();
+            s.read_to_string(&mut t).unwrap();
+            t[9..12].parse::<u16>().unwrap()
+        };
+        let right = "Authorization: Bearer the-right-key\r\n";
+        for (method, path, with) in [("GET", "/v1/models", 200), ("GET", "/models", 200), ("GET", "/stats", 200), ("GET", "/metrics", 200), ("GET", "/props", 200), ("POST", "/_pyroclast/lan", 400), ("POST", "/slots/0", 503), ("GET", "/nothing", 404)] {
+            assert_eq!((ask(method, path, ""), ask(method, path, right)), (401, with), "{path}");
+        }
+        for x in ["Authorization: Bearer the-wrong-key\r\n", "Authorization: Basic the-right-key\r\n", "Cookie: key=the-right-key\r\n"] { assert_eq!(ask("POST", "/v1/chat/completions", x), 401, "{x}"); }
+        assert_eq!((ask("GET", "/health", ""), ask("OPTIONS", "/v1/chat/completions", "Origin: http://localhost:3000\r\n")), (503, 204)); // it is still loading
     }
     #[test]
     fn the_network_port_exists_only_while_it_is_on() {

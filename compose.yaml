@@ -24,6 +24,8 @@ services:
     user: "${PUID:-1000}:${PGID:-1000}"
     environment:
       HOME: /tmp
+      # only who sends this key may use the API; empty: nobody is asked
+      PYROCLAST_API_KEY: ${API_KEY:-}
     volumes:
       # Pyroclast writes a small profile file beside the model, so this is not read-only.
       - type: bind

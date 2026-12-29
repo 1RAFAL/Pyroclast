@@ -25,6 +25,16 @@ nav a, button, .button { transition: color .2s, background-color .2s, border-col
 nav a { padding: 8px 14px; color: var(--dim); text-decoration: none; border-bottom: 3px solid transparent; margin-bottom: -1px; }
 nav a:hover { color: var(--name); }
 nav a[aria-current] { color: var(--name); border-color: var(--ember); }
+#logout { margin: 0 0 0 auto; align-self: center; }
+
+/* the page that asks for the key: the banner at rest, and one panel */
+.outside main { max-width: 480px; margin: 44px auto 0; }
+#login label { display: block; color: var(--dim); }
+#login input { display: block; width: 100%; margin-top: 4px; padding: 9px 12px; font-family: var(--mono); }
+#login .bad { margin-top: 10px; }
+#login .dim { margin-top: 14px; font-size: 14.5px; }
+#login button { min-width: 110px; }
+#login code { white-space: nowrap; }
 
 #strip { display: flex; flex-wrap: wrap; gap: 2px 22px; align-items: baseline; font: 14px/1.6 var(--mono); margin-bottom: 18px; }
 #strip-name { color: var(--name); flex: 1 1 auto; margin-left: -12px; overflow-wrap: anywhere; }
@@ -415,6 +425,7 @@ footer { font: 13px/1.5 var(--mono); }
   body { padding: 12px 12px 30px; }
   header { height: 76px; }
   header h1 { width: 330px; }
+  .outside main { margin-top: 26px; }
   nav a { padding: 8px 9px; }
   .two { gap: 0 12px; }
   .panel { padding: 18px 12px 14px; }

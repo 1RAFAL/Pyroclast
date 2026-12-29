@@ -9,6 +9,7 @@ mod habit;
 mod hip;
 mod json;
 mod keep;
+mod key;
 mod mem;
 mod muse;
 mod nemochonk;
@@ -51,6 +52,7 @@ const USAGE: &str = "Pyroclast - NemoChonk Nano 95B, Qwen4 35B-A3B or Muse Glimm
                   [--lan on|off]                                     other devices in this PC's network may use it too (default off); the page can switch it while a model runs
                   [--progress SEC]                                   print the speed every SEC seconds while reading and writing (default 0: only at the end)
                   [--ui]                                             also serves the page in the browser, on the same address and port: http://ADDR:PORT
+                  [--api-key KEY]                                    only who knows this key may use the API and that page (also as PYROCLAST_API_KEY; default: nobody is asked)
   pyroclast ui [--port 8090] [--browser off] [--models DIR]           a page in the browser: start and stop models, settings, chat (also without the word ui)
   pyroclast chat TEXT [--file DOCUMENT] [--picture FILE] [--system TEXT] [--effort none|low|high|max]   one answer, printed as it is written
   pyroclast bench [--pp 4096] [--tg 256] [--rounds 3]                speed of reading and writing
@@ -812,10 +814,12 @@ fn ui_may_stand_alone() {
 fn serve(a: &Args) -> Result<(), String> {
     let ports: Vec<u16> = a.str("port").unwrap_or("8083,8082").split(',').map(|p| p.trim().parse().map_err(|_| format!("--port: '{p}' is not a port"))).collect::<Result<_, _>>()?;
     let hosts = a.str("hosts").unwrap_or("").split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect();
-    if a.str("ui") == Some("on") { return ui::front(a, &ports, hosts); }
     let progress = progress_interval(a)?;
     let lan = match a.str("lan") { None | Some("off") => false, Some("on") => true, Some(x) => return Err(format!("--lan {x}: it is on or off")) };
-    let s = server::Server::open(&ports, { model_dir(a)?; family_guess(a).0 }, served_name(a)?, hosts, tailscale_host(a.str("tailscale"))?, a.str("bind").unwrap_or("127.0.0.1"), lan)?;
+    let key = key::Key::of(a)?;
+    if let Some(k) = key.as_ref().filter(|_| !server::behind()) { k.warn(); }
+    if a.str("ui") == Some("on") { return ui::front(a, &ports, hosts, lan, key); }
+    let s = server::Server::open(&ports, { model_dir(a)?; family_guess(a).0 }, served_name(a)?, hosts, tailscale_host(a.str("tailscale"))?, a.str("bind").unwrap_or("127.0.0.1"), lan, key)?;
     // Without the engine nothing can be answered: if one of its threads fails, the whole program ends and says why.
     let old = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |i| { old(i); if !std::thread::current().name().is_some_and(|n| n.starts_with("http")) { std::process::exit(3); } }));

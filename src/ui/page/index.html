@@ -18,6 +18,7 @@
 </header>
 <nav aria-label="Pages">
   <a href="#status">Status</a><a href="#chat">Chat</a><a href="#models">Models</a><a href="#get">Get models</a><a href="#settings">Settings</a><a href="#setup">Setup</a>
+  <button type="button" id="logout" class="small" hidden>Log out</button>
 </nav>
 <p id="strip" hidden><span class="lamp"></span><span id="strip-name"></span><span id="strip-read"></span><span id="strip-write"></span></p>
 <p id="message" role="alert" hidden><span></span><button type="button" class="small">Close</button></p>
@@ -61,10 +62,10 @@
         <p>API address:</p>
         <ul id="lan-address-list"></ul>
         <p class="row"><button type="button" id="lan-toggle" class="main">Enable LAN access</button><span id="lan-note" class="dim" role="status"></span></p>
-        <p class="dim">With LAN access, every device in your network can use the model, without password or encryption. Windows may ask once whether to allow it.</p>
+        <p class="dim" id="lan-about">With LAN access, every device in your network can use the model, without password or encryption. Windows may ask once whether to allow it.</p>
       </div>
     </div>
-    <p class="connect-foot dim">OpenAI-compatible API. No API key needed. <a class="small" href="#setup">Connect opencode</a></p>
+    <p class="connect-foot dim"><span id="api-about">OpenAI-compatible API. No API key needed.</span> <a class="small" href="#setup">Connect opencode</a></p>
   </div>
 </section>
 

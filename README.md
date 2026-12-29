@@ -126,9 +126,9 @@ $body = @{ messages = @(@{ role = "user"; content = "Hello! Who are you?" }) } |
 - **Speed never costs quality.** Pyroclast skips nothing, and with Qwen4 it stays closer to a full-precision calculation than Avalon and Strata:
   [the numbers](docs/QUALITY.md). It guesses ahead, but keeps only what the model would have written anyway.
 - **Long chats continue at once.** Only what is new gets read, and several chats stay ready in RAM.
-- **Private.** What you write stays on your PC, unless you let the chat search the internet. Only programs on your own PC can connect, unless you [open it to your network](docs/USAGE.md#start-options).
+- **Private.** What you write stays on your PC, unless you let the chat search the internet. Only programs on your own PC can connect, unless you [open it to your network](docs/USAGE.md#page-and-api-on-one-address), with [a key](docs/USAGE.md#a-key-for-page-and-api) if you like.
 - **One model, one graphics card.** Answers come one after another, or [several at once](docs/USAGE.md#several-agents-at-once) with `--slots`.
-- **Not offered:** video, sound, embeddings, links to pictures, passwords.
+- **Not offered:** video, sound, embeddings, links to pictures, encryption.
 
 ## Documentation
 

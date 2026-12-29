@@ -15,9 +15,11 @@ const MONO = getComputedStyle(document.documentElement).getPropertyValue("--mono
 let state = null, models = [], scanning = false, folders = [], options = null, network = null;
 
 // ---------------------------------------------------------------- questions to the program
-async function get(path) { const r = await fetch(path); if (!r.ok) throw new Error(await r.text()); return r.json(); }
+/// Every answer comes through here. 401: nobody is logged in any more, because Pyroclast was started anew or a month has passed. Then the login page comes.
+const heard = r => { if (r.status === 401 && state && state.served) location.reload(); return r; };
+async function get(path) { const r = heard(await fetch(path)); if (!r.ok) throw new Error(await r.text()); return r.json(); }
 async function post(path, body) {
-  const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
+  const r = heard(await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) }));
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(j.error || `It did not work (${r.status}).`);
   return j;
@@ -334,6 +336,7 @@ function draw() {
   const s = state, l = s.last, writing = s.doing === "writing", reading = s.doing === "reading";
   for (const x of document.querySelectorAll(".state .lamp, #strip .lamp")) x.className = `lamp ${s.engine}${s.doing === "idle" ? "" : " busy"}`;
   put($("version"), `Pyroclast ${s.version}`);
+  show($("logout"), !!s.login);
   document.title = s.engine === "ready" ? (writing ? `${speed(s.speed)} tokens/s - Pyroclast` : "Pyroclast") : s.engine === "none" ? "Pyroclast" : `${WORDS[s.engine]} - Pyroclast`;
   if (page !== "status") {
     put($("strip-name"), s.engine === "none" ? WORDS.none : `${nameNow()}${s.engine === "ready" ? "" : s.engine === "loading" ? ", loading" : ", stopped with an error"}`);
@@ -381,10 +384,12 @@ function drawConnect(s) {
   const ips = network && Array.isArray(network.ips) ? network.ips : [];
   const live = s.engine === "ready";
   const loading = s.engine === "loading";
-  const on = live ? !!s.lan : !!(m && m.chosen.lan === "on");
+  const on = live || s.served ? !!s.lan : !!(m && m.chosen.lan === "on");
   $("lan-panel").classList.toggle("live", on);
   put($("lan-state"), on ? "On" : "Off");
-  showAddresses(on ? ips.map(ip => `http://${ip}:${s.port}/v1`) : [s.served ? `${location.origin}/v1` : `http://127.0.0.1:${s.port}/v1`]);
+  put($("api-about"), s.login ? "OpenAI-compatible API. Programs need the key that you logged in with." : "OpenAI-compatible API. No API key needed.");
+  if (s.served) return drawServed(s, ips);
+  showAddresses(on ? ips.map(ip => `http://${ip}:${s.port}/v1`) : [`http://127.0.0.1:${s.port}/v1`]);
   if (!can) {
     $("lan-toggle").disabled = true;
     put($("lan-toggle"), "Enable LAN access");
@@ -396,29 +401,40 @@ function drawConnect(s) {
   put($("lan-toggle"), on ? "Disable LAN access" : "Enable LAN access");
   put($("lan-note"), loading ? "Wait for the model to finish loading." : live && !s.lan_control ? "It was started with --bind, which decides this." : on && live && !ips.length ? "This PC has no address in a network." : on ? "Other devices in your network can use the model." : live ? "Only this PC can use the model." : "Applied the next time the model starts.");
 }
+/// With `serve --ui` the page and the API have one address, and the switch is about both, whether a model runs or not.
+function drawServed(s, ips) {
+  const on = s.lan;
+  showAddresses(!s.lan_control ? [`${location.origin}/v1`] : on && ips.length ? ips.map(ip => `http://${ip}:${s.port}/v1`) : [`http://127.0.0.1:${s.port}/v1`]);
+  $("lan-toggle").disabled = !s.lan_control || !atHome;
+  put($("lan-toggle"), on ? "Disable LAN access" : "Enable LAN access");
+  put($("lan-note"), !s.lan_control ? "It was started with --bind, which decides this." : !atHome ? "Only the PC that Pyroclast runs on can switch this." : on ? "Until Pyroclast ends. To have it on from the start: --lan on" : "Only this PC can use the model and this page.");
+  put($("lan-about"), s.login ? "With LAN access, every device in your network can use the model and this page if it knows the key. Nothing is encrypted. Windows may ask once whether to allow it."
+    : "With LAN access, every device in your network can use the model and this page, without password or encryption: it can also delete models and read your chats. To ask for a key first, start Pyroclast with --api-key. Windows may ask once whether to allow it.");
+}
 function showAddresses(urls) {
   const at = $("lan-address-list"), key = urls.join("|");
   if (at.dataset.key === key) return;
   at.dataset.key = key;
   if (!urls.length) { at.replaceChildren(el("li", "dim", "LAN IP not found.")); return; }
   at.replaceChildren(...urls.map(url => {
-    const copy = button("Copy", "small", () => {});
-    copy.onclick = async () => {
-      try { await navigator.clipboard.writeText(url); put(copy, "Copied"); setTimeout(() => put(copy, "Copy"), 1500); }
+    const copied = button("Copy", "small", () => {});
+    copied.onclick = async () => {
+      try { await copy(url); put(copied, "Copied"); setTimeout(() => put(copied, "Copy"), 1500); }
       catch (e) { complain("The browser does not let this page copy. Mark the text and press Ctrl+C."); }
     };
-    return el("li", "", el("code", "", url), copy);
+    return el("li", "", el("code", "", url), copied);
   }));
 }
 $("lan-toggle").onclick = () => act($("lan-toggle"), async () => {
   const m = modelOf(state);
-  if (!m) return;
+  if (!m && !state.served) return;
   const on = $("lan-panel").classList.contains("live");
-  await post("/api/lan", { id: m.id, on: !on });
+  await post("/api/lan", { id: m && m.id, on: !on });
   await loadNetwork();
   await loadModels();
   await look();
 });
+$("logout").onclick = () => act($("logout"), async () => { await post("/api/logout"); location.reload(); });
 $("stop").onclick = () => act($("stop"), () => post("/api/stop"));
 $("away").onclick = () => act($("away"), () => post("/api/stop"));
 

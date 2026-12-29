@@ -24,7 +24,7 @@ pub enum Do { Start(Box<Start>, Sender<Result<(), String>>), Stop(Sender<Result<
 const LAST: usize = 14; // lines of the log that are shown when it has crashed
 
 /// Options after `serve --ui` that are about this PC and the server, not about one model: they hold for every model that is started on the page.
-const FOR_ALL: [&str; 5] = ["gpu", "hosts", "simd", "slot-save-path", "tailscale"];
+const FOR_ALL: [&str; 6] = ["gpu", "hosts", "progress", "simd", "slot-save-path", "tailscale"];
 /// What the engine is started with. What was typed holds for the model it was typed for; what is chosen on the page counts more, once the page starts it.
 fn arguments(typed: &Typed, what: &Start, chosen: &settings::Chosen) -> Vec<String> {
     let named = !typed.id.is_empty() && what.id == typed.id;
@@ -108,7 +108,10 @@ fn start(ui: &Ui, what: Start, note: String, child: &mut Option<Child>, told: &m
     // PYROCLAST_UI_ENGINE: another program in place of this one, its words separated by |, for tests without a graphics card
     let other = std::env::var("PYROCLAST_UI_ENGINE").unwrap_or_default();
     let mut c = if other.is_empty() { Command::new(std::env::current_exe().map_err(|e| e.to_string())?) } else { let mut w = other.split('|'); let mut c = Command::new(w.next().unwrap_or_default()); c.args(w); c };
-    c.args(arguments(&ui.typed, &what, &settings::load(&ui.root, &what.key)));
+    let mut chosen = settings::load(&ui.root, &what.key);
+    if ui.served() { chosen.retain(|c| c.0 != "lan"); c.env(crate::server::BEHIND, "1"); } // the network is our business then
+    if let Some(k) = &ui.key { c.env("PYROCLAST_API_KEY", k.text()); } // not among the options, which every user of this PC can see
+    c.args(arguments(&ui.typed, &what, &chosen));
     if ui.engine != super::PORTS { c.args(["--port", &ui.engine.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",")]); }
     if !ui.served() { c.current_dir(&ui.root); } // else paths that were typed mean the folder we were started in
     c.stdin(Stdio::null()).stdout(out).stderr(err);
