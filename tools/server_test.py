@@ -18,13 +18,17 @@ def collect_calls(out, deltas):
         i = x.get("index") or 0
         while len(out["calls"]) <= i:
             j = len(out["calls"])
-            out["calls"].append({"id": "", "type": "function", "index": j, "function": {"name": "", "arguments": ""}})
+            out["calls"].append({"id": "", "type": "function", "index": j, "end": None, "function": {"name": "", "arguments": ""}})
         c = out["calls"][i]
         c["id"] = x.get("id") or c["id"]
         c["type"] = x.get("type") or c["type"]
         f = x.get("function") or {}
         c["function"]["name"] += f.get("name") or ""
         c["function"]["arguments"] += f.get("arguments") or ""
+        if "end" in x: c["end"] = c["end"] is True or bool(x["end"])
+def finish_calls(out):
+    """Drop explicitly unfinished calls and keep the wire shape clean."""
+    out["calls"] = [c for c in out["calls"] if c.pop("end", None) is not False]
 def stream(body):
     r = urllib.request.Request(B + "/v1/chat/completions", json.dumps({**body, "stream": True, "stream_options": {"include_usage": True}}).encode(), {"Content-Type": "application/json"})
     out = {"text": "", "think": "", "calls": [], "finish": None, "usage": None, "timings": None, "done": False}
@@ -40,6 +44,7 @@ def stream(body):
             out["text"] += d.get("content") or ""; out["think"] += d.get("reasoning_content") or ""
             collect_calls(out, d.get("tool_calls") or [])
             out["finish"] = x["finish_reason"] or out["finish"]
+    finish_calls(out)
     return out
 u = lambda t: {"role": "user", "content": t}
 T = [{"type": "function", "function": {"name": "get_weather", "description": "Current weather of a city", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}},
@@ -63,6 +68,7 @@ def slots_test():
                     d = x["delta"]
                     if d.get("content") or d.get("reasoning_content") or d.get("tool_calls"): o["first"] = o["first"] or time.time()
                     o["text"] += d.get("content") or ""; collect_calls(o, d.get("tool_calls") or [])
+            finish_calls(o)
             o["end"] = time.time(); res[i] = o
         ts = [threading.Thread(target=run, args=(i,)) for i in range(len(jobs))]
         [t.start() for t in ts]; [t.join() for t in ts]

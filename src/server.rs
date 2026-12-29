@@ -853,6 +853,14 @@ fn call_json(index: Option<usize>, id: &str, n: usize, name: &str, args: &str) -
     format!("{{{}\"id\":\"call_{tail}-{n}\",\"type\":\"function\",\"function\":{{\"name\":{},\"arguments\":{}}}}}", index.map_or(String::new(), |i| format!("\"index\":{i},")), q(name), q(args))
 }
 
+/// Mark whether a streamed tool-call fragment completes its call. Older
+/// engines omit this field and remain whole-call compatible.
+fn with_end(mut json: String, end: bool) -> String {
+    json.pop();
+    json.push_str(if end { ",\"end\":true}" } else { ",\"end\":false}" });
+    json
+}
+
 fn progress_chunk(head: &str, p: &Progress) -> String {
     let body = format!("{{\"total\":{},\"cache\":{},\"processed\":{},\"time_ms\":{:.1}}}", p.total, p.cache, p.processed, p.time_ms);
     format!("data: {head},\"choices\":[],\"prompt_progress\":{body}}}\n\n")
@@ -879,10 +887,26 @@ fn streamed(s: &mut TcpStream, rq: &Request, b: &J, ev: &Receiver<Event>, id: &s
             match e {
                 Event::Piece(Piece::Think(t)) => o += &chunk(&format!("{{\"reasoning_content\":{}}}", q(&t)), "null", ""),
                 Event::Piece(Piece::Text(t)) => o += &chunk(&format!("{{\"content\":{}}}", q(&t)), "null", ""),
-                Event::Piece(Piece::Call { name, args }) => { if let Some(open) = open.take() { n = open + 1; } o += &chunk(&format!("{{\"tool_calls\":[{}]}}", call_json(Some(n), id, n, &name, &args)), "null", ""); n += 1; }
+                Event::Piece(Piece::Call { name, args }) => {
+                    if let Some(open) = open.take() { n = open + 1; }
+                    let json = with_end(call_json(Some(n), id, n, &name, &args), true);
+                    o += &chunk(&format!("{{\"tool_calls\":[{}]}}", json), "null", "");
+                    n += 1;
+                }
                 Event::Piece(Piece::CallDelta { name, args, end }) => match name {
-                    Some(name) => { let i = n; open = Some(i); o += &chunk(&format!("{{\"tool_calls\":[{}]}}", call_json(Some(i), id, i, &name, &args)), "null", ""); }
-                    None => { let i = open.unwrap_or(n); o += &chunk(&format!("{{\"tool_calls\":[{{\"index\":{},\"function\":{{\"arguments\":{}}}}}]}}", i, q(&args)), "null", ""); if end { n = i + 1; open = None; } }
+                    Some(name) => {
+                        let i = n;
+                        open = Some(i);
+                        let json = with_end(call_json(Some(i), id, i, &name, &args), end);
+                        o += &chunk(&format!("{{\"tool_calls\":[{}]}}", json), "null", "");
+                        if end { n = i + 1; open = None; }
+                    }
+                    None => {
+                        let i = open.unwrap_or(n);
+                        let json = format!("{{\"index\":{},\"function\":{{\"arguments\":{}}}}}", i, q(&args));
+                        o += &chunk(&format!("{{\"tool_calls\":[{}]}}", with_end(json, end)), "null", "");
+                        if end { n = i + 1; open = None; }
+                    }
                 }
                 Event::Progress(p) => {
                     // A new portion can repeat the last position; keep the stream monotonic.
@@ -944,7 +968,11 @@ fn whole(s: &mut TcpStream, rq: &Request, ev: &Receiver<Event>, id: &str, made: 
             Some(Event::Piece(Piece::Text(t))) => text += &t,
             Some(Event::Piece(Piece::Call { name, args })) => { if let Some((n, a)) = pending.take() { calls.push(call_json(None, id, calls.len(), &n, &a)); } calls.push(call_json(None, id, calls.len(), &name, &args)); }
             Some(Event::Piece(Piece::CallDelta { name, args, end })) => match name {
-                Some(name) => { if let Some((n, a)) = pending.take() { calls.push(call_json(None, id, calls.len(), &n, &a)); } pending = Some((name, args)); }
+                Some(name) => {
+                    if let Some((n, a)) = pending.take() { calls.push(call_json(None, id, calls.len(), &n, &a)); }
+                    if end { calls.push(call_json(None, id, calls.len(), &name, &args)); }
+                    else { pending = Some((name, args)); }
+                }
                 None => if let Some((_, a)) = &mut pending { *a += &args; if end { let (n, a) = pending.take().unwrap(); calls.push(call_json(None, id, calls.len(), &n, &a)); } }
             },
             Some(Event::Progress(_)) => {},
@@ -1085,10 +1113,13 @@ mod tests {
         assert_eq!(sh.prompt(), "null");
     }
 
-    #[test] fn whole_response_drops_an_unfinished_call() {
-        use super::{whole, Request};
+    fn report(finish: &'static str) -> Report {
+        Report { finish, prompt: 1, cached: 0, written: 2, thought: 0, drafted: 0, accepted: 0, read_ms: 0.0, write_ms: 0.0 }
+    }
+
+    fn chat_response(events: Vec<Event>, stream: bool) -> String {
+        use super::{streamed, whole, Request};
         use crate::json::J;
-        use crate::prompt::Piece;
         use std::io::Read;
         use std::net::{TcpListener, TcpStream};
         use std::thread;
@@ -1098,19 +1129,64 @@ mod tests {
         let request = Request { method: "POST".into(), path: "/v1/chat/completions".into(), query: String::new(), origin: None, host: "localhost".into(), keep: false, body: vec![] };
         let handle = thread::spawn(move || {
             let (mut server, _) = listener.accept().unwrap();
-            whole(&mut server, &request, &rx, "id", 1, "m").unwrap();
+            if stream { streamed(&mut server, &request, &J::Obj(vec![]), &rx, "id", 1, "m").unwrap(); }
+            else { whole(&mut server, &request, &rx, "id", 1, "m").unwrap(); }
         });
         let mut client = TcpStream::connect(address).unwrap();
-        let _ = tx.send(Event::Piece(Piece::CallDelta { name: Some("f".into()), args: "{".into(), end: false }));
-        let _ = tx.send(Event::Done(Report { finish: "length", prompt: 1, cached: 0, written: 2, thought: 0, drafted: 0, accepted: 0, read_ms: 0.0, write_ms: 0.0 }));
+        for e in events { let _ = tx.send(e); }
         drop(tx);
         let mut bytes = vec![];
         client.read_to_end(&mut bytes).unwrap();
         handle.join().unwrap();
-        let response = String::from_utf8(bytes).unwrap();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test] fn whole_response_drops_an_unfinished_call() {
+        use crate::json::J;
+        use crate::prompt::Piece;
+        let response = chat_response(vec![
+            Event::Piece(Piece::CallDelta { name: Some("f".into()), args: "{".into(), end: false }),
+            Event::Done(report("length")),
+        ], false);
         let body = response.split("\r\n\r\n").nth(1).unwrap();
         let j = J::parse(body).unwrap();
         assert!(j.get("choices").unwrap().arr()[0].get("message").unwrap().get("tool_calls").is_none());
+    }
+
+    #[test] fn whole_response_keeps_a_named_end_call_on_length() {
+        use crate::json::J;
+        use crate::prompt::Piece;
+        let response = chat_response(vec![
+            Event::Piece(Piece::CallDelta { name: Some("f".into()), args: "{}".into(), end: true }),
+            Event::Done(report("length")),
+        ], false);
+        let body = response.split("\r\n\r\n").nth(1).unwrap();
+        let j = J::parse(body).unwrap();
+        let calls = j.get("choices").unwrap().arr()[0].get("message").unwrap().get("tool_calls").unwrap().arr();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].get("function").unwrap().get("arguments").unwrap().str(), Some("{}"));
+    }
+
+    #[test] fn streamed_named_end_advances_the_index() {
+        use crate::json::J;
+        use crate::prompt::Piece;
+        let response = chat_response(vec![
+            Event::Piece(Piece::CallDelta { name: Some("f".into()), args: "{}".into(), end: true }),
+            Event::Piece(Piece::CallDelta { name: Some("g".into()), args: "{}".into(), end: true }),
+            Event::Done(report("length")),
+        ], true);
+        let mut calls = vec![];
+        for line in response.lines().filter_map(|l| l.strip_prefix("data: ")) {
+            if line == "[DONE]" { continue; }
+            let c = J::parse(line).unwrap();
+            for choice in c.get("choices").unwrap().arr() {
+                if let Some(tool_calls) = choice.get("delta").and_then(|d| d.get("tool_calls")) { calls.extend(tool_calls.arr().iter().cloned()); }
+            }
+        }
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].get("index").and_then(|x| x.num()), Some(0.0));
+        assert_eq!(calls[1].get("index").and_then(|x| x.num()), Some(1.0));
+        assert!(calls.iter().all(|c| c.get("end").is_some_and(|e| e.is_true())));
     }
     #[test]
     fn progress_callback_accumulates_processing_time() {

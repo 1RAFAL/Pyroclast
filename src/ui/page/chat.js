@@ -578,7 +578,7 @@ async function answer() {
     const r = await fetch("/api/chat", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal: stop.signal });
     if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.error && (j.error.message || j.error) || `The model did not answer (${r.status}).`); }
     const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
-    let rest = "", ended = false, finish = null;
+    let rest = "", ended = false;
     for (;;) {
       const { value, done } = await reader.read();
       if (done) break;
@@ -591,15 +591,15 @@ async function answer() {
         const j = JSON.parse(d);
         if (j.error) throw new Error(j.error.message || j.error);
         const p = j.prompt_progress, c = j.choices && j.choices[0];
-        if (c && c.finish_reason) finish = c.finish_reason;
         if (p) a.reads = [p.processed, p.total, p.cache, p.time_ms / 1000];
         if (c && c.delta) {
           if (c.delta.reasoning_content) { began = began || performance.now(); a.reasoning_content += c.delta.reasoning_content; }
           if (c.delta.content) { thought(); a.content += c.delta.content; }
           for (const x of c.delta.tool_calls || []) { // an engine may send a call in pieces
             thought();
-            const k = calls[x.index || 0] = calls[x.index || 0] || { id: "", name: "", args: "" }, f = x.function || {};
+            const k = calls[x.index || 0] = calls[x.index || 0] || { id: "", name: "", args: "", end: undefined }, f = x.function || {};
             k.id = x.id || k.id; k.name += f.name || ""; k.args += f.arguments || "";
+            if (x.end !== undefined) k.end = k.end === true || x.end;
           }
         }
         const t = j.timings, long = t ? (t.cache_n || 0) + t.prompt_n + t.predicted_n : 0;
@@ -609,9 +609,9 @@ async function answer() {
     }
     thought();
     if (!ended) throw new Error("The answer ended early. The Status page says whether the model is still running.");
-    // A length-limited answer can leave the last call with partial arguments.
-    if (finish === "length") return [];
-    return calls.filter(c => c && c.name);
+    // Only execute calls the server marked complete. Older engines do not send
+    // `end`; their whole calls still go through lookUp's JSON validation.
+    return calls.filter(c => c && c.name && c.end !== false);
   };
   try {
     for (let done = 0, extra = 0; ;) {
