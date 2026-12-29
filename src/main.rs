@@ -62,7 +62,7 @@ const USAGE: &str = "Pyroclast - NemoChonk Nano 95B, Qwen4 35B-A3B or Muse Glimm
   pyroclast probe                                                    hardware checks, no model needed
   pyroclast --version                                                which version this is
 
-Common: --model nemochonk|qwen4|muse|DIR  --ple FILE (Qwen4: n-gram table from a separate GGUF)  --ctx N (longest chat in tokens; without it what the model was made for, if it fits)  --chunk 16384  --reserve GIB (VRAM left for others)  --swaps 16 (8-bit Qwen4: 32)  --guess N (most tokens guessed per pass: 5 for Qwen, otherwise 3; 0 = off)  --draft DIR|off (draft head or draft model)
+Common: --model nemochonk|qwen4|muse|DIR  --ple FILE (Qwen4: n-gram table from a separate GGUF)  --lora FILE (Muse: GGUF LoRA adapter)  --lora-scale F (default 1; 0 = off)  --ctx N (longest chat in tokens; without it what the model was made for, if it fits)  --chunk 16384  --reserve GIB (VRAM left for others)  --swaps 16 (8-bit Qwen4: 32)  --guess N (most tokens guessed per pass: 5 for Qwen, otherwise 3; 0 = off)  --draft DIR|off (draft head or draft model)
         --gpu N (which graphics card, if there are several)  --card GIB (use no more VRAM than a card of this size has)  --ram GIB (use no more RAM than this)
         --ssd auto|on|off (whether the rarest experts may stay on the SSD: if they fit nowhere else, for a longer context too, or never)
         --table auto|ram|disk (Qwen4: whether its word table for the layers lies in RAM or stays on the SSD)
@@ -217,11 +217,26 @@ fn table_fits(g: &gguf::Gguf) -> bool {
 fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     let t0 = Instant::now();
     cpu::choose(a.str("simd"))?;
+    if a.str("lora").is_none() && a.str("lora-scale").is_some() { return Err("--lora-scale needs --lora FILE".into()); }
+    let lora_scale = match a.str("lora") {
+        Some(_) => {
+            let s: f32 = a.num("lora-scale", 1.0f32)?;
+            if !s.is_finite() || s < 0.0 { return Err("--lora-scale must be non-negative and finite".into()); }
+            Some(s)
+        }
+        None => None,
+    };
     let (prefill_cpu_cost, prefill_cpu_cost_1k) = prefill_cost(a)?;
     // whoever sets the cost by hand means it relative to the estimate itself
     let cpu_pace = ["prefill-cpu-cost", "prefill-cpu-cost-1k"].iter().any(|k| a.str(k).is_some()).then_some((1.0, 1.0));
     let mut g = gguf::Gguf::open(&model_dir(a)?)?;
     let tk = tok::Tokenizer::load(&g)?;
+    if a.str("lora").is_some() && tk.family != tok::Family::Muse { return Err("--lora is only for Muse Glimmer 1.5".into()); }
+    let lora_file = a.str("lora").map(str::to_string);
+    let lora_prepared = match (lora_file.as_deref(), lora_scale) {
+        (Some(file), Some(scale)) if scale > 0.0 => Some(muse::lora::Lora::prepare(std::path::Path::new(file), scale)?),
+        _ => None,
+    };
     let (qwen, deepseek) = (tk.family == tok::Family::Qwen, tk.family == tok::Family::DeepSeek);
     if let Some(file) = a.str("ple") {
         if !qwen && !deepseek { return Err("--ple is only for Qwen4 and DeepSeek models".into()); }
@@ -289,7 +304,14 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     show("with the weights", vram);
     eprintln!("  weights loaded after {:.1} s ({:.2} GiB in VRAM)", t0.elapsed().as_secs_f32(), vram as f64 / (1u64 << 30) as f64);
     // What the experts may take: without --ram all that is free now, less what Windows and the picture reader need.
-    *keep::FILES.lock().unwrap() = g.paths.iter().chain(&drafts).cloned().collect();
+    let mut files: Vec<PathBuf> = g.paths.iter().chain(&drafts).cloned().collect();
+    if lora_prepared.is_some() {
+        if let Some(file) = &lora_file {
+            let path = PathBuf::from(file);
+            if !files.contains(&path) { files.push(path); }
+        }
+    }
+    *keep::FILES.lock().unwrap() = files;
     let host = match &m { Loaded::N(m) => m.host, Loaded::Q(m) => m.host, Loaded::F(m) => m.host, Loaded::M(m, d) => m.table_bytes + d.as_ref().map_or(0, |d| d.host), Loaded::D(m) => m.host };
     let gib = |x: f64| (x * (1u64 << 30) as f64) as usize;
     let ram = match a.str("ram") { Some(_) => Some(gib(a.num("ram", 0.0)?).saturating_sub(host)), None => win::free_ram().map(|n| n.saturating_sub(ram_left(a))) };
@@ -306,7 +328,22 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
         slots: a.num("slots", 1usize)?.clamp(1, server::MOST_SLOTS), kv_spill: (kv_spill_gib * (1u64 << 30) as f64) as usize, kv_window: a.num("kv-window", 0usize)?,
     };
     let chunk = opt.chunk;
-    let mut e: Box<dyn Engine> = match m { Loaded::N(m) => Box::new(nemochonk::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, dg.as_ref(), 16, n, d, k))?), Loaded::Q(m) => Box::new(qwen4::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, dg.as_ref(), 16, n, d, k))?), Loaded::F(m) => Box::new(flash::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, dg.as_ref(), 16, n, d, k))?), Loaded::M(m, d) => Box::new(muse::engine::Engine::new(m, d, opt)?), Loaded::D(m) => Box::new(deepseek::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, 16, n, d, k))?) };
+    let mut e: Box<dyn Engine> = match m { Loaded::N(m) => Box::new(nemochonk::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, dg.as_ref(), 16, n, d, k))?), Loaded::Q(m) => Box::new(qwen4::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, dg.as_ref(), 16, n, d, k))?), Loaded::F(m) => Box::new(flash::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, dg.as_ref(), 16, n, d, k))?), Loaded::M(m, d) => {
+        let lora = match (&lora_file, lora_prepared) {
+            (Some(file), Some(p)) => {
+                let l = muse::lora::Lora::upload(p)?;
+                eprintln!("  LoRA adapter: {file} (rank {}, scale {:.2})", muse::lora::RANK, l.scale);
+                Some(l)
+            }
+            (Some(file), None) => {
+                eprintln!("  LoRA adapter: {file} (off: --lora-scale 0)");
+                None
+            }
+            _ => None,
+        };
+        Box::new(muse::engine::Engine::new(m, d, opt, lora)?)
+    }
+    Loaded::D(m) => Box::new(deepseek::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, 16, n, d, k))?) };
     pins::ready();
     e.set_usual(tk.usual());
     show("with the engine", e.vram_bytes());

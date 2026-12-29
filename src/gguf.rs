@@ -205,6 +205,10 @@ pub fn table_near(dir: &Path) -> Option<PathBuf> {
 /// Files that lie beside a model without being part of it: draft models and picture readers.
 pub fn is_draft(name: &str) -> bool { let n = name.to_lowercase(); n.starts_with("mtp") || n.starts_with("dspark") || n.starts_with("dflash") || n.ends_with("-dflash.gguf") }
 pub fn is_companion(name: &str) -> bool { is_draft(name) || name.to_lowercase().contains("mmproj") }
+/// A LoRA or other adapter file, not a model or a model shard.
+fn is_adapter(path: &Path) -> bool {
+    open_one(path).is_ok_and(|(_, meta, _)| matches!(meta.get("general.type"), Some(Value::Str(t)) if t.as_slice() == b"adapter"))
+}
 /// A draft model (or a picture reader) for the model in `dir`: a file whose name `is` one, in that folder or, if there is none, in the folder of another model
 /// that lies in the same `models` folder and that `fits`. Finetunes rarely come with one, and that of the model they were made from still
 /// guesses well. What it guesses is checked, so it changes how fast the text comes and not the text.
@@ -237,6 +241,7 @@ fn shards(path: &Path) -> Result<Vec<PathBuf>, String> {
         .filter(|p| match key { Some(k) => shard_key(p) == Some(k), None => !ple_only(p) }).collect();
     if key.is_none() && v.iter().any(|p| !is_companion(&name_of(p))) {
         v.retain(|p| !is_companion(&name_of(p)));
+        v.retain(|p| !is_adapter(p));
     }
     v.sort();
     if v.is_empty() { Err(format!("no .gguf file in {}", dir.display())) } else { Ok(v) }
