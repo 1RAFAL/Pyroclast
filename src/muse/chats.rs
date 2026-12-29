@@ -257,7 +257,8 @@ impl Engine {
         if !busy.is_empty() && taken + need > self.ctx { return None; }
         let free: Vec<usize> = (0..self.chats.len()).filter(|i| !busy.contains(i)).collect();
         // the slot whose chat goes on here, or an empty one, or the one that has been idle longest
-        let on = free.iter().copied().filter(|&i| { let k = self.keeps(i, ids); k > 0 && k >= self.chat(i).0.len() / 4 * 3 }).max_by_key(|&i| self.keeps(i, ids));
+        // A prompt that has all of a chat's last one goes on with it, however long the answer was: thoughts are not in the next prompt.
+        let on = free.iter().copied().filter(|&i| { let (k, (t, m, _)) = (self.keeps(i, ids), self.chat(i)); k > 0 && (k >= t.len() / 4 * 3 || m.last().is_some_and(|m| k >= m.pos)) }).max_by_key(|&i| self.keeps(i, ids));
         let i = on.or_else(|| free.iter().copied().find(|&i| self.chat(i).0.is_empty())).or_else(|| free.iter().copied().min_by_key(|&i| self.chats[i].used))?;
         // it may also be longer than what goes on from it, and too long for the room there is: then only the part that fits comes back
         if !self.chat(i).0.is_empty() && (on.is_none() || taken + self.wants(i) > self.ctx) { self.empty(i); }
