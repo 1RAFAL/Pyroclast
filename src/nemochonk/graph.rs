@@ -203,9 +203,9 @@ impl SpillKernels {
 kernels! {
     d_few d_wide p_wide d_embed d_route d_table
     d_merge d_merge_ahead d_gdp p_gemm p_gemm_act p_gate p_route p_expert1 p_expert2 p_expert1_wide p_expert2_wide p_merge p_conv p_gdp p_gdp_blocks p_gdp_scan p_gdp_exact p_attn_exact p_gdp_norm d_attn_prep p_attn_prep d_idx_norm
-    p_idx_norm p_idx_score p_idx_tiles p_sift_few p_sift_floor p_sift p_sift_best p_dot_tiles t_row a_dot a_soft a_val d_attn_sum p_attn_sum t_hist t_pick t_count t_emit v_put s_adjust s_max s_gum s_sum s_pick d_token
+    p_idx_norm p_idx_score p_idx_tiles p_sift_few p_sift_floor p_sift p_sift_best p_dot_tiles t_row a_dot a_soft a_soft_short a_val d_attn_sum p_attn_sum t_hist t_pick t_count t_emit v_put s_adjust s_max s_gum s_sum s_pick d_token
     d_copy d_flag d_stamp m_norm m_norm_many m_norm_half m_sum m_pick d_planes d_signs d_finalists m_pick_final
-    c_gdp c_attn_prep c_dot c_soft c_val c_attn_sum
+    c_gdp c_attn_prep c_dot c_soft c_soft_short c_val c_attn_sum
     d_attn_prep_i8 p_attn_prep_i8 a_dot_i8 a_val_i8 p_dot_tiles_i8 p_attn_exact_i8
     d_attn_prep_k6 p_attn_prep_k6 a_dot_k6 a_val_k6 p_dot_tiles_k6 p_attn_exact_k6
     d_attn_prep_q4 p_attn_prep_q4 a_dot_q4 a_val_q4 p_dot_tiles_q4 p_attn_exact_q4
@@ -225,6 +225,9 @@ impl Kernels {
 
 // Decode kernels that exist once per number of tokens in the pass; index with T - 1.
 batch_kernels! { d_choose d_gemv_768 d_gemv_1536 d_gemv_3072 d_gemv_3072_act d_gemv_4096 d_gemv_6144 d_gemv_12288 d_router d_ffn1 d_ffn2 d_idx_score d_gdp_beside d_prep_beside c_gdp_beside c_prep_beside d_idx_score_l d_beside }
+/// Short attention rows use a 32-thread softmax; it gives the same bits as the 256-thread one for up to 256 keys.
+fn soft_launch(k: &Kernels, keys: usize) -> (Kernel, u32) { if keys <= 256 { (k.a_soft_short, 32) } else { (k.a_soft, 256) } }
+fn chats_soft_launch(k: &Kernels, keys: usize) -> (Kernel, u32) { if keys <= 256 { (k.c_soft_short, 32) } else { (k.c_soft, 256) } }
 
 /// How prompts are read: PYROCLAST_PROMPT = fp32 (token by token, without the matrix units) or exact (the recurrence and the
 /// attention in f64, slow), both for measuring; otherwise the matrix units.
@@ -826,7 +829,7 @@ pub fn chats_test() -> Result<(), String> {
     let dl = up(lists.as_ptr() as _, lists.len() * 4);
     let mut bad = vec![];
     // rows and positions of the chats; one ends right before positions have to be chosen
-    let mixes: [&[(usize, usize)]; 5] = [&[(1, 5), (1, LONG)], &[(3, 5), (1, LONG), (2, TOPN - 2)], &[(1, LONG), (4, 100), (1, 0), (2, LONG + 7)], &[(4, 700), (4, LONG)], &[(1, 0), (1, 1), (1, 2047), (1, 2048), (1, LONG), (1, 9), (1, 4000), (1, 31)]];
+    let mixes: [&[(usize, usize)]; 6] = [&[(1, 5), (1, LONG)], &[(3, 5), (1, LONG), (2, TOPN - 2)], &[(1, LONG), (4, 100), (1, 0), (2, LONG + 7)], &[(4, 700), (4, LONG)], &[(1, 0), (1, 1), (1, 2047), (1, 2048), (1, LONG), (1, 9), (1, 4000), (1, 31)], &[(1, 5), (2, 100), (4, 250)]];
     for chats in mixes {
         let n: usize = chats.iter().map(|c| c.0).sum();
         let first: Vec<usize> = std::iter::once(0).chain(chats.iter().scan(0, |a, c| { *a += c.0; Some(*a) })).collect();
@@ -848,8 +851,10 @@ pub fn chats_test() -> Result<(), String> {
                 let mut c = AttnChats { a, kv: std::array::from_fn(|i| rows.get(i).map_or(0, |r| r.0)), pos: std::array::from_fn(|i| rows.get(i).map_or(0, |r| r.1)) };
                 s.launch(k("c_attn_prep"), (n as u32, 1), 256, &c);
                 c.a.list = dl;
-                let e = keys_seen(chats.iter().map(|c| c.0 + c.1).max().unwrap());
-                for (name, g, th) in [("c_dot", e, 32), ("c_soft", 16, 256), ("c_val", e, 32), ("c_attn_sum", 16, 256)] { s.launch(k(name), (g, n as u32), th, &c); }
+                let end = chats.iter().map(|c| c.0 + c.1).max().unwrap();
+                let e = keys_seen(end);
+                let (soft, soft_threads) = if end <= 256 { ("c_soft_short", 32) } else { ("c_soft", 256) };
+                for (name, g, th) in [("c_dot", e, 32), (soft, 16, soft_threads), ("c_val", e * 4, 32), ("c_attn_sum", 16, 256)] { s.launch(k(name), (g, n as u32), th, &c); }
             } else {
                 for (i, &(t, pos)) in chats.iter().enumerate() {
                     let r = first[i];
@@ -859,7 +864,7 @@ pub fn chats_test() -> Result<(), String> {
                     s.launch(k("d_attn_prep"), (t as u32, 1), 256, &a);
                     if pos >= TOPN { a.list = at(dl, TOPN * 4); }
                     let e = keys_seen(pos + t);
-                    for (name, g, th) in [("a_dot", e, 32), ("a_soft", 16, 256), ("a_val", e, 32), ("d_attn_sum", 16, 256)] { s.launch(k(name), (g, t as u32), th, &a); }
+                    for (name, g, th) in [("a_dot", e, 32), ("a_soft", 16, 256), ("a_val", e, 32), ("d_attn_sum", 16, 256)] { let g = if name == "a_val" { g * 4 } else { g }; s.launch(k(name), (g, t as u32), th, &a); }
                 }
             }
             s.sync();
@@ -1445,7 +1450,7 @@ pub fn spill_test() -> Result<(), String> {
     let a_sw = AttnAS { dots: dw_a, ..a_s };
     s.zero(part_n, at * chunks * AH * AD * 4);
     s.zero(part_s, at * chunks * AH * AD * 4);
-    s.launch(k("a_val"), g, 32, &a_nw);
+    s.launch(k("a_val"), (g.0 * 4, g.1), 32, &a_nw);
     s.launch(k("a_val_s"), g, 32, &a_sw);
     s.sync();
     check("a_val", part_n, part_s, at * chunks * AH * AD * 4)?;
@@ -1694,21 +1699,22 @@ impl Engine {
                     let g = groups(end.min(TOPN), 32);
                     // a_dot's results do not depend on its chunk; a_val's do, its chunks are sums of their own
                     let (gd, dot) = (groups(end.min(TOPN), DOTS), AttnA { chunk: DOTS as i32, ..t });
+                    let (soft, soft_threads) = soft_launch(&k, end);
                     if let Some(l) = less {
                         s.launch(l.dot, (gd, tn), 32, &self.less_args(dot));
-                        s.launch(k.a_soft, (16, tn), 256, &t);
+                        s.launch(soft, (16, tn), soft_threads, &t);
                         s.launch(l.val, (g, tn), 32, &self.less_args(t));
                         s.launch(k.d_attn_sum_back, (16, tn), 256, &t);
                     } else if let Some(sk) = self.sk {
                         let ts = self.spill_args(t);
                         s.launch(sk.a_dot_s, (gd, tn), 32, &self.spill_args(dot));
-                        s.launch(k.a_soft, (16, tn), 256, &t);
+                        s.launch(soft, (16, tn), soft_threads, &t);
                         s.launch(sk.a_val_s, (g, tn), 32, &ts);
                         s.launch(k.d_attn_sum, (16, tn), 256, &t);
                     } else {
                         s.launch(k.a_dot, (gd, tn), 32, &dot);
-                        s.launch(k.a_soft, (16, tn), 256, &t);
-                        s.launch(k.a_val, (g, tn), 32, &t);
+                        s.launch(soft, (16, tn), soft_threads, &t);
+                        s.launch(k.a_val, (g * 4, tn), 32, &t);
                         s.launch(k.d_attn_sum, (16, tn), 256, &t);
                     }
                     self.gemv(&a.out, sc.o, sc.um, n);
@@ -1770,9 +1776,10 @@ impl Engine {
             c.a.list = sc.list;
         }
         let g = groups(end.min(TOPN), 32);
+        let (soft, soft_threads) = chats_soft_launch(&k, end);
         s.launch(k.c_dot, (g, tn), 32, &c);
-        s.launch(k.c_soft, (16, tn), 256, &c);
-        s.launch(k.c_val, (g, tn), 32, &c);
+        s.launch(soft, (16, tn), soft_threads, &c);
+        s.launch(k.c_val, (g * 4, tn), 32, &c);
         s.launch(k.c_attn_sum, (16, tn), 256, &c);
     }
     /// Shows the draft head `n` new pairs: the tokens at `ids` and the hidden states (at `hs`) of the tokens before them.
@@ -1813,9 +1820,10 @@ impl Engine {
         let keys = (at + n).min(SEEN);
         let a = AttnA { q: row(sc.aq, 4096), pos: keys as i32 - 1, t: 1, ..self.draft_attn(d, 0, 1) };
         let g = groups(keys, 32);
+        let (soft, soft_threads) = soft_launch(&k, keys);
         s.launch(k.a_dot, (groups(keys, DOTS), 1), 32, &AttnA { chunk: DOTS as i32, ..a });
-        s.launch(k.a_soft, (16, 1), 256, &a);
-        s.launch(k.a_val, (g, 1), 32, &a);
+        s.launch(soft, (16, 1), soft_threads, &a);
+        s.launch(k.a_val, (g * 4, 1), 32, &a);
         s.launch(k.d_attn_sum, (16, 1), 256, &a);
         self.gemv(&d.attn.out, sc.o, sc.um, 1);
         let q = &d.moe;
@@ -1926,7 +1934,7 @@ impl Engine {
         t("attention projection", 8, a.proj.bytes(), &|| self.gemv(&a.proj, sc.xa, sc.proj, 1));
         t("attention output", 8, a.out.bytes(), &|| self.gemv(&a.out, sc.o, sc.um, 1));
         t("indexer score + top 2048", 8, 0, &|| { s.launch(self.kt.d_idx_score[0], (32, 1), 32, &AttnA { x: sc.iq, ..at }); self.top(sc.score, sc.list, 4096, 4096, 1, 1); });
-        t("dot + softmax + values", 8, 0, &|| { s.launch(k.a_dot, (64, 1), 32, &AttnA { list: sc.list, ..at }); s.launch(k.a_soft, (16, 1), 256, &at); s.launch(k.a_val, (64, 1), 32, &AttnA { list: sc.list, ..at }); s.launch(k.d_attn_sum, (16, 1), 256, &at); });
+        t("dot + softmax + values", 8, 0, &|| { s.launch(k.a_dot, (64, 1), 32, &AttnA { list: sc.list, ..at }); s.launch(k.a_soft, (16, 1), 256, &at); s.launch(k.a_val, (64 * 4, 1), 32, &AttnA { list: sc.list, ..at }); s.launch(k.d_attn_sum, (16, 1), 256, &at); });
         t("dense up", 4, du.bytes(), &|| s.launch(self.kt.d_gemv_3072_act[0], (groups(du.n, 4), 1), 96, &Gemv { w: du.w, s: du.s, x: sc.xr, y: sc.hid, rows: du.n as i32 }));
         t("dense down", 4, dd.bytes(), &|| self.gemv(&dd, sc.hid, sc.us, 1));
         t("output head", 1, m.head.bytes(), &|| self.gemv(&m.head, sc.xa, sc.vocab, 1));
@@ -2276,10 +2284,11 @@ impl Engine {
                 else { s.launch(k.p_attn_exact, (16, c as u32), 256, &t); }
                 continue;
             }
+            let (soft, soft_threads) = soft_launch(&k, last);
             if let Some(l) = less {
                 s.launch(if tiles { l.tiles } else { l.dot }, g, 32, &self.less_args(t));
                 self.stamp("attention, keys");
-                s.launch(k.a_soft, (16, c as u32), 256, &t);
+                s.launch(soft, (16, c as u32), soft_threads, &t);
                 s.launch(l.val, g, 32, &self.less_args(t));
                 s.launch(k.p_attn_sum_back, (16, c as u32), 256, &t);
                 self.stamp("attention, softmax and values");
@@ -2287,15 +2296,15 @@ impl Engine {
                 let ts = self.spill_args(t);
                 s.launch(if tiles { sk.p_dot_tiles_s } else { sk.a_dot_s }, g, 32, &ts);
                 self.stamp("attention, keys");
-                s.launch(k.a_soft, (16, c as u32), 256, &t);
+                s.launch(soft, (16, c as u32), soft_threads, &t);
                 s.launch(sk.a_val_s, g, 32, &ts);
                 s.launch(k.p_attn_sum, (16, c as u32), 256, &t);
                 self.stamp("attention, softmax and values");
             } else {
                 s.launch(if tiles { k.p_dot_tiles } else { k.a_dot }, g, 32, &t);
                 self.stamp("attention, keys");
-                s.launch(k.a_soft, (16, c as u32), 256, &t);
-                s.launch(k.a_val, g, 32, &t);
+                s.launch(soft, (16, c as u32), soft_threads, &t);
+                s.launch(k.a_val, (g.0 * 4, g.1), 32, &t);
                 s.launch(k.p_attn_sum, (16, c as u32), 256, &t);
                 self.stamp("attention, softmax and values");
             }

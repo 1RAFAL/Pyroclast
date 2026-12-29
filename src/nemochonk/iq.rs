@@ -78,7 +78,14 @@ pub unsafe fn expert(e: *const u8, kind: usize, lat: &[*const f32], out: &[*mut 
     if t1 != MXFP4 { many(t1, Matrix::new(t1, w1, N), L, 0, I, lat, &mid); }
     else if wide() { avx512::gemm::<24>(w1, w1.add(W_NIB), lat, I, &mid) } else { avx2::gemm::<24>(w1, w1.add(W_NIB), lat, I, &mid) }
     for m in &mid { activate(*m, I); }
-    if t2 == MXFP4 { for q in 0..PIECES { for (m, o) in mid.iter().zip(out) { experts::layer2(w2.wrapping_sub(W_NIB + W_SCL), *m, q, *o); } } return; }
+    if t2 == MXFP4 {
+        let base = w2.wrapping_sub(W_NIB + W_SCL);
+        let mids: Vec<*const f32> = mid.iter().map(|&m| m as *const f32).collect();
+        let mut cols: Vec<experts::Columns> = (0..mid.len()).map(|_| experts::Columns::empty()).collect();
+        for (c, m) in cols.iter_mut().zip(&mid) { c.build(*m); }
+        experts::second_all(base, &mids, &cols, out);
+        return;
+    }
     many(t2, Matrix::new(t2, w2, N), I, 0, L, &mid.iter().map(|&m| m as _).collect::<Vec<*const f32>>(), out);
 }
 

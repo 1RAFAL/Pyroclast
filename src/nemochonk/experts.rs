@@ -34,6 +34,26 @@ pub const TIMED: (f64, f64) = (38.2, 133.0);
 /// The same for i-quants, on a Ryzen 7 5800X3D (8 cores, AVX2).
 pub const IQ_COST: (f64, f64) = (120.0, 19.0);
 pub const IQ_TIMED: (f64, f64) = (140.0, 740.0);
+/// The nonzero columns of one token's activation, built once and reused for all six pieces of the second layer.
+#[repr(align(64))]
+pub struct Columns { list: [std::mem::MaybeUninit<i32>; I + 16], n: usize }
+impl Columns {
+    pub fn empty() -> Columns { Columns { list: std::array::from_fn(|_| std::mem::MaybeUninit::uninit()), n: 0 } }
+    pub unsafe fn build(&mut self, inter: *const f32) {
+        let list = self.list.as_mut_ptr() as *mut i32;
+        self.n = if wide() { avx512::columns(inter, list) } else { avx2::columns(inter, list) };
+    }
+    pub fn at(&self) -> *const i32 { self.list.as_ptr() as *const i32 }
+    pub fn len(&self) -> usize { self.n }
+}
+/// Piece `q` of the second layer: rows q * 128 .. + 128, with columns built once per token.
+pub unsafe fn layer2_cols(e: *const u8, inter: *const f32, cols: &Columns, q: usize, out: *mut f32) {
+    if wide() { avx512::layer2_cols(e, inter, cols.at(), cols.len(), q, out) } else { avx2::layer2_cols(e, inter, cols.at(), cols.len(), q, out) }
+}
+/// All six pieces of the second layer for the tokens that share an expert, with columns built once per token.
+pub unsafe fn second_all(e: *const u8, mid: &[*const f32], cols: &[Columns], out: &[*mut f32]) {
+    for q in 0..PIECES { for ((m, o), c) in mid.iter().zip(out).zip(cols) { layer2_cols(e, *m, c, q, *o); } }
+}
 /// Piece `q` of the second layer: rows q * 128 .. + 128. Reads only the columns whose input is not zero.
 pub unsafe fn layer2(e: *const u8, inter: *const f32, q: usize, out: *mut f32) { if wide() { avx512::layer2(e, inter, q, out) } else { avx2::layer2(e, inter, q, out) } }
 /// The same for the tokens that share an expert while writing, one after the other.
@@ -91,12 +111,37 @@ pub unsafe fn expert(e: *const u8, lat: &[*const f32], out: &[*mut f32], tmp: &m
     let mid: Vec<*mut f32> = (0..lat.len()).map(|t| base.add(t * I)).collect();
     if wide() { avx512::gemm::<24>(e, e.add(W_NIB), lat, I, &mid); for m in &mid { avx512::act(*m, I); } }
     else { avx2::gemm::<24>(e, e.add(W_NIB), lat, I, &mid); for m in &mid { avx2::act(*m, I); } }
-    for q in 0..PIECES { for (m, o) in mid.iter().zip(out) { layer2(e, *m, q, *o); } }
+    let mut cols: Vec<Columns> = (0..mid.len()).map(|_| Columns::empty()).collect();
+    for (c, m) in cols.iter_mut().zip(&mid) { c.build(*m); }
+    second_all(e, &mid.iter().map(|&m| m as *const f32).collect::<Vec<_>>(), &cols, out);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn shared_columns_match_each_piece() {
+        let mut x = 24680u64;
+        let mut rnd = || { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x };
+        let src: Vec<u8> = (0..W_SCL * 17).map(|i| if i % 17 == 0 { 110 + (rnd() % 12) as u8 } else { rnd() as u8 }).collect();
+        #[repr(align(64))] #[derive(Clone)] struct A([u8; 64]);
+        let mut e = vec![A([0; 64]); SLOT / 64];
+        let p = e.as_mut_ptr() as *mut u8;
+        unsafe { pack2(src.as_ptr(), p.add(W_NIB + W_SCL), 0..PIECES) };
+        for seed in 0..3 {
+            let inter: Vec<f32> = (0..I).map(|_| if rnd() % (3 + seed) == 0 { (rnd() % 1000) as f32 / 100.0 } else { 0.0 }).collect();
+            let mut cols = Columns::empty();
+            unsafe { cols.build(inter.as_ptr()) };
+            assert_eq!(cols.len(), inter.iter().filter(|&&v| v != 0.0).count());
+            for q in 0..PIECES {
+                let (mut one, mut shared) = (vec![0f32; L], vec![0f32; L]);
+                unsafe {
+                    layer2(p, inter.as_ptr(), q, one.as_mut_ptr());
+                    layer2_cols(p, inter.as_ptr(), &cols, q, shared.as_mut_ptr());
+                }
+                assert_eq!(one.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), shared.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "piece {q}, seed {seed}");
+            }
+        }
+    }
     #[test] fn second_layer_by_columns() {
         let mut x = 12345u64;
         let mut rnd = || { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x };
