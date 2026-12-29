@@ -1114,6 +1114,26 @@ mod tests {
             }
         }
     }
+    /// Muse's own words, after a prompt as the server makes it. Needs a Muse model's tokenizer: PYROCLAST_MODEL.
+    #[test] #[ignore] fn muse_ends_real_thoughts() {
+        use tok::muse::*;
+        let g = crate::gguf::Gguf::open(std::path::Path::new(&std::env::var("PYROCLAST_MODEL").unwrap())).unwrap();
+        let tk = Arc::new(Tokenizer::load(&g).unwrap());
+        for tools in ["", r#","tools":[{"type":"function","function":{"name":"get_weather","parameters":{}}}]"#] {
+            let b = J::parse(&format!(r#"{{"messages":[{{"role":"user","content":"Hi"}}],"max_tokens":100{tools}}}"#)).unwrap();
+            let p = crate::prompt::build(&b, &tk, &Default::default(), None).unwrap();
+            assert!(crate::prompt::thoughts_open(&b) && !crate::muse::chat::within(&p.ids));
+            let mut r = Rules::open(tk.clone(), &p.tools, false).unwrap().answer_by(crate::prompt::thoughts_until(100));
+            for id in [tk.encode(" to=self"), vec![MESSAGE], tk.encode(" well").repeat(40)].concat().into_iter().take(36) { assert!(r.allows(id)); r.take(id); }
+            for id in [vec![END_OF_MESSAGE, START], tk.encode("assistant"), tk.encode(" to=user"), vec![MESSAGE]].concat() {
+                let ok = allowed(&mut r, tk.len());
+                println!("{:?} among {}: {:?}", String::from_utf8_lossy(tk.bytes(id)), ok.len(), ok.iter().map(|&i| String::from_utf8_lossy(tk.bytes(i)).to_string()).collect::<Vec<_>>());
+                assert!(ok.contains(&id) && ok.len() < 30 && ok.iter().all(|&i| r.allows(i)));
+                r.take(id);
+            }
+            assert_eq!(allowed(&mut r, tk.len()).len(), tk.len());
+        }
+    }
     #[test] #[ignore] fn real_words() {
         let g = crate::gguf::Gguf::open(std::path::Path::new(&std::env::var("PYROCLAST_MODEL").unwrap())).unwrap();
         let tk = Arc::new(Tokenizer::load(&g).unwrap());
