@@ -80,7 +80,7 @@ async function plan(at, ask) {
   const mine = open = { at, plan: null };
   const draw = () => { drawShop(); drawFound(); drawSteps(); };
   draw();
-  try { mine.plan = await post("/api/get/plan", ask); } catch (e) { mine.plan = { error: e instanceof TypeError ? GONE : e.message, project: ask.project || (shop.offers.find(o => o.id === ask.offer) || {}).project }; }
+  try { mine.plan = await post("/api/get/plan", ask); } catch (e) { mine.plan = { error: e instanceof TypeError ? lostIt() : e.message, project: ask.project || (shop.offers.find(o => o.id === ask.offer) || {}).project }; }
   if (open === mine) draw();
 }
 const boxAt = at => open && open.at === at ? planBox(open.plan) : null;
@@ -157,7 +157,7 @@ $("search").onsubmit = async e => {
   e.preventDefault();
   const mine = found = { order: $("order").value };
   drawFound();
-  try { mine.projects = (await post("/api/get/search", { family: $("family").value, text: $("words").value, order: mine.order })).projects; if (mine.projects.length === 1) project(mine.projects[0].id); } catch (x) { mine.error = x instanceof TypeError ? GONE : x.message; }
+  try { mine.projects = (await post("/api/get/search", { family: $("family").value, text: $("words").value, order: mine.order })).projects; if (mine.projects.length === 1) project(mine.projects[0].id); } catch (x) { mine.error = x instanceof TypeError ? lostIt() : x.message; }
   if (found === mine) drawFound();
 };
 // nothing is asked on the internet before the first search; after it, another family or order is a search of its own

@@ -24,7 +24,7 @@ function sign(name) {
 function signed(name, label, go) { const b = button("", "bare " + name, go); b.append(sign(name)); b.title = label; b.setAttribute("aria-label", label); return b; }
 for (const b of document.querySelectorAll("[data-sign]")) b.prepend(sign(b.dataset.sign));
 async function copyFrom(b, text) {
-  try { await navigator.clipboard.writeText(text); } catch (e) { return complain("The browser does not let this page copy. Mark the text and press Ctrl+C."); }
+  try { await copy(text); } catch (e) { return complain("The browser does not let this page copy. Mark the text and press Ctrl+C."); }
   b.replaceChildren(sign("did")); b.classList.add("done");
   setTimeout(() => { b.replaceChildren(sign("copy")); b.classList.remove("done"); }, 1500);
 }
@@ -66,7 +66,7 @@ function drawWelcome() {
     const begin = (head, text, go) => { const b = button("", "begin", go); b.append(el("strong", "", head), el("span", "dim", text)); return b; };
     const write = t => () => { $("text").value = t; grown(); $("text").focus(); $("text").setSelectionRange(t.length, t.length); };
     const box = el("div", "welcome");
-    if (how === "ready") box.append(el("h2", "", "What would you like to know?"), el("p", "dim", onWeb() ? `${nameNow()} runs on this PC. With Web on, it visits web pages, and the words it searches for go to DuckDuckGo. The chat itself stays here.` : `${nameNow()} runs on this PC. Nothing you write here leaves it.`), el("div", "begins",
+    if (how === "ready") box.append(el("h2", "", "What would you like to know?"), el("p", "dim", onWeb() ? `${nameNow()} runs on ${atHome ? "this PC" : location.hostname}. With Web on, it visits web pages, and the words it searches for go to DuckDuckGo. The chat itself stays ${atHome ? "here" : "there"}.` : `${nameNow()} runs on ${atHome ? "this PC. Nothing you write here leaves it." : `${location.hostname}. What you write goes there and nowhere else, and the chats are kept there.`}`), el("div", "begins",
       begin("Write a program", "Describe what it should do", write("Write a small program that ")), begin("Explain something", "In simple words", write("Explain in simple words how ")),
       begin("Ask about a file", "Code, notes or a table", () => $("pick").click()), state.pictures ? begin("Describe a picture", "Or ask what is on it", () => $("pick").click()) : begin("Improve a text", "And say what was changed", write("Improve this text and say what you changed:\n\n"))));
     else if (how === "loading") box.append(el("h2", "", "The model is loading"), el("p", "dim stage"), el("div", "bar busy", el("i")));
@@ -111,7 +111,7 @@ async function saveChat(c) {
   c.title = c.title || first.content.split("\n").find(l => l.trim()) || (first.files && first.files[0] && first.files[0].name) || "A chat";
   chats = [{ id: c.id, title: c.title.trim().slice(0, 80), time: now }, ...chats.filter(x => x.id !== c.id)];
   drawChats();
-  try { await post("/api/chats/save", { id: c.id, title: c.title, messages: c.messages.map(m => Object.fromEntries(KEPT.filter(k => m[k]).map(k => [k, m[k]]))) }); } catch (e) { complain(e instanceof TypeError ? GONE : e.message); }
+  try { await post("/api/chats/save", { id: c.id, title: c.title, messages: c.messages.map(m => Object.fromEntries(KEPT.filter(k => m[k]).map(k => [k, m[k]]))) }); } catch (e) { complain(e instanceof TypeError ? lostIt() : e.message); }
 }
 function showChat(c) {
   if (amended) amend(null);
@@ -131,13 +131,13 @@ async function openChat(id) {
     const list = await post("/api/chats/open", { id }), known = chats.find(c => c.id === id);
     const text = x => typeof x === "string" ? x : "";
     showChat({ id, title: known ? known.title : "", messages: list.filter(m => m && (m.role === "user" || m.role === "assistant")).map(m => ({ role: m.role, content: text(m.content), files: Array.isArray(m.files) ? m.files.filter(f => f && typeof f.data === "string" && typeof f.name === "string") : [], steps: savedSteps(m.steps), reasoning_content: text(m.reasoning_content), thought: +m.thought || 0, numbers: text(m.numbers), error: text(m.error), done: true })) });
-  } catch (e) { complain(e instanceof TypeError ? GONE : e.message); loadChats(); }
+  } catch (e) { complain(e instanceof TypeError ? lostIt() : e.message); loadChats(); }
 }
 async function dropChat(id) {
   if (growing && growing.home.id === id) { growing.home.gone = true; if (writing) writing.abort(); writing = growing = null; }
   if (id === chat.id) { chat.gone = true; showChat(fresh()); }
   chats = chats.filter(c => c.id !== id); drawChats();
-  try { await post("/api/chats/delete", { id }); } catch (e) { complain(e instanceof TypeError ? GONE : e.message); loadChats(); }
+  try { await post("/api/chats/delete", { id }); } catch (e) { complain(e instanceof TypeError ? lostIt() : e.message); loadChats(); }
 }
 $("earlier").onclick = () => $("earlier").setAttribute("aria-expanded", `${$("history").classList.toggle("unfolded")}`);
 $("new").onclick = async () => {
@@ -266,7 +266,7 @@ async function lookUp(c, list, signal) {
     } else throw new Error("There is no such tool.");
   } catch (e) {
     if (e.name === "AbortError") throw e;
-    c.bad = e instanceof TypeError ? GONE : e.message; c.text = `Error: ${c.bad}`;
+    c.bad = e instanceof TypeError ? lostIt() : e.message; c.text = `Error: ${c.bad}`;
   }
 }
 /// The lookups of a saved chat, in the shape this page expects, whatever the file says.

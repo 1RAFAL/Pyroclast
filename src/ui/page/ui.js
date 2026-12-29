@@ -1,5 +1,5 @@
 "use strict";
-// The page of `pyroclast ui`. File names, logs and answers only ever become text (textContent), never HTML.
+// The page of `pyroclast ui` and `pyroclast serve --ui`. File names, logs and answers only ever become text (textContent), never HTML.
 const $ = id => document.getElementById(id);
 const el = (tag, cls, ...kids) => { const e = document.createElement(tag); if (cls) e.className = cls; e.append(...kids.filter(k => k != null)); return e; };
 const put = (e, text) => { if (e.textContent !== text) e.textContent = text; };
@@ -24,12 +24,24 @@ async function post(path, body) {
 }
 function complain(text) { put($("message").firstElementChild, text); show($("message"), !!text); }
 $("message").lastElementChild.onclick = () => complain("");
-const GONE = "Pyroclast's page program does not answer. Was its window closed? Start it again with: pyroclast ui";
+const GONE = "Pyroclast's page program does not answer. Was its window closed? Start it again with: pyroclast ui", STOPPED = "Pyroclast does not answer. Was it stopped, or is there no connection to it?";
+const lostIt = () => state && state.served ? STOPPED : GONE;
+/// Whether the page is open on the PC that Pyroclast runs on. With `serve --ui` it can be another one.
+const atHome = ["127.0.0.1", "localhost", "[::1]"].includes(location.hostname);
+/// Browsers give the clipboard only to https pages and to this PC's own. For the others there is still the old way.
+async function copy(text) {
+  if (navigator.clipboard) return navigator.clipboard.writeText(text);
+  const t = el("textarea"), had = document.activeElement;
+  t.value = text; t.readOnly = true; t.style.position = "fixed"; document.body.append(t); t.select();
+  const done = document.execCommand("copy");
+  t.remove(); if (had) had.focus();
+  if (!done) throw new Error("copy");
+}
 /// Runs what a button does: the button waits, an error is shown at the top.
 async function act(b, go) {
   if (b) b.disabled = true;
   complain("");
-  try { await go(); } catch (e) { complain(e instanceof TypeError ? GONE : e.message); window.scrollTo(0, 0); }
+  try { await go(); } catch (e) { complain(e instanceof TypeError ? lostIt() : e.message); window.scrollTo(0, 0); }
   if (b) b.disabled = false;
   await look();
 }
@@ -362,7 +374,7 @@ function draw() {
 
   drawDetails(s);
   show($("connect"), s.engine === "ready");
-  put($("address"), `http://127.0.0.1:${s.port}/v1`);
+  put($("address"), s.served ? `${location.origin}/v1` : `http://127.0.0.1:${s.port}/v1`);
 }
 $("stop").onclick = () => act($("stop"), () => post("/api/stop"));
 $("away").onclick = () => act($("away"), () => post("/api/stop"));
@@ -378,7 +390,7 @@ async function look() {
     if (lost > 1) complain("");
     lost = 0;
     draw();
-  } catch (e) { if (++lost === 2) complain(GONE); }
+  } catch (e) { if (++lost === 2) complain(lostIt()); }
   looking = false;
 }
 
@@ -397,7 +409,7 @@ let parting = null;
 async function part(m) {
   const mine = parting = { id: m.id, look: null };
   show($("parted"), false); drawList();
-  try { mine.look = await post("/api/models/look", { id: m.id }); } catch (e) { complain(e instanceof TypeError ? GONE : e.message); if (parting === mine) parting = null; }
+  try { mine.look = await post("/api/models/look", { id: m.id }); } catch (e) { complain(e instanceof TypeError ? lostIt() : e.message); if (parting === mine) parting = null; }
   drawList();
 }
 function partBox(m, l) {
@@ -503,7 +515,7 @@ async function check() {
     checked = all; drawSteps();
     $("checks").replaceChildren(...all.map(c => el("li", c.state, el("span", "mark", MARK[c.state]), el("strong", "", c.name), el("div", "", el("p", "", c.found), c.todo ? el("p", "dim", c.todo) : null))));
     return all;
-  } catch (e) { complain(GONE); }
+  } catch (e) { complain(lostIt()); }
 }
 /// The check takes only a moment, and mostly the same comes out again. So it is shown long enough to be seen, and says when it was.
 $("recheck").onclick = () => act($("recheck"), async () => {
@@ -543,7 +555,7 @@ async function drawLink() {
   if (l.busy && page === "setup") linkWait = setTimeout(drawLink, 1000);
 }
 $("link-copy").onclick = async () => {
-  try { await navigator.clipboard.writeText($("link-json").textContent); put($("link-copy"), "Copied"); } catch (e) { getSelection().selectAllChildren($("link-json")); put($("link-copy"), "Press Ctrl+C"); }
+  try { await copy($("link-json").textContent); put($("link-copy"), "Copied"); } catch (e) { getSelection().selectAllChildren($("link-json")); put($("link-copy"), "Press Ctrl+C"); }
   setTimeout(() => put($("link-copy"), "Copy"), 2000);
 };
 

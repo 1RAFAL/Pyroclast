@@ -13,6 +13,8 @@ On this page you get models, start and stop them, change their settings, chat, a
 **To open it,** double-click `open-pyroclast.bat` or `pyroclast.exe`, or run `pyroclast ui`. Its address is `http://127.0.0.1:8090`. It also opens by itself when `pyroclast.ps1` (Windows),
 `pyroclast.sh` (Linux) or opencode, if you set it up to call one of them, starts a model, unless you have it open already. `PYROCLAST_PAGE=0` switches that off.
 
+**From other devices,** or with one program for page and API: [`pyroclast serve --ui`](#page-and-api-on-one-address).
+
 | | |
 | --- | --- |
 | **Status** | reading and writing speed, how far a long prompt is, graphs of the last minute, every agent, what limits the speed right now, how busy the PC is and what fills the graphics memory. If a model does not start, it says why |
@@ -69,12 +71,34 @@ model of the same family is on the PC: that one may use it. A running model is s
 The settings are kept in `settings.json` beside `pyroclast.ps1` and `pyroclast.sh`, for each model. They are the [start options](#start-options) below and count for every start from the page, from these scripts and from opencode, but not for
 `pyroclast serve`. Saving them for the running model restarts it, which takes 10 to 30 seconds. If it does not start with the new ones, the ones before come back. Options that open Pyroclast to a network are left out on purpose: they are only for the command line.
 
+### Page and API on one address
+
+`pyroclast serve --ui` serves the page on the server's own address and port, so `--bind` and `--port` count for both:
+
+```
+pyroclast serve --model qwen4-4bit --bind 192.168.1.5 --port 8080 --ui
+```
+
+| Address | |
+| --- | --- |
+| `http://192.168.1.5:8080` | the page |
+| `http://192.168.1.5:8080/v1` | the [API](#api), with `/health`, `/stats` and the others beside it as always |
+
+- **With `--bind`, everybody who reaches the address can do all that the page can,** without password or encryption: start and stop models, delete them, download others, change settings and read the chats that are kept on
+  this PC. Only do that in a network you trust. Web pages from elsewhere are still refused. Without `--bind` only this PC gets in.
+- **The page stays** when you change the model, stop it, or when it ends with an error, and so does the address for your programs. Requests that come while a model loads wait for it. Without a model the API answers with code 503.
+  A model that has ended with an error is not started again by itself: the page says why and has a button for it.
+- **What you type counts for the model you name:** it starts with exactly these options. If you start it again on the page, the [settings](#settings) you have chosen there come on top, and count more where both say something.
+  Other models that you start on the page get their own settings, and of what you typed only `--gpu`, `--simd`, `--hosts`, `--tailscale` and `--slot-save-path`.
+- **Without `--model`** it starts NemoChonk as `serve` always does; if that is not on the PC, nothing, and you choose a model on the page. `--models DIR` looks for models there too.
+- **The engine is a process of its own,** which listens on a port from 18083 on that only this PC reaches. It ends with the program you started. What it says appears in your terminal, and in the folder `logs`.
+
 ### Good to know
 
 - **Closing its window stops the model.** The window that `pyroclast ui` runs in belongs to the page, and the model that was started there ends with it. Closing only the browser stops nothing.
 - **A page that a script opened** has no window. It ends by itself when no model runs and nobody has had it open for ten minutes, and a model that the script started runs on without it.
   The page can stop and restart that one too, but not a model of another copy of Pyroclast.
-- **Only this PC can open it.** Without a desktop, for example over SSH, open it on your own PC through a tunnel: `ssh -L 8090:127.0.0.1:8090 NAME`.
+- **Only this PC can open it.** Without a desktop, for example over SSH, open it on your own PC through a tunnel: `ssh -L 8090:127.0.0.1:8090 NAME`. Or let the server show it: [`serve --ui`](#page-and-api-on-one-address).
 - **It has not been tried on Linux yet.** If something looks wrong there, please open an issue.
 
 | Option of `pyroclast ui` | |
@@ -198,6 +222,7 @@ For `pyroclast serve`, `chat` and the other commands. Most of them are also on t
 | `--belt` | auto | how many batches of experts move between RAM and the graphics card at once. More than 1 also lets the card calculate some experts straight from RAM (Qwen4 only). `auto` is 4 where few experts fit on the card, otherwise 1. The answers are as good either way |
 | `--port` | 8083,8082 | ports to listen on |
 | `--bind` | 127.0.0.1 | address to listen on. `0.0.0.0` opens Pyroclast to your network: **every device there can use it, without password or encryption** |
+| `--ui` | off | `serve` only: also serves [the page](#page-and-api-on-one-address), on the same address and port |
 | `--tailscale` | off | `on`: learn this PC's name from Tailscale at the start, so that `tailscale serve --bg 8083`, which you run yourself, can pass requests on. Everyone your tailnet lets in can then use the model |
 | `--hosts` | none | names under which a proxy on this PC, such as llama-swap, is reached, separated by commas. Not needed for `localhost` and plain addresses, except if a web page served by the proxy is to use Pyroclast |
 | `--kv` | f16 | Not for DeepSeek. Keeps the context's keys and values in fewer bits than 16, so that more tokens fit on the card. Qwen4: `int8`, or `nvfp4` or `q4_0` with 4 bits, for 1.7 or 2.6 times as many tokens. NemoChonk and Muse Glimmer: `int8`, `k6v4` (keys in 6 bits, values in 4) or `q4_0`, for 1.6, 2.1 or 2.4 times as many with NemoChonk and 1.9, 2.9 or 3.6 times with Muse. **Not exact:** answers can differ from those without it ([Qwen4](MODELS.md#qwen4-files-with-nvfp4-experts), [NemoChonk and Muse](MODELS.md#a-chat-in-fewer-bits)) |

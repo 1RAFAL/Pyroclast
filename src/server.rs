@@ -155,6 +155,14 @@ struct Count<'a>(&'a AtomicUsize);
 impl<'a> Count<'a> { fn new(c: &'a AtomicUsize) -> Count<'a> { c.fetch_add(1, SeqCst); Count(c) } }
 impl Drop for Count<'_> { fn drop(&mut self) { self.0.fetch_sub(1, SeqCst); } }
 
+/// The address of --bind. By default this PC only: nothing is reachable from the network. --bind lifts that, and there is no password.
+/// `more`: what else can be done there.
+pub fn address(bind: &str, more: &str) -> Result<std::net::IpAddr, String> {
+    let ip: std::net::IpAddr = bind.parse().map_err(|e| format!("bind {bind}: {e}"))?;
+    if !ip.is_loopback() { eprintln!("  warning: --bind {ip}: every device that reaches this address can use the model and read its answers{more}; there is no password and no encryption"); }
+    Ok(ip)
+}
+
 pub struct Server { shared: Arc<Shared>, jobs: Receiver<Job> }
 
 impl Server {
@@ -162,9 +170,7 @@ impl Server {
     pub fn open(ports: &[u16], family: Family, name: String, hosts: Vec<String>, https_host: Option<String>, bind: &str) -> Result<Server, String> {
         let shared = Arc::new(Shared::new(name, kind(family), hosts, https_host));
         let (tx, jobs) = channel();
-        // By default this PC only: nothing is reachable from the network. --bind lifts that, and there is no password.
-        let ip: std::net::IpAddr = bind.parse().map_err(|e| format!("bind {bind}: {e}"))?;
-        if !ip.is_loopback() { eprintln!("  warning: --bind {ip}: every device that reaches this address can use the model and read its answers; there is no password and no encryption"); }
+        let ip = address(bind, "")?;
         let open = ports.iter().map(|&p| TcpListener::bind((ip, p)).map_err(|e| format!("port {p}: {e}"))).collect::<Result<Vec<_>, _>>()?;
         for l in open {
             let (shared, tx) = (shared.clone(), tx.clone());
@@ -492,7 +498,7 @@ fn bare(s: &str) -> String {
 /// a name that is its own and was pointed at 127.0.0.1 afterwards (DNS rebinding): only the Host header gives that away, and every
 /// connection comes from this PC. So names have to be known. An address is no such name, so it may stand in Host: a proxy on this PC,
 /// such as llama-swap, passes on what its client called. `hosts`: names the user trusts (--hosts), for both headers.
-fn welcome(host: &str, origin: Option<&str>, hosts: &[String], https_host: Option<&str>) -> Result<(), String> {
+pub fn welcome(host: &str, origin: Option<&str>, hosts: &[String], https_host: Option<&str>) -> Result<(), String> {
     let known = |h: &str| matches!(h, "127.0.0.1" | "localhost" | "[::1]") || hosts.iter().any(|x| x == h);
     let address = |h: &str| h.parse::<std::net::Ipv4Addr>().is_ok() || h.strip_prefix('[').and_then(|h| h.strip_suffix(']')).is_some_and(|h| h.parse::<std::net::Ipv6Addr>().is_ok());
     let h = bare(host);
@@ -515,7 +521,7 @@ fn reply(s: &mut TcpStream, q: Option<&Request>, code: u16, body: &str) -> std::
     let keep = q.is_some_and(|q| q.keep);
     s.write_all(format!("HTTP/1.1 {code} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}Connection: {}\r\n\r\n{body}", reason(code), body.len(), cors(q), if keep { "keep-alive" } else { "close" }).as_bytes())
 }
-fn fail(kind: &str, msg: &str) -> String { format!("{{\"error\":{{\"message\":{},\"type\":{},\"code\":null,\"param\":null}}}}", q(msg), q(kind)) }
+pub fn fail(kind: &str, msg: &str) -> String { format!("{{\"error\":{{\"message\":{},\"type\":{},\"code\":null,\"param\":null}}}}", q(msg), q(kind)) }
 
 /// Has the other side closed the connection?
 pub fn gone(s: &TcpStream) -> bool {

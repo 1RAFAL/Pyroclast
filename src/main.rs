@@ -48,6 +48,7 @@ const USAGE: &str = "Pyroclast - NemoChonk Nano 95B, Qwen4 35B-A3B or Muse Glimm
                   [--tailscale on|off]                               discover this machine's Tailscale Serve name (default off)
                   [--hosts NAME,NAME]                                names under which a proxy on this PC is reached
                   [--bind ADDR]                                      address to listen on (default 127.0.0.1: this PC only; 0.0.0.0: the network)
+                  [--ui]                                             also serves the page in the browser, on the same address and port: http://ADDR:PORT
   pyroclast ui [--port 8090] [--browser off] [--models DIR]           a page in the browser: start and stop models, settings, chat (also without the word ui)
   pyroclast chat TEXT [--file DOCUMENT] [--picture FILE] [--system TEXT] [--effort none|low|high|max]   one answer, printed as it is written
   pyroclast bench [--pp 4096] [--tg 256] [--rounds 3]                speed of reading and writing
@@ -78,6 +79,8 @@ impl Args {
         let mut it = it.peekable();
         while let Some(a) = it.next() {
             match a.strip_prefix("--") {
+                // the one option that may stand alone
+                Some("ui") => { let v = it.next_if(|v| v == "on" || v == "off"); opt.insert("ui".into(), v.unwrap_or("on".into())); }
                 Some(k) => { let v = it.next().ok_or_else(|| format!("--{k} needs a value"))?; opt.insert(k.to_string(), v); }
                 None => pos.push(a),
             }
@@ -741,9 +744,20 @@ fn tailscale_discovery() {
     assert!(tailscale_name(r#"{"BackendState":"Running"}"#).is_err());
 }
 
+#[test]
+fn ui_may_stand_alone() {
+    let of = |t: &str| Args::parse(t.split(' ').map(String::from)).unwrap();
+    for (t, ui, port) in [("serve --ui", Some("on"), None), ("serve --ui --port 8080", Some("on"), Some("8080")), ("serve --port 8080 --ui off", Some("off"), Some("8080")), ("serve --ui on --port 1", Some("on"), Some("1")), ("serve", None, None)] {
+        let a = of(t);
+        assert_eq!((a.str("ui"), a.str("port"), a.pos.len()), (ui, port, 1), "{t}");
+    }
+    assert!(Args::parse(["serve".to_string(), "--port".into()].into_iter()).is_err());
+}
+
 fn serve(a: &Args) -> Result<(), String> {
     let ports: Vec<u16> = a.str("port").unwrap_or("8083,8082").split(',').map(|p| p.trim().parse().map_err(|_| format!("--port: '{p}' is not a port"))).collect::<Result<_, _>>()?;
     let hosts = a.str("hosts").unwrap_or("").split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect();
+    if a.str("ui") == Some("on") { return ui::front(a, &ports, hosts); }
     let s = server::Server::open(&ports, { model_dir(a)?; family_guess(a).0 }, served_name(a)?, hosts, tailscale_host(a.str("tailscale"))?, a.str("bind").unwrap_or("127.0.0.1"))?;
     // Without the engine nothing can be answered: if one of its threads fails, the whole program ends and says why.
     let old = std::panic::take_hook();

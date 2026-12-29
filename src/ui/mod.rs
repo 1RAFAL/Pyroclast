@@ -3,6 +3,10 @@
 //
 // The page can start programs and read file names, so nobody else may use it: it listens on 127.0.0.1 only, `allowed` refuses other
 // web pages, and models are named by an id from our own scan, never by a path.
+//
+// `pyroclast serve --ui` (`front`) is the same page on the server's own address and port, on a network too if --bind says so. This program
+// then answers for both: what belongs to the page itself, everything else through the engine, which is a process of its own here too and
+// listens on a port that only this PC reaches. So address and page stay when a model is changed, stopped or ends with an error.
 mod chats;
 mod connect;
 mod fetch;
@@ -23,7 +27,7 @@ use crate::json::{q, J};
 use crate::server::{gone, read_request, reason, Request};
 use keeper::{Do, Own, Phase, Start};
 use std::io::{BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::mpsc::{channel, Sender};
@@ -33,6 +37,8 @@ use std::time::{Duration, Instant};
 /// Where the engine listens if nothing else is said, as in `serve`.
 const PORTS: [u16; 2] = [8083, 8082];
 const PORT: u16 = 8090;
+/// With `serve --ui`: from here on a free port is looked for, for the engine. Below those that systems give to outgoing connections.
+const INNER: u16 = 18083;
 
 /// What the page remembers: a folder with models that the user named, and the model that ran last (id and name). In ui.json.
 #[derive(Default, Clone, PartialEq)]
@@ -41,13 +47,26 @@ struct Kept { folder: String, last: (String, String) }
 #[derive(Default)]
 struct Scan { busy: bool, folders: Vec<PathBuf>, list: Vec<models::Found> }
 
+/// Who may open the page. `Here`: only this PC, on this port. `Served`: whoever reaches the server (serve --ui), under an address, a name that
+/// the user trusts (--hosts) or the one from Tailscale.
+enum Door { Here(u16), Served { hosts: Vec<String>, https: Option<String> } }
+/// What followed `serve --ui`: the options for the engine, and the id of the model they were meant for.
+#[derive(Default)]
+struct Typed { id: String, options: Vec<(String, String)> }
+
 pub struct Ui {
-    port: u16,
+    door: Door,
+    /// Where we find the engine, on this PC.
     engine: Vec<u16>,
+    /// Where other programs on this PC find it: host and port.
+    api: String,
+    typed: Typed,
     /// The folder of pyroclast.ps1 and pyroclast.sh, with settings.json and logs.
     root: PathBuf,
     /// --models
     extra: Option<PathBuf>,
+    /// The folder of the model that followed `serve --ui`.
+    beside: Option<PathBuf>,
     card: Option<pc::Card>,
     keeper: Mutex<Sender<Do>>,
     own: Mutex<Own>, // before `seen`, if both are needed
@@ -68,7 +87,7 @@ pub fn run(a: &crate::Args) -> Result<(), String> {
     let browser = match a.str("browser").unwrap_or("on") { "on" => true, "off" => false, x => return Err(format!("--browser {x}: it is on or off")) };
     // a script started an engine and wants it to be seen: no second page beside an open one, no window, and this program ends when it is not needed
     let aside = match a.str("aside").unwrap_or("off") { "on" => true, "off" => false, x => return Err(format!("--aside {x}: it is on or off")) };
-    let extra = a.str("models").map(|d| std::path::absolute(d).ok().filter(|d| d.is_dir()).ok_or_else(|| format!("--models {d}: there is no such folder"))).transpose()?;
+    let extra = extra(a)?;
     let url = format!("http://127.0.0.1:{port}");
     let listen = match TcpListener::bind(("127.0.0.1", port)) {
         Ok(l) => l,
@@ -81,29 +100,78 @@ pub fn run(a: &crate::Args) -> Result<(), String> {
         }
         Err(e) => return Err(format!("port {port}: {e}\nAnother program uses it. Choose another one with --port N")),
     };
+    let api = format!("127.0.0.1:{}", engine[0]);
+    let ui = begin(Door::Here(port), engine, api, Typed::default(), extra, None)?;
+    if aside { let u = ui.clone(); go("aside", move || leave(&u))?; }
+    println!("Pyroclast {}: {url}", crate::VERSION);
+    if !aside { println!("This window belongs to the page. Closing it (or Ctrl+C) also stops the model that was started there."); }
+    if browser && !pc::open(&url) { println!("No browser could be opened. Open the address above yourself."); }
+    accept(&ui, listen);
+    Ok(())
+}
+
+/// `pyroclast serve --ui`: the page and the engine's API on the same address and ports.
+pub fn front(a: &crate::Args, ports: &[u16], hosts: Vec<String>) -> Result<(), String> {
+    let ip = crate::server::address(a.str("bind").unwrap_or("127.0.0.1"), ", and on the page start, stop and delete models, download others and read the chats that are kept here")?;
+    let (extra, https) = (extra(a)?, crate::tailscale_host(a.str("tailscale"))?);
+    // without --model it is the one that `serve` takes, if that is there; if not, one is chosen on the page
+    let model = match crate::model_dir(a) {
+        Ok(m) if !m.exists() => return Err(format!("--model {}: there is no such file or folder", m.display())),
+        Ok(m) => Some(m),
+        Err(e) if a.str("model").is_some() => return Err(e),
+        Err(_) => None,
+    };
+    let mut open = ports.iter().map(|&p| TcpListener::bind((ip, p)).map_err(|e| format!("port {p}: {e}"))).collect::<Result<Vec<_>, _>>()?;
+    let inner = (INNER..INNER + 100).find(|p| !ports.contains(p) && TcpListener::bind((Ipv4Addr::LOCALHOST, *p)).is_ok()).ok_or("no free port was found for the engine")?;
+    let mut options: Vec<(String, String)> = a.opt.iter().filter(|o| !["ui", "port", "bind", "models", "model"].contains(&o.0.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
+    options.sort();
+    let (mut typed, mut first, mut beside) = (Typed { id: String::new(), options }, None, None);
+    if let Some(m) = model {
+        let name = crate::served_name(a)?;
+        let (file, key) = models::named(&m, &name);
+        typed.id = models::id(&file);
+        beside = file.parent().map(PathBuf::from);
+        first = Some(Start { id: typed.id.clone(), name, model: a.str("model").unwrap_or(&key).into(), key, typed: true, undo: None });
+    }
+    // 0.0.0.0 is every address of this PC, and no address to go to
+    let api = SocketAddr::new(if ip.is_unspecified() { IpAddr::V4(Ipv4Addr::LOCALHOST) } else { ip }, ports[0]).to_string();
+    let ui = begin(Door::Served { hosts, https }, vec![inner], api, typed, extra, beside)?;
+    println!("Pyroclast {}: the page http://{}, for other programs http://{1}/v1", crate::VERSION, ui.api);
+    match first { Some(s) => ui.tell(|t| Do::Start(Box::new(s), t))?, None => println!("No model was named with --model: choose one on the page.") }
+    let main = open.remove(0);
+    for l in open { let u = ui.clone(); go("http accept", move || accept(&u, l))?; }
+    accept(&ui, main);
+    Ok(())
+}
+
+/// --models
+fn extra(a: &crate::Args) -> Result<Option<PathBuf>, String> { a.str("models").map(|d| std::path::absolute(d).ok().filter(|d| d.is_dir()).ok_or_else(|| format!("--models {d}: there is no such folder"))).transpose() }
+fn go(name: &str, f: impl FnOnce() + Send + 'static) -> Result<(), String> { std::thread::Builder::new().name(name.into()).spawn(f).map(|_| ()).map_err(|e| e.to_string()) }
+
+/// Everything behind the page: who looks after the engine, who watches it, the downloads and the first look for models.
+fn begin(door: Door, engine: Vec<u16>, api: String, typed: Typed, extra: Option<PathBuf>, beside: Option<PathBuf>) -> Result<Arc<Ui>, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let root = exe.ancestors().find(|d| d.join("pyroclast.ps1").is_file() || d.join("pyroclast.sh").is_file()).or(exe.parent()).unwrap_or(&exe).to_path_buf();
     let (kept, link) = (Kept::load(&root), connect::Link::load(&root));
     let (tx, rx) = channel();
-    let ui = Arc::new(Ui { port, engine, root, extra, card: pc::card(), keeper: Mutex::new(tx), own: Mutex::default(), seen: Mutex::default(), scan: Mutex::default(), kept: Mutex::new(kept), asked: Mutex::default(), connections: AtomicUsize::new(0), hub: Default::default(), jobs: Default::default(), link: Mutex::new(link) });
+    let ui = Arc::new(Ui { door, engine, api, typed, root, extra, beside, card: pc::card(), keeper: Mutex::new(tx), own: Mutex::default(), seen: Mutex::default(), scan: Mutex::default(), kept: Mutex::new(kept), asked: Mutex::default(), connections: AtomicUsize::new(0), hub: Default::default(), jobs: Default::default(), link: Mutex::new(link) });
     ui.jobs.load(&ui.root);
-    let go = |name: &str, f: Box<dyn FnOnce() + Send>| std::thread::Builder::new().name(name.into()).spawn(f).map(|_| ()).map_err(|e| e.to_string());
-    let u = ui.clone(); go("keeper", Box::new(move || keeper::run(&u, rx)))?;
-    let u = ui.clone(); go("watch", Box::new(move || watch::run(&u)))?;
-    let u = ui.clone(); go("downloads", Box::new(move || jobs::Jobs::run(&u)))?;
+    let u = ui.clone(); go("keeper", move || keeper::run(&u, rx))?;
+    let u = ui.clone(); go("watch", move || watch::run(&u))?;
+    let u = ui.clone(); go("downloads", move || jobs::Jobs::run(&u))?;
     rescan(&ui);
-    if aside { let u = ui.clone(); go("aside", Box::new(move || leave(&u)))?; }
-    println!("Pyroclast {}: {url}", crate::VERSION);
-    if !aside { println!("This window belongs to the page. Closing it (or Ctrl+C) also stops the model that was started there."); }
-    if browser && !pc::open(&url) { println!("No browser could be opened. Open the address above yourself."); }
+    Ok(ui)
+}
+
+/// Serves whoever comes, for as long as the program runs.
+fn accept(ui: &Arc<Ui>, listen: TcpListener) {
     for s in listen.incoming() {
         let Ok(s) = s else { std::thread::sleep(Duration::from_millis(50)); continue };
         if ui.connections.load(SeqCst) >= 64 { continue; } // dropping it closes it
         ui.connections.fetch_add(1, SeqCst);
         let u = ui.clone();
-        if go("http", Box::new(move || { let _ = serve(s, &u); u.connections.fetch_sub(1, SeqCst); })).is_err() { ui.connections.fetch_sub(1, SeqCst); }
+        if go("http", move || { let _ = serve(s, &u); u.connections.fetch_sub(1, SeqCst); }).is_err() { ui.connections.fetch_sub(1, SeqCst); }
     }
-    Ok(())
 }
 
 /// What our page on a port says, also one from before it knew /api/open.
@@ -128,6 +196,7 @@ impl Kept {
     fn json(&self) -> String { format!("{{\n  \"folder\": {},\n  \"last_id\": {},\n  \"last_name\": {}\n}}", q(&self.folder), q(&self.last.0), q(&self.last.1)) }
 }
 impl Ui {
+    fn served(&self) -> bool { matches!(self.door, Door::Served { .. }) }
     fn remember(&self, change: impl FnOnce(&mut Kept)) {
         let mut k = self.kept.lock().unwrap();
         let before = k.clone();
@@ -137,7 +206,7 @@ impl Ui {
     fn folders(&self) -> Vec<PathBuf> {
         let picked = self.kept.lock().unwrap().folder.clone();
         let mut all = models::usual();
-        for f in self.extra.iter().cloned().chain((!picked.is_empty()).then(|| picked.into())) { if !all.contains(&f) { all.push(f); } }
+        for f in self.extra.iter().chain(&self.beside).cloned().chain((!picked.is_empty()).then(|| picked.into())) { if !all.contains(&f) { all.push(f); } }
         all
     }
     /// Where downloads go: the folder the user named, else the first of the usual ones, else a new one: beside Pyroclast's folder, as in the
@@ -145,7 +214,7 @@ impl Ui {
     fn store(&self) -> PathBuf {
         let picked = PathBuf::from(self.kept.lock().unwrap().folder.clone());
         if picked.is_dir() { return picked; }
-        if let Some(f) = self.extra.iter().cloned().chain(models::usual()).next() { return f; }
+        if let Some(f) = self.extra.iter().cloned().chain(models::usual()).chain(self.beside.clone()).next() { return f; }
         let beside = if self.root.join("pyroclast.ps1").is_file() || self.root.join("pyroclast.sh").is_file() { self.root.parent() } else { None };
         beside.unwrap_or(&self.root).join("models")
     }
@@ -191,7 +260,7 @@ impl Ui {
     }
     fn start(&self, f: &models::Found, undo: Option<settings::Chosen>) -> Result<(), String> {
         if !f.verdict.ok { return Err(f.verdict.why.clone()); }
-        let s = Start { id: f.id.clone(), name: f.name.clone(), model: f.model(), key: f.key().into(), undo };
+        let s = Start { id: f.id.clone(), name: f.name.clone(), model: f.model(), key: f.key().into(), typed: false, undo };
         self.tell(|t| Do::Start(Box::new(s), t))
     }
 }
@@ -202,7 +271,9 @@ fn rescan(ui: &Arc<Ui>) {
     let u = ui.clone();
     let work = move || loop {
         let folders = u.folders();
-        let list = models::scan(&folders);
+        let mut list = models::scan(&folders);
+        // the model that followed `serve --ui`, with a word table that lies elsewhere
+        if let Some((f, table)) = list.iter_mut().find(|f| f.id == u.typed.id && !f.verdict.ok).zip(u.typed.options.iter().find(|o| o.0 == "ple")) { f.with_table(&table.1); }
         let again = u.folders() != folders; // another folder was named meanwhile
         let mut s = u.scan.lock().unwrap();
         (s.list, s.folders) = (list, folders);
@@ -222,6 +293,27 @@ fn allowed(q: &Request, port: u16) -> Result<(), &'static str> {
         Some(o) if o.to_ascii_lowercase() == format!("http://{host}") => Ok(()),
         None if q.method == "GET" => Ok(()),
         _ => Err("only Pyroclast's own page may do this"),
+    }
+}
+
+impl Door {
+    fn allowed(&self, q: &Request) -> Result<(), String> {
+        match self {
+            Door::Here(port) => allowed(q, *port).map_err(String::from),
+            Door::Served { hosts, https } => invited(q, hosts, https.as_deref()),
+        }
+    }
+}
+/// The same on the server's address. There the page has as many addresses as the PC has, so Host may be any plain address: none can be pointed at
+/// another PC. Names have to be known, as for the engine. Origin must be exactly that host, so a page from elsewhere can change nothing.
+fn invited(q: &Request, hosts: &[String], https: Option<&str>) -> Result<(), String> {
+    crate::server::welcome(&q.host, None, hosts, https)?;
+    let host = q.host.to_ascii_lowercase();
+    match &q.origin {
+        // https: from a proxy that adds it
+        Some(o) if ["http", "https"].iter().any(|s| o.to_ascii_lowercase() == format!("{s}://{host}")) => Ok(()),
+        None if q.method == "GET" => Ok(()),
+        _ => Err("only Pyroclast's own page may do this".into()),
     }
 }
 
@@ -245,7 +337,6 @@ fn requests(mut s: TcpStream, ui: &Arc<Ui>) -> std::io::Result<()> {
     let mut r = BufReader::new(s.try_clone()?);
     loop {
         let rq = match read_request(&mut r)? { Ok(q) => q, Err((code, why)) => return reply(&mut s, code, "text/plain", why, false) };
-        if let Err(why) = allowed(&rq, ui.port) { return reply(&mut s, 403, "text/plain", why, false); }
         let file = match rq.path.as_str() {
             "/" => Some(("text/html", include_str!("page/index.html"))),
             "/ui.css" => Some(("text/css", include_str!("page/ui.css"))),
@@ -255,9 +346,12 @@ fn requests(mut s: TcpStream, ui: &Arc<Ui>) -> std::io::Result<()> {
             "/icon.svg" => Some(("image/svg+xml", include_str!("page/icon.svg"))),
             _ => None,
         };
+        // the engine decides itself who may ask it
+        if ui.served() && file.is_none() && !rq.path.starts_with("/api/") { return forward(&mut s, &rq, ui); }
+        if let Err(why) = ui.door.allowed(&rq) { return reply(&mut s, 403, "text/plain", &why, false); }
         match (rq.method.as_str(), file) {
             ("GET", Some((kind, text))) => reply(&mut s, 200, kind, text, rq.keep)?,
-            ("POST", _) if rq.path == "/api/chat" => return relay(&mut s, &rq.body, ui.engine[0]),
+            ("POST", _) if rq.path == "/api/chat" => return chat(&mut s, &rq.body, ui.engine[0]),
             (m, _) => {
                 let (code, body) = match answer(ui, m, &rq.path, &rq.body) { None => (404, "{\"error\":\"not found\"}".to_string()), Some(Ok(b)) => (200, b), Some(Err(e)) => (400, format!("{{\"error\":{}}}", q(&e))) };
                 reply(&mut s, code, "application/json", &body, rq.keep)?
@@ -327,10 +421,27 @@ fn answer(ui: &Arc<Ui>, method: &str, path: &str, body: &[u8]) -> Option<Result<
     })
 }
 
-/// Hands a chat request to the engine and its answer back as it comes. If the page goes away, so does the request.
-fn relay(s: &mut TcpStream, body: &[u8], port: u16) -> std::io::Result<()> {
-    let Some(mut e) = watch::connect(port) else { return reply(s, 503, "application/json", "{\"error\":\"No model is running.\"}", false) };
-    e.write_all(format!("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes())?;
+/// A request from the page's own chat.
+fn chat(s: &mut TcpStream, body: &[u8], port: u16) -> std::io::Result<()> {
+    let Some(e) = watch::connect(port) else { return reply(s, 503, "application/json", "{\"error\":\"No model is running.\"}", false) };
+    relay(s, e, &format!("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"), body)
+}
+/// A request for the engine, as it came. While a model starts this waits until the engine takes requests, which then wait there, as without the page.
+fn forward(s: &mut TcpStream, q: &Request, ui: &Ui) -> std::io::Result<()> {
+    let e = loop {
+        if let Some(e) = watch::connect(ui.engine[0]) { break e; }
+        let why = { let o = ui.own.lock().unwrap(); match o.phase { Phase::Loading | Phase::Ready => None, Phase::Crashed => Some(format!("the model has stopped with an error: {}", o.why)), Phase::None => Some("no model is running: start one on Pyroclast's page".into()) } };
+        if let Some(why) = why { return reply(s, 503, "application/json", &crate::server::fail("unavailable_error", &why), false); }
+        if gone(s) { return Ok(()); }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let origin = q.origin.as_ref().map_or(String::new(), |o| format!("Origin: {o}\r\n"));
+    relay(s, e, &format!("{} {}{}{} HTTP/1.1\r\nHost: {}\r\n{origin}", q.method, q.path, if q.query.is_empty() { "" } else { "?" }, q.query, q.host), &q.body)
+}
+/// Hands a request to the engine and its answer back as it comes. If the client goes away, so does the request.
+fn relay(s: &mut TcpStream, mut e: TcpStream, head: &str, body: &[u8]) -> std::io::Result<()> {
+    e.set_nodelay(true)?;
+    e.write_all(format!("{head}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes())?;
     e.write_all(body)?;
     e.set_read_timeout(Some(Duration::from_millis(250)))?;
     let mut b = [0u8; 16 << 10];
@@ -359,12 +470,24 @@ mod tests {
         }
         assert!(!ask("OPTIONS", "127.0.0.1:8090", None));
     }
+    #[test] fn served_only_to_its_own_page() {
+        let mine = ["llm.lan".to_string()];
+        let ask = |method: &str, host: &str, origin: Option<&str>| invited(&Request { method: method.into(), path: "/".into(), query: String::new(), origin: origin.map(|o| o.into()), host: host.into(), keep: true, body: vec![] }, &mine, Some("node.example")).is_ok();
+        for h in ["127.0.0.1:8083", "localhost:8083", "192.168.1.5:8080", "[fe80::1]:8080", "llm.lan", "LLM.lan:8080", "node.example"] {
+            assert!(ask("GET", h, None) && ask("POST", h, Some(&format!("http://{h}"))) && ask("GET", h, Some(&format!("http://{h}"))), "{h}");
+            assert!(!ask("POST", h, None) && !ask("OPTIONS", h, None), "{h}"); // a browser always says where a POST comes from
+            for o in ["null", "", "https://evil.example", "http://192.168.1.66", "http://192.168.1.5", "http://192.168.1.5:3000", "http://127.0.0.1:3000", "http://192.168.1.5:8080.evil.example"] { assert!(!ask("POST", h, Some(o)) && !ask("GET", h, Some(o)), "{h} {o}"); }
+        }
+        assert!(ask("POST", "node.example", Some("https://node.example")) && ask("POST", "llm.lan", Some("https://llm.lan"))); // behind a proxy
+        // a name that was pointed at this PC, though its page asks "itself"
+        for h in ["", "evil.example:8080", "192.168.1.5.evil.example:8080", "x.llm.lan", "node.example.evil"] { assert!(!ask("GET", h, None) && !ask("POST", h, Some(&format!("http://{h}"))), "{h}"); }
+    }
     #[test] fn starts_only_what_was_found() {
         let (tx, _rx) = channel();
         let verdict = models::Verdict { kind: models::Kind::Muse, ok: false, why: "no".into(), detail: String::new() };
         let one = models::Found { id: "00ff".into(), file: "m.gguf".into(), parts: vec![("m.gguf".into(), 1)], name: "m".into(), title: "m".into(), quant: String::new(), bits: None, bytes: 1, known: None, pictures: false, verdict };
         let root = std::env::temp_dir().join(format!("pyroclast-ui-{}-none", std::process::id()));
-        let ui = Arc::new(Ui { port: 1, engine: vec![1], root, extra: None, card: None, keeper: Mutex::new(tx), own: Mutex::default(), seen: Mutex::default(), scan: Mutex::new(Scan { list: vec![one], ..Scan::default() }), kept: Mutex::default(), asked: Mutex::default(), connections: AtomicUsize::new(0), hub: Default::default(), jobs: Default::default(), link: Mutex::default() });
+        let ui = Arc::new(Ui { door: Door::Here(1), engine: vec![1], api: "127.0.0.1:1".into(), typed: Typed::default(), root, extra: None, beside: None, card: None, keeper: Mutex::new(tx), own: Mutex::default(), seen: Mutex::default(), scan: Mutex::new(Scan { list: vec![one], ..Scan::default() }), kept: Mutex::default(), asked: Mutex::default(), connections: AtomicUsize::new(0), hub: Default::default(), jobs: Default::default(), link: Mutex::default() });
         let start = |b: &str| answer(&ui, "POST", "/api/start", b.as_bytes()).unwrap().unwrap_err();
         for b in [r#"{"id":"C:\\Windows\\notepad.exe"}"#, r#"{"id":"m.gguf"}"#, r#"{"id":"../m"}"#, r#"{"id":""}"#, r#"{"path":"m.gguf"}"#, "{}"] { assert!(start(b).contains("no longer there"), "{b}"); }
         assert_eq!(start(r#"{"id":"00ff"}"#), "no"); // found, but it cannot run

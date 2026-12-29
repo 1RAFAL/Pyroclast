@@ -294,7 +294,7 @@ fn entries(ui: &Ui, l: &Link) -> Option<Vec<Entry>> {
     }
     Some(out)
 }
-fn url(ui: &Ui) -> String { format!("http://127.0.0.1:{}/v1", ui.engine[0]) }
+fn url(ui: &Ui) -> String { format!("http://{}/v1", ui.api) }
 
 /// Brings opencode's list up to date. `on`: with our models or without them. Writes only if something changes.
 fn write(ui: &Ui, l: &mut Link, dir: &Path, on: bool) -> Result<(), String> {
