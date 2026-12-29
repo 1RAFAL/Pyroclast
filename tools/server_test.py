@@ -213,6 +213,10 @@ else:
     a, z = stream({**puzzle, "max_tokens": 200}), stream({**puzzle, "max_tokens": 200, "reasoning_budget_tokens": 100000})
     check("a limit that is not reached changes nothing", (a["text"], a["think"]) == (z["text"], z["think"]) or arch == "deepseek", f"{len(a['think'])} characters of thought")
     check("wrong limits get error 400", [post({**puzzle, "reasoning_budget_tokens": x})[0] for x in (-2, 1.5, "many")] == [400] * 3)
+# without a word about thinking, `max_tokens` leaves room for an answer
+c, r = post({**{k: v for k, v in puzzle.items() if k != "reasoning_effort"}, "max_tokens": 300})
+m = r["choices"][0]["message"]
+check("thoughts leave room for the answer", len(m["content"] or "") > 5, f"{len(m.get('reasoning_content', ''))} characters of thought, then: " + (m["content"] or "")[:60].replace("\n", " "))
 
 # OpenAI's Responses API
 def responses(body, port=8083):

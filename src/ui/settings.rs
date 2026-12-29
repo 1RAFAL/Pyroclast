@@ -56,8 +56,8 @@ pub const OPTIONS: [Opt; 24] = [
         "Large pieces read long prompts fastest. Small ones need less graphics memory while a prompt is read. Muse never takes more than 1,536."),
     o("prefill-cpu-cost", "Processor when reading", "nq", &[("", "automatic"), ("1", "1, helps most"), ("2", "2"), ("3", "3"), ("5", "5"), ("8", "8"), ("16", "16, helps least")],
         "How much the processor helps to read prompts. Pyroclast times it at the start, which is usually best. A higher number leaves more to the graphics card."),
-    o("threads", "Processor threads", "nqfd", &[("", "automatic"), ("4", "4"), ("6", "6"), ("8", "8"), ("12", "12"), ("16", "16")],
-        "How many threads calculate the experts that are not on the card. Fewer leave more of the processor to other programs."),
+    o("threads", "Processor threads", "nqfd", &[("", "automatic"), ("4", "4"), ("6", "6"), ("8", "8"), ("12", "12"), ("16", "16"), ("24", "24"), ("32", "32")],
+        "How many threads calculate the experts that are not on the card. Fewer leave more of the processor to other programs. Automatic takes 16 at most."),
 ];
 
 /// What this PC has: no larger values are offered. `card`: GiB of graphics memory.
@@ -99,6 +99,13 @@ pub fn save(root: &Path, key: &str, chosen: &Chosen) -> Result<(), String> {
     if chosen.is_empty() { all.retain(|x| x.0 != key); } else if let Some(x) = all.iter_mut().find(|x| x.0 == key) { x.1 = new; } else { all.push((key.into(), new)); }
     replace(&file, &pretty(&J::Obj(all), 0))
 }
+/// Whether the model may be used from the network. Not among the options on the settings page: the switch on the Status page explains it.
+pub fn set_lan(root: &Path, key: &str, on: bool) -> Result<(), String> {
+    let mut chosen = load(root, key);
+    chosen.retain(|c| c.0 != "lan");
+    if on { chosen.push(("lan".into(), "on".into())); }
+    save(root, key, &chosen)
+}
 /// Writes a file in one go: whoever reads it meanwhile sees the old or the new one.
 pub fn replace(file: &Path, text: &str) -> Result<(), String> {
     let new = file.with_extension("json.new");
@@ -119,7 +126,7 @@ fn plain(v: &str) -> bool { !v.is_empty() && v.chars().all(|c| c.is_ascii_alphan
 /// As options for the start. Only known names and plain values get through, as in pyroclast.ps1.
 pub fn args(chosen: &Chosen) -> Vec<String> {
     let spill = chosen.iter().any(|c| c.0 == "kv-spill"); // without it the window says nothing
-    chosen.iter().filter(|(k, v)| OPTIONS.iter().any(|o| o.name == k) && plain(v) && (k != "kv-window" || spill)).flat_map(|(k, v)| [format!("--{k}"), v.clone()]).collect()
+    chosen.iter().filter(|(k, v)| (k == "lan" || OPTIONS.iter().any(|o| o.name == k)) && plain(v) && (k != "kv-window" || spill)).flat_map(|(k, v)| [format!("--{k}"), v.clone()]).collect()
 }
 
 /// Settings from the page: only options for this model, with values that are offered or that were there before.
@@ -153,6 +160,16 @@ mod tests {
         let c = |x: &[(&str, &str)]| -> Chosen { x.iter().map(|x| (x.0.into(), x.1.into())).collect() };
         assert_eq!(args(&c(&[("ctx", "65536"), ("bind", "0.0.0.0"), ("kv", "int8 --bind 0.0.0.0"), ("kv-window", "4")])), ["--ctx", "65536"]);
         assert_eq!(args(&c(&[("kv-window", "4"), ("kv-spill", "2")])), ["--kv-window", "4", "--kv-spill", "2"]);
+    }
+    #[test] fn lan_is_kept_for_one_model() {
+        let d = folder("lan");
+        save(&d, "a", &vec![("ctx".into(), "65536".into())]).unwrap();
+        set_lan(&d, "a", true).unwrap();
+        set_lan(&d, "a", true).unwrap();
+        assert_eq!((args(&load(&d, "a")), args(&load(&d, "b"))), (vec!["--ctx".to_string(), "65536".into(), "--lan".into(), "on".into()], vec![]));
+        set_lan(&d, "a", false).unwrap();
+        assert_eq!(load(&d, "a"), [("ctx".into(), "65536".into())]);
+        let _ = std::fs::remove_dir_all(&d);
     }
     #[test] fn checks_what_the_page_sends() {
         let old = vec![("ctx".to_string(), "70000".to_string()), ("later".to_string(), "1".to_string())];

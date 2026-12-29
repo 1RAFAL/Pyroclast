@@ -93,6 +93,8 @@ Rules of the road:
 - NemoChonk with i-quants was tested on one PC (RX 7900 XTX, Ryzen 7 5800X3D, 64 GB of RAM, Windows) with one file, IQ3_S. `iq-test` compares its kernels with f64.
   A kernel gets group memory for every tile it declares, used or not: with one tile for Q8 and one for the other formats, half as many groups ran side by side and
   even Q8 took twice as long. In Rust, a `const fn` in a hot loop may stay a call (`const { }` around it prevents that).
+  While writing, the second matrix of such an expert goes to the threads in 24 pieces (`Model::pieces`), not in 6: it takes as long as the first, and few experts are missing at a time. `ram_speed` in
+  `iq.rs` times that with experts from RAM; one core with weights from its cache (`speed`) says little about it. What was tried without success: `docs/bench-results/2026-12-29-nemochonk-iq-faster`.
   An i-quant's number in an expert's kind is 32 more than in the file: IQ3_S is also one of the formats of `any.rs`, where it lies in another way.
 - With the INT4 files of Muse Glimmer one check of the server test fails ("context grows while writing"): the model repeats the list instead of counting, and full
   precision prefers that too (`docs/bench-results/2026-12-22-muse-int4`).

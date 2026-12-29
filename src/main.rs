@@ -47,7 +47,9 @@ const USAGE: &str = "Pyroclast - NemoChonk Nano 95B, Qwen4 35B-A3B or Muse Glimm
                   [--slot-save-path DIR]                             POST /slots/0?action=save|restore with {\"filename\":\"chat1.bin\"}
                   [--tailscale on|off]                               discover this machine's Tailscale Serve name (default off)
                   [--hosts NAME,NAME]                                names under which a proxy on this PC is reached
-                  [--bind ADDR]                                      address to listen on (default 127.0.0.1: this PC only; 0.0.0.0: the network)
+                  [--bind ADDR]                                      the address that answers (default 127.0.0.1, only for this PC; 0.0.0.0 for every device that reaches it)
+                  [--lan on|off]                                     other devices in this PC's network may use it too (default off); the page can switch it while a model runs
+                  [--progress SEC]                                   print the speed every SEC seconds while reading and writing (default 0: only at the end)
                   [--ui]                                             also serves the page in the browser, on the same address and port: http://ADDR:PORT
   pyroclast ui [--port 8090] [--browser off] [--models DIR]           a page in the browser: start and stop models, settings, chat (also without the word ui)
   pyroclast chat TEXT [--file DOCUMENT] [--picture FILE] [--system TEXT] [--effort none|low|high|max]   one answer, printed as it is written
@@ -62,15 +64,15 @@ const USAGE: &str = "Pyroclast - NemoChonk Nano 95B, Qwen4 35B-A3B or Muse Glimm
   pyroclast probe                                                    hardware checks, no model needed
   pyroclast --version                                                which version this is
 
-Common: --model nemochonk|qwen4|muse|DIR  --ple FILE (Qwen4: n-gram table from a separate GGUF)  --ctx N (longest chat in tokens; without it what the model was made for, if it fits)  --chunk 16384  --reserve GIB (VRAM left for others)  --swaps 16 (8-bit Qwen4: 32)  --guess N (most tokens guessed per pass: 5 for Qwen, otherwise 3; 0 = off)  --draft DIR|off (draft head or draft model)
+Common: --model nemochonk|qwen4|muse|DIR  --ple FILE (Qwen4: n-gram table from a separate GGUF)  --lora FILE (Muse: GGUF LoRA adapter)  --lora-scale F (default 1; 0 = off)  --ctx N (longest chat in tokens; without it what the model was made for, if it fits)  --chunk 16384  --reserve GIB (VRAM left for others)  --swaps 16 (8-bit Qwen4: 32)  --guess N (most tokens guessed per pass: 5 for Qwen, otherwise 3; 0 = off)  --draft DIR|off (draft head or draft model)
         --gpu N (which graphics card, if there are several)  --card GIB (use no more VRAM than a card of this size has)  --ram GIB (use no more RAM than this)
         --ssd auto|on|off (whether the rarest experts may stay on the SSD: if they fit nowhere else, for a longer context too, or never)
         --table auto|ram|disk (Qwen4: whether its word table for the layers lies in RAM or stays on the SSD)
-        --threads N (default: the processor's cores, at most 16)  --simd avx2|avx512 (default: the best the processor has)
+        --threads N (default: the processor's cores, at most 16; more only if there are more cores)  --simd avx2|avx512 (default: the best the processor has)
 Prefill: --prefill-cpu-cost 1  [--prefill-cpu-cost-1k N]            CPU cost relative to the model estimate
         --kv f16|int8|nvfp4|q4_0 (Qwen4: keys and values of the context in 16 bits, or in 8 or 4: not exact, 1.7 or 2.6 times as many tokens fit; Muse: f16|int8|k6v4|q4_0, not exact, 1.9, 2.9 or 3.6 times as many)
         --kv-spill GIB (stream old KV blocks to page-locked RAM, default 0 = off)  --kv-window N (blocks of 4096 positions kept in VRAM, default auto)
-Sampling: --n 2048  --temp 0.7  --top-p 0.95  --min-p 0.005  --top-k 0  --seed N  --repeat 1.0 --window 64  --frequency 0  --presence 0";
+Sampling: --n 2048  --temp, --top-p, --min-p, --top-k (chat: values for each model, see docs/USAGE.md; bench: --temp 0)  --seed N  --repeat 1.0 --window 64  --frequency 0  --presence 0";
 
 pub struct Args { pub pos: Vec<String>, opt: HashMap<String, String> }
 impl Args {
@@ -110,6 +112,7 @@ fn model_dir(a: &Args) -> Result<PathBuf, String> {
         "muse" => ("Muse-Glimmer-1.5-30B-Unbound-GGUF", "Muse-Glimmer-1.5-30B-Unbound-Q4_K_M.gguf"),
         "muse-int4" => ("Muse-Glimmer-1.5-30B-INT4", "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"),
         "muse-3bit" => ("Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF", "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf"),
+        "muse-ora" => ("Muse-Glimmer-1.5-30B-Ora-3.1bpw", "Muse-Glimmer-1.5-30B-Ora-3.1bpw.gguf"),
         "deepseek" => ("DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF", "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00005.gguf"),
         m => return Ok(m.into()),
     };
@@ -174,8 +177,20 @@ const LONGEST: usize = 1 << 20; // the longest any of the models was made for; e
 /// Bytes of RAM Pyroclast leaves alone: for Windows and the picture reader.
 fn ram_left(a: &Args) -> usize { ((if eyes_file(a).is_some() { 1.9 } else { 1.0 }) * (1u64 << 30) as f64) as usize }
 
+/// Threads for the experts on the processor. By itself Pyroclast takes no more than 16, but whoever has more cores may ask for them:
+/// on one with 32, reading was 2 to 10% faster that way (issue 156). `cores`: 0 if that cannot be found out.
+fn threads_for(cores: usize, asked: Option<usize>) -> usize {
+    match asked { None => if cores == 0 { 16 } else { cores.min(16) }, Some(n) => n.clamp(1, cores.max(16)) }
+}
+#[cfg(test)]
+#[test] fn more_threads_only_if_asked_for() {
+    for (cores, asked, want) in [(8, None, 8), (32, None, 16), (0, None, 16), (32, Some(32), 32), (32, Some(64), 32), (24, Some(20), 20), (8, Some(12), 12), (8, Some(32), 16), (0, Some(32), 16), (32, Some(0), 1)] { assert_eq!(threads_for(cores, asked), want, "{cores} cores, {asked:?}"); }
+}
 /// Whether a file with Qwen4's architecture is the wider Qwen3.8-Flash-Next.
 fn is_next(g: &gguf::Gguf) -> bool { g.int("qwen4exp.embedding_length") == Some(flash::model::H as i64) }
+/// The models whose old context cannot go to RAM. DeepSeek has no kernels for that. Flash-Next's have never been checked against the normal ones:
+/// `spill-test` knows only the sizes of the 35B model.
+fn no_spill(deepseek: bool, next: bool) -> Option<&'static str> { if deepseek { Some("DeepSeek") } else if next { Some(flash::sizes::NAME) } else { None } }
 /// Qwen4's n-gram table stays on the SSD if RAM cannot hold it beside the experts (--table ram|disk decides otherwise). Prompts are
 /// read a little faster with the table in RAM. So it goes there, and experts live in VRAM alone, as long as that leaves a decent context.
 /// `vram`: bytes the card has for Pyroclast.
@@ -187,7 +202,7 @@ fn table_on_disk(a: &Args, g: &gguf::Gguf, draft: bool, vram: usize) -> Result<O
     let (table, one, experts, weights) = if next { flash::model::Model::sizes(g, draft)? } else { qwen4::model::Model::sizes(g, draft)? };
     let (besides, context_in) = if next { (flash::engine::besides as fn(usize, usize) -> usize, flash::engine::context_in as fn(usize, run::Kv) -> Result<usize, String>) } else { (qwen4::engine::besides as _, qwen4::engine::context_in as _) };
     let free = match a.str("ram") { Some(_) => Some((a.num("ram", 0.0)? * gib) as usize), None => win::free_ram().map(|n| n.saturating_sub(ram_left(a))) };
-    let needs = table + experts + besides(a.num("chunk", 16384usize)?.clamp(256, 16384), a.num("checkpoints", 16)?);
+    let needs = table + experts + besides(a.num("chunk", 16384usize)?.clamp(256, 32768), a.num("checkpoints", 16)?);
     if want == "ram" || want == "auto" && free.is_none_or(|n| n >= needs) { return Ok(None); }
     // about what is left on the card for the context if the experts that RAM cannot hold live there: 2 GiB are buffers
     let left = vram.saturating_sub(weights + (2 << 30) + (needs - free.unwrap_or(needs).min(needs)).next_multiple_of(one));
@@ -218,12 +233,28 @@ fn table_fits(g: &gguf::Gguf) -> bool {
 fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     let t0 = Instant::now();
     cpu::choose(a.str("simd"))?;
+    if a.str("lora").is_none() && a.str("lora-scale").is_some() { return Err("--lora-scale needs --lora FILE".into()); }
+    let lora_scale = match a.str("lora") {
+        Some(_) => {
+            let s: f32 = a.num("lora-scale", 1.0f32)?;
+            if !s.is_finite() || s < 0.0 { return Err("--lora-scale must be non-negative and finite".into()); }
+            Some(s)
+        }
+        None => None,
+    };
     let (prefill_cpu_cost, prefill_cpu_cost_1k) = prefill_cost(a)?;
     // whoever sets the cost by hand means it relative to the estimate itself
     let cpu_pace = ["prefill-cpu-cost", "prefill-cpu-cost-1k"].iter().any(|k| a.str(k).is_some()).then_some((1.0, 1.0));
     let mut g = gguf::Gguf::open(&model_dir(a)?)?;
     let tk = tok::Tokenizer::load(&g)?;
+    if a.str("lora").is_some() && tk.family != tok::Family::Muse { return Err("--lora is only for Muse Glimmer 1.5".into()); }
+    let lora_file = a.str("lora").map(str::to_string);
+    let lora_prepared = match (lora_file.as_deref(), lora_scale) {
+        (Some(file), Some(scale)) if scale > 0.0 => Some(muse::lora::Lora::prepare(std::path::Path::new(file), scale)?),
+        _ => None,
+    };
     let (qwen, deepseek) = (tk.family == tok::Family::Qwen, tk.family == tok::Family::DeepSeek);
+    if a.num("kv-spill", 0.0f64)? > 0.0 { if let Some(m) = no_spill(deepseek, is_next(&g)) { return Err(format!("--kv-spill does not work with {m}: please leave it out")); } }
     if let Some(file) = a.str("ple") {
         if !qwen && !deepseek { return Err("--ple is only for Qwen4 and DeepSeek models".into()); }
         other_table(&mut g, file)?;
@@ -290,7 +321,14 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     show("with the weights", vram);
     eprintln!("  weights loaded after {:.1} s ({:.2} GiB in VRAM)", t0.elapsed().as_secs_f32(), vram as f64 / (1u64 << 30) as f64);
     // What the experts may take: without --ram all that is free now, less what Windows and the picture reader need.
-    *keep::FILES.lock().unwrap() = g.paths.iter().chain(&drafts).cloned().collect();
+    let mut files: Vec<PathBuf> = g.paths.iter().chain(&drafts).cloned().collect();
+    if lora_prepared.is_some() {
+        if let Some(file) = &lora_file {
+            let path = PathBuf::from(file);
+            if !files.contains(&path) { files.push(path); }
+        }
+    }
+    *keep::FILES.lock().unwrap() = files;
     let host = match &m { Loaded::N(m) => m.host, Loaded::Q(m) => m.host, Loaded::F(m) => m.host, Loaded::M(m, d) => m.table_bytes + d.as_ref().map_or(0, |d| d.host), Loaded::D(m) => m.host };
     let gib = |x: f64| (x * (1u64 << 30) as f64) as usize;
     let ram = match a.str("ram") { Some(_) => Some(gib(a.num("ram", 0.0)?).saturating_sub(host)), None => win::free_ram().map(|n| n.saturating_sub(ram_left(a))) };
@@ -301,13 +339,31 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     let kv_spill_gib = a.num("kv-spill", 0.0f64)?;
     if !kv_spill_gib.is_finite() || kv_spill_gib < 0.0 { return Err("--kv-spill must be non-negative and finite".into()); }
     let ssd = match a.str("ssd").unwrap_or("auto") { "auto" => None, "on" => Some(true), "off" => Some(false), x => return Err(format!("--ssd {x}: it is auto, on or off")) };
+    let asked = a.str("threads").map(|_| a.num("threads", 16usize)).transpose()?;
+    let threads = threads_for(cpu::cores().len(), asked);
+    if let Some(n) = asked.filter(|&n| n > threads) { eprintln!("  --threads {n} is more than this processor can use: it gets {threads}"); }
     let opt = Options { ssd, ram, cpu_pace, cpu_times: None, prefill_cpu_cost, prefill_cpu_cost_1k,
-        chunk: a.num("chunk", 16384usize)?.clamp(256, 16384).next_multiple_of(128), reserve, card: (card * (1u64 << 30) as f64) as usize, threads: a.num("threads", if cpu::cores().is_empty() { 16 } else { cpu::cores().len() })?.clamp(1, 16), ctx: a.num("ctx", LONGEST)?, ctx_asked: a.str("ctx").is_some() || deepseek /* its context is small: a million tokens cost 0.5% of the places for experts */,
+        chunk: a.num("chunk", 16384usize)?.clamp(256, 32768).next_multiple_of(128), chunk_asked: a.str("chunk").is_some(), reserve, card: (card * (1u64 << 30) as f64) as usize, threads, ctx: a.num("ctx", LONGEST)?, ctx_asked: a.str("ctx").is_some() || deepseek /* its context is small: a million tokens cost 0.5% of the places for experts */,
         swaps: a.num("swaps", busy)?, belt: a.str("belt").map(|_| a.num("belt", 1)).transpose()?, guess: a.num("guess", if deepseek { deepseek::args::GT } else if matches!(m, Loaded::Q(_) | Loaded::F(_)) { 5 } else { 3 })?, copy: a.num("copy", if tk.family == tok::Family::Muse { 15 } else { 7 })?, bar: a.num("bar", if deepseek || matches!(m, Loaded::F(_)) { 0.45 } else { 0.35 })?, memory: a.num("memory", 160.0)?, checkpoints: a.num("checkpoints", 16)?, park: (a.num("park", 8.0f64)? * (1u64 << 30) as f64) as usize, kv: a.str("kv").map_or(Ok(run::Kv::F16), run::Kv::parse)?, profile: Some(g.dir.join(if qwen { "qwen4.eprof" } else if deepseek { "deepseek.eprof" } else { "nemochonk.eprof" })),
         slots: a.num("slots", 1usize)?.clamp(1, server::MOST_SLOTS), kv_spill: (kv_spill_gib * (1u64 << 30) as f64) as usize, kv_window: a.num("kv-window", 0usize)?,
     };
     let chunk = opt.chunk;
-    let mut e: Box<dyn Engine> = match m { Loaded::N(m) => Box::new(nemochonk::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, dg.as_ref(), 16, n, d, k))?), Loaded::Q(m) => Box::new(qwen4::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, dg.as_ref(), 16, n, d, k))?), Loaded::F(m) => Box::new(flash::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, dg.as_ref(), 16, n, d, k))?), Loaded::M(m, d) => Box::new(muse::engine::Engine::new(m, d, opt)?), Loaded::D(m) => Box::new(deepseek::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, 16, n, d, k))?) };
+    let mut e: Box<dyn Engine> = match m { Loaded::N(m) => Box::new(nemochonk::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, dg.as_ref(), 16, n, d, k))?), Loaded::Q(m) => Box::new(qwen4::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, dg.as_ref(), 16, n, d, k))?), Loaded::F(m) => Box::new(flash::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, dg.as_ref(), 16, n, d, k))?), Loaded::M(m, d) => {
+        let lora = match (&lora_file, lora_prepared) {
+            (Some(file), Some(p)) => {
+                let l = muse::lora::Lora::upload(p)?;
+                eprintln!("  LoRA adapter: {file} (rank {}, scale {:.2})", muse::lora::RANK, l.scale);
+                Some(l)
+            }
+            (Some(file), None) => {
+                eprintln!("  LoRA adapter: {file} (off: --lora-scale 0)");
+                None
+            }
+            _ => None,
+        };
+        Box::new(muse::engine::Engine::new(m, d, opt, lora)?)
+    }
+    Loaded::D(m) => Box::new(deepseek::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, 16, n, d, k))?) };
     pins::ready();
     e.set_usual(tk.usual());
     show("with the engine", e.vram_bytes());
@@ -345,18 +401,14 @@ fn chat(a: &Args) -> Result<(), String> {
     if let Some(f) = a.str("file") { text = format!("{}\n\n{text}", std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?); }
     let mut sp = a.sampling()?;
     let (mut e, tk) = load(a)?;
+    let (temp, top_p, min_p, top_k) = prompt::advised(tk.family, !matches!(a.str("effort"), Some("none" | "off")));
+    (sp.temp, sp.top_p, sp.min_p, sp.top_k) = (a.num("temp", temp as f32)?, a.num("top-p", top_p as f32)?, a.num("min-p", min_p as f32)?, a.num("top-k", top_k as i32)?);
     let ids = if tk.family == tok::Family::Muse {
-        if a.str("temp").is_none() { sp.temp = 1.0; }
-        if a.str("min-p").is_none() { sp.min_p = 0.0; }
-        if a.str("top-k").is_none() { sp.top_k = 64; }
         let pic = match a.str("picture") { None => None, Some(f) => Some(std::sync::Arc::new(picture::Picture::new(picture::Kind::Muse, 1, &picture::open(&std::fs::read(f).map_err(|e| format!("{f}: {e}"))?)?)?)) };
         let q = ask(&tk, a.str("system"), a.str("effort").unwrap_or("xhigh"), &text, pic)?;
         if !q.pictures.is_empty() { e.open_eyes(eyes_file(a).as_deref(), &q.pictures)?; e.set_pictures(q.pictures); }
         q.ids
     } else if tk.family == tok::Family::DeepSeek {
-        if a.str("temp").is_none() { sp.temp = 1.0; }
-        if a.str("min-p").is_none() { sp.min_p = 0.0; }
-        if a.str("top-p").is_none() { sp.top_p = 1.0; }
         let pic = match a.str("picture") { None => None, Some(f) => Some(std::sync::Arc::new(picture::Picture::new(picture::Kind::Deep, 1, &picture::open(&std::fs::read(f).map_err(|e| format!("{f}: {e}"))?)?)?)) };
         let q = ask(&tk, a.str("system"), a.str("effort").unwrap_or("high"), &text, pic)?;
         if !q.pictures.is_empty() { e.open_eyes(eyes_file(a).as_deref(), &q.pictures)?; e.set_pictures(q.pictures); }
@@ -554,6 +606,9 @@ fn check(a: &Args) -> Result<(), String> {
     }
     e.reset();
     println!("drawing: {}", e.verify_sampler().unwrap_or_else(|x| format!("WRONG: {x}")));
+    let faults = e.verify_faults(&ids[..ids.len().min(1500)]).unwrap_or_else(|x| format!("WRONG: {x}"));
+    if !faults.is_empty() { println!("answers that must be broken off: {faults}"); }
+    e.reset();
     if e.opt().park > 0 {
         let n = (e.max_ctx() - 1).min(21_000);
         while ids.len() < n { ids.extend_from_within(1..); }
@@ -758,7 +813,9 @@ fn serve(a: &Args) -> Result<(), String> {
     let ports: Vec<u16> = a.str("port").unwrap_or("8083,8082").split(',').map(|p| p.trim().parse().map_err(|_| format!("--port: '{p}' is not a port"))).collect::<Result<_, _>>()?;
     let hosts = a.str("hosts").unwrap_or("").split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect();
     if a.str("ui") == Some("on") { return ui::front(a, &ports, hosts); }
-    let s = server::Server::open(&ports, { model_dir(a)?; family_guess(a).0 }, served_name(a)?, hosts, tailscale_host(a.str("tailscale"))?, a.str("bind").unwrap_or("127.0.0.1"))?;
+    let progress = progress_interval(a)?;
+    let lan = match a.str("lan") { None | Some("off") => false, Some("on") => true, Some(x) => return Err(format!("--lan {x}: it is on or off")) };
+    let s = server::Server::open(&ports, { model_dir(a)?; family_guess(a).0 }, served_name(a)?, hosts, tailscale_host(a.str("tailscale"))?, a.str("bind").unwrap_or("127.0.0.1"), lan)?;
     // Without the engine nothing can be answered: if one of its threads fails, the whole program ends and says why.
     let old = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |i| { old(i); if !std::thread::current().name().is_some_and(|n| n.starts_with("http")) { std::process::exit(3); } }));
@@ -766,11 +823,27 @@ fn serve(a: &Args) -> Result<(), String> {
     let (keep, files) = (a.num("keep-chats", 0.0f64)?, a.str("slot-save-path").map(PathBuf::from));
     match a.str("learn").unwrap_or("on") { "on" => habit::ON.store(true, std::sync::atomic::Ordering::Relaxed), "off" => {} x => return Err(format!("--learn {x}: it is on or off")) }
     let (mut e, tk) = load(a)?;
-    let x = server::Extras { turns, files: files.is_some(), keeper: keep::Keeper::open(&mut *e, keep, files)? };
+    let x = server::Extras { turns, progress, files: files.is_some(), keeper: keep::Keeper::open(&mut *e, keep, files)? };
     println!("listening on http://127.0.0.1:{}/v1", ports[0]);
     let eyes = eyes_file(a).filter(|f| match picture::usable(f, picture::Kind::for_model(tk.family), e.width()) { Ok(()) => true, Err(x) => { eprintln!("  no pictures: {x}"); false } });
     s.run(e, tk, eyes, x);
     Ok(())
+}
+
+fn progress_interval(a: &Args) -> Result<Option<std::time::Duration>, String> {
+    let secs: f64 = a.num("progress", 0.0)?;
+    if secs == 0.0 { return Ok(None); }
+    std::time::Duration::try_from_secs_f64(secs).ok().filter(|d| !d.is_zero()).map(Some).ok_or_else(|| "--progress must be a number of seconds, or 0".into())
+}
+
+#[test]
+fn validate_progress_interval() {
+    let parse = |s: &str| progress_interval(&Args::parse(s.split_whitespace().map(str::to_owned))?);
+    assert_eq!(parse("").unwrap(), None);
+    assert_eq!(parse("--progress 0").unwrap(), None);
+    assert_eq!(parse("--progress 2").unwrap(), Some(std::time::Duration::from_secs(2)));
+    assert_eq!(parse("--progress 0.5").unwrap(), Some(std::time::Duration::from_millis(500)));
+    for v in ["-1", "NaN", "inf", "1e300", "bad"] { assert!(parse(&format!("--progress {v}")).is_err()); }
 }
 
 fn main() {
@@ -802,6 +875,7 @@ fn main() {
         Some("attn-test") => { hip::init(gpu_wanted(&a)?)?; let n = |i: usize, d: usize| a.pos.get(i).and_then(|v| v.parse().ok()).unwrap_or(d); here!(attn_test(n(1, 2600), n(2, 64), n(3, 1) == 1, a.str("kv").map_or(Ok(run::Kv::F16), run::Kv::parse)?)) }
         Some("kv-test") => { hip::init(gpu_wanted(&a)?)?; nemochonk::engine::kv_test()?; muse::engine::kv_test()?; here!(kv_test(a.pos.get(1).and_then(|n| n.parse().ok()).unwrap_or(37))) }
         Some("ple-test") => { hip::init(gpu_wanted(&a)?)?; here!(ple_test()) }
+        Some("eyes-test") => { hip::init(gpu_wanted(&a)?)?; picture::eyes_test() }
         Some("tiles-test") => { hip::init(gpu_wanted(&a)?)?; nemochonk::engine::tiles_test() }
         Some("low-test") => { hip::init(gpu_wanted(&a)?)?; here!(low_test(a.pos.get(1).and_then(|n| n.parse().ok()).unwrap_or(200))) }
         Some("any-test") => { hip::init(gpu_wanted(&a)?)?; nemochonk::engine::any_test() }

@@ -104,6 +104,35 @@ pub fn role(m: &J) -> &str {
     match m.get("role").and_then(|r| r.str()).unwrap_or("user") { "developer" => "system", "function" => "tool", r => r }
 }
 
+/// How the makers of the model want words to be drawn: temperature, top_p, min_p, top_k. From their model cards, and the same as in
+/// `general.sampling` of the files that have it, except for NemoChonk. `thinks`: Qwen's models want other values if they answer at once.
+pub fn advised(family: tok::Family, thinks: bool) -> (f64, f64, f64, f64) {
+    match family {
+        tok::Family::Tekken => (0.7, 0.95, 0.005, 0.0), // Mistral says 1.0 and 1.0, but then fewer guesses are right, and it writes 8% slower (#154)
+        tok::Family::Qwen if thinks => (1.0, 0.95, 0.0, 20.0),
+        tok::Family::Qwen => (0.7, 0.8, 0.0, 20.0),
+        tok::Family::Muse => (1.0, 0.95, 0.0, 64.0),
+        tok::Family::DeepSeek => (1.0, 1.0, 0.0, 0.0),
+    }
+}
+/// Whether the model is to think at all.
+pub fn thinks(body: &J, tk: &Tokenizer) -> bool {
+    if ["reasoning_budget_tokens", "thinking_budget_tokens"].iter().find_map(|k| body.get(k)).and_then(|n| n.num()) == Some(0.0) { return false; }
+    match tk.family { tok::Family::Qwen if tk.next => !matches!(crate::flash::chat::effort(body), Ok(None)), tok::Family::Qwen => crate::qwen4::chat::effort(body) != Ok("off"), _ => true } // the others want the same either way
+}
+/// Whether the request leaves it open how long the model may think: no effort, no limit, no word against thinking.
+pub fn thoughts_open(body: &J) -> bool {
+    let kw = |k: &str| body.get("chat_template_kwargs").and_then(|x| x.get(k)).or(body.get(k));
+    let told = body.get("messages").and_then(|m| m.arr().first()).filter(|m| role(m) == "system").is_some_and(|m| {
+        let said = |t: &str| { let t = t.to_lowercase(); t.contains("reasoning strength:") || t.contains("reasoning effort:") }; // Muse reads it there
+        match m.get("content") { Some(J::Str(s)) => said(s), Some(J::Arr(a)) => a.iter().any(|p| p.str().or_else(|| p.get("text")?.str()).is_some_and(said)), _ => false }
+    });
+    !told && kw("reasoning_effort").is_none() && body.get("reasoning").and_then(|r| r.get("effort")).is_none() && body.get("reasoning_budget_tokens").is_none() && body.get("thinking_budget_tokens").is_none()
+        && !["enable_thinking", "thinking"].iter().any(|k| kw(k) == Some(&J::Bool(false)))
+}
+/// After how many of `max` tokens the thoughts then end if there is no answer yet: a quarter stays for the answer, 64 to 1,024 tokens.
+pub fn thoughts_until(max: usize) -> usize { max.saturating_sub((max / 4).clamp(64, 1024)) }
+
 pub fn build(body: &J, tk: &Tokenizer, memory: &Memory, look: Option<Look>) -> Result<Prompt, String> {
     match tk.family { tok::Family::Qwen if tk.next => return crate::flash::chat::build(body, tk, memory, look), tok::Family::Qwen => return crate::qwen4::chat::build(body, tk, memory, look), tok::Family::Muse => return crate::muse::chat::build(body, tk, memory, &crate::muse::chat::today(), look), tok::Family::DeepSeek => return crate::deepseek::chat::build(body, tk, memory, look), tok::Family::Tekken => {} }
     let mut base = 0;
@@ -503,6 +532,12 @@ mod tests {
         assert_eq!(say(&mut a, &call), (vec![ls], false));
         let mut a = Answer::deepseek(&Start::Text, vec![], false, vec![], vec![], false);
         assert_eq!(say(&mut a, &[(T, "1 <"), (END, "")]), (vec![Piece::Text("1".into()), Piece::Text(" <".into())], false));
+    }
+    #[test] fn who_decides_about_thoughts() {
+        for (b, want) in [(r#"{"messages":[{"role":"user","content":"Reasoning effort: low"}],"max_tokens":9}"#, true), (r#"{"reasoning_effort":"low"}"#, false), (r#"{"reasoning":{"effort":"low"}}"#, false), (r#"{"reasoning":{"summary":"auto"}}"#, true),
+            (r#"{"chat_template_kwargs":{"reasoning_effort":"xhigh"}}"#, false), (r#"{"chat_template_kwargs":{"enable_thinking":false}}"#, false), (r#"{"enable_thinking":true}"#, true), (r#"{"thinking_budget_tokens":-1}"#, false),
+            (r#"{"reasoning_budget_tokens":100}"#, false), (r#"{"messages":[{"role":"system","content":"Reasoning Effort: 32"}]}"#, false)] { assert_eq!(thoughts_open(&J::parse(b).unwrap()), want, "{b}"); }
+        assert_eq!([1, 64, 100, 1024, 1280, 4096, 32768].map(thoughts_until), [0, 0, 36, 768, 960, 3072, 31744]);
     }
     #[test] fn muse_answers() {
         use tok::muse::*;

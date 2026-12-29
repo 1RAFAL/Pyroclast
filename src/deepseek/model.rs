@@ -549,6 +549,8 @@ impl Model {
     pub fn number(&self, layer: usize) -> i32 { self.blocks[layer].kind.number(self.more) }
     pub fn slot(&self) -> usize { SLOT.max(self.classes.1.large()) }
     /// The layers differ by a third: places come in classes.
+    /// In how many pieces the second matrices of a layer's experts are calculated while writing.
+    pub fn pieces(&self, _: usize) -> usize { super::maths::PIECES }
     pub fn places(&self) -> crate::store::Sizes { self.classes.1.clone() }
     pub fn class(&self, id: usize) -> u8 { self.classes.0[id / EXPERTS] }
     pub fn size(&self, id: usize) -> usize { self.blocks[id / EXPERTS].kind.size() }

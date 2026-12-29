@@ -12,7 +12,7 @@ const gib = b => b / 2 ** 30;
 const size = b => gib(b) >= 1 ? `${gib(b).toFixed(1)} GiB` : `${Math.max(1, Math.round(b / 2 ** 20))} MiB`;
 
 const MONO = getComputedStyle(document.documentElement).getPropertyValue("--mono"), still = matchMedia("(prefers-reduced-motion: reduce)");
-let state = null, models = [], scanning = false, folders = [], options = null;
+let state = null, models = [], scanning = false, folders = [], options = null, network = null;
 
 // ---------------------------------------------------------------- questions to the program
 async function get(path) { const r = await fetch(path); if (!r.ok) throw new Error(await r.text()); return r.json(); }
@@ -373,11 +373,58 @@ function draw() {
   put($("write-text"), writing ? `Now: ${num(s.tokens)} tokens` : l.write ? `Last answer: ${num(l.write[0])} tokens` : "");
 
   drawDetails(s);
-  show($("connect"), s.engine === "ready");
-  put($("address"), s.served ? `${location.origin}/v1` : `http://127.0.0.1:${s.port}/v1`);
+  drawConnect(s);
 }
+/// Where other programs reach the model, and the switch for other devices.
+function drawConnect(s) {
+  const m = modelOf(s), can = m && m.ok && !foreign();
+  const ips = network && Array.isArray(network.ips) ? network.ips : [];
+  const live = s.engine === "ready";
+  const loading = s.engine === "loading";
+  const on = live ? !!s.lan : !!(m && m.chosen.lan === "on");
+  $("lan-panel").classList.toggle("live", on);
+  put($("lan-state"), on ? "On" : "Off");
+  showAddresses(on ? ips.map(ip => `http://${ip}:${s.port}/v1`) : [s.served ? `${location.origin}/v1` : `http://127.0.0.1:${s.port}/v1`]);
+  if (!can) {
+    $("lan-toggle").disabled = true;
+    put($("lan-toggle"), "Enable LAN access");
+    put($("lan-note"), foreign() ? "This model was started in another way." : "Choose a model first.");
+    return;
+  }
+  const canSwitch = live ? !!s.lan_control : !loading && !!can;
+  $("lan-toggle").disabled = !canSwitch;
+  put($("lan-toggle"), on ? "Disable LAN access" : "Enable LAN access");
+  put($("lan-note"), loading ? "Wait for the model to finish loading." : live && !s.lan_control ? "It was started with --bind, which decides this." : on && live && !ips.length ? "This PC has no address in a network." : on ? "Other devices in your network can use the model." : live ? "Only this PC can use the model." : "Applied the next time the model starts.");
+}
+function showAddresses(urls) {
+  const at = $("lan-address-list"), key = urls.join("|");
+  if (at.dataset.key === key) return;
+  at.dataset.key = key;
+  if (!urls.length) { at.replaceChildren(el("li", "dim", "LAN IP not found.")); return; }
+  at.replaceChildren(...urls.map(url => {
+    const copy = button("Copy", "small", () => {});
+    copy.onclick = async () => {
+      try { await navigator.clipboard.writeText(url); put(copy, "Copied"); setTimeout(() => put(copy, "Copy"), 1500); }
+      catch (e) { complain("The browser does not let this page copy. Mark the text and press Ctrl+C."); }
+    };
+    return el("li", "", el("code", "", url), copy);
+  }));
+}
+$("lan-toggle").onclick = () => act($("lan-toggle"), async () => {
+  const m = modelOf(state);
+  if (!m) return;
+  const on = $("lan-panel").classList.contains("live");
+  await post("/api/lan", { id: m.id, on: !on });
+  await loadNetwork();
+  await loadModels();
+  await look();
+});
 $("stop").onclick = () => act($("stop"), () => post("/api/stop"));
 $("away").onclick = () => act($("away"), () => post("/api/stop"));
+
+async function loadNetwork() {
+  try { network = await get("/api/network"); draw(); } catch (e) { /* keep what was shown before */ }
+}
 
 let looking = false, lost = 0;
 async function look() {
@@ -647,6 +694,7 @@ addEventListener("DOMContentLoaded", () => {
   lay();
   turn();
   if (page !== "models" && page !== "settings") loadModels();
+  loadNetwork();
   run();
   requestAnimationFrame(frame);
 });

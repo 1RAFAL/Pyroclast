@@ -24,7 +24,7 @@ struct SameRow { __attribute__((device, always_inline)) int operator()(int r) co
 template <int FMT, int TW, int NW, int P, int Q, int KS, bool FEW = false, class XRow, class RowAt = SameRow>
 DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, int K, int row0, int rows, int cnt, XRow xrow, Acc<P, Q>& acc, int len = 0, RowAt at_row = {}) {
     constexpr int NT = TW * NW * 32, TT = TW * P * 16, NN = NW * Q * 16;
-    const int l = tid(), wave = l >> 5, n = l & 15;
+    const int l = tid(), wave = l >> 5, n = l & 15, lead [[maybe_unused]] = mm_lead(l, n);
     const int t0 = (wave % TW) * P * 16, n0 = (wave / TW) * Q * 16;
 #pragma unroll
     for (int j = 0; j < P; ++j)
@@ -381,14 +381,15 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
 #if RDNA4
                         fa = m.x[st * 2 + half][t0 + j * 16 + n];
 #else
-                        fa.lo = m.x[st * 2][t0 + j * 16 + n];
-                        fa.hi = m.x[st * 2 + 1][t0 + j * 16 + n];
+                        const int at = t0 + j * 16 + lead;
+                        fa.lo = m.x[st * 2][at];
+                        fa.hi = m.x[st * 2 + 1][at];
 #endif
 #if RDNA2
-                        mmuls<false, Q>(__builtin_bit_cast(Row16, fa), (const Row16 (&)[Q])fb, acc.c[j]);
+                        mmuls_led<Q>(__builtin_bit_cast(Row16, fa), (const Row16 (&)[Q])fb, acc.c[j]);
 #else
 #pragma unroll
-                        for (int i = 0; i < Q; ++i) acc.c[j][i] = mmul(fa, fb[i], acc.c[j][i]);
+                        for (int i = 0; i < Q; ++i) acc.c[j][i] = mmul_led(fa, fb[i], acc.c[j][i]);
 #endif
                     }
             }
@@ -406,8 +407,9 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
 #else
 #pragma unroll
             for (int j = 0; j < P; ++j) {
-                fa[j].lo = m.x[st * 2][t0 + j * 16 + n];
-                fa[j].hi = m.x[st * 2 + 1][t0 + j * 16 + n];
+                const int at = t0 + j * 16 + (FMT == BF16P ? n : lead);
+                fa[j].lo = m.x[st * 2][at];
+                fa[j].hi = m.x[st * 2 + 1][at];
             }
 #pragma unroll
             for (int i = 0; i < Q; ++i) {
@@ -417,14 +419,14 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
 #endif
 #if RDNA2
 #pragma unroll
-            for (int j = 0; j < P; ++j) mmuls<FMT == BF16P, Q>(__builtin_bit_cast(Row16, fa[j]), (const Row16 (&)[Q])fb, acc.c[j]);
+            for (int j = 0; j < P; ++j) if constexpr (FMT == BF16P) mmuls<true, Q>(__builtin_bit_cast(Row16, fa[j]), (const Row16 (&)[Q])fb, acc.c[j]); else mmuls_led<Q>(__builtin_bit_cast(Row16, fa[j]), (const Row16 (&)[Q])fb, acc.c[j]);
 #else
 #pragma unroll
             for (int j = 0; j < P; ++j)
 #pragma unroll
                 for (int i = 0; i < Q; ++i) {
                     if constexpr (FMT == BF16P) acc.c[j][i] = mmul_b(__builtin_bit_cast(OperandB, fa[j]), __builtin_bit_cast(OperandB, fb[i]), acc.c[j][i]);
-                    else acc.c[j][i] = mmul(fa[j], fb[i], acc.c[j][i]);
+                    else acc.c[j][i] = mmul_led(fa[j], fb[i], acc.c[j][i]);
                 }
 #endif
         }
