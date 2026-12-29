@@ -12,7 +12,7 @@ struct FormatArgs { FormatMat m[3]; const f16* x; f32* y; i32 T, K, stride, limi
 // As `mul16`: weights as the whole numbers of the file, their scales on the FP32 sums; 8 waves share the columns.
 #ifndef MIX_WAVES
 #define MIX_WAVES 8
-#define MIX_Q 2
+#define MIX_Q (RDNA2 ? 4 : 2)                          // MIX_ROWS in src/muse/engine.rs
 #endif
 // Steps that a wave holds: one is worked on, the others are on their way from memory. They take turns in the same registers, as moving a
 // value from one to another would mean waiting for it.
@@ -66,7 +66,7 @@ template <int F, int ROWS16, int EIGHTS> DEV void mix16(const u8* w, i64 N, cons
     constexpr bool NARROW = EIGHTS > 0;
     constexpr int EACH = NARROW ? 32 : 16, Q = ROWS16 * 16 / EACH, G = NARROW ? EIGHTS : 1;   // rows that a product gives; products with the same weights
     const Book book{words};
-    const int l = tid(), n = l & 31, r = n & (EACH - 1), token = NARROW ? (n & 15) >> 1 : n & 15, half = NARROW ? 0 : n >> 4, c = same(l >> 5);
+    const int l = tid(), n = l & 31, r = n & (EACH - 1), token = NARROW ? mm_lead(n, n & 15) >> 1 : n & 15, half = NARROW ? 0 : n >> 4, c = same(l >> 5);
     const int steps = a.K / 32 / MIX_WAVES / a.parts, s0 = (gidy() * MIX_WAVES + c) * steps, end = s0 + steps;
     const i64 tile = (i64)(row0 >> 7) * (a.K >> 5) * 128 + (row0 & 127), sup = (i64)(row0 >> 7) * (a.K >> 8) * 128 + (row0 & 127);
     const u8* x = (const u8*)a.x;
@@ -106,13 +106,19 @@ template <int F, int ROWS16, int EIGHTS> DEV void mix16(const u8* w, i64 N, cons
         for (u32 i = 0; i < BOOK_SIZE<F> / 16; i += MIX_WAVES * 32) if (l + i < BOOK_SIZE<F> / 16) words[l + i] = mix_at<u32x4>(all_books<F>() + BOOK_AT<F>, (l + i) * 16);
         barrier();
     }
+    auto mm = [](Operand t, Operand w, f32x8 c) __attribute__((always_inline)) { if constexpr (NARROW) return mmul_led(t, w, c); else return mmul(t, w, c); };
     auto work = [&](const Step& now) {
         f32x8 sum0[G], sum1[G];                            // of the inputs
         if constexpr (MIX_LOW<F>)
 #pragma unroll
             for (int g = 0; g < G; ++g) {
+#if RDNA2
+                f32 v = row_sum(now.x[g][0], 0);           // a lane sums its own row; what the products with ones give, in their order
+                if constexpr (MIX_TWO<F>) { sum0[g] = of_rows(v); sum1[g] = of_rows(row_sum(now.x[g][1], 0)); } else sum0[g] = of_rows(row_sum(now.x[g][1], v));
+#else
                 sum0[g] = mmul(now.x[g][0], ones, none);
                 if constexpr (MIX_TWO<F>) sum1[g] = mmul(now.x[g][1], ones, none); else sum0[g] = mmul(now.x[g][1], ones, sum0[g]);
+#endif
             }
 #pragma unroll
         for (int q = 0; q < Q; ++q) {
@@ -121,13 +127,13 @@ template <int F, int ROWS16, int EIGHTS> DEV void mix16(const u8* w, i64 N, cons
 #pragma unroll
             for (int g = 0; g < G; ++g) {
                 f32x8& to = acc[g][q];
-                const f32x8 u = mmul(now.x[g][0], w0, none);
+                const f32x8 u = mm(now.x[g][0], w0, none);
                 if constexpr (MIX_TWO<F>) {
                     to += u * v.a[0];
-                    to += mmul(now.x[g][1], w1, none) * v.a[1];
+                    to += mm(now.x[g][1], w1, none) * v.a[1];
                     if constexpr (MIX_LOW<F>) { to -= sum0[g] * v.c[0]; to -= sum1[g] * v.c[1]; }
                 } else {
-                    to += mmul(now.x[g][1], w1, u) * v.a[0];
+                    to += mm(now.x[g][1], w1, u) * v.a[0];
                     if constexpr (MIX_LOW<F>) to -= sum0[g] * v.c[0];
                 }
             }
@@ -201,7 +207,7 @@ KERNEL WG(MIX_WAVES * 32) void d_mix8_ffn(FormatArgs a) { mix_pass_ffn<RDNA4 ? 0
 // 227 registers: below 241 a sixth wave fits on a SIMD of an RX 7900. Fetching a step ahead, as there, gains nothing more here.
 template <class Which, class Out> DEV void mix_pmul(const FormatArgs& a, int t0, Which which, Out out) {
     LDS Tile<128, 128, 32> m;
-    const int l = tid(), wave = same(l >> 5), n = l & 15, K = a.K, cnt = a.T - t0;
+    const int l = tid(), wave = same(l >> 5), n = l & 15, lead = mm_lead(l, n), K = a.K, cnt = a.T - t0;
     const int tw = (wave & 1) * 64, rw = (wave >> 1) * 64;
     int row = 0;
     const FormatMat mat = which(wave, row);
@@ -252,18 +258,19 @@ template <class Which, class Out> DEV void mix_pmul(const FormatArgs& a, int t0,
             for (int j = 0; j < 4; ++j) { fb[j].lo = m.w[st * 2][rw + j * 16 + n]; fb[j].hi = m.w[st * 2 + 1][rw + j * 16 + n]; }
 #endif
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
+            for (int j = 0; j < 4; ++j) if (!RDNA2 || tw + j * 16 < cnt) {   // the last group of a prompt may have fewer tokens; without matrix units skipping them is worth the branch
                 Operand fa;
 #if RDNA4
                 fa = m.x[st * 2 + half][tw + j * 16 + n];
 #else
-                fa.lo = m.x[st * 2][tw + j * 16 + n]; fa.hi = m.x[st * 2 + 1][tw + j * 16 + n];
+                const int at = tw + j * 16 + lead;
+                fa.lo = m.x[st * 2][at]; fa.hi = m.x[st * 2 + 1][at];
 #endif
 #if RDNA2
-                mmuls<false, 4>(__builtin_bit_cast(Row16, fa), (const Row16 (&)[4])fb, acc.c[j]);   // the rows go round the wave once for all four
+                mmuls_led<4>(__builtin_bit_cast(Row16, fa), (const Row16 (&)[4])fb, acc.c[j]);
 #else
 #pragma unroll
-                for (int i = 0; i < 4; ++i) acc.c[j][i] = mmul(fa, fb[i], acc.c[j][i]);
+                for (int i = 0; i < 4; ++i) acc.c[j][i] = mmul_led(fa, fb[i], acc.c[j][i]);
 #endif
             }
         }
