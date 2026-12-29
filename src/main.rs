@@ -71,7 +71,7 @@ Common: --model nemochonk|qwen4|muse|DIR  --ple FILE (Qwen4: n-gram table from a
 Prefill: --prefill-cpu-cost 1  [--prefill-cpu-cost-1k N]            CPU cost relative to the model estimate
         --kv f16|int8|nvfp4|q4_0 (Qwen4: keys and values of the context in 16 bits, or in 8 or 4: not exact, 1.7 or 2.6 times as many tokens fit; Muse: f16|int8|k6v4|q4_0, not exact, 1.9, 2.9 or 3.6 times as many)
         --kv-spill GIB (stream old KV blocks to page-locked RAM, default 0 = off)  --kv-window N (blocks of 4096 positions kept in VRAM, default auto)
-Sampling: --n 2048  --temp, --top-p, --min-p, --top-k (chat: as the makers of the model recommend; bench: --temp 0)  --seed N  --repeat 1.0 --window 64  --frequency 0  --presence 0";
+Sampling: --n 2048  --temp, --top-p, --min-p, --top-k (chat: values for each model, see docs/USAGE.md; bench: --temp 0)  --seed N  --repeat 1.0 --window 64  --frequency 0  --presence 0";
 
 pub struct Args { pub pos: Vec<String>, opt: HashMap<String, String> }
 impl Args {

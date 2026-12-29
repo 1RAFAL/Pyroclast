@@ -314,7 +314,7 @@ Clients reading the stream line by line should ignore lines starting with `:`. T
 
 | Setting | Notes |
 | --- | --- |
-| `temperature`, `top_p`, `min_p`, `top_k`, `seed` | choosing words. What you leave out is set [as the model's makers recommend](#how-words-are-chosen) |
+| `temperature`, `top_p`, `min_p`, `top_k`, `seed` | choosing words. What you leave out is set [for each model](#how-words-are-chosen) |
 | `max_tokens`, `stop` | ending an answer. Thoughts count as well: see [below](#thoughts-and-max_tokens) |
 | `reasoning_effort` | `none`, `low`, `high`, `max` |
 | `reasoning_budget_tokens` | ends the model's thoughts after so many tokens, so that `max_tokens` leaves room for the answer. 0 = no thoughts, -1 = no limit. A thought cut short can make the answer worse. `thinking_budget_tokens` means the same. With Muse Glimmer it only chooses the effort (up to 512 `low`, up to 2,048 `medium`, above `high`), unless `reasoning_effort` is given |
@@ -327,15 +327,17 @@ Clients reading the stream line by line should ignore lines starting with `:`. T
 Muse Glimmer also takes `medium` and `xhigh` as `reasoning_effort`; without it, it thinks at `xhigh`, as its own template does.
 
 <a id="how-words-are-chosen"></a>
-**How words are chosen** if your program does not say it. These are the values from the model cards. What your program sends always counts instead, each value by itself.
+**How words are chosen** if your program does not say it. These are the values from the model cards, except for NemoChonk. What your program sends always counts instead, each value by itself.
 
 | Model | `temperature` | `top_p` | `min_p` | `top_k` |
 | --- | ---: | ---: | ---: | ---: |
-| [NemoChonk Nano 95B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) (before 0.6.7: 0.7 and 0.95) | 1.0 | 1.0 | 0.005 | off |
+| [NemoChonk Nano 95B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | 0.7 | 0.95 | 0.005 | off |
 | [Qwen4 35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) and [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) | 1.0 | 0.95 | off | 20 |
 | The same without thinking (before 0.6.7 as with thinking) | 0.7 | 0.8 | off | 20 |
 | [Muse Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) | 1.0 | 0.95 | off | 64 |
 | [DeepSeek V4.1 Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash) | 1.0 | 1.0 | off | off |
+
+**NemoChonk:** Mistral recommends `temperature` 1.0 and `top_p` 1.0. Answers get more varied that way, but the next words are harder to guess: here it wrote about 187 instead of 203 tok/s. To use these values, send them with the request.
 
 For Qwen without thinking the makers also name a `presence_penalty` of 1.5 against endless repetition. Pyroclast does not set it by itself, because they warn that it can mix languages and make answers slightly worse.
 

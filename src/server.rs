@@ -709,7 +709,7 @@ fn form(b: &J) -> Result<Option<Option<J>>, String> {
     }
 }
 
-/// How words are drawn: as the client says, and what it leaves out as the makers of the model recommend.
+/// How words are drawn: as the client says, and what it leaves out as `prompt::advised` has it.
 fn sampling(b: &J, family: Family, thinks: bool) -> Result<Sampling, String> {
     // `repeat_penalty` is llama.cpp's name and looks back 64 tokens, `repetition_penalty` is vLLM's and looks at everything
     let all = b.get("repeat_penalty").is_none() && b.get("repetition_penalty").is_some();
@@ -972,7 +972,7 @@ mod tests {
     fn words_are_drawn_as_recommended() {
         use super::{sampling, Family, J};
         let ask = |b: &str, f, thinks| { let s = sampling(&J::parse(b).unwrap(), f, thinks).unwrap(); (s.temp, s.top_p, s.min_p, s.top_k) };
-        for (f, thinks, want) in [(Family::Tekken, true, (1.0, 1.0, 0.005, 0)), (Family::Qwen, true, (1.0, 0.95, 0.0, 20)), (Family::Qwen, false, (0.7, 0.8, 0.0, 20)), (Family::Muse, true, (1.0, 0.95, 0.0, 64)), (Family::DeepSeek, true, (1.0, 1.0, 0.0, 0))] {
+        for (f, thinks, want) in [(Family::Tekken, true, (0.7, 0.95, 0.005, 0)), (Family::Qwen, true, (1.0, 0.95, 0.0, 20)), (Family::Qwen, false, (0.7, 0.8, 0.0, 20)), (Family::Muse, true, (1.0, 0.95, 0.0, 64)), (Family::DeepSeek, true, (1.0, 1.0, 0.0, 0))] {
             assert_eq!(ask("{}", f, thinks), want);
             assert_eq!(ask(r#"{"temperature": null, "top_p": null}"#, f, thinks), want);
             assert_eq!(ask(r#"{"temperature": 0.25, "top_p": 0.5, "min_p": 0.125, "top_k": 7}"#, f, thinks), (0.25, 0.5, 0.125, 7));

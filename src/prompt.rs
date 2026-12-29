@@ -105,10 +105,10 @@ pub fn role(m: &J) -> &str {
 }
 
 /// How the makers of the model want words to be drawn: temperature, top_p, min_p, top_k. From their model cards, and the same as in
-/// `general.sampling` of the files that have it. `thinks`: Qwen's models want other values if they answer at once.
+/// `general.sampling` of the files that have it, except for NemoChonk. `thinks`: Qwen's models want other values if they answer at once.
 pub fn advised(family: tok::Family, thinks: bool) -> (f64, f64, f64, f64) {
     match family {
-        tok::Family::Tekken => (1.0, 1.0, 0.005, 0.0),
+        tok::Family::Tekken => (0.7, 0.95, 0.005, 0.0), // Mistral says 1.0 and 1.0, but then fewer guesses are right, and it writes 8% slower (#154)
         tok::Family::Qwen if thinks => (1.0, 0.95, 0.0, 20.0),
         tok::Family::Qwen => (0.7, 0.8, 0.0, 20.0),
         tok::Family::Muse => (1.0, 0.95, 0.0, 64.0),

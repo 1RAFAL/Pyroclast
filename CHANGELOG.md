@@ -2,11 +2,11 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
-## 0.6.7 - not published yet
+## 0.6.7 - 2026-12-29
 
-**Changed: how words are chosen**
-- **NemoChonk now draws words as Mistral recommends:** `temperature` 1.0 and `top_p` 1.0 (before: 0.7 and 0.95), if your program does not set them. Answers get more varied. Send 0.7 and 0.95 for the old behaviour. Qwen4 and
-  Qwen3.8-Flash-Next without thinking now use 0.7 and 0.8, as Qwen recommends. Found by [mickabrig7](https://github.com/mickabrig7) (#154). [All values](docs/USAGE.md#how-words-are-chosen)
+**Changed**
+- **Qwen4 and Qwen3.8-Flash-Next without thinking** now draw words with `temperature` 0.7 and `top_p` 0.8, as Qwen recommends, if your program does not set them. [What each model uses](docs/USAGE.md#how-words-are-chosen), and how to
+  get Mistral's own values for NemoChonk (#154).
 
 **Fixed**
 - **No more empty answers because of long thoughts.** If a program sets `max_tokens` but says nothing about thinking, the last quarter (64 to 1,024 tokens) is now kept for the answer. Before, Muse Glimmer above all could think until
@@ -31,6 +31,7 @@ Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from versio
 - **`--model muse-ora`** is a short name for Muse Glimmer Ora 3.1 bpw. By [NickyADuck](https://github.com/NickyADuck) (#145).
 - **Docker:** `docker compose ps` shows when the model is ready, pictures can be switched on with `EYES`, and the container can have a network of its own. Not yet tried in Docker by us (#143). [More](docs/DOCKER.md)
 - Four more results on the page of [speeds measured by users](docs/benchmarks/community.md), by iwzoo, cwtopel and epic0421 (#152, #153, #155).
+
 ## 0.6.6 - 2026-12-29
 
 **Faster**
