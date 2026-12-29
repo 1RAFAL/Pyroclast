@@ -129,6 +129,18 @@ impl Tokenizer {
         for (i, a) in ascii.iter_mut().enumerate() { *a = class(i as u8 as char); }
         Ok(Tokenizer { family, next: crate::is_next(g), c, bytes, rank, base, usual, ascii })
     }
+    /// For tests: these words, and control tokens without text.
+    #[cfg(test)]
+    pub fn toy(family: Family, words: &[&str]) -> Tokenizer {
+        let (usual, len, c) = match family {
+            Family::Muse => (muse::BEGIN, muse::IMG + 1, Control { eos: muse::END_OF_TURN, think: muse::PAD, think_end: muse::PAD, calls: muse::PAD }),
+            Family::Qwen => (qwen::END_OF_TEXT, qwen::THINK_END + 1, Control { eos: qwen::END, think: qwen::THINK, think_end: qwen::THINK_END, calls: qwen::CALL }),
+            _ => unimplemented!(),
+        };
+        let mut bytes: Vec<Vec<u8>> = words.iter().map(|w| w.as_bytes().to_vec()).collect();
+        bytes.resize(len as usize, vec![]);
+        Tokenizer { family, next: false, c, bytes, rank: HashMap::new(), base: 0, usual: 0..usual, ascii: [0; 128] }
+    }
     pub fn bytes(&self, id: u32) -> &[u8] { self.bytes.get(id as usize).map_or(&[], |b| b) }
     pub fn is_special(&self, id: u32) -> bool { !self.usual.contains(&id) }
     /// The ordinary tokens; all others are control tokens.
