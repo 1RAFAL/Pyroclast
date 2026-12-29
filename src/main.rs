@@ -184,7 +184,7 @@ fn table_on_disk(a: &Args, g: &gguf::Gguf, draft: bool, vram: usize) -> Result<O
     let (table, one, experts, weights) = if next { flash::model::Model::sizes(g, draft)? } else { qwen4::model::Model::sizes(g, draft)? };
     let (besides, context_in) = if next { (flash::engine::besides as fn(usize, usize) -> usize, flash::engine::context_in as fn(usize, run::Kv) -> Result<usize, String>) } else { (qwen4::engine::besides as _, qwen4::engine::context_in as _) };
     let free = match a.str("ram") { Some(_) => Some((a.num("ram", 0.0)? * gib) as usize), None => win::free_ram().map(|n| n.saturating_sub(ram_left(a))) };
-    let needs = table + experts + besides(a.num("chunk", 16384usize)?.clamp(256, 16384), a.num("checkpoints", 16)?);
+    let needs = table + experts + besides(a.num("chunk", 16384usize)?.clamp(256, 32768), a.num("checkpoints", 16)?);
     if want == "ram" || want == "auto" && free.is_none_or(|n| n >= needs) { return Ok(None); }
     // about what is left on the card for the context if the experts that RAM cannot hold live there: 2 GiB are buffers
     let left = vram.saturating_sub(weights + (2 << 30) + (needs - free.unwrap_or(needs).min(needs)).next_multiple_of(one));
@@ -299,7 +299,7 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     if !kv_spill_gib.is_finite() || kv_spill_gib < 0.0 { return Err("--kv-spill must be non-negative and finite".into()); }
     let ssd = match a.str("ssd").unwrap_or("auto") { "auto" => None, "on" => Some(true), "off" => Some(false), x => return Err(format!("--ssd {x}: it is auto, on or off")) };
     let opt = Options { ssd, ram, cpu_pace, cpu_times: None, prefill_cpu_cost, prefill_cpu_cost_1k,
-        chunk: a.num("chunk", 16384usize)?.clamp(256, 16384).next_multiple_of(128), reserve, card: (card * (1u64 << 30) as f64) as usize, threads: a.num("threads", if cpu::cores().is_empty() { 16 } else { cpu::cores().len() })?.clamp(1, 16), ctx: a.num("ctx", LONGEST)?, ctx_asked: a.str("ctx").is_some() || deepseek /* its context is small: a million tokens cost 0.5% of the places for experts */,
+        chunk: a.num("chunk", 16384usize)?.clamp(256, 32768).next_multiple_of(128), chunk_asked: a.str("chunk").is_some(), reserve, card: (card * (1u64 << 30) as f64) as usize, threads: a.num("threads", if cpu::cores().is_empty() { 16 } else { cpu::cores().len() })?.clamp(1, 16), ctx: a.num("ctx", LONGEST)?, ctx_asked: a.str("ctx").is_some() || deepseek /* its context is small: a million tokens cost 0.5% of the places for experts */,
         swaps: a.num("swaps", busy)?, belt: a.str("belt").map(|_| a.num("belt", 1)).transpose()?, guess: a.num("guess", if deepseek { deepseek::args::GT } else if matches!(m, Loaded::Q(_) | Loaded::F(_)) { 5 } else { 3 })?, copy: a.num("copy", if tk.family == tok::Family::Muse { 15 } else { 7 })?, bar: a.num("bar", if deepseek || matches!(m, Loaded::F(_)) { 0.45 } else { 0.35 })?, memory: a.num("memory", 160.0)?, checkpoints: a.num("checkpoints", 16)?, park: (a.num("park", 8.0f64)? * (1u64 << 30) as f64) as usize, kv: a.str("kv").map_or(Ok(run::Kv::F16), run::Kv::parse)?, profile: Some(g.dir.join(if qwen { "qwen4.eprof" } else if deepseek { "deepseek.eprof" } else { "nemochonk.eprof" })),
         slots: a.num("slots", 1usize)?.clamp(1, server::MOST_SLOTS), kv_spill: (kv_spill_gib * (1u64 << 30) as f64) as usize, kv_window: a.num("kv-window", 0usize)?,
     };
