@@ -27,7 +27,7 @@ const DRAFT_LEAVES: bool = false;
 const VT: usize = 5; // most tokens in one decode pass: with 6 the kernels for the dense matrices spill registers
 const DRAFTS: usize = VT - 1;
 /// Milliseconds of a pass, by its tokens: a guess for the start.
-const PACE: [(f32, f32); 2] = [(1.0, 4.2), (1.5, 5.2)]; // the second must be the better one per token on a fast card, or guessing gets a single try after a pause
+const PACE: [(f32, f32); 2] = [(1.0, 6.0), (1.5, 7.5)];
 const SLOW: f32 = 40.0;
 const RING: usize = VT + 1;
 const FEW_STATES: usize = RING;

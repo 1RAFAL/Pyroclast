@@ -7,7 +7,6 @@ Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from versio
 **Fixed**
 - **Gemma 4 26B-A4B no longer slows down after an answer with repetition penalties.** It stopped guessing words ahead for the next 2,000 words or so and wrote about 245 instead of 390 tok/s. Now such an answer keeps to itself how often its guesses were right.
   That holds for all models that guess with a draft model of their own, except Muse Glimmer, which decides in another way. The words they write stay the same.
-- **Gemma 4 26B-A4B gives guessing a fair try again** after a stretch of text where it did not pay. Before, one pass decided about the next 60 words.
 
 **Changed**
 - The front page names the exact file that was measured for every model.
