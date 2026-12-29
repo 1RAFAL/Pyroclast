@@ -40,6 +40,24 @@ Put into the normal kernels, the same idea made prompts of 48,000 tokens 1.3% sl
 
 - **Not taken: one list of columns for all parts of an expert.** With AVX-512 and 32 words an expert it was about 5% slower on this PC, and equal otherwise.
 
+## NemoChonk in 2 and 3 bits
+
+[ppkrol](https://github.com/ppkrol) measured 7 to 27% faster writing with the 3-bit file on a Ryzen 7 5800X3D ([details](../2026-12-29-nemochonk-iq-faster/README.md)). Here the 2-bit file GSQ-RCO IQ2_XXS was compared, with
+`--card 16 --simd avx2 --threads 8` in place of such a PC and without guesses, so that every step does the same work. Two rounds a run, in turns:
+
+| Writes, tok/s | Round 1 | Round 2 |
+| --- | ---: | ---: |
+| before | 153.8, 153.2 | 155.9, 155.6 |
+| 0.6.5 | **158.0, 157.6** | **163.4, 163.2** |
+
+With the whole card and AVX-512 it is as fast as before: hardly any expert is left to the processor then.
+
+## The crash with one layer of its own size
+
+If experts are on the SSD, Pyroclast reads those that the next layer will probably need early, and gives up others for them, but none of that layer. A file in which one layer's experts have a size that no other layer has left nothing to
+give up, and 0.6.4 ended with "no place in RAM for an expert from the SSD". [FasterFall](https://github.com/FasterFall) found it with 32 GB of RAM (#80). There is no such file here, so a program was built that treats one layer of
+Qwen3.8-Flash-Next UD-IQ4_XS that way: with `--ram 25`, 0.6.4's code ended with that message in the first answer, 0.6.5's wrote both texts, and all 25,088 experts had the bytes of the file.
+
 ## Longer pieces with experts on the SSD
 
 NemoChonk MXFP4, `--ssd on --ram 32`, a prompt of 65,536 tokens: 4,767 to 4,946 tok/s with the usual 8,192 tokens at a time, **5,235 to 5,265** with `--chunk 32768`. Writing stays the same. On the author's PC, an RX 7900 XT with 32 GB of RAM, 134,000 tokens
@@ -47,9 +65,9 @@ went from 2,366 to 3,565 tok/s (#112). Every expert was compared with the file a
 
 ## Checks
 
-- 263 unit tests. Built for all 13 chips and checked for Linux; no kernel spills more registers than in 0.6.3.
-- The server test: 49 of 49 checks with NemoChonk MXFP4, Qwen4 UD-Q4_K_XL, Qwen3.8-Flash-Next UD-IQ4_XS and DeepSeek V4.1 Flash IQ2_XXS; 46 of 47 with Muse Glimmer INT4, where "context grows while writing" fails as in earlier versions. With four
+- 264 unit tests. Built for all 13 chips and checked for Linux; no kernel spills more registers than in 0.6.3.
+- The server test: 49 of 49 checks with NemoChonk MXFP4 and IQ2_XXS, Qwen4 UD-Q4_K_XL, Qwen3.8-Flash-Next UD-IQ4_XS and DeepSeek V4.1 Flash IQ2_XXS; 46 of 47 with Muse Glimmer INT4, where "context grows while writing" fails as in earlier versions. With four
   chats at once all 9 checks with NemoChonk, Qwen4 and Muse Glimmer in 4 and in 3 bits.
-- `check` and `same` with Muse Glimmer and NemoChonk: same best token, same text with and without guesses.
+- `check` and `same` with Muse Glimmer and NemoChonk (MXFP4 and IQ2_XXS): same best token, same text with and without guesses.
 - LAN access: tried on the page with a running model, over the PC's own network address. Pages of other websites cannot switch it, and it is closed again when it is off.
 - **Not tried here:** Docker and the AUR package (no Linux PC), and the changes for RX 6000 and RX 9000 on a real card. Those were imitated on the RX 7900 XTX or only compiled; their speeds are the authors'.

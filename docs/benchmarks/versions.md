@@ -11,7 +11,7 @@
 
 | Version | In short | Speed on this PC |
 | --- | --- | --- |
-| **0.6.5** | [LAN access by a switch](../USAGE.md#start-options), [Docker](../DOCKER.md), and [speedups from other people](../bench-results/v0.6.5/README.md) | reads short messages with Muse Glimmer about 60% faster and writes NemoChonk about 1% faster; more on RX 6000 and RX 9000 cards |
+| **0.6.5** | [LAN access by a switch](../USAGE.md#start-options), [Docker](../DOCKER.md), and [speedups from other people](../bench-results/v0.6.5/README.md) | reads short messages with Muse Glimmer about 60% faster and writes NemoChonk about 1% faster, its 2- and 3-bit files 3 to 27%; more on RX 6000 and RX 9000 cards |
 | 0.6.4 | [faster with experts on the SSD](../bench-results/v0.6.4/README.md#experts-on-the-ssd), [learns which experts your chats use](../USAGE.md#experts-that-your-chats-use), and [Qwen4 in 3 and 4 bits is as fast as before 0.6.3 again](../bench-results/v0.6.4/README.md#the-slowdown-of-063) on processors without AVX-512 | writes Qwen4 1 to 3%, Qwen3.8-Flash-Next 5% and DeepSeek 4% faster; Qwen3.8-Flash-Next as with 64 GB of RAM 29% faster |
 | 0.6.3 | [faster prompts and better guesses](../bench-results/v0.6.3/README.md); [much shorter builds](../DEVELOPMENT.md) | reads Qwen4 4 to 11% faster and writes it 4 to 8% faster; writes Muse Glimmer 2 to 7% faster |
 | 0.6.2 | [NemoChonk in 2 and 3 bits](../MODELS.md#nemochonk-in-2-and-3-bits-gsq-rco), a fix for short questions in NemoChonk chats of more than 163,000 tokens, old parts of a Muse Glimmer chat in RAM | [writes NemoChonk 2% faster](../bench-results/v0.6.2/README.md) |
