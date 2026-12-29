@@ -2082,10 +2082,6 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
     fn report_progress(&mut self) {
         if let Some(f) = self.progress.as_mut() { f(self.progress_cache, self.tokens.len()); }
     }
-    /// The same within a chunk of `t` tokens, of whose layers `part` of `of` are behind it.
-    fn report_layer(&mut self, part: usize, of: usize, t: usize) {
-        if let Some(f) = self.progress.as_mut() { f(self.progress_cache, self.tokens.len() + t * part / of); }
-    }
     /// Brings the state to just before the last token of `ids`, reusing as much of the current sequence as possible.
     /// Returns (tokens reused, tokens processed).
     pub fn prepare(&mut self, ids: &[u32]) -> (usize, usize) { let (reused, read, _) = self.prepare_part(ids, usize::MAX); (reused, read) }

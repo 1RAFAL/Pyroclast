@@ -106,22 +106,25 @@ struct Job { seen: usize, begun: Vec<u32>, schemas: Vec<(String, J)>, ids: Vec<u
 #[derive(Clone, Copy)]
 struct Progress { total: usize, cache: usize, processed: usize, time_ms: f64 }
 enum Event { Piece(Piece), Progress(Progress), Done(Report), Failed(String) }
-fn send_progress(to: &Sender<Event>, total: usize, since: Instant, cache: usize, processed: usize) {
-    let _ = to.send(Event::Progress(Progress { total, cache, processed: processed.min(total), time_ms: since.elapsed().as_secs_f64() * 1000.0 }));
+fn send_progress(to: &Sender<Event>, total: usize, time_ms: f64, cache: usize, processed: usize) {
+    let _ = to.send(Event::Progress(Progress { total, cache, processed: processed.min(total), time_ms }));
 }
 /// Those who asked for it hear of a prompt no more often than this.
 const NEWS: std::time::Duration = std::time::Duration::from_millis(100);
 /// Follows a prompt for /stats, and for the client if it wants that (`to`). `before`: milliseconds its earlier portions took.
-fn progress_callback(sh: Arc<Shared>, slot: usize, to: Option<Sender<Event>>, total: usize, since: Instant, mut cache: Option<usize>, before: f64) -> ProgressCallback {
-    let (begun, mut told) = (Instant::now(), None::<Instant>);
+/// The client receives accumulated processing time, excluding queueing and pauses between portions.
+/// `started` is the start of this processing portion.
+fn progress_callback(sh: Arc<Shared>, slot: usize, to: Option<Sender<Event>>, total: usize, mut cache: Option<usize>, before: f64, started: Instant) -> ProgressCallback {
+    let mut told = None::<Instant>;
     sh.front.store(slot, SeqCst);
     Box::new(move |c, processed| {
         let cache = *cache.get_or_insert(c);
         let l = &sh.lanes[slot];
+        let elapsed = before + started.elapsed().as_secs_f64() * 1000.0;
         l.had.store(cache, SeqCst);
-        l.ms.store((before + begun.elapsed().as_secs_f64() * 1000.0) as usize, SeqCst);
+        l.ms.store(elapsed as usize, SeqCst);
         l.read.store(processed.min(total), SeqCst);
-        if let Some(to) = to.as_ref().filter(|_| told.is_none_or(|t| t.elapsed() >= NEWS)) { told = Some(Instant::now()); send_progress(to, total, since, cache, processed); }
+        if let Some(to) = to.as_ref().filter(|_| told.is_none_or(|t| t.elapsed() >= NEWS)) { told = Some(Instant::now()); send_progress(to, total, elapsed, cache, processed); }
     })
 }
 #[derive(Clone)]
@@ -202,14 +205,14 @@ impl Server {
             let swapped = e.switch_to(&job.ids);
             // what the answer may copy is made ready meanwhile, so that it does not hold up the first word
             self.shared.takes(0, job.ids.len());
-            e.set_progress(Some(progress_callback(self.shared.clone(), 0, job.return_progress.then(|| job.to.clone()), job.ids.len(), t, None, 0.0)));
+            e.set_progress(Some(progress_callback(self.shared.clone(), 0, job.return_progress.then(|| job.to.clone()), job.ids.len(), None, 0.0, t)));
             let ((cached, _), texts) = std::thread::scope(|s| { let texts = s.spawn(|| sources.of(&tk, &job.ids)); (e.prepare(&job.ids), texts.join().unwrap_or_default()) });
             e.set_progress(None);
             self.shared.lanes[0].doing.store(IDLE, SeqCst); // with one slot this only says whether a prompt is being read
-            // The engine leaves the last token for generation; close the bar at the full prompt length.
-            if job.return_progress { send_progress(&job.to, job.ids.len(), t, cached, job.ids.len()); }
             e.sources(texts);
             let read_ms = t.elapsed().as_secs_f64() * 1000.0;
+            // The engine leaves the last token for generation; close the bar at the full prompt length.
+            if job.return_progress { send_progress(&job.to, job.ids.len(), read_ms, cached, job.ids.len()); }
             if job.cancel.load(SeqCst) { println!("{} request cancelled while reading ({} tokens)", clock(), job.ids.len()); continue; }
             self.shared.did_read(job.ids.len().saturating_sub(cached), read_ms);
             let before = e.stats();
@@ -254,10 +257,10 @@ impl Server {
     /// written go on in between; those get their tokens in shared passes. What there is no slot or no room for waits in line.
     fn run_many(self, mut e: Box<dyn Engine>, tk: Arc<Tokenizer>, eyes: Option<std::path::PathBuf>, mut x: Extras) {
         /// A prompt that is being read.
-        struct Prompt { job: Job, slot: usize, rules: Option<Rules>, cached: Option<usize>, swapped: bool, since: Instant, serial: u64, read_ms: f64 }
+        struct Prompt { job: Job, slot: usize, rules: Option<Rules>, cached: Option<usize>, swapped: bool, serial: u64, read_ms: f64 }
         struct Talking<'a> { talk: Talk, slot: usize, rules: Option<Rules>, serial: u64, _d: Count<'a> }
         let sh = self.shared.clone();
-        let (mut waiting, mut reading, mut talks): (VecDeque<(Job, Instant)>, Vec<Prompt>, Vec<Talking>) = Default::default();
+        let (mut waiting, mut reading, mut talks): (VecDeque<Job>, Vec<Prompt>, Vec<Talking>) = Default::default();
         let mut sources = crate::source::Sources::default();
         let pause = Arc::new(AtomicBool::new(false));
         e.set_pause(pause.clone());
@@ -265,19 +268,19 @@ impl Server {
         loop {
             // new requests
             if waiting.is_empty() && reading.is_empty() && talks.is_empty() {
-                match self.wait(&mut *e, &mut x.keeper) { Some(j) => waiting.push_back((j, Instant::now())), None => return }
+                match self.wait(&mut *e, &mut x.keeper) { Some(j) => waiting.push_back(j), None => return }
             } else if let Some(k) = &x.keeper {
                 self.files(&mut *e, k, &reading.iter().map(|p| p.slot).chain(talks.iter().map(|t| t.slot)).collect::<Vec<_>>());
             }
             pause.store(false, SeqCst);
-            while let Ok(j) = self.jobs.try_recv() { waiting.push_back((j, Instant::now())); }
-            waiting.retain(|w| !w.0.cancel.load(SeqCst));
+            while let Ok(j) = self.jobs.try_recv() { waiting.push_back(j); }
+            waiting.retain(|w| !w.cancel.load(SeqCst));
             let stopped = |p: &Prompt| p.job.cancel.load(SeqCst);
             for p in reading.iter().filter(|p| stopped(p)) { println!("{} [{}] request cancelled while reading ({} tokens)", clock(), p.slot, p.job.ids.len()); e.finish(p.slot); sh.lanes[p.slot].doing.store(IDLE, SeqCst); }
             reading.retain(|p| !stopped(p));
 
             // One prompt at a time, so that the next one finds what they have in common; a much shorter one may overtake.
-            while let Some((job, _)) = waiting.front() {
+            while let Some(job) = waiting.front() {
                 let left = |p: &Prompt, e: &mut Box<dyn Engine>| { e.select(p.slot); p.job.ids.len().saturating_sub(e.tokens().len()) };
                 let next = match reading.last() { None => true, Some(p) => reading.len() < 2 && job.ids.len() * 4 < left(p, &mut e) };
                 if !next || reading.len() + talks.len() >= e.slots() { break; }
@@ -287,7 +290,7 @@ impl Server {
                 if !job.pictures.is_empty() { if let Err(x) = e.open_eyes(eyes.as_deref(), &job.pictures) { println!("{} {x}", clock()); let _ = job.to.send(Event::Failed(x)); waiting.pop_front(); continue; } }
                 if let Some(k) = &mut x.keeper { k.before(&mut *e, &job.ids); }
                 let Some((slot, swapped)) = e.seat(&job.ids, &job.pictures, &busy) else { break };
-                let (mut job, since) = waiting.pop_front().unwrap();
+                let mut job = waiting.pop_front().unwrap();
                 e.set_cancel(job.cancel.clone());
                 e.set_pictures(std::mem::take(&mut job.pictures));
                 e.split_at(job.base);
@@ -295,7 +298,7 @@ impl Server {
                 e.sources(sources.of(&tk, &job.ids));
                 serial += 1;
                 sh.takes(slot, job.ids.len());
-                reading.push(Prompt { rules: job.rules.take(), job, slot, cached: None, swapped, since, serial, read_ms: 0.0 });
+                reading.push(Prompt { rules: job.rules.take(), job, slot, cached: None, swapped, serial, read_ms: 0.0 });
             }
             sh.reading.store(reading.len(), SeqCst);
 
@@ -312,7 +315,7 @@ impl Server {
             if let Some(p) = reading.last_mut().filter(|p| go.contains(&p.slot)) {
                 e.select(p.slot);
                 let (t, had) = (Instant::now(), e.tokens().len());
-                e.set_progress(Some(progress_callback(sh.clone(), p.slot, p.job.return_progress.then(|| p.job.to.clone()), p.job.ids.len(), p.since, p.cached, p.read_ms)));
+                e.set_progress(Some(progress_callback(sh.clone(), p.slot, p.job.return_progress.then(|| p.job.to.clone()), p.job.ids.len(), p.cached, p.read_ms, t)));
                 let (cached, _, done) = e.read(&p.job.ids, if talks.is_empty() { ALONE } else { PORTION });
                 e.set_progress(None);
                 let from = if p.cached.is_none() { cached } else { had };
@@ -324,7 +327,7 @@ impl Server {
                 portion = read_ms;
                 sh.did_read(if done { p.job.ids.len() } else { now }.saturating_sub(from), read_ms);
                 if done && !p.job.cancel.load(SeqCst) {
-                    if p.job.return_progress { send_progress(&p.job.to, p.job.ids.len(), p.since, p.cached.unwrap_or(cached), p.job.ids.len()); }
+                    if p.job.return_progress { send_progress(&p.job.to, p.job.ids.len(), p.read_ms, p.cached.unwrap_or(cached), p.job.ids.len()); }
                     let p = reading.pop().unwrap();
                     e.begin(*p.job.ids.last().unwrap(), p.job.max, &p.job.sp);
                     talks.push(Talking { talk: Talk::new(p.job, &tk, p.cached.unwrap(), p.swapped, p.read_ms), slot: p.slot, rules: p.rules, serial: p.serial, _d: Count::new(&sh.decoding) });
@@ -370,7 +373,7 @@ impl Server {
                     t.talk.end(told, t.rules.as_ref(), sh, e.all_experts() > 0);
                 }
             }
-            for j in come.into_inner() { waiting.push_back((j, Instant::now())); }
+            for j in come.into_inner() { waiting.push_back(j); }
         }
     }
 }
@@ -910,7 +913,7 @@ mod tests {
         let sh = Arc::new(Shared::new("x".into(), 0, vec![], None));
         assert_eq!(sh.prompt(), "null");
         sh.takes(2, 100);
-        let mut f = progress_callback(sh.clone(), 2, Some(tx), 100, Instant::now(), None, 5000.0);
+        let mut f = progress_callback(sh.clone(), 2, Some(tx), 100, None, 5000.0, Instant::now());
         f(40, 40);
         f(40, 50); // too soon for the client, but /stats has it
         assert!(sh.prompt().starts_with("[50,100,40,50"), "{}", sh.prompt());
@@ -925,6 +928,23 @@ mod tests {
         }
         sh.lanes[2].doing.store(super::IDLE, super::SeqCst);
         assert_eq!(sh.prompt(), "null");
+    }
+
+    #[test]
+    fn progress_callback_accumulates_processing_time() {
+        let (tx, rx) = channel();
+        let sh = Arc::new(Shared::new("x".into(), 0, vec![], None));
+        // `before` represents earlier multi-slot portions; queue time is not an input.
+        let mut first_portion = progress_callback(sh.clone(), 0, Some(tx.clone()), 100, None, 5000.0, Instant::now());
+        first_portion(40, 40);
+        let first = match rx.try_recv().unwrap() { Event::Progress(p) => p, _ => panic!("expected progress event") };
+        assert!(first.time_ms >= 5000.0);
+        std::thread::sleep(super::NEWS);
+        // The next portion starts with the accumulated processing time, not with request arrival.
+        let mut next_portion = progress_callback(sh, 0, Some(tx), 100, None, first.time_ms, Instant::now());
+        next_portion(40, 70);
+        let second = match rx.try_recv().unwrap() { Event::Progress(p) => p, _ => panic!("expected progress event") };
+        assert!(second.time_ms >= first.time_ms);
     }
 
     #[test]

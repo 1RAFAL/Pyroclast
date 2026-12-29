@@ -2642,7 +2642,6 @@ impl Engine {
         if let Some(&(_, l0)) = attn_layers.first() { self.prefetch_layer(l0, 0); }
         let mut attn_at = 0usize;
         for (b, blk) in m.blocks.iter().enumerate() {
-            self.report_layer(b, m.blocks.len(), t);
             if b == 1 && self.near.on { table = self.near_ready(ids, next.take().unwrap()); }
             if attn_at < attn_layers.len() && attn_layers[attn_at].0 == b {
                 let (cur, alt) = (attn_at & 1, (attn_at + 1) & 1);
