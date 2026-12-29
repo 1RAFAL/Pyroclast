@@ -95,27 +95,34 @@ template <int T, int LPR, int NW> DEV void mul_any(const MulArgs& a) {
 }
 // gelu(gate x) (up x), and zeros behind it.
 struct Ffn1Args { const u8* gate; const u8* up; const f32* x; f32* y; i32 fg, fu; };
-template <int T> DEV void dense1(const Ffn1Args& a) {
-    const int g = gid() * 8, l = tid();
+template <int T> DEV void dense1(const Ffn1Args& a, int group) {
+    const int g = group * 8, l = tid();
     if (g >= MIDN) { if (l < 8 * T) a.y[(l % T) * MIDP + g + l / T] = 0; return; }
     mulv_any<T, 8, 11, 4, true>(a.x, H, {a.gate, a.fg}, {a.up, a.fu}, MIDN, g, [&](auto sum) {
         if (l < 8 * T) { const int r = l / T, t = l % T; a.y[t * MIDP + g + r] = gelu(sum(r, t)) * sum(8 + r, t); }
     });
 }
+// Between two launches the card runs empty, so what does not wait for each other goes in one, group by group. The numbers are those of the
+// launches alone. The three matrices of a layer's attention, their results one after the other in y: [token][rows].
+struct QkvArgs { const u8* w[3]; const f32* x; f32* y; i32 k, v, rows, f[3]; };   // k, v: the first row of the keys, and of the values
+template <int T> DEV void mul_qkv(const QkvArgs& a) {
+    const int g = gid() * 8, l = tid(), i = g < a.k ? 0 : g < a.v ? 1 : 2, first = i == 0 ? 0 : i == 1 ? a.k : a.v, end = i == 0 ? a.k : i == 1 ? a.v : a.rows;
+    const AnyM m = {a.w[i], a.f[i]};
+    mulv_any<T, 8, 11, 2, false>(a.x, H, m, m, end - first, g - first, [&](auto sum) { if (l < 8 * T) a.y[(l % T) * a.rows + g + l / T] = sum(l / T, l % T); });
+}
 #define PASS(T)                                                        \
     KERNEL WG(352) void d_mul_2816_t##T(MulArgs a) { mul_any<T, 8, 11>(a); }  \
-    KERNEL WG(288) void d_mul_2304_t##T(MulArgs a) { mul_any<T, 8, 9>(a); }   \
+    KERNEL WG(352) void d_qkv_t##T(QkvArgs a) { mul_qkv<T>(a); }              \
     KERNEL WG(256) void d_mul_4096_t##T(MulArgs a) { mul_any<T, 16, 8>(a); }  \
-    KERNEL WG(256) void d_mul_8192_t##T(MulArgs a) { mul_any<T, 32, 8>(a); }  \
-    KERNEL WG(352) void d_dense1_t##T(Ffn1Args a) { dense1<T>(a); }
-PASS(1) PASS(2) PASS(3) PASS(4) PASS(5) PASS(6)
+    KERNEL WG(256) void d_mul_8192_t##T(MulArgs a) { mul_any<T, 32, 8>(a); }
+PASS(1) PASS(2) PASS(3) PASS(4) PASS(5)
 
 // ================================================================ experts
 // The router's scores, for passes and prompts alike: 8 experts a group, FP32 as in the file.
 struct RouterArgs { const f32* w; const f32* x; f32* y; };
-KERNEL WG(GH) void g_router(RouterArgs a) {
+DEV void router(const RouterArgs& a, int g, int t) {
     LDS f32 part[GH / 32][8];
-    const int e0 = gid() * 8, t = gidy(), l = tid(), at = l * 8;
+    const int e0 = g * 8, l = tid(), at = l * 8;
     f32 x[8];
 #pragma unroll
     for (int i = 0; i < 8; ++i) x[i] = a.x[(i64)t * H + at + i];
@@ -132,6 +139,14 @@ KERNEL WG(GH) void g_router(RouterArgs a) {
 #pragma unroll
         for (int i = 0; i < GH / 32; ++i) s += part[i][l];
         a.y[(i64)t * EXPERTS + e0 + l] = s; }
+}
+KERNEL WG(GH) void g_router(RouterArgs a) { router(a, gid(), gidy()); }
+// The router and the first half of the dense feed-forward.
+struct SideArgs { RouterArgs r; Ffn1Args d; };
+template <int T> DEV void side(const SideArgs& a) {
+    const int g = gid();
+    if (g < T * (EXPERTS / 8)) router(a.r, g % (EXPERTS / 8), g / (EXPERTS / 8));
+    else dense1<T>(a.d, g - T * (EXPERTS / 8));
 }
 // The best 8 of 128; ties go to the lower number. Their weights are their shares of the chances among the 8, times each one's own factor.
 DEV void topk8(const f32* logits, const f32* scale, u32* ids, f32* wts) {
@@ -202,13 +217,26 @@ KERNEL WG(32) void d_route(RouteArgs a) {
 struct FfnArgs { const u8* arena; const Route* route; const f32* x; f32* y; u32 slot; i32 kind; };
 #define X1_GROUPS (XM / 32)
 #define X2_GROUPS (H / 64)
-KERNEL WG(GH) void d_ffn1(FfnArgs a) {
-    const int g = gid(), l = tid(), e = g / X1_GROUPS, q = g % X1_GROUPS, t = e / KX;
+DEV void ffn1(const FfnArgs& a, int g) {
+    const int l = tid(), e = g / X1_GROUPS, q = g % X1_GROUPS, t = e / KX;
     const i32 slot = a.route[t].slots[e % KX];
     if (slot < 0) return;
     const u8* p = a.arena + (u64)slot * a.slot;
     tile_any<H, 11, XN, true>(any_gate(p, a.kind), any_up(p, a.kind), a.x + t * H, q * 32, [&](auto sum) { if (l < 32) a.y[e * XM + q * 32 + l] = gelu(sum(l)) * sum(32 + l); });
 }
+// Beside it the second half of the dense feed-forward, whose rows have fewer columns: two of the 11 waves have nothing to do there.
+struct HalfArgs { FfnArgs e; const u8* w; const f32* x; f32* y; i32 fmt, pad; };
+template <int T> DEV void half(const HalfArgs& a) {
+    const int n = T * KX * X1_GROUPS, g = (gid() - n) * 8, l = tid();
+    if (g < 0) { ffn1(a.e, gid()); return; }
+    if (l >= MIDP / 8) return;
+    const AnyM m = {a.w, a.fmt};
+    mulv_any<T, 8, MIDP / 256, 2, false>(a.x, MIDP, m, m, H, g, [&](auto sum) { if (l < 8 * T) a.y[(l % T) * H + g + l / T] = sum(l / T, l % T); });
+}
+#define PASS2(T)                                                        \
+    KERNEL WG(352) void d_side_t##T(SideArgs a) { side<T>(a); }         \
+    KERNEL WG(352) void d_half_t##T(HalfArgs a) { half<T>(a); }
+PASS2(1) PASS2(2) PASS2(3) PASS2(4) PASS2(5)
 KERNEL WG(352) void d_ffn2(FfnArgs a) {
     const int g = gid(), l = tid(), e = g / X2_GROUPS, q = g % X2_GROUPS;
     const i32 slot = a.route[e / KX].slots[e % KX];
@@ -337,7 +365,7 @@ KERNEL WG(256) void p_expert1(ExpertArgs a) {
     Acc<4, 4> c;
     if (tid() < g.cnt) token[tid()] = a.tasks[g.off + tid()] / KX;
     barrier();
-    gemm<ANYT, 2, 4, 4, 4, 64>(m, g.expert, 0, H, y * 256, 2 * XM, g.cnt, [&](int t) { return a.x + (i64)token[t] * H; }, c, 0, AnyRows<true, true>{any_gate(g.expert, a.kind), any_up(g.expert, a.kind), XM, H, y * 128});
+    gemm<ANYT, 2, 4, 4, 4, 64, true>(m, g.expert, 0, H, y * 256, 2 * XM, g.cnt, [&](int t) { return a.x + (i64)token[t] * H; }, c, 0, AnyRows<true, true>{any_gate(g.expert, a.kind), any_up(g.expert, a.kind), XM, H, y * 128});
     pair_out(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt && y * 128 + r < XM) a.inter[(i64)(g.off + t) * XM + y * 128 + r] = (f16)v; });
 }
 KERNEL WG(256) void p_expert2(ExpertArgs a) {
@@ -345,7 +373,7 @@ KERNEL WG(256) void p_expert2(ExpertArgs a) {
     const Group g = a.groups[gidy()];
     const int r0 = gid() * 256;
     Acc<4, 4> c;
-    gemm<ANYT, 2, 4, 4, 4, 64>(m, g.expert, 0, XM, r0, H, g.cnt, [&](int t) { return a.inter + (i64)(g.off + t) * XM; }, c, 0, AnyRows<false, true>{any_down(g.expert, a.kind), {}, H, XM, r0});
+    gemm<ANYT, 2, 4, 4, 4, 64, true>(m, g.expert, 0, XM, r0, H, g.cnt, [&](int t) { return a.inter + (i64)(g.off + t) * XM; }, c, 0, AnyRows<false, true>{any_down(g.expert, a.kind), {}, H, XM, r0});
     gemm_out<2, 4, 4>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * H + r0 + r] = v; });
 }
 // Copies `words` 4-byte words per position between two rings of keys and values: before a prompt's chunk and after it.

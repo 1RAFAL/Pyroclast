@@ -63,6 +63,10 @@ impl SpillKernels { fn new(_: &Module) -> SpillKernels { SpillKernels } }
 #[repr(C)] #[derive(Clone, Copy)] struct MulA { w: Ptr, x: Ptr, y: Ptr, rows: i32, stride: i32, fmt: i32, bend: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct DenseA { gate: Ptr, up: Ptr, x: Ptr, y: Ptr, fg: i32, fu: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct RouterA { w: Ptr, x: Ptr, y: Ptr }
+/// Launches in one, see kernels/gmoe.h.
+#[repr(C)] #[derive(Clone, Copy)] struct QkvA { w: [Ptr; 3], x: Ptr, y: Ptr, k: i32, v: i32, rows: i32, f: [i32; 3] }
+#[repr(C)] #[derive(Clone, Copy)] struct SideA { r: RouterA, d: DenseA }
+#[repr(C)] #[derive(Clone, Copy)] struct HalfA { e: FfnA, w: Ptr, x: Ptr, y: Ptr, fmt: i32, pad: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct RouteA { logits: Ptr, scale: Ptr, x: Ptr, table: Ptr, route: Ptr, mail: Ptr, seq: u32, batch: u32 }
 #[repr(C)] #[derive(Clone, Copy)] struct FfnA { arena: Ptr, route: Ptr, x: Ptr, y: Ptr, slot: u32, kind: i32 }
 #[repr(C)] #[derive(Clone, Copy, Default)] struct CloseA { route: Ptr, part: Ptr, flag: Ptr, cpu: Ptr, wts: Ptr, on: Ptr, dense: Ptr, w1: Ptr, w2: Ptr, wy: Ptr, h: Ptr, wx: Ptr, x: Ptr, seq: u32, scale: f32 }
@@ -76,9 +80,9 @@ impl SpillKernels { fn new(_: &Module) -> SpillKernels { SpillKernels } }
 kernels! {
     d_table d_token d_copy d_flag d_stamp s_adjust s_max s_gum s_sum s_pick t_hist t_pick t_count t_emit m_sum m_pick
     a_prep_near a_near a_join_near a_join_near_f a_prep_far a_prep_far_i8 a_prep_far_k6 a_prep_far_q4 a_far a_far_i8 a_far_k6 a_far_q4 p_far p_far_i8 p_far_k6 p_far_q4 a_join_far a_join_far_back a_join_far_f a_join_far_back_f
-    g_words g_router d_split p_split d_route d_ffn1 d_ffn2 d_close p_close d_enter p_enter p_mul p_dense1 p_route p_expert1 p_expert2 p_ring
+    g_words g_router d_split p_split d_route d_ffn2 d_close p_close d_enter p_enter p_mul p_dense1 p_route p_expert1 p_expert2 p_ring
 }
-batch_kernels! { d_mul_2816 d_mul_2304 d_mul_4096 d_mul_8192 d_dense1 }
+batch_kernels! { d_mul_2816 d_mul_4096 d_mul_8192 d_qkv d_side d_half }
 
 /// VRAM scratch. The fixed one is just large enough for decode; while a prompt is read, a large one takes the place of
 /// some experts (see `room`).
@@ -175,7 +179,7 @@ impl Engine {
     /// y = W x for the tokens of a pass, all FP32.
     fn gemv(&self, m: &Mat, x: Ptr, y: Ptr, t: usize) { self.gemv_to(m, x, y, t, m.n) }
     fn gemv_to(&self, m: &Mat, x: Ptr, y: Ptr, t: usize, stride: usize) {
-        let (k, th) = match m.k { H => (self.kt.d_mul_2816, 352), MIDP => (self.kt.d_mul_2304, 288), 4096 => (self.kt.d_mul_4096, 256), 8192 => (self.kt.d_mul_8192, 256), _ => unreachable!() };
+        let (k, th) = match m.k { H => (self.kt.d_mul_2816, 352), 4096 => (self.kt.d_mul_4096, 256), 8192 => (self.kt.d_mul_8192, 256), _ => unreachable!() };
         self.main.launch(k[t - 1], (groups(m.n, 8), 1), th, &MulA { w: m.w, x, y, rows: m.n as i32, stride: stride as i32, fmt: m.ty as i32, bend: (m.n == VOCAB) as i32 });
     }
     /// The same for a prompt, whose inputs are f16.
@@ -229,7 +233,7 @@ impl Engine {
             if matches!(b, 1 | 4 | 12) { self.flush(); }
             let f = far(b);
             let (q, kv) = sizes_of(f);
-            for (x, at) in blk.qkv.iter().zip([0, q, q + kv]) { self.gemv_to(x, sc.xa, sc.y + (at * 4) as Ptr, n, qkv(f)); }
+            s.launch(kt.d_qkv[i], (groups(qkv(f), 8), 1), 352, &QkvA { w: std::array::from_fn(|j| blk.qkv[j].w), x: sc.xa, y: sc.y, k: q as i32, v: (q + kv) as i32, rows: qkv(f) as i32, f: std::array::from_fn(|j| blk.qkv[j].ty as i32) });
             let (u0, parts) = units(pos, n, f);
             let a = Attn { unit: super::super::unit(pos, f) as i32, u0: u0 as i32, parts: parts as i32, ..self.attn(b, (if f { 0 } else { self.window(b) }, SRING), sc.y, sc.o, pos, n) };
             let (kind, d) = (f as usize, if f { FAR } else { NEAR });
@@ -239,15 +243,13 @@ impl Engine {
             self.gemv(&blk.out, sc.o, sc.dense, n);
             self.stamp("attention");
             s.launch(k.d_split, (tn, 1), 352, &SplitA { y: sc.dense, wy: blk.post, h: sc.h, w: blk.enter, x1: sc.x1, x2: sc.lat, x3: sc.xr });
-            s.launch(k.g_router, ((EXPERTS / 8) as u32, tn), 352, &RouterA { w: blk.router, x: sc.xr, y: sc.logits });
+            let [gate, up, down] = &blk.dense;
+            s.launch(kt.d_side[i], (tn * (EXPERTS / 8) as u32 + groups(MIDP, 8), 1), 352, &SideA { r: RouterA { w: blk.router, x: sc.xr, y: sc.logits }, d: DenseA { gate: gate.w, up: up.w, x: sc.x1, y: sc.mid, fg: gate.ty as i32, fu: up.ty as i32 } });
             let seq = seq_of(step, b);
             s.launch(k.d_route, (tn, 1), 32, &RouteA { logits: sc.logits, scale: blk.factors, x: sc.lat, table: self.table + (b * EXPERTS * 4) as Ptr, route: sc.route, mail: p(self.mails) + (b * VT * MAIL) as Ptr, seq, batch: tn });
-            self.stamp("router");
-            let [gate, up, down] = &blk.dense;
-            s.launch(kt.d_dense1[i], (groups(MIDP, 8), 1), 352, &DenseA { gate: gate.w, up: up.w, x: sc.x1, y: sc.mid, fg: gate.ty as i32, fu: up.ty as i32 });
+            self.stamp("router, dense part");
             let e = FfnA { arena: self.arena, route: sc.route, x: sc.lat, y: sc.ey, slot: m.step() as u32, kind: blk.kind as i32 };
-            s.launch(k.d_ffn1, (tn * (KX * XM / 32) as u32, 1), 352, &e);
-            self.gemv(down, sc.mid, sc.dense, n);
+            s.launch(kt.d_half[i], (tn * (KX * XM / 32) as u32 + groups(H, 8), 1), 352, &HalfA { e, w: down.w, x: sc.mid, y: sc.dense, fmt: down.ty as i32, pad: 0 });
             s.launch(k.d_ffn2, (tn * (KX * H / 64) as u32, 1), 352, &FfnA { x: sc.ey, y: sc.part, ..e });
             self.stamp("feed-forward");
             s.launch(k.d_close, (tn, 1), 352, &CloseA { route: sc.route, part: sc.part, flag: p(self.reply_flags) + (b * 64) as Ptr, cpu: p(self.replies) + (b * VT * XO * 4) as Ptr, dense: sc.dense, w1: blk.parts[0], w2: blk.parts[1], wy: blk.ffn_post, h: sc.h, wx: m.blocks.get(b + 1).map_or(m.norm, |x| x.norm), x: sc.xa, seq, scale: blk.scale, ..Default::default() });
