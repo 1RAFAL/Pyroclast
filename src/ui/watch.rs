@@ -39,7 +39,7 @@ pub fn set_lan(ui: &Ui, on: bool) -> Result<(), String> {
     let text = String::from_utf8_lossy(&b);
     let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
     let code = head.lines().next().and_then(|l| l.split_whitespace().nth(1)).and_then(|x| x.parse::<u16>().ok()).unwrap_or(0);
-    if code == 200 { ui.seen.lock().unwrap().lan = on; return Ok(()); }
+    if code == 200 { let mut s = ui.seen.lock().unwrap(); (s.lan, s.switched) = (on, s.switched + 1); return Ok(()); }
     let why = J::parse(body).ok().and_then(|j| j.get("error").and_then(|e| e.get("message")).and_then(J::str).map(|x| x.to_string())).unwrap_or_else(|| format!("LAN access could not be switched ({code})."));
     Err(why)
 }
@@ -108,6 +108,8 @@ pub struct Seen {
     /// a script or a terminal started it, but from this very program: then the page may stop it too
     same: bool, from: Option<SystemTime>, log: Log,
     lan: bool, lan_control: bool,
+    /// How often this page has switched `lan`: a status asked for before that is out of date.
+    switched: u32,
     prompts: (f64, f64), // tokens read, and tokens that were still there
     most: f64, least: f64, // bytes: the most it had on the card, the least it had in RAM as graphics memory
     count: Option<(f64, f64)>, // /stats "read": tokens and milliseconds so far
@@ -241,7 +243,7 @@ pub fn run(ui: &Ui) {
     loop {
         let watched = ui.asked.lock().unwrap().is_some_and(|t| t.elapsed() < Duration::from_secs(5));
         let (serial, own_pid) = { let o = ui.own.lock().unwrap(); (o.serial, matches!(o.phase, Phase::Loading | Phase::Ready).then_some(o.pid)) };
-        let (ready, up, known) = { let s = ui.seen.lock().unwrap(); (s.ready, s.up, s.pid) };
+        let (ready, up, known, switched) = { let s = ui.seen.lock().unwrap(); (s.ready, s.up, s.pid, s.switched) };
         let port = ui.engine[0];
         let health = if n % 8 == 0 || !ready { Some(ask(port, "/health").and_then(|b| ours(&b))) } else { None };
         let stats = if ready || matches!(&health, Some(Some(h)) if h.get("status").and_then(J::str) == Some("ok")) { ask(port, "/stats").and_then(|b| J::parse(&b).ok()) } else { None };
@@ -261,7 +263,7 @@ pub fn run(ui: &Ui) {
         // what was asked before a new start says nothing about the new engine
         if own.serial == serial {
             match &health {
-                Some(Some(h)) => { let name = h.get("model").and_then(J::str).unwrap_or("").to_string(); seen.become_(ui, &name); seen.health(h); }
+                Some(Some(h)) => { let name = h.get("model").and_then(J::str).unwrap_or("").to_string(); let lan = (seen.switched != switched).then_some(seen.lan); seen.become_(ui, &name); seen.health(h); if let Some(on) = lan { seen.lan = on; } }
                 Some(None) => gone(&mut seen),
                 None if stats.is_none() => gone(&mut seen), // it answered before: ask for its health next time
                 None => {}

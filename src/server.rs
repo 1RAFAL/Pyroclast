@@ -540,12 +540,13 @@ fn listen(l: TcpListener, shared: Arc<Shared>, tx: Sender<Job>, shut: Option<Arc
 }
 /// Opens the ports on this PC's addresses in its network, or closes them again. While it is off nothing listens there, so there is
 /// nothing to reach and no firewall asks.
-fn switch_lan(sh: &Arc<Shared>, tx: &Sender<Job>, on: bool) -> Result<(), String> {
+fn switch_lan(sh: &Arc<Shared>, tx: &Sender<Job>, on: bool) -> Result<(), String> { switch_doors(sh, tx, on, crate::ui::lan_ips) }
+fn switch_doors(sh: &Arc<Shared>, tx: &Sender<Job>, on: bool, ips: impl Fn() -> Vec<std::net::Ipv4Addr>) -> Result<(), String> {
     let Some(lan) = &sh.lan else { return Err("Pyroclast was started with --bind, which decides this".into()) };
     let mut doors = lan.lock().unwrap();
     if on == !doors.is_empty() { return Ok(()); }
     if on {
-        let ips = crate::ui::lan_ips();
+        let ips = ips();
         if ips.is_empty() { return Err("this PC has no address in a network".into()); }
         let all = ips.iter().flat_map(|&ip| sh.ports.iter().map(move |&p| std::net::SocketAddr::from((ip, p))));
         let open = all.map(|at| TcpListener::bind(at).map(|l| (at, l)).map_err(|e| format!("{at}: {e}"))).collect::<Result<Vec<_>, _>>()?;
@@ -1028,18 +1029,20 @@ mod tests {
     }
     #[test]
     fn the_network_port_exists_only_while_it_is_on() {
-        let Some(&ip) = crate::ui::lan_ips().first() else { return }; // no network here
+        use std::sync::atomic::Ordering::SeqCst;
+        let ip = std::net::Ipv4Addr::new(127, 0, 0, 2); // this PC as well, so that no firewall asks
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let (tx, _rx) = channel();
         let sh = Arc::new(Shared::new("x".into(), 0, vec![], None, vec![port], false));
         let there = || std::net::TcpStream::connect_timeout(&(ip, port).into(), std::time::Duration::from_millis(500)).is_ok();
         for _ in 0..2 {
-            super::switch_lan(&sh, &tx, true).unwrap();
-            super::switch_lan(&sh, &tx, true).unwrap();
+            super::switch_doors(&sh, &tx, true, || vec![ip]).unwrap();
+            super::switch_doors(&sh, &tx, true, || vec![ip]).unwrap();
             assert!(there() && sh.open.load(SeqCst));
-            super::switch_lan(&sh, &tx, false).unwrap();
+            super::switch_doors(&sh, &tx, false, || vec![ip]).unwrap();
             assert!(!there() && !sh.open.load(SeqCst));
         }
+        assert!(super::switch_doors(&sh, &tx, true, Vec::new).is_err() && !sh.open.load(SeqCst));
         let bound = Arc::new(Shared::new("x".into(), 0, vec![], None, vec![port], true)); // --bind 0.0.0.0
         assert!(super::switch_lan(&bound, &tx, false).is_err() && bound.open.load(SeqCst));
 

@@ -329,11 +329,13 @@ fn answer(ui: &Arc<Ui>, method: &str, path: &str, body: &[u8]) -> Option<Result<
             let f = ui.found(&b)?;
             let on = b.get("on").is_some_and(J::is_true);
             let s = J::parse(&watch::state(ui)).unwrap_or(J::Null);
-            let is = |k: &str| s.get(k).is_some_and(J::is_true);
-            // a running model is switched at once; what is saved counts for the next start
-            if s.get("engine").and_then(J::str) == Some("ready") && is("lan") != on {
-                if !is("own") { return Err("This model was started by another program.".into()); }
-                watch::set_lan(ui, on)?;
+            // a running model is switched at once; what is saved counts for the next start. It is always asked, whatever this page
+            // last heard from it: a port must never stay open behind a page that says "Off".
+            match s.get("engine").and_then(J::str) {
+                Some("loading") => return Err("Wait for the model to finish loading.".into()),
+                Some("ready") if !s.get("own").is_some_and(J::is_true) => return Err("This model was started by another program.".into()),
+                Some("ready") => watch::set_lan(ui, on)?,
+                _ => {}
             }
             settings::set_lan(&ui.root, f.key(), on)
         })),
