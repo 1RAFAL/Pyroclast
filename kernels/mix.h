@@ -371,6 +371,103 @@ KERNEL WG(128) W8 void p_mix_ffn(FormatArgs a) {
                 }
     });
 }
+#ifdef MIX_TALL
+#if RDNA4
+// The same with 256 rows and eight waves, for RDNA 4: `x` is fetched once for twice as many rows, and the next step's inputs are on their way while
+// this one multiplies. Its matrix units are twice as fast for each compute unit, so that fetching and unpacking hold a prompt up more than on RDNA 3.
+// 192 registers: then eight waves fit on a SIMD. On an RX 9060 XT 13% faster than groups of 128 rows, with the same numbers. Tried there without
+// gain: 256 tokens a group with 128 or 256 rows, the weights fetched ahead too, a loop for each format, the codebooks of two bits in 2 KB.
+// Every matrix has a multiple of 256 rows.
+template <class Which, class Out> DEV void mix_pmul_tall(const FormatArgs& a, int t0, Which which, Out out) {
+    LDS MuseTile<128, 256, 32> m;
+    const int l = tid(), wave = same(l >> 5), n = l & 15, half = (l >> 4) & 1, K = a.K, cnt = a.T - t0;
+    const int tw = (wave & 1) * 64, rw = (wave >> 1) * 64;
+    int row = 0;
+    const FormatMat mat = which(wave, row);
+    const i64 N = (i64)mat.rows * K, tile = (i64)(row >> 7) * (K >> 5) * 128 + (row & 127), sup = (i64)(row >> 7) * (K >> 8) * 128 + (row & 127);
+    Acc<4, 4> acc;
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) acc.c[j][i] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
+    f16x8 v[2];                                            // a lane fetches 8 columns of 2 tokens and 32 of one row
+    auto inputs = [&](int k0) __attribute__((always_inline)) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int q = l + i * 256, t = q >> 2, off = (q & 3) * 8;
+            v[i] = (f16x8){0, 0, 0, 0, 0, 0, 0, 0};
+            if (t < cnt) v[i] = *(const f16x8*)(a.x + (i64)(t0 + t) * K + k0 + off);
+        }
+    };
+    inputs(0);
+#pragma unroll 1
+    for (int k0 = 0; k0 < K; k0 += 32) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) { const int q = l + i * 256; m.x[q & 3][q >> 2] = v[i]; }
+        with_format(mat.fmt, [&](auto f) {                 // see `mix_pmul`
+            constexpr int F = decltype(f)::FMT;
+            u32 me = (u32)(l & 31);
+            __asm__ volatile("" : "+v"(me));
+            MixRaw r;
+            mix_load<F, false>(r, mat.w, N, tile + (i64)(k0 >> 5) * 128, sup + (i64)(k0 >> 8) * 128, me, 0);
+            const MixScale b = mix_scale<F>(r);
+            f16x2 w[16];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) mix_eight<F, false>(r, b.signs, j >> 1, j & 1, w + j * 4, FarBook<F>());
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const f32 s = b.a[j >> 1], o = -b.c[j >> 1];
+                f16x8 e;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) { e[i * 2] = (f16)((f32)w[j * 4 + i].x * s + o); e[i * 2 + 1] = (f16)((f32)w[j * 4 + i].y * s + o); }
+                m.w[j][l] = e;
+            }
+        });
+        barrier();
+        if (k0 + 32 < K) inputs(k0 + 32);
+        if (tw < cnt)
+#pragma unroll
+        for (int st = 0; st < 2; ++st) {
+            Operand fb[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) fb[j] = m.w[st * 2 + half][rw + j * 16 + n];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const Operand fa = m.x[st * 2 + half][tw + j * 16 + n];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) acc.c[j][i] = mmul(fa, fb[i], acc.c[j][i]);
+            }
+        }
+        barrier();
+    }
+    out(acc);
+}
+KERNEL WG(256) W8 void p_mix_tall(FormatArgs a) {
+    const int t0 = (a.parts > 1 ? gidy() : gid()) * 128, r0 = (a.parts > 1 ? gid() : gidy()) * 256;
+    mix_pmul_tall(a, t0, [&](int wave, int& row) { int i = 0; row = r0; while (i < 2 && row >= a.m[i].rows) row -= a.m[i++].rows; row += wave * 32; return a.m[i]; }, [&](const Acc<4, 4>& c) {
+        gemm_out<2, 4, 4>(c, [&](int t, int r, f32 v) { if (t0 + t < a.T && r0 + r < a.limit) a.y[(i64)(t0 + t) * a.stride + r0 + r] = v * a.scale; });
+    });
+}
+KERNEL WG(256) W8 void p_mix_ffn_tall(FormatArgs a) {
+    const int t0 = (a.parts > 1 ? gidy() : gid()) * 128, r0 = (a.parts > 1 ? gid() : gidy()) * 128;
+    mix_pmul_tall(a, t0, [&](int wave, int& row) { row = r0 + (wave >> 1) * 32; return a.m[wave & 1]; }, [&](const Acc<4, 4>& c) {
+        const int l = tid(), wave = l >> 5, n = l & 31, at = r0 + (wave >> 1) * 32 + (n & 15);
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+#pragma unroll
+            for (int q = 0; q < 2; ++q)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const i64 t = t0 + mm_token((wave & 1) * 64 + j * 16, n, i);
+                    if (t < a.T) ((f16*)a.y)[t * a.stride + at + q * 16] = (f16)(MIX_ACT(c.c[j][q][i]) * c.c[j][q + 2][i] * MID);
+                }
+    });
+}
+#else // the engine does not call them
+KERNEL WG(128) void p_mix_tall(FormatArgs a) {}
+KERNEL WG(128) void p_mix_ffn_tall(FormatArgs a) {}
+#endif
+#endif
 #endif
 #ifndef MIX_NO_WORDS
 // Tokens from a table in RAM in any of the formats, normed unless `plain`. The table has the four parts of a matrix, but row by row.
