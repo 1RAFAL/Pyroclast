@@ -7,8 +7,8 @@ Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from versio
 Almost everything in this version was written by other people. Thank you! Speeds marked with \* are the author's, on the card named there.
 
 **New**
-- **The page has a new design**, by [PaulichP](https://github.com/PaulichP) (#165): the pages are on the left, your models and new ones are together under "Models", and in the chat you can choose the model and how much it thinks. The first message starts the
-  model by itself, and you can set a system prompt and the temperature. On Linux the page finds the card's sensors more reliably.
+- **The page has a new design**, by [PaulichP](https://github.com/PaulichP) (#165): the pages are on the left, and in the chat you can choose the model and how much it thinks. The first message starts the
+  model by itself, and you can set a system prompt and the temperature. "Get models" begins with the search, and what other programs need is under "Setup". On Linux the page finds the card's sensors more reliably.
 - **Gemma 4 31B in the QAT version by Google**, which loses less in 4 bits, and other files in Q4_0 for Gemma 4 31B and Muse Glimmer, by [eri-ku](https://github.com/eri-ku) (#179).
 - **Picture readers can stay in the file** if RAM is short: `--eyes-memory auto`, `ram` or `file`, for NemoChonk, Qwen4 and Flash-Next, by [NickyADuck](https://github.com/NickyADuck) (#147). A picture that cannot be read ends that answer only, not the program.
 
@@ -23,6 +23,7 @@ Almost everything in this version was written by other people. Thank you! Speeds
 - Processors without AVX-512 calculate NemoChonk's experts a little faster, by [NickyADuck](https://github.com/NickyADuck) (#180).
 
 **Fixed**
+- **Gemma 4 26B could get stuck at a slower speed** (about 250 instead of up to 400 tok/s) after answers that were hard to guess, such as JSON in an unusual form, and stay there for many chats. The other models with experts could too, on fast cards.
 - A picture reader that was loaded after the start could make Pyroclast lock less RAM at every following start (#162, by [NickyADuck](https://github.com/NickyADuck) in #147).
 - NemoChonk at the effort `max` could lose a tool call that it had to make, by [ppkrol](https://github.com/ppkrol) (#175).
 - With little RAM and a very long `--ctx`, Pyroclast could lock more RAM than `--ram` allows, by [ramontriton](https://github.com/ramontriton) (#188).

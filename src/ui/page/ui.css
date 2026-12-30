@@ -331,9 +331,7 @@ body.chatting #main { display: flex; flex-direction: column; overflow: hidden; }
 .metric-panel > .big { margin: auto 0; }
 .metric-panel > .far { margin-top: 0; }
 
-.status-meters { gap: 12px; margin-bottom: 0; }
-#pasts { gap: 12px; margin-bottom: 0; }
-.status-last { gap: 12px; margin-bottom: 0; }
+.two.status-meters, .two.status-last, #pasts { gap: 12px; margin-bottom: 0; }
 .status-last:has(> .panel[hidden]) { grid-template-columns: minmax(0, 1fr); }
 .status-last:not(:has(> .panel:not([hidden]))) { display: none; }
 .status-meters:has(> #use-panel[hidden]),
