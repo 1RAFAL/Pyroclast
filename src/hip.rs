@@ -224,6 +224,8 @@ fn settle_queues() {
     let v: Vec<u32> = nodes.flatten().filter_map(|n| std::fs::read_to_string(n.path().join("properties")).ok()?.lines().find_map(|l| l.strip_prefix("gfx_target_version ")?.trim().parse().ok())).collect();
     if only_rdna2(&v) { std::env::set_var("GPU_MAX_HW_QUEUES", "1"); eprintln!("  RDNA 2 on Linux: one hardware queue, because prompts can hang with more (GPU_MAX_HW_QUEUES changes it)"); }
 }
+/// Whether all streams share one hardware queue (Linux; on Windows a record is what sends off the work before it): then an event recorded after a copy holds up the kernels of every stream until the copy is done.
+pub fn one_queue() -> bool { static ONE: OnceLock<bool> = OnceLock::new(); *ONE.get_or_init(|| cfg!(target_os = "linux") && std::env::var("GPU_MAX_HW_QUEUES").is_ok_and(|v| v.trim() == "1")) }
 #[cfg(test)]
 #[test] fn finds_rdna2_alone() {
     for (v, want) in [(&[0, 100300][..], true), (&[0, 100302, 100301], true), (&[0, 110000], false), (&[0, 100300, 110000], false), (&[0, 120001], false), (&[0, 90010], false), (&[90012, 100301], true), (&[90012, 110000], false), (&[0], false), (&[], false)] { assert_eq!(only_rdna2(v), want, "{v:?}"); }
