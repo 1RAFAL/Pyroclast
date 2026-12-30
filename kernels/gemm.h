@@ -239,6 +239,69 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
             }
 #endif
 #ifdef MIXED
+#ifdef IQ
+        } else if constexpr (FMT == MIXED + 100 || FMT == MIXED + 101) { // col4-packed IQ3_XXS / IQ3_S W2 (128 rows x 4 cols)
+            constexpr bool IS_S = FMT == MIXED + 101;
+            constexpr int C4_ROWS = 128, C4_G4 = 1024, C4_B32 = 128, C4_B256 = 16, C4_P = 6;
+            constexpr u32 OFF_B = (u32)C4_P * C4_G4 * C4_ROWS;
+            constexpr u32 OFF_N = OFF_B + (u32)C4_P * C4_G4 * 64;
+            constexpr u32 OFF_C = IS_S ? OFF_N + (u32)C4_P * C4_G4 * 16 : OFF_B + (u32)C4_P * C4_G4 * 64;
+            constexpr u32 OFF_S = OFF_C + (u32)C4_P * C4_B32 * 64;
+            const u32x2* bk = s ? (const u32x2*)s : (const u32x2*)((const u8*)MIX3 + (IS_S ? 0 : GRID3_X * 8));
+            constexpr f32 mult = IS_S ? 1.0f : 0.25f;
+#pragma unroll
+            for (int r = l; r < NN; r += NT) {
+                const int qp_in = r >> 7, rr = r & 127, row = row0 + r;
+                if (row < rows) {
+                    const int qp = (row0 >> 7) + qp_in, sb = k0 >> 8;
+                    const u32 d16 = *(const u16*)(w + OFF_S + ((u32)qp * C4_B256 + sb) * 256 + rr * 2);
+                    const f32 df = mult * (f32)__builtin_bit_cast(f16, (u16)d16);
+                    const int r_shift = (rr & 1) * 4, n_sh = rr & 7;
+                    const u8* ap = w + (u32)qp * C4_G4 * C4_ROWS + rr;
+                    const u8* bp = w + OFF_B + (u32)qp * C4_G4 * 64 + (rr >> 1);
+                    const u8* np = w + OFF_N + (u32)qp * C4_G4 * 16 + (rr >> 3);
+                    const u8* cp = w + OFF_C + (u32)qp * C4_B32 * 64 + (rr >> 1);
+#pragma unroll
+                    for (int b = 0; b < 2; ++b) {
+                        const int b32 = (k0 >> 5) + b;
+                        const u32 sc_n = (cp[(u32)b32 * 64] >> r_shift) & 15u;
+                        const f32 sc = df * (f32)(2u * sc_n + 1u);
+                        u32 idxs[8], sgs[8];
+#pragma unroll
+                        for (int gi = 0; gi < 8; ++gi) {
+                            const int g = b32 * 8 + gi;
+                            u32 idx = ap[(u32)g * C4_ROWS];
+                            if constexpr (IS_S) idx |= ((np[(u32)g * 16] >> n_sh) & 1u) << 8;
+                            idxs[gi] = idx;
+                            sgs[gi] = (bp[(u32)g * 64] >> r_shift) & 15u;
+                        }
+                        u32x2 evs[8];
+#pragma unroll
+                        for (int gi = 0; gi < 8; ++gi) evs[gi] = bk[idxs[gi]];
+#pragma unroll
+                        for (int g4 = 0; g4 < 4; ++g4) {
+                            const int g8 = b * 4 + g4;
+                            f16x8 e;
+#pragma unroll
+                            for (int pair = 0; pair < 2; ++pair) {
+                                const int gi = g4 * 2 + pair;
+                                const u32 sg = sgs[gi];
+                                const u32x2 ev = evs[gi];
+                                const u32 w0 = ev.x | ((sg & 1u) << 15) | ((sg & 2u) << 30);
+                                const u32 w1 = ev.y | ((sg & 4u) << 13) | ((sg & 8u) << 28);
+                                const f16x2 p0 = __builtin_bit_cast(f16x2, w0), p1 = __builtin_bit_cast(f16x2, w1);
+                                e[pair * 4 + 0] = (f16)((f32)p0.x * sc); e[pair * 4 + 1] = (f16)((f32)p0.y * sc);
+                                e[pair * 4 + 2] = (f16)((f32)p1.x * sc); e[pair * 4 + 3] = (f16)((f32)p1.y * sc);
+                            }
+                            m.w[g8][r] = e;
+                        }
+                    }
+                } else {
+#pragma unroll
+                    for (int g8 = 0; g8 < 8; ++g8) m.w[g8][r] = (f16x8){0, 0, 0, 0, 0, 0, 0, 0};
+                }
+            }
+#endif
         } else if constexpr (FMT >= MIXED) {               // any of formats.h, row after row; w: the whole matrix of `rows` rows
             constexpr int F = FMT - MIXED;
 #pragma unroll

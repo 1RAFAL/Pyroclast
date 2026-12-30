@@ -224,7 +224,7 @@ impl Kernels {
 }
 
 // Decode kernels that exist once per number of tokens in the pass; index with T - 1.
-batch_kernels! { d_choose d_gemv_768 d_gemv_1536 d_gemv_3072 d_gemv_3072_act d_gemv_4096 d_gemv_6144 d_gemv_12288 d_router d_ffn1 d_ffn2 d_idx_score d_gdp_beside d_prep_beside c_gdp_beside c_prep_beside d_idx_score_l d_beside }
+batch_kernels! { d_choose d_gemv_768 d_gemv_1536 d_gemv_3072 d_gemv_3072_act d_gemv_4096 d_gemv_6144 d_gemv_12288 d_router d_ffn1 d_ffn2 d_ffn2_mx d_ffn2_col4 d_idx_score d_gdp_beside d_prep_beside c_gdp_beside c_prep_beside d_idx_score_l d_beside }
 /// Short attention rows use a 32-thread softmax; it gives the same bits as the 256-thread one for up to 256 keys.
 fn soft_launch(k: &Kernels, keys: usize) -> (Kernel, u32) { if keys <= 256 { (k.a_soft_short, 32) } else { (k.a_soft, 256) } }
 fn chats_soft_launch(k: &Kernels, keys: usize) -> (Kernel, u32) { if keys <= 256 { (k.c_soft_short, 32) } else { (k.c_soft, 256) } }
@@ -242,7 +242,7 @@ fn prompt_kind() -> Prompt {
     })
 }
 /// GPU groups for the second matrices of a token's experts: rows of i-quants are read whole, 16 per group; of the others only the columns that count.
-fn second_groups(kind: usize) -> u32 { (KX * if super::iq::whole(kind) { L / 16 } else { 6 }) as u32 }
+fn second_groups(kind: usize) -> u32 { (KX * if super::iq::whole(kind) && !super::iq::col4(kind) { L / 16 } else { 6 }) as u32 }
 
 /// Bytes that `p_gdp_blocks` writes per 16 tokens.
 const BLOCK: usize = 24 * 4768 * 2;
@@ -979,7 +979,12 @@ fn iq_test_of(more: bool) -> Result<(), String> {
             s.launch(module.get(&format!("d_ffn1_t{t}")), (1024 + groups(t * 640, 3), 1), 96, &f);
             s.sync();
             let mid = floats(ey, t * KX * I);
-            s.launch(module.get(&format!("d_ffn2_t{t}")), (768 + t as u32 * second_groups(k), 1), 128, &FfnA { ex: ey, ey: part, ..f });
+            if super::iq::col4(k) {
+                s.launch(module.get(&format!("d_ffn2_col4_t{t}")), (192 + t as u32 * second_groups(k), 1), 512, &FfnA { ex: ey, ey: part, ..f });
+            } else {
+                let ffn2 = if !super::iq::whole(k) { format!("d_ffn2_mx_t{t}") } else { format!("d_ffn2_t{t}") };
+                s.launch(module.get(&ffn2), (768 + t as u32 * second_groups(k), 1), 128, &FfnA { ex: ey, ey: part, ..f });
+            }
             s.sync();
             let (out, shared) = (floats(part, t * KX * L), floats(sy, t * H));
             let row = |v: &[f32], n: usize, t: usize, k: usize| v[(t * KX + k) * n..(t * KX + k + 1) * n].to_vec();
@@ -1078,7 +1083,7 @@ fn iq_test_of(more: bool) -> Result<(), String> {
             let f = FfnA { sw: m.w, ss: m.s, sx: dxw, sy: y, arena: kinds[0] as Ptr, route: none, ex: 0, ey: 0 };
             for t in [1usize, VT] {
                 s.zero(y, t * rows * 4);
-                if first { s.launch(module.get(&format!("d_ffn1_t{t}")), (1024, 1), 96, &f); } else { s.launch(module.get(&format!("d_ffn2_t{t}")), (768 + t as u32 * second_groups(kinds[0]), 1), 128, &f); }
+                if first { s.launch(module.get(&format!("d_ffn1_t{t}")), (1024, 1), 96, &f); } else if super::iq::col4(kinds[0]) { s.launch(module.get(&format!("d_ffn2_col4_t{t}")), (192 + t as u32 * second_groups(kinds[0]), 1), 512, &f); } else { let ffn2 = if !super::iq::whole(kinds[0]) { format!("d_ffn2_mx_t{t}") } else { format!("d_ffn2_t{t}") }; s.launch(module.get(&ffn2), (768 + t as u32 * second_groups(kinds[0]), 1), 128, &f); }
                 s.sync();
                 let y = floats(y, t * rows);
                 let pick: Vec<usize> = (0..rows).step_by(61).collect();
@@ -1765,7 +1770,12 @@ impl Engine {
                 let eh = sc.hid + (VT * I * 4) as Ptr;
                 let f = FfnA { sw: q.s1.w, ss: q.s1.s, sx: xf, sy: sc.hid, arena: self.arena_of(q.mi), route: sc.route, ex: sc.lat, ey: eh };
                 s.launch(kt.d_ffn1[i], (if moe { 1024 } else { 1024 + groups(n * 640, 3) }, 1), 96, &f);
-                s.launch(kt.d_ffn2[i], (768 + tn * second_groups(m.kind(q.mi)), 1), 128, &FfnA { sw: q.s2.w, ss: q.s2.s, sx: sc.hid, sy: sc.us, ex: eh, ey: sc.part, ..f });
+                if self.m.iq && super::iq::col4(m.kind(q.mi)) {
+                    s.launch(kt.d_ffn2_col4[i], (192 + tn * second_groups(m.kind(q.mi)), 1), 512, &FfnA { sw: q.s2.w, ss: q.s2.s, sx: sc.hid, sy: sc.us, ex: eh, ey: sc.part, ..f });
+                } else {
+                    let k2 = if self.m.iq && !super::iq::whole(m.kind(q.mi)) { kt.d_ffn2_mx[i] } else { kt.d_ffn2[i] };
+                    s.launch(k2, (768 + tn * second_groups(m.kind(q.mi)), 1), 128, &FfnA { sw: q.s2.w, ss: q.s2.s, sx: sc.hid, sy: sc.us, ex: eh, ey: sc.part, ..f });
+                }
                 let seq = seq_of(step, q.mi);
                 let merge = Merge { route: sc.route, part: sc.part, flag: p(self.reply_flags) + (q.mi * 64) as Ptr, cpu: p(self.replies) + (q.mi * VT * L * 4) as Ptr, norm: q.norm, out: sc.conv, seq, eps };
                 match m.blocks.get(b + 1) {
@@ -1858,7 +1868,12 @@ impl Engine {
         let eh = sc.hid + (VT * I * 4) as Ptr;
         let f = FfnA { sw: q.s1.w, ss: q.s1.s, sx: sc.na, sy: sc.hid, arena: self.arena_of(MOE), route: sc.route, ex: sc.lat, ey: eh };
         s.launch(self.kt.d_ffn1[0], (1024 + groups(640, 3), 1), 96, &f);
-        s.launch(self.kt.d_ffn2[0], (768 + second_groups(self.m.kind(MOE)), 1), 128, &FfnA { sw: q.s2.w, ss: q.s2.s, sx: sc.hid, sy: sc.us, ex: eh, ey: sc.part, ..f });
+        if self.m.iq && super::iq::col4(self.m.kind(MOE)) {
+            s.launch(self.kt.d_ffn2_col4[0], (192 + second_groups(self.m.kind(MOE)), 1), 512, &FfnA { sw: q.s2.w, ss: q.s2.s, sx: sc.hid, sy: sc.us, ex: eh, ey: sc.part, ..f });
+        } else {
+            let k2 = if self.m.iq && !super::iq::whole(self.m.kind(MOE)) { self.kt.d_ffn2_mx[0] } else { self.kt.d_ffn2[0] };
+            s.launch(k2, (768 + second_groups(self.m.kind(MOE)), 1), 128, &FfnA { sw: q.s2.w, ss: q.s2.s, sx: sc.hid, sy: sc.us, ex: eh, ey: sc.part, ..f });
+        }
         s.launch(k.d_merge, (1, 1), 256, &Merge { route: sc.route, part: sc.part, flag: 0, cpu: 0, norm: q.norm, out: sc.conv, seq: 0, eps });
         self.gemv(&q.up, sc.conv, sc.uu, 1);
         s.launch(k.m_norm, (1, 1), 256, &Norm { u1: sc.us, u2: sc.uu, n1: d.norm, o1: sc.dh, ..nm });
@@ -1952,7 +1967,12 @@ impl Engine {
         t("GDP recurrence", 32, 0, &|| s.launch(k.d_gdp, (24, 1), 256, &GdpA { x: sc.proj, conv: g.conv, a: g.a, dt: g.dt, norm: g.norm, out: sc.o, st: self.state, c: 0, s: (32 * CONV) as Ptr, ring: 0, t: 1, eps }));
         t("GDP output", 32, g.out.bytes(), &|| self.gemv(&g.out, sc.o, sc.um, 1));
         t("experts + shared, layer 1", 28, q.s1.bytes() + half, &|| s.launch(self.kt.d_ffn1[0], (1024 + 214, 1), 96, &f));
-        t("experts + shared, layer 2", 28, q.s2.bytes() + half, &|| s.launch(self.kt.d_ffn2[0], (768 + second_groups(m.kind(q.mi)), 1), 128, &FfnA { sw: q.s2.w, ss: q.s2.s, sx: sc.hid, sy: sc.us, ex: sc.hid + 16384, ey: sc.part, ..f }));
+        let k2 = if self.m.iq && super::iq::col4(m.kind(q.mi)) { self.kt.d_ffn2_col4[0] } else if self.m.iq && !super::iq::whole(m.kind(q.mi)) { self.kt.d_ffn2_mx[0] } else { self.kt.d_ffn2[0] };
+        t("experts + shared, layer 2", 28, q.s2.bytes() + half, &|| if self.m.iq && super::iq::col4(m.kind(q.mi)) {
+            s.launch(k2, (192 + second_groups(m.kind(q.mi)), 1), 512, &FfnA { sw: q.s2.w, ss: q.s2.s, sx: sc.hid, sy: sc.us, ex: sc.hid + 16384, ey: sc.part, ..f });
+        } else {
+            s.launch(k2, (768 + second_groups(m.kind(q.mi)), 1), 128, &FfnA { sw: q.s2.w, ss: q.s2.s, sx: sc.hid, sy: sc.us, ex: sc.hid + 16384, ey: sc.part, ..f });
+        });
         t("merge", 28, 0, &|| s.launch(k.d_merge, (1, 1), 256, &Merge { route: sc.route, part: sc.part, flag: 0, cpu: 0, norm: q.norm, out: sc.conv, seq: 0, eps }));
         t("latent up", 28, q.up.bytes(), &|| self.gemv(&q.up, sc.conv, sc.uu, 1));
         t("attention projection", 8, a.proj.bytes(), &|| self.gemv(&a.proj, sc.xa, sc.proj, 1));
