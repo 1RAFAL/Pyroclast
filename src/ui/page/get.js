@@ -129,7 +129,9 @@ function drawShop() {
   const key = JSON.stringify([shop.offers, shop.offers.map(o => [!!here(o), !!coming(o)]), openPlan]);
   if (key === shopDrawn) return;
   shopDrawn = key;
-  const best = models.some(m => m.ok) ? null : advice();
+  const first = !scanning && !models.some(m => m.ok), best = first ? advice() : null;
+  if (first) $("tested").open = true; // whoever has no model yet begins with these
+  put($("tested-text"), `${shop.offers.length} versions that were tried with Pyroclast`);
   $("offers").replaceChildren(...[...new Set(shop.offers.map(offerFamily))].map(f => {
     const name = familyName(f), list = shop.offers.filter(o => offerFamily(o) === f);
     return el("section", "offer", el("div", "offer-head", familyIcon(f, name), el("h3", "", name)), ...list.map(o => version(o, name, best && o.id === best.id)));

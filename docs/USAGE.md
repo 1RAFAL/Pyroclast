@@ -17,7 +17,8 @@ On this page you get models, start and stop them, change their settings, chat, a
 | --- | --- |
 | **Status** | reading and writing speed, how far a long prompt is, graphs of the last minute, every agent, what limits the speed right now, how busy the PC is and what fills the graphics memory. If a model does not start, it says why |
 | **Chat** | a chat with a model, which can [look things up on the internet](#looking-things-up-on-the-internet) if you let it. If none runs, the first message starts the one that is chosen below it |
-| **Models** | **On Device:** the GGUF files in the folder `models` and in one more that you can name. Each says whether Pyroclast can run it, and if not, why. They can be [deleted](#delete-a-model) here too.<br>**Discover:** [models to download](#get-models), those tested with Pyroclast and a search on Hugging Face for them and their finetunes |
+| **Models** | the GGUF files in the folder `models` and in one more that you can name. Each says whether Pyroclast can run it, and if not, why. They can be [deleted](#delete-a-model) here too |
+| **Get models** | a search on Hugging Face for the models and their finetunes, and a list of those that were tested. It says whether a file can run and fits your PC |
 | **Settings** | how a model starts: longest chat, graphics memory left for other programs, agents at once and 16 more (fewer for Muse Glimmer), each one explained. [More](#settings) |
 | **Setup** | three steps for a first start (your PC, a model, start it), and a check of the graphics card, driver, HIP library, processor, RAM and room for models. It opens by itself as long as there is no model. [opencode](#opencode) is connected here too |
 
@@ -54,9 +55,9 @@ model of the same family is on the PC: that one may use it. A running model is s
 
 ### Get models
 
-They are on the Models page under **Discover**. The first list has the models that were tested with Pyroclast; **Search HF** looks for others on Hugging Face.
+The search looks on Hugging Face for the models that Pyroclast runs and for their finetunes. **Tested models** below it unfolds the versions that were tried with Pyroclast, each with a word on whom it suits.
 
-<img src="img/page-get.png" width="820" alt="Models to download: those tested with Pyroclast on the left, one of them with its format, size and button on the right">
+<img src="img/page-get.png" width="820" alt="The page Get models: the search, and the tested models unfolded below it">
 
 - **Filters:** by family, words in the name, bits per number, and whether a file fits your PC. The list can be ordered by downloads, likes, last change or age. Nothing is asked on the internet before your first search.
 - **"Fits this PC"** goes by the sizes that were tested. In the list of projects it is an estimate from the bits in the file names; the check before a download is exact.
