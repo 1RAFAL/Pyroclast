@@ -328,16 +328,21 @@ fn answer(ui: &Arc<Ui>, method: &str, path: &str, body: &[u8]) -> Option<Result<
         ("POST", "/api/lan") => done(sent().and_then(|b| {
             let f = ui.found(&b)?;
             let on = b.get("on").is_some_and(J::is_true);
+            let bind = b.get("bind").and_then(J::str).unwrap_or("0.0.0.0");
+            let port = b.get("port").and_then(J::num).unwrap_or(ui.engine[0] as f64);
+            if !port.is_finite() || port.fract() != 0.0 || !(1.0..=65535.0).contains(&port) { return Err("Choose a port from 1 to 65535.".into()); }
+            let ip: std::net::Ipv4Addr = bind.parse().map_err(|_| "Choose a local IPv4 address or 0.0.0.0.".to_string())?;
+            if !ip.is_unspecified() && !pc::lan_ips().contains(&ip) { return Err("That address is not on this PC's network.".into()); }
             let s = J::parse(&watch::state(ui)).unwrap_or(J::Null);
             // a running model is switched at once; what is saved counts for the next start. It is always asked, whatever this page
             // last heard from it: a port must never stay open behind a page that says "Off".
             match s.get("engine").and_then(J::str) {
                 Some("loading") => return Err("Wait for the model to finish loading.".into()),
                 Some("ready") if !s.get("own").is_some_and(J::is_true) => return Err("This model was started by another program.".into()),
-                Some("ready") => watch::set_lan(ui, on)?,
+                Some("ready") => watch::set_lan(ui, on, bind, port as u16)?,
                 _ => {}
             }
-            settings::set_lan(&ui.root, f.key(), on)
+            settings::set_lan_address(&ui.root, f.key(), on, bind, port as u16)
         })),
         _ => return None,
     })

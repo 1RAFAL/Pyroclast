@@ -370,17 +370,28 @@ function drawConnect(s) {
   const live = s.engine === "ready";
   const loading = s.engine === "loading";
   const on = live ? !!s.lan : !!(m && m.chosen.lan === "on");
+  const bind = live && s.lan_bind ? s.lan_bind : m && m.chosen["lan-bind"] || "0.0.0.0";
+  const port = live && s.lan_port ? s.lan_port : Number(m && m.chosen["lan-port"]) || s.port;
+  const choices = ["0.0.0.0", ...ips];
+  const selector = $("lan-bind");
+  if (selector.dataset.model !== (m && m.id || "")) { selector.dataset.model = m && m.id || ""; delete selector.dataset.dirty; delete $("lan-port").dataset.dirty; }
+  if (selector.dataset.key !== choices.join("|")) { selector.dataset.key = choices.join("|"); selector.replaceChildren(...choices.map(ip => el("option", "", ip === "0.0.0.0" ? "All interfaces (0.0.0.0)" : ip))); for (const [i, ip] of choices.entries()) selector.options[i].value = ip; }
+  if (!selector.dataset.dirty) selector.value = choices.includes(bind) ? bind : "0.0.0.0";
+  if (!$("lan-port").dataset.dirty) $("lan-port").value = port;
   $("lan-panel").classList.toggle("live", on);
   put($("lan-state"), on ? "On" : "Off");
-  showAddresses(on ? ips.map(ip => `http://${ip}:${s.port}/v1`) : [`http://127.0.0.1:${s.port}/v1`]);
+  showAddresses(on ? (bind === "0.0.0.0" ? ips : [bind]).map(ip => `http://${ip}:${port}/v1`) : [`http://127.0.0.1:${s.port}/v1`]);
   if (!can) {
     $("lan-toggle").disabled = true;
+    show($("lan-apply"), false);
     put($("lan-toggle"), "Enable LAN access");
     put($("lan-note"), foreign() ? "This model was started in another way." : "Choose a model first.");
     return;
   }
   const canSwitch = live ? !!s.lan_control : !loading && !!can;
   $("lan-toggle").disabled = !canSwitch;
+  show($("lan-apply"), on && canSwitch);
+  $("lan-apply").disabled = !canSwitch;
   put($("lan-toggle"), on ? "Disable LAN access" : "Enable LAN access");
   put($("lan-note"), loading ? "Wait for the model to finish loading." : live && !s.lan_control ? "It was started with --bind, which decides this." : on && live && !ips.length ? "This PC has no address in a network." : on ? "Other devices in your network can use the model." : live ? "Only this PC can use the model." : "Applied the next time the model starts.");
 }
@@ -402,11 +413,23 @@ $("lan-toggle").onclick = () => act($("lan-toggle"), async () => {
   const m = modelOf(state);
   if (!m) return;
   const on = $("lan-panel").classList.contains("live");
-  await post("/api/lan", { id: m.id, on: !on });
+  await post("/api/lan", { id: m.id, on: !on, bind: $("lan-bind").value, port: Number($("lan-port").value) });
+  delete $("lan-bind").dataset.dirty; delete $("lan-port").dataset.dirty;
   await loadNetwork();
   await loadModels();
   await look();
 });
+$("lan-apply").onclick = () => act($("lan-apply"), async () => {
+  const m = modelOf(state);
+  if (!m) return;
+  await post("/api/lan", { id: m.id, on: true, bind: $("lan-bind").value, port: Number($("lan-port").value) });
+  delete $("lan-bind").dataset.dirty; delete $("lan-port").dataset.dirty;
+  await loadNetwork();
+  await loadModels();
+  await look();
+});
+$("lan-bind").onchange = () => { $("lan-bind").dataset.dirty = "1"; };
+$("lan-port").oninput = () => { $("lan-port").dataset.dirty = "1"; };
 $("stop").onclick = () => act($("stop"), () => post("/api/stop"));
 $("away").onclick = () => act($("away"), () => post("/api/stop"));
 

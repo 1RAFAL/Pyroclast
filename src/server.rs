@@ -76,11 +76,11 @@ pub struct Shared {
     hosts: Vec<String>, // names besides this PC's own that requests may carry
     ports: Vec<u16>,
     open: AtomicBool,        // whether devices other than this PC may use the server
-    lan: Option<Mutex<Vec<Door>>>, // the doors to the network, which the page opens and closes; None: --bind has decided
+    lan: Option<Mutex<(Vec<Door>, String, u16)>>, // doors and selected LAN address/port; None: --bind has decided
 }
 impl Shared {
     fn new(name: String, kind: usize, hosts: Vec<String>, https_host: Option<String>, ports: Vec<u16>, open: bool) -> Shared {
-        Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), reading: AtomicUsize::new(0), slots: AtomicUsize::new(1), lanes: Default::default(), front: AtomicUsize::new(0), tokens: AtomicU64::new(0), read_tokens: AtomicU64::new(0), read_us: AtomicU64::new(0), wrote_tokens: AtomicU64::new(0), wrote_us: AtomicU64::new(0), cached: AtomicU64::new(0), just_read: AtomicU64::new(0), just_wrote: AtomicU64::new(0), last: Mutex::new("null".into()), read: Mutex::default(), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind), name, album: Album::default(), words: OnceLock::new(), asks: Mutex::default(), files: AtomicBool::new(false), hosts, https_host, ports, open: AtomicBool::new(open), lan: (!open).then(Mutex::default) }
+        Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), reading: AtomicUsize::new(0), slots: AtomicUsize::new(1), lanes: Default::default(), front: AtomicUsize::new(0), tokens: AtomicU64::new(0), read_tokens: AtomicU64::new(0), read_us: AtomicU64::new(0), wrote_tokens: AtomicU64::new(0), wrote_us: AtomicU64::new(0), cached: AtomicU64::new(0), just_read: AtomicU64::new(0), just_wrote: AtomicU64::new(0), last: Mutex::new("null".into()), read: Mutex::default(), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind), name, album: Album::default(), words: OnceLock::new(), asks: Mutex::default(), files: AtomicBool::new(false), hosts, https_host, lan: (!open).then(|| Mutex::new((vec![], "0.0.0.0".into(), ports.first().copied().unwrap_or(8083)))), ports, open: AtomicBool::new(open) }
     }
     /// The slots as JSON; none with one slot, where the other numbers say it all.
     fn agents(&self) -> String {
@@ -167,7 +167,7 @@ pub struct Server { shared: Arc<Shared>, jobs: Receiver<Job> }
 
 impl Server {
     /// Takes the ports. Requests that come in while the model is loading wait for it.
-    pub fn open(ports: &[u16], family: Family, name: String, hosts: Vec<String>, https_host: Option<String>, bind: &str, lan: bool) -> Result<Server, String> {
+    pub fn open(ports: &[u16], family: Family, name: String, hosts: Vec<String>, https_host: Option<String>, bind: &str, lan: bool, lan_bind: &str, lan_port: u16) -> Result<Server, String> {
         // By default this PC only: nothing is reachable from the network. --bind and --lan lift that, and there is no password.
         let ip = bind.parse::<std::net::IpAddr>().map_err(|_| format!("--bind {bind}: this is not an IP address"))?;
         if !ip.is_loopback() { eprintln!("  warning: --bind {ip}: every device that reaches this address can use the model and read its answers; there is no password and no encryption"); }
@@ -176,7 +176,7 @@ impl Server {
         let mut open = vec![]; // all of them, before the first one answers
         for &p in ports { open.push(TcpListener::bind((ip, p)).map_err(|e| format!("port {p}: {e}"))?); }
         for l in open { listen(l, shared.clone(), tx.clone(), None)?; }
-        if lan { if let Err(why) = switch_lan(&shared, &tx, true) { eprintln!("  no LAN access: {why}"); } } // the model starts all the same
+        if lan { if let Err(why) = switch_lan(&shared, &tx, true, lan_bind, lan_port) { eprintln!("  no LAN access: {why}"); } } // the model starts all the same
         Ok(Server { shared, jobs })
     }
 
@@ -572,26 +572,39 @@ fn listen(l: TcpListener, shared: Arc<Shared>, tx: Sender<Job>, shut: Option<Arc
 }
 /// Opens the ports on this PC's addresses in its network, or closes them again. While it is off nothing listens there, so there is
 /// nothing to reach and no firewall asks.
-fn switch_lan(sh: &Arc<Shared>, tx: &Sender<Job>, on: bool) -> Result<(), String> { switch_doors(sh, tx, on, crate::ui::lan_ips) }
-fn switch_doors(sh: &Arc<Shared>, tx: &Sender<Job>, on: bool, ips: impl Fn() -> Vec<std::net::Ipv4Addr>) -> Result<(), String> {
+fn switch_lan(sh: &Arc<Shared>, tx: &Sender<Job>, on: bool, bind: &str, port: u16) -> Result<(), String> { switch_doors(sh, tx, on, bind, port, crate::ui::lan_ips) }
+fn close_door(d: Door) {
+    d.shut.store(true, SeqCst);
+    let wake = if d.at.ip().is_unspecified() { std::net::SocketAddr::from(([127, 0, 0, 1], d.at.port())) } else { d.at };
+    // If the address is gone, its port has gone with it and nobody can knock.
+    if TcpStream::connect_timeout(&wake, Duration::from_secs(1)).is_ok() { let _ = d.thread.join(); }
+}
+fn switch_doors(sh: &Arc<Shared>, tx: &Sender<Job>, on: bool, bind: &str, port: u16, ips: impl Fn() -> Vec<std::net::Ipv4Addr>) -> Result<(), String> {
     let Some(lan) = &sh.lan else { return Err("Pyroclast was started with --bind, which decides this".into()) };
-    let mut doors = lan.lock().unwrap();
-    if on == !doors.is_empty() { return Ok(()); }
+    let mut setting = lan.lock().unwrap();
+    let (doors, old_bind, old_port) = &mut *setting;
+    if on && !doors.is_empty() && old_bind == bind && *old_port == port { return Ok(()); }
+    if !on && doors.is_empty() { return Ok(()); }
     if on {
-        let ips = ips();
-        if ips.is_empty() { return Err("this PC has no address in a network".into()); }
-        let all = ips.iter().flat_map(|&ip| sh.ports.iter().map(move |&p| std::net::SocketAddr::from((ip, p))));
-        let open = all.map(|at| TcpListener::bind(at).map(|l| (at, l)).map_err(|e| format!("{at}: {e}"))).collect::<Result<Vec<_>, _>>()?;
+        if port == 0 { return Err("Choose a port from 1 to 65535".into()); }
+        let ip: std::net::Ipv4Addr = bind.parse().map_err(|_| "Choose a local IPv4 address or 0.0.0.0".to_string())?;
+        let found = ips();
+        if found.is_empty() { return Err("this PC has no address in a network".into()); }
+        if !ip.is_unspecified() && !found.contains(&ip) { return Err(format!("{ip} is not one of this PC's network addresses")); }
+        // The loopback listener already owns the engine port. At that port, all interfaces means each LAN address.
+        let addresses: Vec<_> = if ip.is_unspecified() && sh.ports.contains(&port) { found } else { vec![ip] };
+        let addresses: Vec<_> = addresses.into_iter().map(|ip| std::net::SocketAddr::from((ip, port))).collect();
+        let overlaps = doors.iter().any(|d| addresses.contains(&d.at) || d.at.ip().is_unspecified() && d.at.port() == port || addresses.iter().any(|a| a.ip().is_unspecified() && a.port() == d.at.port()));
+        if overlaps { sh.open.store(false, SeqCst); for d in doors.drain(..) { close_door(d); } }
+        let open = addresses.into_iter().map(|at| TcpListener::bind(at).map(|l| (at, l)).map_err(|e| format!("{at}: {e}"))).collect::<Result<Vec<_>, _>>()?;
+        if !overlaps { for d in doors.drain(..) { close_door(d); } }
         sh.open.store(true, SeqCst);
         for (at, l) in open { let shut = Arc::new(AtomicBool::new(false)); doors.push(Door { at, thread: listen(l, sh.clone(), tx.clone(), Some(shut.clone()))?, shut }); }
+        (*old_bind, *old_port) = (bind.into(), port);
         eprintln!("  LAN access on: every device in this network can use the model and read its answers; there is no password and no encryption");
     } else {
         sh.open.store(false, SeqCst); // connections that are still there get no more answers either
-        for d in doors.drain(..) {
-            d.shut.store(true, SeqCst);
-            // if the address is gone, its port has gone with it, and nobody can knock
-            if TcpStream::connect_timeout(&d.at, Duration::from_secs(1)).is_ok() { let _ = d.thread.join(); }
-        }
+        for d in doors.drain(..) { close_door(d); }
         eprintln!("  LAN access off");
     }
     Ok(())
@@ -618,11 +631,13 @@ fn serve(mut s: TcpStream, sh: &Arc<Shared>, jobs: &Sender<Job>) -> std::io::Res
             // Not for a proxy on this PC, which passes on what strangers send: it calls the server by another name.
             ("POST", "/_pyroclast/lan") => {
                 let mine = local && matches!(bare(&rq.host).as_str(), "127.0.0.1" | "localhost" | "[::1]");
-                let on = std::str::from_utf8(&rq.body).ok().and_then(|t| J::parse(t).ok()).and_then(|b| match b.get("on") { Some(J::Bool(x)) => Some(*x), _ => None });
+                let body = std::str::from_utf8(&rq.body).ok().and_then(|t| J::parse(t).ok());
+                let on = body.as_ref().and_then(|b| match b.get("on") { Some(J::Bool(x)) => Some(*x), _ => None });
                 match on {
                     _ if !mine => reply(&mut s, Some(&rq), 403, &fail("forbidden", "only this PC can switch LAN access"))?,
                     None => reply(&mut s, Some(&rq), 400, &fail("invalid_request_error", "body must be {\"on\": true} or {\"on\": false}"))?,
-                    Some(on) => match switch_lan(sh, jobs, on) {
+                    Some(_) if body.as_ref().and_then(|b| b.get("port")).is_some_and(|p| p.num().is_none_or(|n| n < 1.0 || n > 65535.0 || n.fract() != 0.0)) => reply(&mut s, Some(&rq), 400, &fail("invalid_request_error", "port must be from 1 to 65535"))?,
+                    Some(on) => match switch_lan(sh, jobs, on, body.as_ref().and_then(|b| b.get("bind")).and_then(J::str).unwrap_or("0.0.0.0"), body.as_ref().and_then(|b| b.get("port")).and_then(J::num).filter(|n| *n >= 1.0 && *n <= 65535.0 && n.fract() == 0.0).map_or(sh.ports[0], |n| n as u16)) {
                         Ok(()) => reply(&mut s, Some(&rq), 200, &format!("{{\"lan\":{on}}}"))?,
                         Err(why) => reply(&mut s, Some(&rq), 503, &fail("server_error", &format!("LAN access could not be switched: {why}")))?,
                     },
@@ -635,7 +650,8 @@ fn serve(mut s: TcpStream, sh: &Arc<Shared>, jobs: &Sender<Job>) -> std::io::Res
                 // `arch` and `shim` are what opencode's engine-switch plugin and engines\nemochonk.ps1 look for
                 let (code, status, ctx) = sh.ready.get().map_or((503, "\"loading\",\"message\":\"loading model\",\"error\":{\"message\":\"Loading model\",\"type\":\"server_error\"}", 0), |x| (200, "\"ok\"", x.1));
                 let (name, arch) = model(sh);
-                let b = format!("{{\"status\":{status},\"engine\":\"pyroclast\",\"version\":\"{}\",\"model\":\"{name}\",\"arch\":\"{arch}\",\"shim\":\"{arch}-tools\",\"tools\":true,\"vision\":{},\"max_ctx\":{ctx},\"vram_experts\":{},\"total_experts\":{},\"lan\":{},\"lan_control\":{}}}", crate::VERSION, sh.sees.load(SeqCst), sh.vram_experts.load(SeqCst), sh.all_experts.load(SeqCst), sh.open.load(SeqCst), sh.lan.is_some());
+                let chosen = sh.lan.as_ref().map(|l| { let l = l.lock().unwrap(); (q(&l.1), l.2) }).unwrap_or(("null".into(), 0));
+                let b = format!("{{\"status\":{status},\"engine\":\"pyroclast\",\"version\":\"{}\",\"model\":\"{name}\",\"arch\":\"{arch}\",\"shim\":\"{arch}-tools\",\"tools\":true,\"vision\":{},\"max_ctx\":{ctx},\"vram_experts\":{},\"total_experts\":{},\"lan\":{},\"lan_control\":{},\"lan_bind\":{},\"lan_port\":{}}}", crate::VERSION, sh.sees.load(SeqCst), sh.vram_experts.load(SeqCst), sh.all_experts.load(SeqCst), sh.open.load(SeqCst), sh.lan.is_some(), chosen.0, chosen.1);
                 reply(&mut s, Some(&rq), code, &b)?
             }
             ("GET", "/stats") => {
@@ -1126,15 +1142,23 @@ mod tests {
         let sh = Arc::new(Shared::new("x".into(), 0, vec![], None, vec![port], false));
         let there = || std::net::TcpStream::connect_timeout(&(ip, port).into(), std::time::Duration::from_millis(500)).is_ok();
         for _ in 0..2 {
-            super::switch_doors(&sh, &tx, true, || vec![ip]).unwrap();
-            super::switch_doors(&sh, &tx, true, || vec![ip]).unwrap();
+            super::switch_doors(&sh, &tx, true, &ip.to_string(), port, || vec![ip]).unwrap();
+            super::switch_doors(&sh, &tx, true, &ip.to_string(), port, || vec![ip]).unwrap();
             assert!(there() && sh.open.load(SeqCst));
-            super::switch_doors(&sh, &tx, false, || vec![ip]).unwrap();
+            super::switch_doors(&sh, &tx, false, &ip.to_string(), port, || vec![ip]).unwrap();
             assert!(!there() && !sh.open.load(SeqCst));
         }
-        assert!(super::switch_doors(&sh, &tx, true, Vec::new).is_err() && !sh.open.load(SeqCst));
+        let another = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        super::switch_doors(&sh, &tx, true, &ip.to_string(), another, || vec![ip]).unwrap();
+        assert!(std::net::TcpStream::connect_timeout(&(ip, another).into(), std::time::Duration::from_millis(500)).is_ok());
+        assert_eq!(sh.lan.as_ref().unwrap().lock().unwrap().2, another);
+        super::switch_doors(&sh, &tx, false, &ip.to_string(), another, || vec![ip]).unwrap();
+        super::switch_doors(&sh, &tx, true, "0.0.0.0", another, || vec![ip]).unwrap();
+        assert!(std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], another).into(), std::time::Duration::from_millis(500)).is_ok());
+        super::switch_doors(&sh, &tx, false, "0.0.0.0", another, || vec![ip]).unwrap();
+        assert!(super::switch_doors(&sh, &tx, true, "0.0.0.0", port, Vec::new).is_err() && !sh.open.load(SeqCst));
         let bound = Arc::new(Shared::new("x".into(), 0, vec![], None, vec![port], true)); // --bind 0.0.0.0
-        assert!(super::switch_lan(&bound, &tx, false).is_err() && bound.open.load(SeqCst));
+        assert!(super::switch_lan(&bound, &tx, false, "0.0.0.0", port).is_err() && bound.open.load(SeqCst));
 
     }
     /// What compose.yaml's healthcheck asks, word for word: it reads the number in the first line.

@@ -108,10 +108,11 @@ pub fn save(root: &Path, key: &str, chosen: &Chosen) -> Result<(), String> {
     replace(&file, &pretty(&J::Obj(all), 0))
 }
 /// Whether the model may be used from the network. Not among the options on the settings page: the switch on the Status page explains it.
-pub fn set_lan(root: &Path, key: &str, on: bool) -> Result<(), String> {
+pub fn set_lan_address(root: &Path, key: &str, on: bool, bind: &str, port: u16) -> Result<(), String> {
     let mut chosen = load(root, key);
-    chosen.retain(|c| c.0 != "lan");
+    chosen.retain(|c| !matches!(c.0.as_str(), "lan" | "lan-bind" | "lan-port"));
     if on { chosen.push(("lan".into(), "on".into())); }
+    chosen.extend([("lan-bind".into(), bind.into()), ("lan-port".into(), port.to_string())]);
     save(root, key, &chosen)
 }
 /// Writes a file in one go: whoever reads it meanwhile sees the old or the new one.
@@ -134,7 +135,7 @@ fn plain(v: &str) -> bool { !v.is_empty() && v.chars().all(|c| c.is_ascii_alphan
 /// As options for the start. Only known names and plain values get through, as in pyroclast.ps1.
 pub fn args(chosen: &Chosen) -> Vec<String> {
     let spill = chosen.iter().any(|c| c.0 == "kv-spill"); // without it the window says nothing
-    chosen.iter().filter(|(k, v)| (k == "lan" || OPTIONS.iter().any(|o| o.name == k)) && plain(v) && (k != "kv-window" || spill)).flat_map(|(k, v)| [format!("--{k}"), v.clone()]).collect()
+    chosen.iter().filter(|(k, v)| (matches!(k.as_str(), "lan" | "lan-bind" | "lan-port") || OPTIONS.iter().any(|o| o.name == k)) && plain(v) && (k != "kv-window" || spill)).flat_map(|(k, v)| [format!("--{k}"), v.clone()]).collect()
 }
 
 /// Settings from the page: only options for this model, with values that are offered or that were there before.
@@ -172,11 +173,23 @@ mod tests {
     #[test] fn lan_is_kept_for_one_model() {
         let d = folder("lan");
         save(&d, "a", &vec![("ctx".into(), "65536".into())]).unwrap();
-        set_lan(&d, "a", true).unwrap();
-        set_lan(&d, "a", true).unwrap();
-        assert_eq!((args(&load(&d, "a")), args(&load(&d, "b"))), (vec!["--ctx".to_string(), "65536".into(), "--lan".into(), "on".into()], vec![]));
-        set_lan(&d, "a", false).unwrap();
-        assert_eq!(load(&d, "a"), [("ctx".into(), "65536".into())]);
+        set_lan_address(&d, "a", true, "0.0.0.0", 8083).unwrap();
+        set_lan_address(&d, "a", true, "0.0.0.0", 8083).unwrap();
+        assert_eq!((args(&load(&d, "a")), args(&load(&d, "b"))), (["--ctx", "65536", "--lan", "on", "--lan-bind", "0.0.0.0", "--lan-port", "8083"].map(String::from).to_vec(), vec![]));
+        set_lan_address(&d, "a", false, "0.0.0.0", 8083).unwrap();
+        assert_eq!(args(&load(&d, "a")), ["--ctx", "65536", "--lan-bind", "0.0.0.0", "--lan-port", "8083"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    #[test] fn lan_address_is_saved_and_passed_to_the_server() {
+        let d = folder("lan-address");
+        set_lan_address(&d, "a", true, "192.168.1.5", 8099).unwrap();
+        let a = args(&load(&d, "a"));
+        assert!(a.windows(2).any(|x| x == ["--lan-bind", "192.168.1.5"]));
+        assert!(a.windows(2).any(|x| x == ["--lan-port", "8099"]));
+        set_lan_address(&d, "a", false, "0.0.0.0", 8100).unwrap();
+        let a = args(&load(&d, "a"));
+        assert!(!a.windows(2).any(|x| x == ["--lan", "on"]));
+        assert!(a.windows(2).any(|x| x == ["--lan-port", "8100"]));
         let _ = std::fs::remove_dir_all(&d);
     }
     #[test] fn checks_what_the_page_sends() {

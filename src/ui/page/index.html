@@ -58,9 +58,10 @@
     <div id="lan-panel">
       <p class="lan-head"><span>LAN access</span><span id="lan-state" class="lan-state">Off</span></p>
       <div class="lan-body">
+        <p class="row"><label>Network interface <select id="lan-bind"></select></label><label>Port <input id="lan-port" type="number" min="1" max="65535" step="1"></label></p>
         <p>API address:</p>
         <ul id="lan-address-list"></ul>
-        <p class="row"><button type="button" id="lan-toggle" class="main">Enable LAN access</button><span id="lan-note" class="dim" role="status"></span></p>
+        <p class="row"><button type="button" id="lan-toggle" class="main">Enable LAN access</button><button type="button" id="lan-apply" hidden>Apply address and port</button><span id="lan-note" class="dim" role="status"></span></p>
         <p class="dim">With LAN access, every device in your network can use the model, without password or encryption. Windows may ask once whether to allow it.</p>
       </div>
     </div>

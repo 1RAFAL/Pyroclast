@@ -200,6 +200,8 @@ For `pyroclast serve`, `chat` and the other commands. Most of them are also on t
 | `--port` | 8083,8082 | ports to listen on |
 | `--bind` | 127.0.0.1 | address to listen on. `0.0.0.0` opens Pyroclast to your network: **every device there can use it, without password or encryption** |
 | `--lan` | off | `on`: other devices in this PC's network can use the model too, **without password or encryption**. The Status page switches it while the model runs. While it is off, Pyroclast does not listen on the network at all |
+| `--lan-bind` | 0.0.0.0 | with `--lan on`: the address of this PC through which other devices reach it. `0.0.0.0`: all of them. The Status page has a list |
+| `--lan-port` | first of `--port` | with `--lan on`: the port for other devices. For this PC those of `--port` stay |
 | `--progress` | 0 (off) | print a line in the terminal every so many seconds while a prompt is read and while an answer is written: the speed since the last line and the average. With `--slots`, the lines of an answer carry its slot, and reading is not shown |
 | `--tailscale` | off | `on`: learn this PC's name from Tailscale at the start, so that `tailscale serve --bg 8083`, which you run yourself, can pass requests on. Everyone your tailnet lets in can then use the model |
 | `--hosts` | none | names under which a proxy on this PC, such as llama-swap, is reached, separated by commas. Not needed for `localhost` and plain addresses, except if a web page served by the proxy is to use Pyroclast |
