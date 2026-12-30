@@ -67,6 +67,15 @@ pub fn text(url: &str) -> Result<String, String> {
     if b.len() as u64 >= MOST { return Err("The answer is too long.".into()); }
     String::from_utf8(b).map_err(|_| "The answer is not a text.".into())
 }
+/// A small avatar image from Hugging Face (capped at 256 KiB).
+pub fn image(url: &str) -> Result<Vec<u8>, String> {
+    const MOST: u64 = 256 << 10;
+    let mut c = curl();
+    c.args(["--max-time", "10", "--", url]);
+    let b = run(c, MOST)?;
+    if b.is_empty() || b.len() as u64 >= MOST { return Err("The image is empty or too large.".into()); }
+    Ok(b)
+}
 /// A web page as it comes, with its head and without going where it sends us: web.rs looks at every address first. `args`: which machine it is.
 pub fn page(url: &str, args: &[String], most: u64) -> Result<Vec<u8>, String> {
     let mut c = bare();
