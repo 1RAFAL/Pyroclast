@@ -172,7 +172,9 @@ impl Loader<'_> {
     fn mat(&mut self, names: &[(String, usize)], k: usize) -> Result<Mat, String> {
         if self.way == Way::Any { return self.any_mat(names, k); }
         let n: usize = names.iter().map(|x| x.1).sum();
-        let w = self.v.get(n * k / 32 * 34);
+        // Scales for whole groups: on RDNA 2 the kernels beside i-quants load up to 32 rows at once (FEW_RW in kernels/iqn.h) and drop those past n.
+        let scales = if self.way == Way::Iq { n.next_multiple_of(32) } else { n };
+        let w = self.v.get(n * k + scales * k / 32 * 2);
         let m = Mat { w, s: w + (n * k) as Ptr, k, n };
         let mut at = 0;
         for (name, rows) in names {

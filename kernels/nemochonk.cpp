@@ -42,6 +42,7 @@ enum {
 #define DENSE_FEW(T, LPR, RW, NW, ACT, w, s, x, group, rows, ...) gemvt_iq<T, LPR, RW, NW, ACT>(w, s, x, group, rows, __VA_ARGS__)
 #else
 #define DENSE_FEW DENSE
+#define FEW_RW 4
 #endif
 
 #define PER_T(M) M(1) M(2) M(3) M(4) M(5) M(6) M(7) M(8)
@@ -52,8 +53,8 @@ struct GemvArgs { const u8* w; const u8* s; const f32* x; f32* y; i32 rows; };  
     }
 #define GEMVS(T)                                                                                                 \
     GEMV(d_gemv_768, T, 8, 4, 3, false, DENSE)                    /* 16 rows per group */                               \
-    GEMV(d_gemv_1536, T, 16, 4, 3, false, DENSE_FEW)                  /* 8 rows per group */                                \
-    GEMV(d_gemv_3072, T, 32, 4, 3, false, DENSE_FEW)                  /* 4 rows per group, as the rest */                   \
+    GEMV(d_gemv_1536, T, 16, FEW_RW, 3, false, DENSE_FEW)             /* 2 FEW_RW rows per group */                           \
+    GEMV(d_gemv_3072, T, 32, FEW_RW, 3, false, DENSE_FEW)                /* FEW_RW rows per group, the rest 4 */                   \
     GEMV(d_gemv_3072_act, T, 32, 4, 3, true, DENSE)                                                                     \
     GEMV(d_gemv_4096, T, 32, 4, 4, false, DENSE)                                                                        \
     GEMV(d_gemv_6144, T, 32, 4, 6, false, DENSE)                                                                        \
@@ -276,7 +277,7 @@ struct ChooseArgs { RouterArgs r; RouteArgs o; GemvArgs g; u32* done; };
 template <int T> DEV void choose(const ChooseArgs& a) {
     const int g = gid();
     if (g >= CHOOSERS) {
-        DENSE_FEW(T, 32, 4, 3, false, a.g.w, a.g.s, a.g.x, g - CHOOSERS, a.g.rows, [&](int t, int r, f32 v) { a.g.y[(i64)t * a.g.rows + r] = v; });
+        DENSE_FEW(T, 32, FEW_RW, 3, false, a.g.w, a.g.s, a.g.x, g - CHOOSERS, a.g.rows, [&](int t, int r, f32 v) { a.g.y[(i64)t * a.g.rows + r] = v; });
         return;
     }
     LDS u32 last;
@@ -306,11 +307,11 @@ struct FfnArgs {
 // Experts of token t: route[t], input ex + t * columns, output ey[t][expert][rows]. Every wave of a group has its own rows.
 template <int T> DEV void ffn1(const FfnArgs& a) {
     const int g = gid();
-    if (g < 1024) {
-        DENSE_FEW(T, 32, 4, 3, true, a.sw, a.ss, a.sx, g, I, [&](int t, int r, f32 v) { a.sy[t * I + r] = v; });
+    if (g < I / FEW_RW) {
+        DENSE_FEW(T, 32, FEW_RW, 3, true, a.sw, a.ss, a.sx, g, I, [&](int t, int r, f32 v) { a.sy[t * I + r] = v; });
         return;
     }
-    const int unit = (g - 1024) * 3 + (tid() >> 5), e = unit / 64, t = e / KX, k = e % KX;
+    const int unit = (g - I / FEW_RW) * 3 + (tid() >> 5), e = unit / 64, t = e / KX, k = e % KX;
     if (t >= T) return;
     const i32 slot = a.route[t].slots[k];
     if (slot < 0) return;
@@ -374,20 +375,27 @@ DEV void columns(const u8* w, const f32* x, int q, f32* y) {
     f32* o = y + q * 128 + lane * 2;
     o[0] = a[0]; o[1] = a[1]; o[64] = a[2]; o[65] = a[3];
 }
-template <int T> DEV void ffn2(const FfnArgs& a) {
+// WHOLE: RDNA 2's kernel for second matrices in i-quants, which are read in whole rows. Together with the room for `columns`, a group would take
+// so much memory that a pair of compute units had place for two or three at a time.
+template <int T, bool WHOLE = false> DEV void ffn2(const FfnArgs& a) {
 #ifdef IQ
-    if (!x_mx(x_kind(a.arena) >> 6)) {                     // whole rows, 16 per group
+#if RDNA2
+    if constexpr (WHOLE) {                                 // whole rows, X2_ROWS per group
+#else
+    if (!x_mx(x_kind(a.arena) >> 6)) {                     // whole rows, X2_ROWS per group
+#endif
         const int g = gid(), e = g / X_SECOND, t = e / KX, k = e % KX;
-        if (t >= T) { DENSE_FEW(T, 32, 4, 4, false, a.sw, a.ss, a.sx, g - T * KX * X_SECOND, H, [&](int t, int r, f32 v) { a.sy[t * H + r] = v; }); return; }
+        if (t >= T) { DENSE_FEW(T, 32, FEW_RW, 4, false, a.sw, a.ss, a.sx, g - T * KX * X_SECOND, H, [&](int t, int r, f32 v) { a.sy[t * H + r] = v; }); return; }
         const i32 slot = a.route[t].slots[k];
         if (slot < 0) return;
         x_whole(x_slot(a.arena, slot) + x_size(x_kind(a.arena) & 63), x_kind(a.arena) >> 6, a.ex + e * I, g % X_SECOND, [&](int r, f32 v) { a.ey[e * L + r] = v; });
         return;
     }
 #endif
+    if constexpr (!WHOLE) {                                // the columns that count
     const int g = gid(), e = g / 6, t = e / KX, k = e % KX;
     if (t >= T) {                                          // the experts come first: their waves take longest
-        DENSE_FEW(T, 32, 4, 4, false, a.sw, a.ss, a.sx, g - T * KX * 6, H, [&](int t, int r, f32 v) { a.sy[t * H + r] = v; });
+        DENSE_FEW(T, 32, FEW_RW, 4, false, a.sw, a.ss, a.sx, g - T * KX * 6, H, [&](int t, int r, f32 v) { a.sy[t * H + r] = v; });
         return;
     }
     const i32 slot = a.route[t].slots[k];
@@ -399,11 +407,20 @@ template <int T> DEV void ffn2(const FfnArgs& a) {
 #else
     columns(a.arena + (u64)slot * SLOT_BYTES + W_NIB + W_SCL, a.ex + e * I, g % 6, a.ey + e * L);
 #endif
+    }
 }
 #define FFN(T)                                                  \
     KERNEL WG(96) void d_ffn1_t##T(FfnArgs a) { ffn1<T>(a); }   \
     KERNEL WG(128) void d_ffn2_t##T(FfnArgs a) { ffn2<T>(a); }
 PER_T(FFN)
+#if RDNA2                                                  // for experts whose second matrix is read whole; without i-quants there are none
+#ifdef IQ
+#define FFN2_WHOLE(T) KERNEL WG(128) void d_ffn2_whole_t##T(FfnArgs a) { ffn2<T, true>(a); }
+#else
+#define FFN2_WHOLE(T) KERNEL WG(128) void d_ffn2_whole_t##T(FfnArgs a) { ffn2<T>(a); }
+#endif
+PER_T(FFN2_WHOLE)
+#endif
 
 // Sums the experts in rank order (no atomics: the same result every run). If some were cold, waits here, on the GPU,
 // for the CPU's sum; nothing else in the pipeline ever waits for the host.
@@ -1068,7 +1085,7 @@ template <int T> DEV void beside(const FfnArgs& a, int first) {
     const i32 slot = a.route[t].slots[k];
     if (slot < 0) return;
 #if defined(ANY) || defined(IQ)
-    x_rows(x_slot(a.arena, slot), x_kind(a.arena) & 63, a.ex + t * L, unit % 64, [&](int r, f32 v) { a.ey[e * I + r] = v; });
+    x_rows<256>(x_slot(a.arena, slot), x_kind(a.arena) & 63, a.ex + t * L, unit % 64, [&](int r, f32 v) { a.ey[e * I + r] = v; });
 #else
     const u8* p = a.arena + (u64)slot * SLOT_BYTES;
     gemv<MX4, 8, 3, 16, 1, true>(p, p + W_NIB, a.ex + t * L, unit % 64, I, [&](int r, f32 v) { a.ey[e * I + r] = v; });
