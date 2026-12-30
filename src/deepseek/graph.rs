@@ -64,8 +64,8 @@ const TALL: usize = usize::MAX; // test: no tall kernels // tokens from which so
 const PWIN: usize = 1024; // positions
 const WINDOW_KEYS: usize = 128; // positions in the window
 /// Routed experts of a prompt: tokens per group and its threads, then the groups for the rows of the first and of the second layer.
-const XT: (usize, u32) = (128, 256);
-const XG: (u32, u32) = ((XM / 128) as u32, (H / 256) as u32);
+const XT: (usize, u32) = (128, 128);
+const XG: (u32, u32) = ((XM / 64) as u32, (H / 128) as u32);
 /// Numbers per token that the query's matrices give: attention's, then the search's.
 const QS: usize = 64 * HD + 32 * 128;
 /// Bytes of a block of 4096 positions of context. The model itself keeps its keys in 4 bits: there is nothing to choose.

@@ -708,8 +708,8 @@ fn prompts(l: &mut Lab) {
         let (pg, pt, px) = (l.up(&groups), l.up(&of.iter().map(|o| o.1).collect::<Vec<_>>()), l.up(&x));
         let (inter, part) = (l.room(of.len() * M * 2), l.room(T * KX * H * 2));
         let a = ExpertArgs { groups: pg, tasks: pt, x: px, inter, part, kind: kind.number(more), pad: 0 };
-        l.run("p_expert1", (M / 128, 4), 256, &a);
-        l.run("p_expert2", (H / 256, 4), 256, &a);
+        l.run("p_expert1", (M / 64, 4), 128, &a);
+        l.run("p_expert2", (H / 128, 4), 128, &a);
         let one = |e: usize, x: &[f64]| { let w: &Vec<Vec<f32>> = &made[e]; let mid: Vec<f64> = times(&w[0], x).iter().zip(&times(&w[1], x)).map(|(g, u)| silu(g.min(10.0)) * u.clamp(-10.0, 10.0)).collect(); times(&w[2], &mid) };
         let out: Vec<Vec<f64>> = of.iter().map(|o| one(o.0, &xw[o.2 * H..(o.2 + 1) * H])).collect();
         let got = l.get::<u16>(part, T * KX * H);

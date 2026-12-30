@@ -959,6 +959,7 @@ KERNEL WG(320) void p_attn_mm(AttnArgs a) {
     LDS union { f16x16 q[SEGS][2][16]; f32 out[16][HD]; } big;                // queries: [16 columns][8 heads][row]; later the results
     LDS f32 best[WAVES][16], down[16];
     alignas(32) LDS f16 scales[WAVES][4][16];
+    alignas(32) LDS u32 e4m3x2[256];
     struct Row { u32 w[8]; };
     const int l = tid(), n = l & 31, w = l >> 5, r = n & 15, half = n >> 4, t = gidy(), h0 = gid() * 16, pos = a.pos + t;
     const int kept = a.src < 0 ? 0 : (a.n0 + t) / a.div, cnt = kept < PICKS ? kept : PICKS;
@@ -995,6 +996,7 @@ KERNEL WG(320) void p_attn_mm(AttnArgs a) {
             big.q[n][h >> 3][h & 7] = hi;
             big.q[n][h >> 3][(h & 7) + 8] = lo;
         }
+    if (l < 256) { const f16x2 z2 = (f16x2){(f16)(0.5f * e4m3_value(l)), (f16)(0.5f * e4m3_value(l))}; e4m3x2[l] = __builtin_bit_cast(u32, z2); }
     barrier();
     // where the keys of this lane's four rows are
     const f16* near[4]; KeyAt far[4];
@@ -1044,11 +1046,11 @@ KERNEL WG(320) void p_attn_mm(AttnArgs a) {
                 if (window) k = ((const Operand*)(near[m] + s * 16))[RDNA4 ? half : 0];
                 else {
                     const u32x2 v = ((const u32x2*)far[m].key)[s];
-                    const f16 z = (f16)(0.5f * e4m3_value(far[m].scale[s]));
+                    const f16x2 zs = __builtin_bit_cast(f16x2, e4m3x2[far[m].scale[s]]);
 #if RDNA4
-                    k = unpack8(half ? v.x >> 4 : v.x, half ? v.y >> 4 : v.y, [&](int) { return (f16x2){z, z}; });
+                    k = unpack8(half ? v.x >> 4 : v.x, half ? v.y >> 4 : v.y, [&](int) { return zs; });
 #else
-                    k = unpack(v.x, v.y, [&](int) { return (f16x2){z, z}; });
+                    k = unpack(v.x, v.y, [&](int) { return zs; });
 #endif
                 }
                 sc[m][0] = mmul(k, q0, sc[m][0]); sc[m][1] = mmul(k, q1, sc[m][1]);
@@ -1148,7 +1150,7 @@ KERNEL WG(320) void p_attn_mm(AttnArgs a) {
             u32x2 v[4];
             if (!window) {
 #pragma unroll
-                for (int m = 0; m < 4; ++m) { v[m] = ((const u32x2*)far[m].key)[s]; const f16 z = (f16)(0.5f * e4m3_value(far[m].scale[s])); scales[w][m][r] = z; }
+                for (int m = 0; m < 4; ++m) { v[m] = ((const u32x2*)far[m].key)[s]; scales[w][m][r] = __builtin_bit_cast(f16, (u16)e4m3x2[far[m].scale[s]]); }
                 __atomic_signal_fence(__ATOMIC_ACQ_REL);
             }
 #pragma unroll
@@ -1566,44 +1568,42 @@ KERNEL WG(256) void p_shared1(PSharedArgs a) {
 // Routed experts: up to 128 tokens of one expert per group. task = token * 6 + rank.
 struct Group { const u8* expert; u32 off; u32 cnt; };
 struct ExpertArgs { const Group* groups; const u32* tasks; const f16* x; f16* inter; f16* part; i32 kind, pad; };
-KERNEL WG(256) void p_expert1(ExpertArgs a) {
-    LDS Tile<128, 256, 64> m;
-    LDS u32 token[128];
+KERNEL WG(128) void p_expert1(ExpertArgs a) {
+    LDS Tile<128, 128, 64> m;
     const Group g = a.groups[gidy()];
     const int y = gid();
     Acc<4, 4> c;
-    if (tid() < g.cnt) token[tid()] = a.tasks[g.off + tid()] / KX;
-    barrier();
-    const auto x = [&](int t) { return a.x + (i64)token[t] * H; };
+    const u32 tok = tid() < g.cnt ? a.tasks[g.off + tid()] / KX : 0;
+    const auto x = [&](int) { return a.x + (i64)tok * H; };
 #ifdef MORE
-#define ONE(F) case F: gemm<(F < 3 ? RAW0 + F : RAW3 + F - 3), 2, 4, 4, 4, 64, false, true>(m, g.expert, 0, H, y * 128, 2 * XM, g.cnt, x, c, 0, GateUp{}); break;
+#define ONE(F) case F: gemm<(F < 3 ? RAW0 + F : RAW3 + F - 3), 2, 2, 4, 4, 64, false, true>(m, g.expert, 0, H, y * 64, 2 * XM, g.cnt, x, c, 0, GateUp{}); break;
     switch (a.kind % FORMS) { EVERY_FORM(ONE) }
 #undef ONE
 #else
     switch (a.kind % 3) {
-        case 0: gemm<RAW0, 2, 4, 4, 4, 64, false, true>(m, g.expert, 0, H, y * 128, 2 * XM, g.cnt, x, c, 0, GateUp{}); break;
-        case 1: gemm<RAW1, 2, 4, 4, 4, 64, false, true>(m, g.expert, 0, H, y * 128, 2 * XM, g.cnt, x, c, 0, GateUp{}); break;
-        default: gemm<RAW2, 2, 4, 4, 4, 64, false, true>(m, g.expert, 0, H, y * 128, 2 * XM, g.cnt, x, c, 0, GateUp{});
+        case 0: gemm<RAW0, 2, 2, 4, 4, 64, false, true>(m, g.expert, 0, H, y * 64, 2 * XM, g.cnt, x, c, 0, GateUp{}); break;
+        case 1: gemm<RAW1, 2, 2, 4, 4, 64, false, true>(m, g.expert, 0, H, y * 64, 2 * XM, g.cnt, x, c, 0, GateUp{}); break;
+        default: gemm<RAW2, 2, 2, 4, 4, 64, false, true>(m, g.expert, 0, H, y * 64, 2 * XM, g.cnt, x, c, 0, GateUp{});
     }
 #endif
-    meet_out<2>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.inter[(i64)(g.off + t) * XM + y * 128 + r] = (f16)v; });
+    meet_out<2>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.inter[(i64)(g.off + t) * XM + y * 64 + r] = (f16)v; });
 }
-KERNEL WG(256) void p_expert2(ExpertArgs a) {
-    LDS Tile<128, 256, 64> m;
+KERNEL WG(128) void p_expert2(ExpertArgs a) {
+    LDS Tile<128, 128, 64> m;
     const Group g = a.groups[gidy()];
-    const int r0 = gid() * 256;
+    const int r0 = gid() * 128;
     Acc<4, 4> c;
     const auto x = [&](int t) { return a.inter + (i64)(g.off + t) * XM; };
     const u8* w = g.expert + 2 * raw_size(a.kind % FORMS);
 #ifdef MORE
-#define ONE(F) case F: gemm<(F < 3 ? RAW0 + F : RAW3 + F - 3), 2, 4, 4, 4, 64, false, true>(m, w, 0, XM, r0, H, g.cnt, x, c); break;
+#define ONE(F) case F: gemm<(F < 3 ? RAW0 + F : RAW3 + F - 3), 2, 2, 4, 4, 64, false, true>(m, w, 0, XM, r0, H, g.cnt, x, c); break;
     switch (a.kind / FORMS) { EVERY_FORM(ONE) }
 #undef ONE
 #else
     switch (a.kind / 3) {
-        case 0: gemm<RAW0, 2, 4, 4, 4, 64, false, true>(m, w, 0, XM, r0, H, g.cnt, x, c); break;
-        case 1: gemm<RAW1, 2, 4, 4, 4, 64, false, true>(m, w, 0, XM, r0, H, g.cnt, x, c); break;
-        default: gemm<RAW2, 2, 4, 4, 4, 64, false, true>(m, w, 0, XM, r0, H, g.cnt, x, c);
+        case 0: gemm<RAW0, 2, 2, 4, 4, 64, false, true>(m, w, 0, XM, r0, H, g.cnt, x, c); break;
+        case 1: gemm<RAW1, 2, 2, 4, 4, 64, false, true>(m, w, 0, XM, r0, H, g.cnt, x, c); break;
+        default: gemm<RAW2, 2, 2, 4, 4, 64, false, true>(m, w, 0, XM, r0, H, g.cnt, x, c);
     }
 #endif
     gemm_out<2, 4, 4>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * H + r0 + r] = (f16)v; });
