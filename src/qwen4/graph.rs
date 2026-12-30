@@ -258,6 +258,8 @@ impl Engine {
     fn near_over(&mut self) { let n = self.near.soon.len(); if n > 24 { self.near.soon.drain(..n - 12); } }
     /// The tokens after the chunk that is read next.
     fn complete(&self) -> bool { true }
+    /// The newest state inside the chunk of `t` tokens that was just read, and how many tokens before the end it belongs.
+    fn inside(&self, _: usize) -> Option<(usize, Ptr)> { None }
     fn tokens_after(&self, t: usize) -> usize { t }
     fn near_next(&mut self, ids: &[u32], _: Option<usize>) { if self.near.on { self.near.next = ids[..ids.len().min(self.opt.chunk)].to_vec(); } }
     /// Begins to fetch the rows of the tokens `more`, `skip` of them left out. The other buffer keeps what the GPU reads now.

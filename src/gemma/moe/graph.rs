@@ -141,6 +141,8 @@ impl Engine {
     fn near_over(&mut self) {}
     fn near_next(&mut self, _: &[u32], _: Option<usize>) {}
     fn complete(&self) -> bool { true }
+    /// The newest state inside the chunk of `t` tokens that was just read, and how many tokens before the end it belongs.
+    fn inside(&self, _: usize) -> Option<(usize, Ptr)> { None }
     fn tokens_after(&self, t: usize) -> usize { t }
     fn for_draft(&self) -> Ptr { self.sc.xa }
     fn shares(&self) -> bool { true }
