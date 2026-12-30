@@ -92,23 +92,9 @@
 
           <div class="panel" id="verdict" hidden><h2></h2><p><strong></strong></p><p></p></div>
 
-          <div class="status-bottom">
-            <div class="status-stack">
-              <div class="panel" id="vram-panel" hidden><h2>Graphics memory</h2><p id="vram-note" class="note"></p><div id="vram"></div><ul id="vram-parts"></ul></div>
-              <div class="panel" id="facts-panel" hidden><h2>Good to know</h2><ul id="facts"></ul></div>
-            </div>
-            <div class="panel" id="connect"><h2>For other programs</h2>
-              <div id="lan-panel">
-                <div class="lan-head"><span>LAN access</span><span id="lan-state" class="lan-state">Off</span></div>
-                <div class="lan-body">
-                  <p class="lan-label">API address</p>
-                  <ul id="lan-address-list"></ul>
-                  <div class="row lan-actions"><button type="button" id="lan-toggle" class="main small">Enable LAN access</button><span id="lan-note" class="dim" role="status"></span></div>
-                  <p class="dim lan-warn">With LAN access, every device in your network can use the model without a password or encryption. Your firewall may ask once whether to allow it.</p>
-                </div>
-              </div>
-              <p class="connect-foot dim">OpenAI-compatible API. No API key needed. <a href="#setup">Connect opencode</a></p>
-            </div>
+          <div class="two status-last">
+            <div class="panel" id="vram-panel" hidden><h2>Graphics memory</h2><p id="vram-note" class="note"></p><div id="vram"></div><ul id="vram-parts"></ul></div>
+            <div class="panel" id="facts-panel" hidden><h2>Good to know</h2><ul id="facts"></ul></div>
           </div>
         </div>
       </section>
@@ -242,7 +228,7 @@
       </section>
 
       <section id="setup" class="page" hidden>
-        <div class="page-head"><h1>Setup</h1><p class="dim">Connect opencode and verify system requirements.</p></div>
+        <div class="page-head"><h1>Setup</h1><p class="dim">Get started, connect other programs, and check your PC.</p></div>
         <div class="panel steps-panel"><ol id="steps"></ol></div>
         <div class="panel" id="link"><h2>opencode</h2>
           <div id="link-top"><div><p class="state"><strong id="link-state" role="status"></strong></p><p id="link-text" class="dim"></p></div><button type="button" id="link-switch" class="main" hidden></button></div>
@@ -250,6 +236,18 @@
           <div id="link-models"></div>
           <p id="link-note" class="dim" hidden></p>
           <details id="link-more" hidden><summary>Manual config</summary><p class="row"><button type="button" class="small" id="link-copy">Copy</button><span id="link-file" class="dim"></span></p><pre id="link-json"></pre></details>
+        </div>
+        <div class="panel" id="connect"><h2>For other programs</h2>
+          <div id="lan-panel">
+            <div class="lan-head"><span>LAN access</span><span id="lan-state" class="lan-state">Off</span></div>
+            <div class="lan-body">
+              <p class="lan-label">API address</p>
+              <ul id="lan-address-list"></ul>
+              <div class="row lan-actions"><button type="button" id="lan-toggle" class="main small">Enable LAN access</button><span id="lan-note" class="dim" role="status"></span></div>
+              <p class="dim lan-warn">With LAN access, every device in your network can use the model without a password or encryption. Your firewall may ask once whether to allow it.</p>
+            </div>
+          </div>
+          <p class="connect-foot dim">OpenAI-compatible API. No API key needed.</p>
         </div>
         <div class="panel checks-panel">
           <div class="panel-head-row"><h2>System check</h2><div class="row"><span class="dim" id="check-text" role="status">Read-only diagnostics.</span><button type="button" class="small" id="recheck">Check again</button></div></div>

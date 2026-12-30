@@ -388,6 +388,7 @@ function draw() {
     if (page === "chat") drawChatState();
     if (page === "settings") drawSave();
     if (page === "models") drawList();
+    if (page === "setup") drawConnect(state);
     return;
   }
   // between two short prompts of an agent it does not say Ready, and not Reading for a blink
@@ -422,7 +423,6 @@ function draw() {
   put($("write-text"), writing ? `Now: ${num(s.tokens)} tokens` : l.write ? `Last answer: ${num(l.write[0])} tokens` : "");
 
   drawDetails(s);
-  drawConnect(s);
 }
 /// Where other programs reach the model, and the switch for other devices.
 function drawConnect(s) {

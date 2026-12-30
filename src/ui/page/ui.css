@@ -333,20 +333,9 @@ body.chatting #main { display: flex; flex-direction: column; overflow: hidden; }
 
 .status-meters { gap: 12px; margin-bottom: 0; }
 #pasts { gap: 12px; margin-bottom: 0; }
-.status-bottom {
-  display: grid;
-  grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
-  gap: 12px;
-  align-items: start;
-}
-.status-stack { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
-.status-stack:not(:has(> .panel:not([hidden]))) { display: none; }
-.status-stack > .panel { margin-bottom: 0; }
-.status-bottom:not(:has(> #connect:not([hidden]))):not(:has(.status-stack > .panel:not([hidden]))) { display: none; }
-.status-bottom:has(.status-stack > #vram-panel[hidden]):has(.status-stack > #facts-panel[hidden]),
-.status-bottom:has(> #connect[hidden]) { grid-template-columns: minmax(0, 1fr); }
-.status-bottom:has(.status-stack > #vram-panel[hidden]):has(.status-stack > #facts-panel[hidden]) > .status-stack { display: none; }
-.status-bottom > .panel { margin-bottom: 0; }
+.status-last { gap: 12px; margin-bottom: 0; }
+.status-last:has(> .panel[hidden]) { grid-template-columns: minmax(0, 1fr); }
+.status-last:not(:has(> .panel:not([hidden]))) { display: none; }
 .status-meters:has(> #use-panel[hidden]),
 .status-meters:has(> #pc-panel[hidden]) { grid-template-columns: minmax(0, 1fr); }
 
@@ -714,9 +703,7 @@ button.danger {
 #lan-note { font-size: 12.5px; }
 #lan-note:empty { display: none; }
 .lan-warn { margin: 0; font-size: 12px; line-height: 1.45; }
-.connect-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--hairline); font-size: 12.5px; }
-.connect-foot a { color: var(--title); text-decoration: none; }
-.connect-foot a:hover { color: var(--flame); text-decoration: underline; text-underline-offset: 3px; }
+.connect-foot { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--hairline); font-size: 12.5px; }
 
 .agent {
   display: grid;
@@ -994,7 +981,7 @@ th:last-child, td:last-child { padding-right: 0; }
 .item .do button { flex: none; }
 .item .off { color: var(--warn); font-size: 13.5px; }
 .item.no h4 { color: var(--text); font-weight: 500; }
-#models a:not(.button), #steps a, #connect a { color: var(--title); }
+#models a:not(.button), #steps a { color: var(--title); }
 
 /* ---------------------------------------------------------------- models to download */
 #tested { margin: 10px 0; border: 1px solid var(--hairline); border-radius: var(--radius-control); }
@@ -1971,7 +1958,6 @@ dialog#delete-dialog::backdrop { background: rgb(10 7 6 / 0.72); }
 @media (max-width: 1120px) {
   .status-hero { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
   #model-panel { grid-column: 1 / -1; }
-  .status-bottom { grid-template-columns: minmax(0, 1fr); }
 }
 
 @media (max-width: 860px) {
@@ -2058,7 +2044,7 @@ dialog#delete-dialog::backdrop { background: rgb(10 7 6 / 0.72); }
   #status header { height: 64px; margin-bottom: 12px; }
   #status header h1 { width: 280px; }
 
-  .status-hero, .two, .status-bottom { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .status-hero, .two { grid-template-columns: minmax(0, 1fr); gap: 12px; }
   .two { margin-bottom: 12px; }
   .panel { padding: 14px 14px; margin-bottom: 12px; }
   #save-row.sticky { padding: 12px 14px; margin: 12px -14px -14px; }
@@ -2153,8 +2139,6 @@ dialog#delete-dialog::backdrop { background: rgb(10 7 6 / 0.72); }
   #toast { right: 12px; left: 12px; bottom: 12px; max-width: none; }
 }
 
-@media (max-width: 480px) {
-}
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }

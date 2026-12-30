@@ -117,7 +117,7 @@ function familyIcon(family, name) {
 function version(o, family, best) {
   const have = here(o), at = "offer " + o.id, extra = o.title.replace(family, "").trim();
   const name = el("p", "version-name", el("strong", "", [`${o.bits}-bit`, extra].filter(x => x).join(", ")), el("span", "dim", o.quant), best ? el("span", "best", "Good first choice") : null);
-  const right = have ? el("span", "have", "✓ On this PC") : coming(o) ? el("span", "dim", "Downloading") : button("Download", best ? "main" : "", () => plan(at, { offer: o.id }));
+  const right = have ? el("span", "have", "✓ On this PC") : coming(o) ? el("span", "dim", "Downloading") : scanning ? el("span", "dim", "Checking …") : button("Download", best ? "main" : "", () => plan(at, { offer: o.id }));
   return el("div", "version" + (o.fit === "no" && !have ? " no" : ""), el("div", "", name, el("p", "dim", o.about), have || o.fit === "good" ? null : fitLine(o.fit, o.say)), el("span", "right", size(o.bytes)), el("div", "do", right), boxAt(at));
 }
 let shopDrawn = "";
@@ -126,7 +126,7 @@ function drawShop() {
   if (!shop) return;
   show($("no-curl"), !shop.curl);
   $("this-pc").replaceChildren(...[shop.card > 0 && `${Math.round(shop.card)} GiB graphics memory`, state && state.ram && `${Math.round(gib(state.ram[1]))} GiB RAM`, shop.room != null && `${size(shop.room)} free on the drive`].filter(x => x).map(x => el("span", "hw-pill", x)));
-  const key = JSON.stringify([shop.offers, shop.offers.map(o => [!!here(o), !!coming(o)]), openPlan]);
+  const key = JSON.stringify([scanning, shop.offers, shop.offers.map(o => [!!here(o), !!coming(o)]), openPlan]);
   if (key === shopDrawn) return;
   shopDrawn = key;
   const first = !scanning && !models.some(m => m.ok), best = first ? advice() : null;

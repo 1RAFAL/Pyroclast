@@ -101,7 +101,7 @@ function drawWelcome() {
       if (starters) show(starters, false);
       const a = el("a", "", scanning ? "Looking for models…" : "Get models");
       a.href = scanning ? "#models" : "#get";
-      box.append(el("h2", "", scanning ? "Looking for models…" : "No local model yet"), el("p", "dim", "Download a model in Models to start chatting."), el("p", "", a));
+      box.append(el("h2", "", scanning ? "Looking for models…" : "No local model yet"), el("p", "dim", "Download one to start chatting."), el("p", "", a));
     }
     at.replaceChildren(box);
   }

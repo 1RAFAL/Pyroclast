@@ -107,7 +107,7 @@ pub fn save(root: &Path, key: &str, chosen: &Chosen) -> Result<(), String> {
     if chosen.is_empty() { all.retain(|x| x.0 != key); } else if let Some(x) = all.iter_mut().find(|x| x.0 == key) { x.1 = new; } else { all.push((key.into(), new)); }
     replace(&file, &pretty(&J::Obj(all), 0))
 }
-/// Whether the model may be used from the network. Not among the options on the settings page: the switch on the Status page explains it.
+/// Whether the model may be used from the network. Not among the options on the settings page: the switch on the Setup page explains it.
 pub fn set_lan(root: &Path, key: &str, on: bool) -> Result<(), String> {
     let mut chosen = load(root, key);
     chosen.retain(|c| c.0 != "lan");
