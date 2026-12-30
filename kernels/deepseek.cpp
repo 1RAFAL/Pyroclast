@@ -1398,11 +1398,10 @@ template <int FORM, int LPR, int NW, int RW, class At, class Fin> DEV void rawv(
         return v;
     });
 }
-// The experts in VRAM that the tokens chose. `kind`: the form of gate and up, and FORMS times that of down. With MORE, for files that have one
-// of seven more formats, there are ten; the kernels for the usual three stay as they are.
+// The experts in VRAM that the tokens chose. `kind`: the form of gate and up, and FORMS times that of down. See raw::ALL in Rust.
 #ifdef MORE
-#define FORMS 10
-#define EVERY_FORM(M) M(0) M(1) M(2) M(3) M(4) M(5) M(6) M(7) M(8) M(9)
+#define FORMS 11
+#define EVERY_FORM(M) M(0) M(1) M(2) M(3) M(4) M(5) M(6) M(7) M(8) M(9) M(10)
 #else
 #define FORMS 3
 #endif

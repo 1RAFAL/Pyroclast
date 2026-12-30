@@ -3,7 +3,7 @@ use super::args::*;
 use super::experts::{self, Kind, M};
 use super::plain::{self, *};
 use super::raw;
-use crate::gguf::{self, bf16_to_f32, f16_to_f32, f32_to_f16, BF16, F16, F8, IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, MXFP4, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0};
+use crate::gguf::{self, bf16_to_f32, f16_to_f32, f32_to_f16, BF16, F16, F8, IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, MXFP4, Q1_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0};
 use crate::hip::{self, Module, Ptr, Stream};
 use crate::qwen4::{any, kq};
 pub use rayon_free::each;
@@ -25,10 +25,11 @@ mod rayon_free {
 
 struct Lab { s: Stream, m: Module, wider: Module, more: bool, seed: u64, fail: bool }
 /// The formats that are tried, and whether with the kernels for more than the usual three.
-const KINDS: [(bool, Kind); 14] = {
-    const K: [Kind; 11] = [Kind { up: IQ1_M, down: IQ2_XXS }, Kind { up: IQ2_XXS, down: IQ2_XS }, Kind { up: IQ2_XS, down: IQ1_M }, Kind { up: IQ1_S, down: IQ2_S }, Kind { up: IQ2_S, down: IQ3_XXS }, Kind { up: IQ3_XXS, down: IQ1_S },
-        Kind { up: IQ3_S, down: Q3_K }, Kind { up: Q3_K, down: MXFP4 }, Kind { up: MXFP4, down: IQ3_S }, Kind { up: Q2_K, down: Q2_K }, Kind { up: MXFP4, down: MXFP4 }];
-    [(false, K[0]), (false, K[1]), (false, K[2]), (true, K[3]), (true, K[4]), (true, K[5]), (true, K[0]), (true, K[1]), (true, K[2]), (true, K[6]), (true, K[7]), (true, K[8]), (true, K[9]), (true, K[10])]
+const KINDS: [(bool, Kind); 17] = {
+    const K: [Kind; 14] = [Kind { up: IQ1_M, down: IQ2_XXS }, Kind { up: IQ2_XXS, down: IQ2_XS }, Kind { up: IQ2_XS, down: IQ1_M }, Kind { up: IQ1_S, down: IQ2_S }, Kind { up: IQ2_S, down: IQ3_XXS }, Kind { up: IQ3_XXS, down: IQ1_S },
+        Kind { up: IQ3_S, down: Q3_K }, Kind { up: Q3_K, down: MXFP4 }, Kind { up: MXFP4, down: IQ3_S }, Kind { up: Q2_K, down: Q2_K }, Kind { up: MXFP4, down: MXFP4 },
+        Kind { up: Q1_0, down: Q1_0 }, Kind { up: Q1_0, down: IQ1_S }, Kind { up: Q1_0, down: IQ2_XXS }];
+    [(false, K[0]), (false, K[1]), (false, K[2]), (true, K[3]), (true, K[4]), (true, K[5]), (true, K[0]), (true, K[1]), (true, K[2]), (true, K[6]), (true, K[7]), (true, K[8]), (true, K[9]), (true, K[10]), (true, K[11]), (true, K[12]), (true, K[13])]
 };
 impl Lab {
     fn next(&mut self) -> u32 { let s = &mut self.seed; *s ^= *s << 13; *s ^= *s >> 7; *s ^= *s << 17; (*s >> 16) as u32 }
@@ -576,7 +577,7 @@ fn mixture(l: &mut Lab) {
     const T: usize = 2;
     for (more, kind) in KINDS {
         l.more = more;
-        let name = format!("kind {}{}", kind.number(more), if more { " of 100" } else { "" });
+        let name = format!("kind {} ({}/{})", kind.number(more), kind.up, kind.down);
         let slot = experts::LARGEST.next_multiple_of(4096) + 32;     // not every expert begins at a multiple of 64
         let (logits, bias) = (l.nums(T * EXPERTS, 2.0), l.nums(EXPERTS, 0.3));
         let (x, shared) = (l.nums(T * H, 1.0), l.nums(T * M, 1.0));
@@ -706,7 +707,7 @@ fn prompts(l: &mut Lab) {
     }
     for (more, kind) in KINDS {
         l.more = more;
-        let name = format!("kind {}{}", kind.number(more), if more { " of 100" } else { "" });
+        let name = format!("kind {} ({}/{})", kind.number(more), kind.up, kind.down);
         const N: usize = 3; // experts: one with a full group and two more tokens, one with 5 tokens, one with 1
         let slot = experts::LARGEST.next_multiple_of(4096) + 32;
         let mut arena = vec![0u8; N * slot];
