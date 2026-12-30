@@ -1,4 +1,4 @@
-// "Get models": what can be downloaded from Hugging Face and what belongs to it. The models in OFFERS have fixed lists of files.
+// Models to download: what can be downloaded from Hugging Face and what belongs to it. The models in OFFERS have fixed lists of files.
 // Of any other one the first megabytes are read before the download, which is where a file says what is in it: the same check as for the
 // files on this PC then says whether it can run.
 //

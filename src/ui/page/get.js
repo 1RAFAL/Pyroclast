@@ -1,5 +1,5 @@
 "use strict";
-// "Get models": the search, the downloads, and the steps of a first start. Uses the helpers of ui.js.
+// "Discover" on the Models page: the search, the downloads, and the steps of a first start. Uses the helpers of ui.js.
 let shop = null, jobs = [], asking = 0, found = null, openPlan = null; // openPlan: the model whose files are shown, { at, plan }
 const LEVEL = { good: ["✓", "fits"], slow: ["!", "tight"], no: ["✕", "off"] };
 const fitLine = (level, say) => say ? el("p", "fit " + (LEVEL[level] || ["", ""])[1], `${(LEVEL[level] || [""])[0]} ${say}`.trim()) : null;

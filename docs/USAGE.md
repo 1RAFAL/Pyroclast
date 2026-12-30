@@ -16,9 +16,8 @@ On this page you get models, start and stop them, change their settings, chat, a
 | | |
 | --- | --- |
 | **Status** | reading and writing speed, how far a long prompt is, graphs of the last minute, every agent, what limits the speed right now, how busy the PC is and what fills the graphics memory. If a model does not start, it says why |
-| **Chat** | a chat with the running model, which can [look things up on the internet](#looking-things-up-on-the-internet) if you let it |
-| **Models** | the GGUF files in the folder `models` and in one more that you can name. Each says whether Pyroclast can run it, and if not, why. They can be [deleted](#delete-a-model) here too |
-| **Get models** | a search on Hugging Face for the five models and their finetunes. It says whether a file can run and fits your PC, and can be filtered by that and by bits |
+| **Chat** | a chat with a model, which can [look things up on the internet](#looking-things-up-on-the-internet) if you let it. If none runs, the first message starts the one that is chosen below it |
+| **Models** | **On Device:** the GGUF files in the folder `models` and in one more that you can name. Each says whether Pyroclast can run it, and if not, why. They can be [deleted](#delete-a-model) here too.<br>**Discover:** [models to download](#get-models), those tested with Pyroclast and a search on Hugging Face for them and their finetunes |
 | **Settings** | how a model starts: longest chat, graphics memory left for other programs, agents at once and 16 more (fewer for Muse Glimmer), each one explained. [More](#settings) |
 | **Setup** | three steps for a first start (your PC, a model, start it), and a check of the graphics card, driver, HIP library, processor, RAM and room for models. It opens by itself as long as there is no model. [opencode](#opencode) is connected here too |
 
@@ -31,31 +30,33 @@ and, if the model can see them, pictures. Word, Excel and PDF files cannot be re
 
 - **Below a message** are buttons to copy it, to have the last answer written again, and to change one of your own messages. A changed message replaces the old one and everything after it.
 - **Code** has a button to copy it.
-- **Without a model** the page offers to start one.
+- **Below the message** you choose the model and how much it thinks. The plus sign has files, the web and **Tune**: the temperature and a system prompt, which count for all chats on this browser.
 
 #### Looking things up on the internet
 
-The switch **Web** below the message lets the model open web pages, follow their links and search while it answers. It is off until you switch it on, and works with every model.
+**Web search**, behind the plus sign below the message, lets the model open web pages, follow their links and search while it answers. It is off until you switch it on, and works with every model.
 Above the answer you see each search and each page, with links to what was found. Long pages are read in parts, and one answer can look up ten things at most.
 
 - **No account and no key:** Pyroclast opens the pages itself. If the model knows a site that has the answer, it goes straight there. Only a search needs somebody's index of the web, and that is
   DuckDuckGo's. It sometimes refuses programs. Pyroclast then leaves it alone for 15 minutes and searches only Wikipedia; naming the site in your question helps.
 - **What leaves your PC:** the words of a search go to [DuckDuckGo](https://duckduckgo.com) (to Wikipedia if DuckDuckGo does not answer), and the sites that are opened see your internet address, as they would in a browser. The model picks
-  the words of a search, and they can come from your chat or your files. With Web off, the chat asks nothing on the internet.
+  the words of a search, and they can come from your chat or your files. With web search off, the chat asks nothing on the internet.
 - **It may open any public site,** but nothing on your PC or in your own network.
 - **Be careful with secrets.** A web page can try to talk a model into things, for example into opening an address that has something from your chat in it. The model is told not to, but that is no guarantee.
-  You see each address it opens. For chats with passwords or private files, leave Web off.
+  You see each address it opens. For chats with passwords or private files, leave web search off.
 - **Limits:** pages that show their text only with scripts, that want a login, or that keep programs out cannot be read, and neither can PDF files. Pages can be wrong, and so can the model about them.
 - **Other programs** that use Pyroclast's API do not get this: they bring tools of their own.
 
 ### Delete a model
 
-**Delete** on the Models page first shows the files that belong to the model, with their sizes, and deletes them only after you confirm. A draft model, picture reader or word table beside it goes too, unless another
+The bin beside a model first shows the files that belong to the model, with their sizes, and deletes them only after you confirm. A draft model, picture reader or word table beside it goes too, unless another
 model of the same family is on the PC: that one may use it. A running model is stopped first. The files do not go to the recycle bin, so this cannot be undone.
 
 ### Get models
 
-<img src="img/page-get.png" width="820" alt="The page Get models: projects with 4-bit files that fit this PC, and the files of one of them">
+They are on the Models page under **Discover**. The first list has the models that were tested with Pyroclast; **Search HF** looks for others on Hugging Face.
+
+<img src="img/page-get.png" width="820" alt="Models to download: those tested with Pyroclast on the left, one of them with its format, size and button on the right">
 
 - **Filters:** by family, words in the name, bits per number, and whether a file fits your PC. The list can be ordered by downloads, likes, last change or age. Nothing is asked on the internet before your first search.
 - **"Fits this PC"** goes by the sizes that were tested. In the list of projects it is an estimate from the bits in the file names; the check before a download is exact.

@@ -2,6 +2,32 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
+## 0.7.2 - 2026-12-31
+
+Almost everything in this version was written by other people. Thank you! Speeds marked with \* are the author's, on the card named there.
+
+**New**
+- **The page has a new design**, by [PaulichP](https://github.com/PaulichP) (#165): the pages are on the left, your models and new ones are together under "Models", and in the chat you can choose the model and how much it thinks. The first message starts the
+  model by itself, and you can set a system prompt and the temperature. On Linux the page finds the card's sensors more reliably.
+- **Gemma 4 31B in the QAT version by Google**, which loses less in 4 bits, and other files in Q4_0 for Gemma 4 31B and Muse Glimmer, by [eri-ku](https://github.com/eri-ku) (#179).
+- **Picture readers can stay in the file** if RAM is short: `--eyes-memory auto`, `ram` or `file`, for NemoChonk, Qwen4 and Flash-Next, by [NickyADuck](https://github.com/NickyADuck) (#147). A picture that cannot be read ends that answer only, not the program.
+
+**Faster**
+- **NemoChonk reads long prompts about 5% faster** on RDNA 3 (16K tokens: 5,360 -> 5,620 tok/s), by [yzguy128](https://github.com/yzguy128) (#184) and [NickyADuck](https://github.com/NickyADuck) (#167).
+- **NemoChonk in i-quants** (GSQ-RCO files), by [PaulichP](https://github.com/PaulichP) (#189): the 2-bit file takes 8% less time per step while writing and reads 4% faster. IQ3_S and IQ3_XXS gain more: up to 14%\* writing on an RX 7900 XTX.
+- **Gemma 4 31B** takes 7% less time per step while writing, by [ppkrol](https://github.com/ppkrol) (#185).
+- **RDNA 2:** NemoChonk in i-quants reads up to 50%\* faster on Linux (RX 6800 XT in a PCIe 3.0 x4 slot; less in a faster one) and writes faster, by [de0rc](https://github.com/de0rc) (#183, #186).
+- **RDNA 4:** Muse Glimmer in mixed formats reads 11%\* faster (RX 9060 XT), by [harshavardhanab](https://github.com/harshavardhanab) (#144).
+- **Flash-Next files with experts in IQ2_S** (such as UD-IQ3_XXS) take as little memory as on the drive, by [ppkrol](https://github.com/ppkrol) (#170). On a PC with 64 GB that read from the SSD before, reading went from about 1,300 to 3,100 tok/s\* (#157).
+- **The same long text with another question** is not read again from the start, by [ramontriton](https://github.com/ramontriton) (#187): 0.2 instead of 13 seconds\* after 60,000 tokens with NemoChonk.
+- Processors without AVX-512 calculate NemoChonk's experts a little faster, by [NickyADuck](https://github.com/NickyADuck) (#180).
+
+**Fixed**
+- A picture reader that was loaded after the start could make Pyroclast lock less RAM at every following start (#162, by [NickyADuck](https://github.com/NickyADuck) in #147).
+- NemoChonk at the effort `max` could lose a tool call that it had to make, by [ppkrol](https://github.com/ppkrol) (#175).
+- With little RAM and a very long `--ctx`, Pyroclast could lock more RAM than `--ram` allows, by [ramontriton](https://github.com/ramontriton) (#188).
+- RDNA 2: Muse Glimmer gives the same bits again for every number of tokens per pass, by [de0rc](https://github.com/de0rc) (#171).
+
 ## 0.7.1 - 2026-12-30
 
 **Fixed**
