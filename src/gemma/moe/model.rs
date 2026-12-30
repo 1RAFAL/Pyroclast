@@ -156,7 +156,7 @@ impl Model {
         }
         let (head, norm) = (l.mat("token_embd.weight", H, VOCAB), l.floats("output_norm.weight", H)?);
         let turns = l.dev(&turns(g, "gemma4")?);
-        let draft = draft.map(|d| Draft::load(d, H, HEADS, threads)).transpose()?;
+        let draft = draft.map(|d| Draft::load(d, H, HEADS, threads, false)).transpose()?;
         let more = draft.as_ref().map_or(0, |d| d.vram);
         let (later, now) = std::mem::take(&mut l.jobs).into_iter().partition(|j| matches!(j, Job::Experts { .. }));
         run_all(g, now, threads, &Store::none(), &[], false)?;

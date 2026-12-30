@@ -316,7 +316,7 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
         (Loaded::X(m), v, None)
     } else if tk.family == tok::Family::Gemma {
         let m = gemma::dense::model::Model::load(&g, 16)?;
-        let d = gemma_draft(a, &g, gemma::dense::model::H).map(|f| gemma::draft::Draft::load(&gguf::Gguf::open_draft(&f)?, gemma::dense::model::H, gemma::dense::model::HEADS, 16)).transpose()?;
+        let d = gemma_draft(a, &g, gemma::dense::model::H).map(|f| gemma::draft::Draft::load(&gguf::Gguf::open_draft(&f)?, gemma::dense::model::H, gemma::dense::model::HEADS, 16, true)).transpose()?;
         let v = m.vram + d.as_ref().map_or(0, |d| d.vram);
         (Loaded::G(m, d), v, None)
     } else if deepseek {

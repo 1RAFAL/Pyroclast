@@ -95,6 +95,8 @@ Rules of the road:
   While writing, the second matrix of such an expert goes to the threads in 24 pieces (`Model::pieces`), not in 6: it takes as long as the first, and few experts are missing at a time. `ram_speed` in
   `iq.rs` times that with experts from RAM; one core with weights from its cache (`speed`) says little about it. What was tried without success: `docs/bench-results/2026-12-29-nemochonk-iq-faster`.
   An i-quant's number in an expert's kind is 32 more than in the file: IQ3_S is also one of the formats of `any.rs`, where it lies in another way.
+- Gemma 4 31B on RDNA 3: whoever writes the inputs of a Q4_K or Q5_K matrix in a pass also writes their sums (`MIX_SUMS` in `kernels/mix.h`; `low` in `src/gemma/dense/engine.rs` says when). Inputs from
+  elsewhere need `d_sums` first, or the scores are wrong without any warning: `check` shows it. `PYROCLAST_STAMPS=1` with `bench` or `tune` prints the GPU's time per step of an answer.
 - With the INT4 files of Muse Glimmer one check of the server test fails ("context grows while writing"): the model repeats the list instead of counting, and full
   precision prefers that too (`docs/bench-results/2026-12-22-muse-int4`).
 - Only the RX 7900 XTX is tested here, and an RX 6800 XT by its owner. Never claim that another card works, or how fast it is, without a run on that card.

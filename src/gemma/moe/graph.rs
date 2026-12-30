@@ -153,12 +153,12 @@ impl Engine {
         let pos = self.tokens.len();
         let [near, far] = super::super::draft::last(BLOCKS);
         let lent = super::super::draft::Lent {
-            s: &self.main, flush: &|| self.flush(), word: &|ids, to| self.main.launch(self.k.g_words, (1, 1), 96, &WordA { w: m.head.w, ids, h: to, fmt: m.head.ty as i32, rows: m.head.n as i32 }),
+            s: &self.main, flush: &|| self.flush(), stamp: &|_| {}, word: &|ids, to| self.main.launch(self.k.g_words, (1, 1), 96, &WordA { w: m.head.w, ids, h: to, fmt: m.head.ty as i32, rows: m.head.n as i32 }),
             state: (self.last_h + ((self.last_n - 1) * H * 4) as Ptr, true),
             kv: self.opt.kv, keys: [self.attn(near, (self.window(near), SRING), 0, 0, pos, 1), self.attn(far, (0, SRING), 0, 0, pos, 1)],
         };
         let mut all = 1.0;
-        let (ids, out, refused) = m.draft.as_ref().unwrap().guess(&lent, input, pos, most, sp, &us, &mut |i, sure| { all *= self.trust[i][bin(sure)]; all >= self.opt.bar });
+        let (ids, out, refused) = m.draft.as_ref().unwrap().guess(&lent, input, pos, most, sp, &us, super::super::draft::Eager::plain(self.opt.bar), &mut |i, sure| { all *= self.trust[i][bin(sure)]; all });
         self.refused = refused;
         self.stamp("draft model");
         (ids, out)
