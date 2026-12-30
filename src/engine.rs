@@ -582,7 +582,8 @@ impl Engine {
                     let held = vram + places.saturating_sub(sizes.spare());
                     // a class of few layers has few of the places, and a pass may miss that many experts of a layer at once
                     let each = (0..sizes.classes() as u8).all(|k| seats_at(c).count(k, places) >= sizes.spare_of().max(VT * KX));
-                    (each && places > sizes.spare() + EXPERTS && enough(c) && held as f64 >= HELD * m.all() as f64).then_some((c, vram, held.min(m.all())))
+                    // no experts in VRAM alone would mean to the loader that all of them fit into RAM
+                    (vram > 0 && each && places > sizes.spare() + EXPERTS && enough(c) && held as f64 >= HELD * m.all() as f64).then_some((c, vram, held.min(m.all())))
                 })) };
                 let found = |wishes: &[(usize, usize)]| fits(wishes).map(|c| (c, alone_at(c), m.all())).or_else(|| ssd(wishes));
                 // A longer chat that someone asked for comes first, even if more experts go to the SSD for it.
