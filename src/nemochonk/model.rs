@@ -137,7 +137,7 @@ fn compare() -> bool { matches!(std::env::var("PYROCLAST_ANY").as_deref(), Ok("1
 #[derive(Clone, Copy, PartialEq)]
 enum Way { Own, Any, Iq }
 /// Formats of large matrices with 1 to 6 bits per weight, in blocks of 256.
-fn few_bits(ty: u32) -> bool { mixed::ALL.contains(&ty) && ty != gguf::Q8_0 && ty != gguf::Q2_0 }
+fn few_bits(ty: u32) -> bool { mixed::ALL.contains(&ty) && !matches!(ty, gguf::Q8_0 | gguf::Q4_0 | gguf::Q2_0) }
 /// Formats of large matrices that become 8 bits per weight where the kernels only take that.
 fn to_eight(t: &gguf::Tensor) -> bool { few_bits(t.ty) && t.dims[0] % 256 == 0 || any::fits(t.ty) || matches!(t.ty, gguf::IQ4_NL | gguf::Q4_1 | gguf::Q5_1) }
 /// Those that the kernels for i-quants read (`iq_pick` in iqn.h); the others are rounded to 8 bits there.
