@@ -176,6 +176,11 @@ th:last-child, td:last-child { padding-right: 0; }
 #sieve-text { margin-left: auto; font: 13.5px/1.6 var(--mono); }
 .pill { border-radius: 99px; padding: 2px 13px; font-size: 14.5px; }
 .pill[aria-pressed=true] { background: var(--ember); border-color: var(--ember); color: #120b08; font-weight: 600; }
+button.switch { width: 46px; height: 26px; padding: 2px; border-radius: 99px; background: var(--ash); transition: background .2s, border-color .2s; }
+button.switch::before { content: ""; display: block; width: 20px; height: 20px; border-radius: 50%; background: var(--name); transition: transform .2s, background .2s; }
+button.switch[aria-checked=true] { background: var(--ember); border-color: var(--ember); }
+button.switch[aria-checked=true]::before { transform: translateX(20px); background: #120b08; }
+@media (prefers-reduced-motion: reduce) { button.switch, button.switch::before { transition: none; } }
 .bits { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 5px; }
 .bits span { padding: 0 8px; border: 1px solid var(--line); border-radius: 99px; font: 12.5px/1.6 var(--mono); }
 .bits .out { opacity: .4; }

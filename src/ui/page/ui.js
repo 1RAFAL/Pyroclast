@@ -361,8 +361,24 @@ function draw() {
   put($("write-text"), writing ? `Now: ${num(s.tokens)} tokens` : l.write ? `Last answer: ${num(l.write[0])} tokens` : "");
 
   drawDetails(s);
+  drawVision(s);
   drawConnect(s);
 }
+function drawVision(s) {
+  const m = modelOf(s), available = !!(m && m.ok && m.pictures), saved = available && m.chosen.eyes !== "off";
+  const live = !!m && s.engine === "ready" && isIt(m);
+  put($("vision-state"), live ? `Running now: ${s.pictures ? "on" : "off"}. Next start: ${saved ? "on" : "off"}.` : available ? `Next start: ${saved ? "on" : "off"}.` : "No picture reader found for this model.");
+  $("vision-toggle").setAttribute("aria-checked", String(saved));
+  put($("vision-choice"), saved ? "On" : "Off");
+  $("vision-toggle").disabled = !available || foreign();
+  put($("vision-note"), live ? "Changes take effect when the model next starts." : "");
+}
+$("vision-toggle").onclick = () => act($("vision-toggle"), async () => {
+  const m = modelOf(state);
+  if (!m) return;
+  await post("/api/vision", { id: m.id, on: m.chosen.eyes === "off" });
+  await loadModels();
+});
 /// Where other programs reach the model, and the switch for other devices.
 function drawConnect(s) {
   const m = modelOf(s), can = m && m.ok && !foreign();

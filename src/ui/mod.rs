@@ -344,6 +344,12 @@ fn answer(ui: &Arc<Ui>, method: &str, path: &str, body: &[u8]) -> Option<Result<
             }
             settings::set_lan_address(&ui.root, f.key(), on, bind, port as u16)
         })),
+        ("POST", "/api/vision") => done(sent().and_then(|b| {
+            let f = ui.found(&b)?;
+            if !f.verdict.ok { return Err(f.verdict.why); }
+            if !f.pictures { return Err("No picture reader was found for this model.".into()); }
+            settings::set_vision(&ui.root, f.key(), b.get("on").is_some_and(J::is_true))
+        })),
         _ => return None,
     })
 }

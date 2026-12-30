@@ -67,7 +67,7 @@ model of the same family is on the PC: that one may use it. A running model is s
 ### Settings
 
 The settings are kept in `settings.json` beside `pyroclast.ps1` and `pyroclast.sh`, for each model. They are the [start options](#start-options) below and count for every start from the page, from these scripts and from opencode, but not for
-`pyroclast serve`. Saving them for the running model restarts it, which takes 10 to 30 seconds. If it does not start with the new ones, the ones before come back. Options that open Pyroclast to a network are not among them: that is the switch **LAN access** under **For other programs** on the Status page, or the command line.
+`pyroclast serve`. Saving them for the running model restarts it, which takes 10 to 30 seconds. If it does not start with the new ones, the ones before come back. Options that open Pyroclast to a network are not among them: that is the switch **LAN access** under **For other programs** on the Status page, or the command line. The switch **Vision** is there too: it says whether the model starts with its picture reader (`--eyes`), and counts from the next start.
 
 ### Good to know
 

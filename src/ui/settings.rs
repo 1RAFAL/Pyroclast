@@ -115,6 +115,13 @@ pub fn set_lan_address(root: &Path, key: &str, on: bool, bind: &str, port: u16) 
     chosen.extend([("lan-bind".into(), bind.into()), ("lan-port".into(), port.to_string())]);
     save(root, key, &chosen)
 }
+/// Picture support is chosen at model startup. Keep any explicitly selected reader when enabling it.
+pub fn set_vision(root: &Path, key: &str, on: bool) -> Result<(), String> {
+    let mut chosen = load(root, key);
+    if on { chosen.retain(|c| c.0 != "eyes" || c.1 != "off"); }
+    else { chosen.retain(|c| c.0 != "eyes"); chosen.push(("eyes".into(), "off".into())); }
+    save(root, key, &chosen)
+}
 /// Writes a file in one go: whoever reads it meanwhile sees the old or the new one.
 pub fn replace(file: &Path, text: &str) -> Result<(), String> {
     let new = file.with_extension("json.new");
@@ -190,6 +197,17 @@ mod tests {
         let a = args(&load(&d, "a"));
         assert!(!a.windows(2).any(|x| x == ["--lan", "on"]));
         assert!(a.windows(2).any(|x| x == ["--lan-port", "8100"]));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    #[test] fn vision_switch_keeps_other_settings_and_custom_reader() {
+        let d = folder("vision");
+        save(&d, "a", &vec![("ctx".into(), "65536".into()), ("eyes".into(), "reader.gguf".into())]).unwrap();
+        set_vision(&d, "a", true).unwrap();
+        assert!(load(&d, "a").contains(&("eyes".into(), "reader.gguf".into())));
+        set_vision(&d, "a", false).unwrap();
+        assert!(load(&d, "a").contains(&("eyes".into(), "off".into())));
+        set_vision(&d, "a", true).unwrap();
+        assert_eq!(load(&d, "a"), [("ctx".into(), "65536".into())]);
         let _ = std::fs::remove_dir_all(&d);
     }
     #[test] fn checks_what_the_page_sends() {
