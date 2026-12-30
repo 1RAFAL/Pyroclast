@@ -43,6 +43,12 @@ enum {
 #else
 #define DENSE_FEW DENSE
 #endif
+// Q8_0 3072-column projection and output head in the standard build: stream single-pass (T <= 6) weights without cache allocation.
+#if defined(ANY) || defined(IQ)
+#define DENSE_FEW_3072 DENSE_FEW
+#else
+#define DENSE_FEW_3072(T, LPR, RW, NW, ACT, w, s, x, group, rows, ...) gemvt<Q8, T, LPR, RW, NW, ACT, true>(w, s, x, group, rows, __VA_ARGS__)
+#endif
 
 #define PER_T(M) M(1) M(2) M(3) M(4) M(5) M(6) M(7) M(8)
 struct GemvArgs { const u8* w; const u8* s; const f32* x; f32* y; i32 rows; };   // x [T][columns], y [T][rows]
@@ -53,7 +59,7 @@ struct GemvArgs { const u8* w; const u8* s; const f32* x; f32* y; i32 rows; };  
 #define GEMVS(T)                                                                                                 \
     GEMV(d_gemv_768, T, 8, 4, 3, false, DENSE)                    /* 16 rows per group */                               \
     GEMV(d_gemv_1536, T, 16, 4, 3, false, DENSE_FEW)                  /* 8 rows per group */                                \
-    GEMV(d_gemv_3072, T, 32, 4, 3, false, DENSE_FEW)                  /* 4 rows per group, as the rest */                   \
+    GEMV(d_gemv_3072, T, 32, 4, 3, false, DENSE_FEW_3072)             /* 4 rows per group, as the rest */                   \
     GEMV(d_gemv_3072_act, T, 32, 4, 3, true, DENSE)                                                                     \
     GEMV(d_gemv_4096, T, 32, 4, 4, false, DENSE)                                                                        \
     GEMV(d_gemv_6144, T, 32, 4, 6, false, DENSE)                                                                        \
