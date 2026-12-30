@@ -245,21 +245,50 @@ function drawHubDetail(entry) {
       o.bits ? el("span", "detail-tag", `${o.bits}-bit`) : null,
       entry.pictures ? el("span", "detail-tag", "Vision") : null
     );
-    const sel = el("select", "detail-quant-select");
-    sel.setAttribute("aria-label", "Select quantization");
-    for (const v of entry.variants) {
-      const opt = el("option", "", `${v.quant} (${size(v.bytes)})`);
-      opt.value = v.id;
-      opt.selected = v.id === o.id;
-      sel.append(opt);
+    let quantEl;
+    if (entry.variants.length <= 1) {
+      quantEl = el("span", "detail-quant-static", `${o.quant} (${size(o.bytes)})`);
+    } else {
+      const wrap = el("div", "detail-quant-wrap");
+      const trig = el("button", "detail-quant-btn");
+      trig.type = "button";
+      trig.setAttribute("aria-haspopup", "listbox");
+      trig.setAttribute("aria-expanded", "false");
+      trig.setAttribute("aria-label", "Select quantization");
+      trig.append(el("span", "detail-quant-label", `${o.quant} (${size(o.bytes)})`), el("span", "detail-quant-caret"));
+      const menu = el("div", "quant-menu");
+      menu.setAttribute("role", "listbox");
+      menu.setAttribute("aria-label", "Quantizations");
+      menu.hidden = true;
+      const closeMenu = () => { menu.hidden = true; trig.setAttribute("aria-expanded", "false"); document.removeEventListener("pointerdown", onOut); document.removeEventListener("keydown", onKey); };
+      const onOut = e => { if (!wrap.contains(e.target)) closeMenu(); };
+      const onKey = e => { if (e.key === "Escape") { closeMenu(); trig.focus(); } };
+      for (const v of entry.variants) {
+        const picked = v.id === o.id;
+        const opt = el("button", "quant-opt" + (picked ? " active" : ""));
+        opt.type = "button";
+        opt.setAttribute("role", "option");
+        opt.setAttribute("aria-selected", `${picked}`);
+        opt.append(el("span", "quant-opt-name", v.quant), el("span", "quant-opt-size", size(v.bytes)));
+        opt.onclick = () => { closeMenu(); hubVariant[entry.key] = v.id; openPlan = null; drawHubDetail(entry); };
+        menu.append(opt);
+      }
+      trig.onclick = () => {
+        if (!menu.hidden) { closeMenu(); return; }
+        menu.hidden = false;
+        trig.setAttribute("aria-expanded", "true");
+        document.addEventListener("pointerdown", onOut);
+        document.addEventListener("keydown", onKey);
+      };
+      wrap.append(trig, menu);
+      quantEl = wrap;
     }
-    sel.onchange = () => { hubVariant[entry.key] = sel.value; openPlan = null; drawHubDetail(entry); };
     const dlBtn = have
       ? button("Open in On Device", "", () => { if (typeof setModelsTab === "function") setModelsTab("local"); history.replaceState(null, "", "#models"); })
       : load
         ? el("span", "detail-state", "Downloading…")
         : button(`Download ${size(o.bytes)}`, o.fit === "good" ? "main" : "", () => plan(planKey, { offer: o.id }));
-    const barRow = el("div", "detail-download-bar", sel, dlBtn);
+    const barRow = el("div", "detail-download-bar", quantEl, dlBtn);
     const about = el("p", "detail-copy", o.about || "");
     const fitNote = !have && o.say ? el("p", o.fit === "no" ? "off detail-fit" : "dim detail-fit", o.say) : null;
     const planEl = boxAt(planKey);
