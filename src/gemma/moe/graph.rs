@@ -167,6 +167,12 @@ impl Engine {
         (ids, out)
     }
     fn uncut(&self, now: usize, t: usize) -> usize { pieces(&self.pictures, now, t, usize::MAX / 2).first().map_or(t, |p| p.1) }
+    /// For checks: makes the chat's state hold no numbers, so that the next pass has none.
+    fn poison(&mut self) {
+        let bad = vec![f32::NAN; STATE / 4];
+        self.main.copy_h2d(self.state[self.ring], bad.as_ptr() as _, STATE);
+        self.main.sync();
+    }
     fn prompt_pairs(&mut self, _: &[u32], _: usize, _: usize) {}
     fn restored(&self) {}
     fn turned(&mut self) {}

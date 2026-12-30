@@ -328,6 +328,17 @@ impl Engine {
     fn tokens_after(&self, t: usize) -> usize { t }
     /// Tokens of a chunk from position `now` on, at most `t`: only Gemma must not cut a picture.
     fn uncut(&self, _: usize, t: usize) -> usize { t }
+    /// For checks: makes the chat's context hold no numbers. Hy4 has no recurrent state: f16 NaN goes into the last written row
+    /// of every sliding-window layer's cache, which the next pass reads.
+    fn poison(&mut self) {
+        let pos = self.tokens.len().saturating_sub(1);
+        let bad = vec![0x7E00u16; KEY_LEN]; // f16 NaN
+        for i in 0..SWA_LAYERS {
+            let at = self.sc.swa + ((i * self.sc.ctx + pos) * KV_BYTES) as Ptr;
+            self.main.copy_h2d(at, bad.as_ptr() as _, KV_BYTES);
+        }
+        self.main.sync();
+    }
     fn prompt_pairs(&mut self, ids: &[u32], at: usize, t: usize) {
         let m = self.m.clone();
         let Some(draft::Drafter::Nextn(nx)) = m.draft.as_ref() else { return; };

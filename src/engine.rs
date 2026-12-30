@@ -1303,7 +1303,7 @@ impl Engine {
         let write = |e: &mut Engine, harm: usize| {
             if harm == 0 { e.reset(); }
             e.prepare(ids);
-            if harm == 1 { let bad = vec![f32::NAN; STATE / 4]; e.main.copy_h2d(e.state[e.ring], bad.as_ptr() as _, STATE); e.main.sync(); }
+            if harm == 1 { e.poison(); }
             if harm == 2 { e.svc.lost.store(true, Release); }
             let mut out = vec![];
             e.generate(*ids.last().unwrap(), N, &sp, None, &mut |t| { out.push(t); true });
