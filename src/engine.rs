@@ -1494,7 +1494,7 @@ impl Engine {
 let ms = (t0.elapsed().as_secs_f32() * 1000.0).min(SLOW);
                     self.pace[1].0 += 0.03 * (used as f32 - self.pace[1].0);
                     self.pace[1].1 += 0.03 * (ms - self.pace[1].1);
-                    if self.pace[1].1 / self.pace[1].0 > self.pace[0].1 * 1.02 { self.rest = 60; self.pace[1] = PACE[1]; } // slower than without
+                    if slower(self.pace) { self.rest = 60; self.pace[1] = after_rest(self.pace[0].1); }
                     self.last_n = used;
                     { let mut g = self.svc.cache.lock().unwrap(); g.1.passes += 1; g.1.guesses += guess.len() as u64; g.1.right += used as u64 - 1;
                         for i in 0..if self.m.all() > MOE * EXPERTS { drafted } else { 0 } { let ids = unsafe { std::ptr::read_volatile(&(*(self.mails as *const u8).add((MOE * VT + i) * MAIL).cast::<Mail>()).ids) }; for e in ids { g.0.drafted(e as usize, self.opt.memory); } } }
@@ -2976,6 +2976,12 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
     }
 }
 
+/// Whether writing with guesses takes longer per token than without.
+fn slower(pace: [(f32, f32); 2]) -> bool { pace[1].1 / pace[1].0 > pace[0].1 * 1.02 }
+/// What guessing starts with after a rest: the usual numbers, but better than a pass without guesses is now (`plain`, in ms). On a card that is
+/// faster than the usual numbers guessing would otherwise get a single pass after each rest, and hardly ever come back.
+fn after_rest(plain: f32) -> (f32, f32) { let (tokens, ms) = PACE[1]; (tokens, ms.min(0.9 * tokens * plain)) }
+
 impl crate::run::Engine for Engine {
     fn prepare(&mut self, ids: &[u32]) -> Result<(usize, usize), String> { Engine::prepare(self, ids) }
     fn generate(&mut self, first: u32, max: usize, sp: &Sampling, rules: Option<&mut Rules>, f: &mut dyn FnMut(u32) -> bool) { Engine::generate(self, first, max, sp, rules, f) }
@@ -3332,6 +3338,18 @@ impl Lookup {
 mod tests {
     use super::*;
     fn lists(r: &Repeats) -> Vec<[u32; 2]> { let mut v = vec![[0; 2]; 100]; let n = r.list(&mut v); v.truncate(n); v.sort(); v }
+    /// Guesses that pay come back after a rest, whatever the card's speed; those that do not get a few passes, not one and not many.
+    #[test] fn guessing_gets_a_fair_try_after_a_rest() {
+        let passes = |plain: f32, tokens: f32, ms: f32| {
+            let mut pace = [(1.0, plain), after_rest(plain)];
+            (0..200).take_while(|_| { pace[1].0 += 0.03 * (tokens - pace[1].0); pace[1].1 += 0.03 * (ms - pace[1].1); !slower(pace) }).count()
+        };
+        for speed in [0.4, 0.7, 1.0, 2.0] {
+            let plain = PACE[0].1 * speed;
+            assert_eq!(passes(plain, 2.5, 1.8 * plain), 200, "{speed}");
+            assert!((2..60).contains(&passes(plain, 1.0, 1.4 * plain)), "{speed}: {}", passes(plain, 1.0, 1.4 * plain));
+        }
+    }
     #[test] fn every_part_is_calculated_once() {
         for n in 1..=12 { for parts in [maths::PARTS, maths::PIECES] {
             let mut seen = vec![0; n * parts];
