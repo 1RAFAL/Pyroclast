@@ -14,7 +14,16 @@
 #endif
 
 // Up to three matrices one under the other. y: [part][16 tokens][stride]; `limit`: the real rows of all of them.
+#ifndef MIX_SUMS
 struct FormatArgs { FormatMat m[3]; const f16* x; f32* y; i32 T, K, stride, limit; f32 scale; i32 parts, bend, pad; };
+template <int F> constexpr bool MIX_GIVEN = false;
+#else
+// Q4_K and Q5_K take something off every weight, for which a product needs the sums of 32 inputs each. Working them out in every group anew was
+// a fifth of the time of a pass of more than 8 tokens. So they are there already: whoever writes the inputs writes their sums, sx [block of 32][16 tokens],
+// and `d_sums` where nobody did. `sums`: where those of a feed-forward's middle go, or 0.
+struct FormatArgs { FormatMat m[3]; const f16* x; f32* y; i32 T, K, stride, limit; f32 scale; i32 parts, bend, pad; const f32* sx; f32* sums; };
+template <int F> constexpr bool MIX_GIVEN = (F == F_Q4K || F == F_Q5K) && !RDNA2 && !RDNA4;
+#endif
 
 // ================================================================ passes of up to 16 tokens
 // As `mul16`: weights as the whole numbers of the file, their scales on the FP32 sums; 8 waves share the columns.
@@ -70,6 +79,10 @@ template <int F, class Books> DEV Operand whole_operand(const MixRaw& r, u32 sig
 template <int F, int EIGHTS> DEV Operand mix_part(const MixRaw& r, u32 signs, int h, int half, const Book& book) {
     if constexpr (EIGHTS > 0) return whole_operand<F>(r, signs, h, book); else return mix_operand<F>(r, signs, h, half, book);
 }
+#ifdef MIX_SUMS
+template <bool A, class X, class Y> struct Either { typedef X T; };
+template <class X, class Y> struct Either<false, X, Y> { typedef Y T; };
+#endif
 template <int F, int ROWS16, int EIGHTS> DEV void mix16(const u8* w, i64 N, const FormatArgs& a, int row0, f32 (&part)[MIX_WAVES][ROWS16 * 16][16], u32x4 (&words)[BOOKS]) {
     constexpr bool NARROW = EIGHTS > 0;
     constexpr int EACH = NARROW ? 32 : 16, Q = ROWS16 * 16 / EACH, G = NARROW ? EIGHTS : 1;   // rows that a product gives; products with the same weights
@@ -82,7 +95,13 @@ template <int F, int ROWS16, int EIGHTS> DEV void mix16(const u8* w, i64 N, cons
 #pragma unroll
     for (int g = 0; g < G; ++g) mine[g] = (u32)((token + g * 8 < a.T ? token + g * 8 : a.T - 1) * a.K + (FA_OP == 8 ? half * 8 : 0)) * 2;   // rows past the last token: any numbers do
     constexpr int RING = MIX_SLOTS<F>;
+#ifdef MIX_SUMS
+    struct Sums { f32x8 of[G]; };
+    struct Nothing {};
+    struct Step { Operand x[G][2]; MixRaw raw[Q]; typename Either<MIX_GIVEN<F>, Sums, Nothing>::T sums; };
+#else
     struct Step { Operand x[G][2]; MixRaw raw[Q]; };
+#endif
     auto load = [&](int s, Step& o) {
 #pragma unroll
         for (int g = 0; g < G; ++g)
@@ -97,6 +116,11 @@ template <int F, int ROWS16, int EIGHTS> DEV void mix16(const u8* w, i64 N, cons
             }
 #pragma unroll
         for (int q = 0; q < Q; ++q) mix_load<F, !NARROW>(o.raw[q], w, N, tile + (i64)s * 128 + q * EACH, sup + (i64)(s >> 3) * 128 + q * EACH, (u32)r, half);
+#ifdef MIX_SUMS
+        if constexpr (MIX_GIVEN<F>)                        // the same for the whole wave: they go into scalar registers
+#pragma unroll
+            for (int g = 0; g < G; ++g) o.sums.of[g] = *(const __attribute__((address_space(4))) f32x8*)(a.sx + s * 16 + g * 8);
+#endif
         STAY;
     };
     const f32x8 none = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -117,7 +141,12 @@ template <int F, int ROWS16, int EIGHTS> DEV void mix16(const u8* w, i64 N, cons
     auto mm = [](Operand t, Operand w, f32x8 c) __attribute__((always_inline)) { if constexpr (NARROW) return mmul_led(t, w, c); else return mmul(t, w, c); };
     auto work = [&](const Step& now) {
         f32x8 sum0[G], sum1[G];                            // of the inputs
-        if constexpr (MIX_LOW<F>)
+#ifdef MIX_SUMS
+        if constexpr (MIX_GIVEN<F>)
+#pragma unroll
+            for (int g = 0; g < G; ++g) sum0[g] = now.sums.of[g];
+#endif
+        if constexpr (MIX_LOW<F> && !MIX_GIVEN<F>)
 #pragma unroll
             for (int g = 0; g < G; ++g) {
 #if RDNA2
@@ -200,11 +229,42 @@ template <int EIGHTS> DEV void mix_pass_ffn(const FormatArgs& a) {
             if (j >= MIX_Q * 256) break;
             const f32 v = mix_sum<MIX_Q>(part, r, t);
             if (k == 0) gate[e] = v;
+#ifdef MIX_SUMS
+            else {
+                const f16 o = (f16)(MIX_ACT(gate[e]) * v * MID);
+                if (t < a.T) ((f16*)a.y)[(i64)t * a.stride + first + r] = o;
+                gate[e] = (f32)o;
+            }
+#else
             else if (t < a.T) ((f16*)a.y)[(i64)t * a.stride + first + r] = (f16)(MIX_ACT(gate[e]) * v * MID);
+#endif
         }
         if (k == 0) barrier();
     }
+#ifdef MIX_SUMS
+    if constexpr (!RDNA2 && !RDNA4) if (a.sums) {              // the group's 32 rows are one block
+        static_assert(MIX_Q == 2 && MIX_WAVES == 8);
+        const int l = tid(), t = l & 15;
+        const f32 two = gate[0] + gate[1], v = two + as_f32(swap16(as_u32(two)));
+        barrier();
+        if ((l & 31) < 16) part[l >> 5][0][t] = v;
+        barrier();
+        if (l < 16) a.sums[(i64)(first >> 5) * 16 + t] = mix_sum<MIX_Q>(part, 0, t);
+    }
+#endif
 }
+#ifdef MIX_SUMS
+struct SumsArgs { const f16* x; f32* sx; i32 K, pad; };
+KERNEL WG(256) void d_sums(SumsArgs a) {
+    const int t = gid(), l = tid();
+#pragma unroll 1
+    for (int b = l >> 3; b < a.K >> 5; b += 32) {
+        const f16x4 v = *(const f16x4*)(a.x + (i64)t * a.K + b * 32 + (l & 7) * 4);
+        const f32 s = lane_sum<8>((f32)v.x + (f32)v.y + (f32)v.z + (f32)v.w);
+        if ((l & 7) == 0) a.sx[b * 16 + t] = s;
+    }
+}
+#endif
 #ifndef MIX_FEW
 KERNEL WG(MIX_WAVES * 32) void d_mix(FormatArgs a) { mix_pass<WIDE_EIGHTS>(a); }
 KERNEL WG(MIX_WAVES * 32) void d_mix_ffn(FormatArgs a) { mix_pass_ffn<WIDE_EIGHTS>(a); }
