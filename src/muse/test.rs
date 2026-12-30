@@ -31,7 +31,7 @@ pub fn run(file: Option<&str>) -> Result<(), String> {
     let groups = |n: usize| (n / super::engine::mix_rows()) as u32;
     // three matrices one under the other, as queries, gates and keys with values; `parts`, as `down`; both halves of the feed-forward
     for (at, &ty) in mixed::ALL.iter().enumerate() {
-        let (ty2, ty3) = (mixed::ALL[(at + 4) % 15], mixed::ALL[(at + 9) % 15]);
+        let (ty2, ty3) = (mixed::ALL[(at + 4) % mixed::ALL.len()], mixed::ALL[(at + 9) % mixed::ALL.len()]);
         let (mut worst, mut narrow) = ([0f64; 6], 0);
         for (k, prompt, ffn) in [(H, false, false), (ATT, false, false), (MIDDLE, false, false), (H, true, false), (H, false, true), (H, true, true)] {
             let (t, parts) = (if prompt { 200 } else { 13 }, if k == MIDDLE { 3 } else { 1 });

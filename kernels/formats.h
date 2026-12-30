@@ -145,11 +145,9 @@ template <int F> struct FarBook { template <class T> __attribute__((device, alwa
 template <int F> struct Mix { static constexpr int FMT = F; };
 template <class Do> DEV void with_format(int fmt, Do f) {
     switch (fmt) {
-#ifdef MIX_FEW                                             // the formats of draft models
         case F_Q40: f(Mix<F_Q40>()); break;
         case F_Q8: f(Mix<F_Q8>()); break;
-#else
-        case F_Q8: f(Mix<F_Q8>()); break;
+#ifndef MIX_FEW                                            // draft models only use Q4_0 and Q8_0
         case F_Q2K: f(Mix<F_Q2K>()); break;
         case F_Q3K: f(Mix<F_Q3K>()); break;
         case F_Q4K: f(Mix<F_Q4K>()); break;
