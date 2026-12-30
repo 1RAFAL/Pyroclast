@@ -16,7 +16,7 @@
 #include "gemm.h"
 
 // Rows for each lane's place in a group, for a large matrix read by whole rows. These formats are so small that with 4 rows a group of RDNA 2
-// fetched more bytes of the inputs than of the weights. `few_rows` in src/nemochonk/graph.rs, and `second_groups` for X2_ROWS.
+// fetched more bytes of the inputs than of the weights. `few_rows` in src/nemochonk/graph.rs, and `second_size` for X2_ROWS.
 #define FEW_RW (RDNA2 ? 16 : 4)
 
 struct MatPart { const u8* w; i32 from, rows, f, pad; };    // Part and Parts in src/nemochonk/model.rs
@@ -48,8 +48,10 @@ template <class Do> DEV void iq_pick(int fmt, Do f) {
     }
 }
 
-#if RDNA2
-// ================================================================ what RDNA 2 needs to read them at the speed of its memory
+// ================================================================ rows of blocks, and codebooks in the group's own memory
+// Both are what RDNA 2 needs to read these formats at the speed of its memory: the constants turn them off for the others.
+constexpr bool ROW_AHEAD = RDNA2;
+constexpr int X_BOOK = RDNA2 ? 8192 : 0;                   // bytes of the codebooks for experts
 // f(row, its blocks) for RW rows, which `load` fetches. AHEAD: a wave holds two rows; one is worked on, the next is on its way from memory.
 // They take turns in the same registers. `start` runs once the first ones are asked for.
 template <bool AHEAD, int RW, class Raw, class Load, class Start, class Do> DEV void by_rows(Load load, Start start, Do f) {
@@ -114,7 +116,7 @@ template <int F, int BYTES> DEV void iq_eight(const MixRaw& r, u32 signs, int h,
 // ================================================================ large matrices, writing
 // As `gemvt`, with the same shapes and the same order of additions for every T.
 // The shared expert's second matrix (NW = 4) shares its kernel with the experts', which have use for the room.
-template <int NW> constexpr int FEW_BOOK = NW == 3 ? 4096 : 0;
+template <int NW> constexpr int FEW_BOOK = RDNA2 && NW == 3 ? 4096 : 0;
 template <int F, int T, int LPR, int RW, int NW> DEV void mix_rows(const u8* w, i64 n, const f32* x, int first, f32 (&part)[NW][RW * (32 / LPR)][T], int l) {
     constexpr int PER = 32 / LPR, K = LPR * 32 * NW, B = T <= 5 ? T : 4;   // 6 would not fit into the registers
     const int lane = l & 31, wave = l >> 5, sub = lane & (LPR - 1), blk = wave * LPR + sub;
@@ -134,9 +136,9 @@ template <int F, int T, int LPR, int RW, int NW> DEV void mix_rows(const u8* w, 
                 for (int i = 0; i < 32; ++i) sum[t][i >> 4] += xr[t][i];
             }
         }
-        by_rows<true, RW, MixRaw>([&](int r, MixRaw& m) {
+        by_rows<ROW_AHEAD, RW, MixRaw>([&](int r, MixRaw& m) {
             const i64 at = (i64)(first + r * PER + lane / LPR) * (K / 32) + blk;
-            mix_load<F, false>(m, w, n, at, at >> 3, 0, 0);
+            mix_load<F, false, !RDNA2 && (T <= 5)>(m, w, n, at, at >> 3, 0, 0);
         }, [&] { if (t0 == 0) book_near<F, FEW_BOOK<NW>, NW * 32>(); }, [&](int r, const MixRaw& m) {
             const MixScale c = mix_scale<F>(m);
             f32 d[B][2];
@@ -163,59 +165,6 @@ template <int F, int T, int LPR, int RW, int NW> DEV void mix_rows(const u8* w, 
         });
     }
 }
-#else
-// ================================================================ large matrices, writing
-// As `gemvt`, with the same shapes and the same order of additions for every T.
-template <int F, int T, int LPR, int RW, int NW> DEV void mix_rows(const u8* w, i64 n, const f32* x, int first, f32 (&part)[NW][RW * (32 / LPR)][T], int l) {
-    constexpr int PER = 32 / LPR, K = LPR * 32 * NW, B = T <= 5 ? T : 4;   // 6 would not fit into the registers
-    const int lane = l & 31, wave = l >> 5, sub = lane & (LPR - 1), blk = wave * LPR + sub;
-#pragma unroll 1
-    for (int t0 = 0; t0 < T; t0 += B) {
-        f32 xr[B][32], sum[B][2];                          // sum: of the inputs that each scale meets
-#pragma unroll
-        for (int t = 0; t < B; ++t) {
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const f32x4 v = ((const f32x4*)(x + (t0 + t < T ? t0 + t : T - 1) * K + blk * 32))[i];
-                xr[t][i * 4] = v.x; xr[t][i * 4 + 1] = v.y; xr[t][i * 4 + 2] = v.z; xr[t][i * 4 + 3] = v.w;
-            }
-            if constexpr (MIX_LOW<F>) {
-                sum[t][0] = sum[t][1] = 0;
-#pragma unroll
-                for (int i = 0; i < 32; ++i) sum[t][i >> 4] += xr[t][i];
-            }
-        }
-#pragma unroll 1
-        for (int r = 0; r < RW; ++r) {
-            const i64 at = (i64)(first + r * PER + lane / LPR) * (K / 32) + blk;
-            MixRaw m;
-            mix_load<F, false, (T <= 5)>(m, w, n, at, at >> 3, 0, 0);
-            const MixScale c = mix_scale<F>(m);
-            f32 d[B][2];
-#pragma unroll
-            for (int t = 0; t < B; ++t) d[t][0] = d[t][1] = 0;
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                f16x2 v[4];
-                mix_eight<F, false>(m, c.signs, j >> 1, j & 1, v, FarBook<F>());
-#pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    const f32 a = (f32)v[i].x, b = (f32)v[i].y;
-#pragma unroll
-                    for (int t = 0; t < B; ++t) { d[t][j >> 1] += a * xr[t][j * 8 + i * 2]; d[t][j >> 1] += b * xr[t][j * 8 + i * 2 + 1]; }
-                }
-            }
-#pragma unroll
-            for (int t = 0; t < B; ++t) {
-                f32 v = d[t][0] * c.a[0] + d[t][1] * c.a[1];
-                if constexpr (MIX_LOW<F>) v -= sum[t][0] * c.c[0] + sum[t][1] * c.c[1];
-                v = lane_sum<LPR>(v);
-                if (sub == 0 && t0 + t < T) part[wave][r * PER + lane / LPR][t0 + t] = v;
-            }
-        }
-    }
-}
-#endif
 // `part` and `l` as in `gemvt_in`.
 template <int T, int LPR, int RW, int NW, bool ACT, class Store>
 DEV void gemvt_iq_in(f32 (&part)[NW][RW * (32 / LPR)][T], int l, const u8* w, const u8* s, const f32* x, int group, int rows, Store store) {
@@ -285,7 +234,6 @@ DEV u64 x_size(int f) {
     x_pick(f, [&](auto f_) { constexpr int F = decltype(f_)::FMT; n = (u64)(I * L / 32) * (MIX_A<F> + MIX_B<F> + MIX_C<F>) + (u64)(I * L / 256) * MIX_S<F>; });
     return n;
 }
-#if RDNA2
 template <int NW, int N> DEV auto& row_parts() { LDS f32 part[NW][N]; return part; }   // one place for all formats
 // Rows row0 .. of a matrix in i-quants with kb blocks of 32 columns, times x: LPR lanes work on a row, each on BPL blocks, and NW waves share it
 // (with NW = 1 every wave has rows of its own). RW steps. store(row, value).
@@ -332,8 +280,8 @@ template <int F, int LPR, int BPL, int NW, int RW, bool AHEAD = false, int BOOK 
                 s += (f32)e[2].x * z.x; s += (f32)e[2].y * z.y; s += (f32)e[3].x * z.z; s += (f32)e[3].y * z.w;
             }
         }
-        // The same additions in the same order as on the other cards. Which product is rounded alone is not left to the compiler: kernels that
-        // share rows must agree. It is the one that the release's build chose: another one in Q6_K, and in Q2_K where two lanes share a row.
+        // The same additions in the same order with 8 and 16 lanes. Which product is rounded alone is not left to the compiler: kernels that share
+        // rows must agree. It is the one that 0.7.1 had: another one in Q6_K, and in Q2_K where two lanes share a row.
         auto add = [&](f32 v) {
 #pragma unroll
             for (int b = 0; b < BPL; ++b) {
@@ -361,73 +309,13 @@ template <int F, int LPR, int BPL, int NW, int RW, bool AHEAD = false, int BOOK 
         }
     }
 }
-#else
-// As above, without the two.
-template <int F, int LPR, int BPL, int NW, int RW, class Store> DEV void iq_gemv(const u8* w, i64 n, int kb, const f32* x, int row0, int wave, Store store) {
-    constexpr int PER = 32 / LPR;
-    const int lane = tid() & 31, sub = lane & (LPR - 1), blk0 = ((NW > 1 ? wave : 0) * LPR + sub) * BPL;
-    f32x4 xv[BPL * 8];
-#pragma unroll
-    for (int i = 0; i < BPL * 8; ++i) xv[i] = ((const f32x4*)(x + blk0 * 32))[i];
-    f32 xs[BPL][2];                                        // sum of the inputs that each scale meets
-    if constexpr (MIX_LOW<F>)
-#pragma unroll
-        for (int b = 0; b < BPL; ++b)
-#pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                xs[b][h] = 0;
-#pragma unroll
-                for (int i = 0; i < 4; ++i) { const f32x4 y = xv[b * 8 + h * 4 + i]; xs[b][h] += (y.x + y.y) + (y.z + y.w); }
-            }
-    LDS f32 part[NW][RW * PER];
-#pragma unroll 1
-    for (int r = 0; r < RW; ++r) {
-        const int q = r * PER + lane / LPR;
-        const i64 at = (i64)(row0 + q) * kb + blk0;
-        MixRaw m[BPL];
-#pragma unroll
-        for (int b = 0; b < BPL; ++b) mix_load<F, false>(m[b], w, n, at + b, (at + b) >> 3, 0, 0);
-        f32 v = 0;
-#pragma unroll
-        for (int b = 0; b < BPL; ++b) {
-            const MixScale c = mix_scale<F>(m[b]);
-            f32 d[2] = {0, 0};
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                f16x2 e[4];
-                mix_eight<F, false>(m[b], c.signs, j >> 1, j & 1, e, FarBook<F>());
-                const f32x4 y = xv[b * 8 + j * 2], z = xv[b * 8 + j * 2 + 1];
-                f32& s = d[j >> 1];
-                s += (f32)e[0].x * y.x; s += (f32)e[0].y * y.y; s += (f32)e[1].x * y.z; s += (f32)e[1].y * y.w;
-                s += (f32)e[2].x * z.x; s += (f32)e[2].y * z.y; s += (f32)e[3].x * z.z; s += (f32)e[3].y * z.w;
-            }
-            if constexpr (MIX_TWO<F>) v += d[0] * c.a[0] + d[1] * c.a[1]; else v += (d[0] + d[1]) * c.a[0];
-            if constexpr (MIX_LOW<F>) v -= xs[b][0] * c.c[0] + xs[b][1] * c.c[1];
-        }
-        v = lane_sum<LPR>(v);
-        if constexpr (NW > 1) { if (sub == 0) part[wave][q] = v; } else if (sub == 0) store(row0 + q, v);
-    }
-    if constexpr (NW > 1) {
-        barrier();
-#pragma unroll
-        for (int q = tid(); q < RW * PER; q += NW * 32) {
-            f32 v = 0;
-#pragma unroll
-            for (int i = 0; i < NW; ++i) v += part[i][q];
-            store(row0 + q, v);
-        }
-    }
-}
-#endif
 // One row of a large matrix, whose `k` columns are 96 for each lane of a wave.
 template <class Store> DEV void row_iq(const u8* w, const u8* s, const f32* x, int k, int row, int rows, Store store) {
     if (!iq_mixed(s)) { gemv<Q8, 32, 3, 1, 1, false>(w, s, x, row, rows, store); return; }
     const MatPart m = iq_part(w, s, row);
     iq_pick(m.f, [&](auto f) { iq_gemv<decltype(f)::FMT, 32, 3, 1, 1>(m.w, (i64)m.rows * k, k / 32, x, row - m.from, 0, store); });
 }
-#if RDNA2
 // Rows unit * 64 .. + 64 of a first matrix: one wave. GROUP: threads of a group whose waves all have rows of the same expert, or 0.
-constexpr int X_BOOK = 8192;
 template <int GROUP = 0, class Store> DEV void x_rows(const u8* w, int f, const f32* x, int unit, Store store) {
     if (x_mx(f)) { gemv<MX4, 8, 3, 16, 1, true>(w, w + W_NIB, x, unit, I, store); return; }
     x_pick(f, [&](auto f_) {
@@ -437,26 +325,14 @@ template <int GROUP = 0, class Store> DEV void x_rows(const u8* w, int f, const 
     });
 }
 // Rows q * X2_ROWS .. + X2_ROWS of a second matrix in i-quants. An index stands for 4 or 8 columns, so none can be left out where the input is zero.
-constexpr int X2_RW = 16, X2_LPR = 16, X2_ROWS = X2_RW * 32 / X2_LPR, X_SECOND = L / X2_ROWS;   // rows per group, groups per expert
+constexpr int X2_RW = RDNA2 ? 16 : 8, X2_LPR = 16, X2_ROWS = X2_RW * 32 / X2_LPR, X_SECOND = L / X2_ROWS;   // rows per group, groups per expert
 template <class Store> DEV void x_whole(const u8* w, int f, const f32* x, int q, Store store) {
     x_pick(f, [&](auto f_) {
         constexpr int F = decltype(f_)::FMT;
         book_near<F, X_BOOK, 128>();
-        iq_gemv<F, X2_LPR, 32 / X2_LPR, 4, X2_RW, true, X_BOOK>(w, I * L, I / 32, x, q * X2_ROWS, tid() >> 5, store);
+        iq_gemv<F, X2_LPR, 32 / X2_LPR, 4, X2_RW, ROW_AHEAD, X_BOOK>(w, I * L, I / 32, x, q * X2_ROWS, tid() >> 5, store);
     });
 }
-#else
-// Rows unit * 64 .. + 64 of a first matrix: one wave.
-template <int GROUP = 0, class Store> DEV void x_rows(const u8* w, int f, const f32* x, int unit, Store store) {
-    if (x_mx(f)) { gemv<MX4, 8, 3, 16, 1, true>(w, w + W_NIB, x, unit, I, store); return; }
-    x_pick(f, [&](auto f_) { iq_gemv<decltype(f_)::FMT, 8, 3, 1, 16>(w, I * L, L / 32, x, unit * 64, 0, [&](int r, f32 v) { store(r, act(v)); }); });
-}
-// Rows q * 16 .. + 16 of a second matrix in i-quants. An index stands for 4 or 8 columns, so none can be left out where the input is zero.
-constexpr int X_SECOND = L / 16;                           // groups per expert
-template <class Store> DEV void x_whole(const u8* w, int f, const f32* x, int q, Store store) {
-    x_pick(f, [&](auto f_) { iq_gemv<decltype(f_)::FMT, 16, 2, 4, 8>(w, I * L, I / 32, x, q * 16, tid() >> 5, store); });
-}
-#endif
 // The two halves of an expert for a prompt: TW * 64 tokens x 256 rows. Prompts have no use for the draft head, so without MORE none is MXFP4.
 template <int TW, class M, class XRow> DEV void x_expert1(M& m, const u8* expert, int kind, int r0, int cnt, XRow xrow, Acc<4, 4>& c) {
 #ifdef MORE
