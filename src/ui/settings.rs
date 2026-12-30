@@ -17,7 +17,7 @@ pub const OPTIONS: [Opt; 30] = [
     o("kv-window", "Chat part on the card", "nqmxg", &[("", "automatic"), ("2", "newest 8K tokens"), ("4", "newest 16K tokens"), ("8", "newest 32K tokens"), ("16", "newest 64K tokens"), ("32", "newest 128K tokens")],
         "Only with old chat parts in RAM: how much of the chat stays on the card. Automatic keeps up to the newest 32K tokens for NemoChonk, Qwen4 and Gemma 4 26B; Muse Glimmer and Gemma 4 31B use the largest power of two that fits. More takes room from the experts, which was slower in every test."),
     o("kv", "Chat memory", "q", &[("", "16-bit, exact"), ("int8", "8-bit, not exact"), ("nvfp4", "4-bit NVFP4, not exact"), ("q4_0", "4-bit Q4_0, not exact")],
-        "Fewer bits make room for 1.7 (8-bit) or 2.6 times (4-bit) as long chats, but they round: answers can differ from the exact ones. All other settings here keep the answers as good as they are."),
+        "Fewer bits make room for 1.7 (8-bit) or 2.6 times (4-bit) as long chats, but they round: answers can differ from the exact ones."),
     o("kv", "Chat memory", "n", &[("", "16-bit, exact"), ("int8", "8-bit, balanced"), ("k6v4", "6 and 4-bit, smaller"), ("q4_0", "4-bit, smallest")],
         "How exactly Pyroclast remembers the chat. 16-bit is exact and best if your chats fit. 8-bit makes room for 1.6 times as long chats, 6 and 4-bit for 2.1 times, 4-bit for 2.4 times, but they round: answers can differ a little. In very long chats they also write about 4% faster."),
     o("kv", "Chat memory", "m", &[("", "16-bit, exact"), ("int8", "8-bit, balanced"), ("k6v4", "6 and 4-bit, smaller"), ("q4_0", "4-bit, smallest")],
