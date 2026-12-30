@@ -2660,7 +2660,17 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         want.sort_by(|&a, &b| c.score(b).total_cmp(&c.score(a)));
         want.truncate((c.stage.len() - if st.on_ssd { c.stage.len() / 3 } else { 0 }) * STAGE);
         self.flush(); // the copies wait for what the GPU does with the ring
-        for part in want.chunks(STAGE) { self.send_early(c, part.to_vec()); }
+        if st.on_ssd || !hip::one_queue() { for part in want.chunks(STAGE) { self.send_early(c, part.to_vec()); } return; }
+        // One hardware queue: all waits before the first copy, and `part_ready` only once the layer's kernels are queued (in `experts`).
+        // An event between the copies would hold up the merge and all that comes before the next experts.
+        let at = self.turn;
+        for i in 0..want.len().div_ceil(STAGE) { self.copy.wait_event(self.part_done[(at + i) % c.stage.len()].last()); }
+        for part in want.chunks(STAGE) {
+            let h = self.turn % c.stage.len();
+            self.turn += 1;
+            for (&e, &s) in part.iter().zip(&c.stage[h]) { self.bring(e, self.slot(s as usize)); }
+            self.early.push((h, part.to_vec()));
+        }
     }
     /// The same for what has arrived from the SSD; also keeps the drive busy. Called while waiting for the router of the layer from `lay` on.
     fn early_from_ssd(&mut self, lay: usize) {
@@ -2867,6 +2877,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         }
         self.stamp("experts fetched ahead");
         let mut calculated = false;
+        if hip::one_queue() && !self.m.store.on_ssd { for (h, _) in &parts[..sent] { self.part_ready[*h].record(&copy); } } // see early_from_ram
         for (i, (h, part)) in parts.iter().enumerate() {
             let h = *h;
             if i >= near {
