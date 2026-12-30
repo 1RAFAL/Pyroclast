@@ -1382,9 +1382,6 @@ th:last-child, td:last-child { padding-right: 0; }
 .bits span { padding: 3px 8px; border: 1px solid var(--hairline); border-radius: 4px; font: 12px/1.4 var(--mono); font-variant-numeric: tabular-nums; }
 .bits .out { opacity: 0.4; }
 .bits .own { border-color: var(--border); color: var(--title); background-color: var(--muted); }
-.item > .parting { border-color: var(--border); }
-.parting strong { color: var(--name); }
-.parting li { grid-template-columns: minmax(0, 1fr) 0 112px; }
 #parted { margin-top: 12px; color: var(--title); }
 .plan .buttons { margin-top: 12px; }
 #hub-detail .choice {

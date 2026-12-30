@@ -227,15 +227,9 @@ fn allowed(q: &Request, port: u16) -> Result<(), &'static str> {
 }
 
 const NOBODY_ELSE: &str = "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: same-origin\r\nCross-Origin-Resource-Policy: same-origin\r\nCache-Control: no-store\r\n";
-const AVATAR_HEADERS: &str = "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: same-origin\r\nCross-Origin-Resource-Policy: same-origin\r\nCache-Control: private, max-age=86400\r\n";
 fn reply(s: &mut TcpStream, code: u16, kind: &str, body: &str, keep: bool) -> std::io::Result<()> {
     s.write_all(format!("HTTP/1.1 {code} {}\r\nContent-Type: {kind}; charset=utf-8\r\nContent-Length: {}\r\n{NOBODY_ELSE}Connection: {}\r\n\r\n{body}", reason(code), body.len(), if keep { "keep-alive" } else { "close" }).as_bytes())
 }
-fn reply_bytes(s: &mut TcpStream, code: u16, kind: &str, body: &[u8], keep: bool) -> std::io::Result<()> {
-    s.write_all(format!("HTTP/1.1 {code} {}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n{AVATAR_HEADERS}Connection: {}\r\n\r\n", reason(code), body.len(), if keep { "keep-alive" } else { "close" }).as_bytes())?;
-    s.write_all(body)
-}
-
 /// The engine inherits the connections that are open when it starts (on Windows), so closing ours would not end them: the page would wait
 /// for the end of an answer for ever. Hence the shutdown.
 fn serve(s: TcpStream, ui: &Arc<Ui>) -> std::io::Result<()> {
@@ -259,16 +253,15 @@ fn requests(mut s: TcpStream, ui: &Arc<Ui>) -> std::io::Result<()> {
             "/get.js" => Some(("text/javascript", include_str!("page/get.js"))),
             "/chat.js" => Some(("text/javascript", include_str!("page/chat.js"))),
             "/icon.svg" => Some(("image/svg+xml", include_str!("page/icon.svg"))),
+            "/makers/deepseek.svg" => Some(("image/svg+xml", include_str!("../../docs/img/makers/deepseek.svg"))),
+            "/makers/gemma.svg" => Some(("image/svg+xml", include_str!("../../docs/img/makers/gemma.svg"))),
+            "/makers/meta.svg" => Some(("image/svg+xml", include_str!("../../docs/img/makers/meta.svg"))),
+            "/makers/mistral.svg" => Some(("image/svg+xml", include_str!("../../docs/img/makers/mistral.svg"))),
+            "/makers/qwen.svg" => Some(("image/svg+xml", include_str!("../../docs/img/makers/qwen.svg"))),
             _ => None,
         };
         match (rq.method.as_str(), file) {
             ("GET", Some((kind, text))) => reply(&mut s, 200, kind, text, rq.keep)?,
-            ("GET", None) if rq.path.starts_with("/api/get/avatar/") => {
-                let owner = rq.path.strip_prefix("/api/get/avatar/").unwrap_or("");
-                if !hub::valid_owner(owner) { reply(&mut s, 400, "text/plain", "invalid owner", rq.keep)?; }
-                else if let Some((kind, bytes)) = ui.hub.avatar(owner) { reply_bytes(&mut s, 200, kind, &bytes, rq.keep)?; }
-                else { reply(&mut s, 404, "text/plain", "not found", rq.keep)?; }
-            }
             ("POST", _) if rq.path == "/api/chat" => return relay(&mut s, &rq.body, ui.engine[0]),
             (m, _) => {
                 let (code, body) = match answer(ui, m, &rq.path, &rq.body) { None => (404, "{\"error\":\"not found\"}".to_string()), Some(Ok(b)) => (200, b), Some(Err(e)) => (400, format!("{{\"error\":{}}}", q(&e))) };

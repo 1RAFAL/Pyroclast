@@ -98,57 +98,18 @@ function offer(o, at) {
   const right = el("div", "do", have ? el("span", "dim", "On this PC") : load ? el("span", "dim", "Downloading") : button("Get it", "main", () => plan(at, { offer: o.id })));
   return el("div", o.fit === "no" && !have ? "item no" : "item", el("div", "", el("h4", "", o.title), el("p", "facts", facts), el("p", "dim", o.about), have ? null : fitLine(o.fit, o.say)), right, boxAt(at));
 }
-// Real Hugging Face org avatars served same-origin through /api/get/avatar/<owner> (keeps strict img-src 'self' data:; CSP).
-const FAMILY_META = {
-  qwen4: { label: "Qwen", org: "Qwen", letter: "Q" },
-  muse: { label: "Meta", org: "meta-models", letter: "M" },
-  gemma: { label: "Google", org: "google", letter: "G" },
-  "gemma-26b": { label: "Google", org: "google", letter: "G" },
-  "gemma-31b": { label: "Google", org: "google", letter: "G" },
-  nemochonk: { label: "Mistral", org: "mistralai", letter: "M" },
-  nvidia: { label: "NVIDIA", org: "nvidia", letter: "N" },
-  "flash-next": { label: "Qwen", org: "Qwen", letter: "Q" },
-  deepseek: { label: "DeepSeek", org: "deepseek-ai", letter: "D" },
-  mistral: { label: "Mistral", org: "mistralai", letter: "M" },
-  microsoft: { label: "Microsoft", org: "microsoft", letter: "M" },
-  xai: { label: "xAI", org: "xai-org", letter: "X" },
-  other: { label: "Model", org: "", letter: "M" },
-};
+// The logo of a model's maker, which comes with the program; for what Pyroclast does not know, the first letter.
+const MAKERS = { "flash-next": "qwen", qwen4: "qwen", muse: "meta", "gemma-26b": "gemma", "gemma-31b": "gemma", gemma: "gemma", nemochonk: "mistral", mistral: "mistral", deepseek: "deepseek" };
 function offerFamily(o) {
-  const s = `${o.id || ""} ${o.title || ""} ${o.project || ""}`.toLowerCase();
-  if (s.includes("flash-next") || s.includes("flash next")) return "flash-next";
-  if (s.includes("qwen")) return "qwen4";
-  if (s.includes("muse") || s.includes("llama") || s.includes("meta-")) return "muse";
-  if (s.includes("gemma") && s.includes("26b")) return "gemma-26b";
-  if (s.includes("gemma") && s.includes("31b")) return "gemma-31b";
-  if (s.includes("gemma") || s.includes("google")) return "gemma";
-  if (s.includes("nemochonk")) return "nemochonk";
-  if (s.includes("nemotron") || s.includes("nvidia")) return "nvidia";
-  if (s.includes("deepseek")) return "deepseek";
-  if (s.includes("mistral")) return "mistral";
-  if (s.includes("microsoft") || s.includes("phi-")) return "microsoft";
-  if (s.includes("grok") || s.includes("xai")) return "xai";
-  return "other";
+  const s = `${o.id || ""} ${o.title || ""} ${o.project || ""}`.toLowerCase().replaceAll("flash next", "flash-next");
+  if (s.includes("gemma")) return s.includes("26b") ? "gemma-26b" : s.includes("31b") ? "gemma-31b" : "gemma";
+  return ["flash-next", "nemochonk", "deepseek", "muse", "mistral"].find(f => s.includes(f)) || (s.includes("qwen") ? "qwen4" : "");
 }
-function validOwner(s) {
-  return !!s && s.length <= 64 && !/^[.-]/.test(s) && !s.includes("..") && /^[A-Za-z0-9._-]+$/.test(s);
-}
-function familyIcon(key, owner, fallbackLetter) {
-  const m = FAMILY_META[key] || FAMILY_META.other;
-  const target = validOwner(m.org) ? m.org : validOwner(owner) ? owner : "";
-  const letter = (fallbackLetter || (owner && m.org === "" ? owner[0] : m.letter || "M")).slice(0, 1).toUpperCase();
-  const wrap = el("span", "offer-icon");
+function familyIcon(family, name) {
+  const wrap = el("span", "offer-icon"), maker = MAKERS[family];
   wrap.setAttribute("aria-hidden", "true");
-  if (!target) {
-    wrap.textContent = letter;
-    return wrap;
-  }
-  const img = document.createElement("img");
-  img.src = `/api/get/avatar/${encodeURIComponent(target)}`;
-  img.alt = "";
-  img.loading = "lazy";
-  img.decoding = "async";
-  img.onerror = () => { wrap.textContent = letter; };
+  if (!maker) { wrap.textContent = (name || "M")[0].toUpperCase(); return wrap; }
+  const img = el("img"); img.src = `/makers/${maker}.svg`; img.alt = "";
   wrap.append(img);
   return wrap;
 }
@@ -203,40 +164,11 @@ function drawHubDetail(entry) {
     return;
   }
 
-  if (entry.kind === "local") {
-    const m = entry.model;
-    const fam = offerFamily({ id: m.known || m.name, title: m.title, project: m.where });
-    const icon = familyIcon(fam, "", m.title); icon.className = "offer-icon lg";
-    const head = el("div", "detail-head", icon, el("div", "detail-title-wrap", el("h2", "", m.title), el("span", "dim", `${m.quant || "GGUF"}, Local model`)));
-    const tags = el("div", "detail-tags",
-      el("span", "detail-tag good", isIt(m) ? (state && state.engine === "ready" ? "Running" : "Loading") : "On this PC"),
-      m.bits ? el("span", "detail-tag", `${m.bits}-bit`) : null,
-      m.pictures ? el("span", "detail-tag", "Vision") : null,
-      el("span", "detail-tag", size(m.bytes))
-    );
-    const acts = el("div", "detail-action-bar");
-    if (m.ok && isIt(m)) {
-      if (state.own) acts.append(button("Stop", "", e => act(e.target, () => post("/api/stop"))));
-    } else if (m.ok && !foreign()) {
-      acts.append(button(running() ? "Switch to it" : "Start", "main", e => act(e.target, async () => { await post("/api/start", { id: m.id }); location.hash = "#status"; })));
-    }
-    if (m.ok && m.who !== "-") acts.append(button("Settings", "", () => { which = m.id; location.hash = "#settings"; }));
-    acts.append(button("Manage folders", "ghost", () => { location.hash = "#models"; }));
-    const meta = el("dl", "detail-meta",
-      el("div", "", el("dt", "", "Size"), el("dd", "", size(m.bytes))),
-      m.wrote ? el("div", "", el("dt", "", "Last speed"), el("dd", "", `${speed(m.wrote)} tok/s`)) : null,
-      el("div", "detail-meta-wide", el("dt", "", "Path"), el("dd", "mono-path", m.where))
-    );
-    const note = !m.ok ? el("p", "off", m.why) : m.say ? el("p", "dim detail-copy", m.say) : null;
-    at.replaceChildren(head, tags, acts, note || "", meta);
-    return;
-  }
-
   if (entry.kind === "offer") {
     const pickedId = hubVariant[entry.key] && entry.variants.some(v => v.id === hubVariant[entry.key]) ? hubVariant[entry.key] : entry.variants[0].id;
     const o = entry.variants.find(v => v.id === pickedId) || entry.variants[0];
     const planKey = "offer " + o.id, have = here(o), load = coming(o);
-    const icon = familyIcon(entry.family, entry.owner); icon.className = "offer-icon lg";
+    const icon = familyIcon(entry.family, entry.title); icon.className = "offer-icon lg";
     const sub = el("div", "detail-sub", el("span", "dim", `${entry.owner}, Tested with Pyroclast`), entry.project ? (() => { const a = hugging(entry.project); a.textContent = "HF"; a.className = "detail-ext"; return a; })() : null);
     const head = el("div", "detail-head", icon, el("div", "detail-title-wrap", el("h2", "", entry.title), sub));
     const tags = el("div", "detail-tags",
@@ -299,9 +231,9 @@ function drawHubDetail(entry) {
 
   if (entry.kind === "hf") {
     const p = entry.project;
-    const fam = p.family || offerFamily({ id: p.id, title: p.id, project: p.id });
+    const fam = p.family || offerFamily({ id: p.id });
     const owner = p.id.includes("/") ? p.id.split("/")[0] : "Hugging Face";
-    const icon = familyIcon(fam, owner, p.id.includes("/") ? p.id.split("/")[1] : p.id); icon.className = "offer-icon lg";
+    const icon = familyIcon(fam, p.id.split("/").pop()); icon.className = "offer-icon lg";
     const sub = el("div", "detail-sub", el("span", "dim", `${owner}, Community repo (unverified)`), (() => { const a = hugging(p.id); a.textContent = "Open HF"; a.className = "detail-ext"; return a; })());
     const head = el("div", "detail-head", icon, el("div", "detail-title-wrap", el("h2", "", p.id.includes("/") ? p.id.split("/")[1] : p.id), sub));
     const tags = el("div", "detail-tags",
@@ -352,7 +284,7 @@ function drawShop() {
   listEl.replaceChildren(...(entries.length ? entries.map(entry => {
     const active = entry.key === hubSelected;
     if (entry.kind === "offer") {
-      const icon = familyIcon(entry.family, entry.owner);
+      const icon = familyIcon(entry.family, entry.title);
       const anyHave = entry.variants.some(here);
       const rightTop = anyHave ? "Installed" : entry.fit === "good" ? "Fits" : entry.fit === "slow" ? "Slow" : "Large";
       const row = button("", "hub-row" + (active ? " active" : "") + (entry.fit === "no" && !anyHave ? " dim-row" : ""), () => { hubSelected = entry.key; openPlan = null; drawShop(); });
@@ -362,7 +294,7 @@ function drawShop() {
     }
     const p = entry.project;
     const owner = p.id.includes("/") ? p.id.split("/")[0] : "HF";
-    const icon = familyIcon(p.family || offerFamily({ id: p.id, title: p.id, project: p.id }), owner);
+    const icon = familyIcon(p.family || offerFamily({ id: p.id }), entry.title);
     const row = button("", "hub-row" + (active ? " active" : ""), () => { hubSelected = entry.key; project(p.id); drawShop(); });
     row.setAttribute("role", "option"); row.setAttribute("aria-selected", `${active}`);
     row.replaceChildren(icon, el("span", "hub-row-main", el("strong", "", entry.title), el("span", "dim", `${owner}, unverified`)), el("span", "hub-row-meta", el("span", "dim", p.downloads != null ? count(p.downloads) : "HF"), el("span", "dim", daysAgo(p.changed || p.made))));

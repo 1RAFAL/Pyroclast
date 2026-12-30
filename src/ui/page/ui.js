@@ -552,7 +552,6 @@ async function loadModels() {
 }
 /// What is about to be deleted, { id, look }: first the program says which files that means, and what the button deletes is that list.
 let parting = null, partingReturn = null;
-const hasModalDelete = () => $("delete-dialog") && typeof $("delete-dialog").showModal === "function";
 function fillDeleteDialog(m, l) {
   const d = $("delete-dialog"), filesEl = $("delete-files"), staysEl = $("delete-stays"), warnEl = $("delete-warn"), okBtn = $("delete-confirm");
   put($("delete-title"), `Delete ${title(m)} from this PC?`);
@@ -590,32 +589,18 @@ if ($("delete-dialog")) $("delete-dialog").addEventListener("close", () => {
 async function part(m, trigger) {
   const d = $("delete-dialog"), mine = parting = { id: m.id, look: null };
   show($("parted"), false);
-  if (d && typeof d.showModal === "function") {
-    partingReturn = trigger || document.activeElement;
-    fillDeleteDialog(m, null);
-    if (!d.open) d.showModal();
-  } else drawList();
+  partingReturn = trigger;
+  fillDeleteDialog(m, null);
+  if (!d.open) d.showModal();
   try {
     mine.look = await post("/api/models/look", { id: m.id });
     if (parting !== mine) return;
-    if (d && d.open) fillDeleteDialog(m, mine.look); else drawList();
+    fillDeleteDialog(m, mine.look);
   } catch (e) {
     complain(e instanceof TypeError ? GONE : e.message);
     if (parting === mine) parting = null;
-    if (d && d.open) d.close(); else drawList();
+    d.close();
   }
-}
-function partBox(m, l) {
-  const box = el("div", "plan parting");
-  if (!l) { box.append(el("p", "dim", "Looking at its files ...")); return box; }
-  const keep = button("Keep it", "", () => { parting = null; drawList(); });
-  box.append(...[el("p", "", el("strong", "", `Delete ${title(m)} from this PC?`)), el("ul", "", ...l.files.map(f => el("li", "", el("span", "", f.name), el("span"), el("span", "right", size(f.bytes))))),
-    l.stays.length ? el("p", "dim", `Stays, because another model may use it: ${l.stays.join(", ")}`) : null,
-    el("p", "off", `${l.runs ? "It is running and will be stopped first. " : ""}This cannot be undone. To have it again you would have to download it again.`),
-    el("p", "buttons", button(`Delete ${size(l.bytes)}`, "danger", e => act(e.target, async () => {
-      try { await post("/api/models/delete", { id: m.id, ticket: l.ticket }); put($("parted"), `${title(m)} was deleted. ${size(l.bytes)} are free again.`); show($("parted"), true); } finally { parting = null; await loadModels(); }
-    })), keep)].filter(x => x));
-  return box;
 }
 let drawn = "", modelsFilter = "all";
 const MODEL_ICONS = {
@@ -644,14 +629,6 @@ function modelIconBtn(name, label, cls, go) {
   b.title = label;
   return b;
 }
-function localAvatar(m) {
-  if (typeof offerFamily === "function" && typeof familyIcon === "function") {
-    return familyIcon(offerFamily({ id: m.known || m.name, title: m.title, project: m.where }), "", m.title);
-  }
-  const wrap = el("span", "offer-icon", (m.title || "M").slice(0, 1).toUpperCase());
-  wrap.setAttribute("aria-hidden", "true");
-  return wrap;
-}
 function shortFolder(p) {
   if (!p) return "";
   const parts = p.split(/[\\/]/).filter(Boolean);
@@ -676,8 +653,7 @@ function drawList() {
   if (readyBtn) { readyBtn.classList.toggle("active", modelsFilter === "ready"); readyBtn.setAttribute("aria-selected", `${modelsFilter === "ready"}`); }
 
   const q = searchEl ? searchEl.value.trim().toLowerCase() : "";
-  const modal = hasModalDelete();
-  const key = JSON.stringify([models, scanning, modelsFilter, q, modal ? null : parting, state && [state.engine, state.own, state.id, state.name]]);
+  const key = JSON.stringify([models, scanning, modelsFilter, q, state && [state.engine, state.own, state.id, state.name]]);
   if (key === drawn) return;
   drawn = key;
 
@@ -716,7 +692,7 @@ function drawList() {
       : el("p", "model-row-note dim", shortFolder(m.where));
     if (m.where) note.title = m.where;
     const identity = el("div", "model-cell-id",
-      localAvatar(m),
+      familyIcon(offerFamily({ id: m.known || m.name, title: m.title, project: m.where }), m.title),
       el("div", "model-cell-text",
         el("strong", "", m.title),
         note
@@ -743,9 +719,7 @@ function drawList() {
 
     const row = el("div", "model-row" + (active ? " is-active" : "") + (!m.ok ? " is-off" : ""), identity, fmt, sz, sp, st, actions);
     row.title = m.where || "";
-    const inlinePart = !modal && parting && parting.id === m.id ? partBox(m, parting.look) : null;
     out.push(row);
-    if (inlinePart) out.push(inlinePart);
   }
   $("list").replaceChildren(...out);
 }
@@ -899,26 +873,32 @@ function colour(v) {
 function glow(dt) {
   const s = state, c = field.getContext("2d"), k = devicePixelRatio || 1, soft = 1 - Math.exp(-dt / 1.2);
   const doing = !s ? "" : s.engine === "loading" ? "loading" : s.engine === "ready" ? s.doing : "";
-  const to = { load: s && s.pc.load != null ? s.pc.load / 100 : doing === "writing" || doing === "reading" ? .7 : 0, wave: 0, sparks: 0 };
+  const to = { load: s && s.pc.load != null ? s.pc.load / 100 : doing === "writing" || doing === "reading" ? .7 : 0, wave: doing === "reading" || doing === "loading" ? 1 : 0, sparks: doing === "writing" ? Math.min(30, 6 + s.speed / 12) : 2.5 };
+  if (still.matches) to.wave = to.sparks = 0; // a still picture that only follows the load
   for (const x in heat) heat[x] += (to[x] - heat[x]) * soft;
+  // each spark is a dot that flares up and cools down
+  for (let n = heat.sparks * dt; n > 0 && dots.length; n--) if (Math.random() < n) dots[Math.random() * dots.length | 0].hot = 1;
+  if (!still.matches) wave = (wave + dt * (doing === "loading" ? .3 : .45)) % 1.5;
   c.setTransform(k, 0, 0, k, 0, 0);
   c.clearRect(0, 0, field.width, field.height);
   for (const d of dots) {
-    // Static calm heat gradient reflecting only real GPU load — no random blinking or sparks.
-    const v = d.u * .62 + d.y / field.clientHeight * .2 + d.noise - .08 + heat.load * .32;
+    d.hot *= Math.exp(-dt / .5); d.spark += (d.hot - d.spark) * (1 - Math.exp(-dt / .09));
+    if (!still.matches) d.phase = (d.phase + dt * d.pace * (1 + heat.load)) % (2 * Math.PI);
+    const near = (d.u + d.y / 400 - wave + .25) / .11;
+    const v = d.u * .62 + d.y / field.clientHeight * .2 + d.noise - .08 + heat.load * .32 + Math.sin(d.phase) * (.1 + .03 * heat.load) + heat.wave * .6 * Math.exp(-near * near) + d.spark * .8;
     c.fillStyle = colour(v);
-    c.beginPath(); c.arc(d.x, d.y, 3.0, 0, 7); c.fill();
+    c.beginPath(); c.arc(d.x, d.y, 3.2 + .9 * Math.min(1, d.spark), 0, 7); c.fill();
   }
 }
 addEventListener("resize", lay);
 
-/// Keep the logo gradient steady without a continuous shimmer loop.
+/// The light that runs over the name: slowly at rest, twice as fast while Pyroclast works. In letters' cells, 10 wide.
 const SHINE = [$("shine"), $("shine-thin")];
-function shimmer() {
-  if (shine !== -20) {
-    shine = -20;
-    for (const g of SHINE) g.setAttribute("gradientTransform", "translate(-200.0)");
-  }
+function shimmer(dt) {
+  const live = state && ["reading", "writing"].includes(state.doing), old = shine;
+  haste += ((live ? 46 : 20) - haste) * (1 - Math.exp(-dt / .8));
+  shine = still.matches ? -20 : shine + dt * haste > 178 ? -12 : shine + dt * haste;
+  if (old < 90 || shine < 90) for (const g of SHINE) g.setAttribute("gradientTransform", `translate(${(shine * 10).toFixed(1)})`);
 }
 
 /// Everything that moves by itself, up to 60 times a second; the browser stops it while the page is not in sight. Who has switched
