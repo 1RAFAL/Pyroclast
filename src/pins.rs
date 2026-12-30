@@ -17,6 +17,8 @@ pub static LOCKED: AtomicUsize = AtomicUsize::new(0);
 static MUST: AtomicUsize = AtomicUsize::new(0);
 /// A start that locks much is under way, or the first calculation after it.
 static STARTING: AtomicBool = AtomicBool::new(false);
+/// The model is ready. A later lock, such as the picture reader, is not a start (issue 162).
+static READY: AtomicBool = AtomicBool::new(false);
 /// This PC gets less than it could have.
 pub static LESS: AtomicBool = AtomicBool::new(false);
 
@@ -42,6 +44,10 @@ impl Note {
     fn failed(&mut self, g: f64) { self.most = Some(self.most.map_or(f64::INFINITY, |m| m).min(g * 0.75)); self.trying = None; }
     /// What an unfinished start means, if the PC was switched on at `booted`.
     fn learn(&mut self, booted: u64) { if let Some((g, at)) = self.trying.take() { if at < booted { self.failed(g); } } }
+    /// Writes that a start with `g` GiB is under way; after `ready`, the lock is not a start.
+    fn starting(&mut self, g: f64, at: u64, ready: bool) -> bool {
+        if !ready && g >= MUCH as f64 / GIB { self.trying = Some((g, at)); true } else { false }
+    }
 }
 
 fn file() -> Option<PathBuf> { Some(std::env::current_exe().ok()?.with_file_name("page-lock.txt")) }
@@ -72,7 +78,7 @@ pub fn allow(parts: usize, each: usize) -> usize {
         _ => parts,
     };
     let all = had + parts * each;
-    if all >= MUCH { n.trying = Some((all as f64 / GIB, now())); STARTING.store(true, SeqCst); }
+    if n.starting(all as f64 / GIB, now(), READY.load(Relaxed)) { STARTING.store(true, SeqCst); }
     if n != old { write(&n); }
     parts
 }
@@ -92,7 +98,7 @@ pub fn gave_up() -> Option<(f64, Option<f64>)> {
 /// What a start gets after one with `had` GiB failed, if `must` GiB of them were not for experts: `most`, but not less than those.
 fn next(had: f64, most: f64, must: f64) -> Option<f64> { if had - must < 0.05 { None } else { Some(most.max(must)) } }
 /// The model is ready. From here on closing the program or the PC says nothing, but the driver can still give up at the first calculation.
-pub fn ready() { if STARTING.load(SeqCst) { let mut n = read(); n.trying = None; write(&n); } }
+pub fn ready() { READY.store(true, SeqCst); if STARTING.load(SeqCst) { let mut n = read(); n.trying = None; write(&n); } }
 /// The GPU has calculated with all of it: whatever goes wrong later has another cause.
 #[inline] pub fn proved() { if STARTING.load(Relaxed) { STARTING.store(false, SeqCst); } }
 
@@ -126,5 +132,14 @@ mod tests {
     #[test] fn notes_are_read_as_written() {
         for n in [Note::default(), Note { most: Some(21.75), trying: None }, Note { most: None, trying: Some((29.25, 1_798_000_000)) }, Note { most: Some(0.0), trying: Some((8.0, 5)) }] { assert_eq!(Note::parse(&n.text()), n); }
         assert_eq!(Note::parse("most x\nmost\ntrying 5\n\u{0}\nmost -3"), Note::default());
+    }
+    #[test] fn a_lock_after_ready_is_not_a_start() {
+        let mut n = Note { most: Some(23.43), trying: None };
+        assert!(!n.starting(23.37, 1000, true));
+        assert_eq!(n, Note { most: Some(23.43), trying: None });
+        assert!(n.starting(23.37, 1000, false));
+        assert_eq!(n.trying, Some((23.37, 1000)));
+        assert!(!n.starting(7.0, 1000, false));
+        assert_eq!(n.trying, Some((23.37, 1000)));
     }
 }

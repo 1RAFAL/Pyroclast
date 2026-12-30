@@ -1302,23 +1302,28 @@ impl Engine {
         const N: usize = 24;
         let sp = Sampling { temp: 0.0, top_p: 1.0, min_p: 0.0, top_k: 0, seed: 1, penalty: Default::default() };
         let swaps = std::mem::replace(&mut self.opt.swaps, 0);
-        let write = |e: &mut Engine, harm: usize| {
+        let write = |e: &mut Engine, harm: usize| -> Result<(Vec<u32>, Option<&'static str>, usize), String> {
             if harm == 0 { e.reset(); }
-            e.prepare(ids);
+            e.prepare(ids)?;
             if harm == 1 { let bad = vec![f32::NAN; STATE / 4]; e.main.copy_h2d(e.state[e.ring], bad.as_ptr() as _, STATE); e.main.sync(); }
             if harm == 2 { e.svc.lost.store(true, Release); }
             let mut out = vec![];
             e.generate(*ids.last().unwrap(), N, &sp, None, &mut |t| { out.push(t); true });
-            (out, e.fault.take(), e.tokens.len())
+            Ok((out, e.fault.take(), e.tokens.len()))
         };
         let mut told = vec![];
+        let mut failed = None;
         for (harm, name, why) in [(1, "a state without numbers", NO_SCORES), (2, "an expert that is late", TOO_LATE)] {
-            let (bad, after) = (write(self, harm), write(self, 0));
-            if bad != (vec![], Some(why), 0) { self.opt.swaps = swaps; return Err(format!("{name}: {} tokens went out, {} are kept, and the reason is {:?}", bad.0.len(), bad.2, bad.1)); }
-            if after.1.is_some() || after.0.len() != N { self.opt.swaps = swaps; return Err(format!("{name}: the next answer has {} tokens and ends with {:?}", after.0.len(), after.1)); }
+            let (bad, after) = match write(self, harm) {
+                Ok(bad) => match write(self, 0) { Ok(after) => (bad, after), Err(x) => { failed = Some(x); break; } },
+                Err(x) => { failed = Some(x); break; }
+            };
+            if bad != (vec![], Some(why), 0) { failed = Some(format!("{name}: {} tokens went out, {} are kept, and the reason is {:?}", bad.0.len(), bad.2, bad.1)); break; }
+            if after.1.is_some() || after.0.len() != N { failed = Some(format!("{name}: the next answer has {} tokens and ends with {:?}", after.0.len(), after.1)); break; }
             told.push(format!("{name}: noticed at once, and the next answer is whole"));
         }
         self.opt.swaps = swaps;
+        if let Some(x) = failed { return Err(x); }
         Ok(told.join("; "))
     }
     /// Where the logits of token `t` of a pass go. Single tokens are run ahead, so they take turns.
@@ -1636,14 +1641,14 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
     pub fn all_hot(&mut self) {
         self.reset();
         let ids: Vec<u32> = (0..65).map(|i| 2000 + i * 7).collect();
-        self.prepare(&ids);
+        let _ = self.prepare(&ids);
         self.finish_swap();
         let swaps = std::mem::replace(&mut self.opt.swaps, 0);
         let live: Vec<i32> = { let g = self.svc.cache.lock().unwrap(); (0..g.0.slots.len()).filter(|&s| g.0.slots[s] >= 0).map(|s| self.sizes.number(s)).collect() };
         let t: Vec<i32> = (0..ALL).map(|e| live[e % live.len()]).collect();
         for n in 1..=self.widest() {
             self.reset(); // a growing context would bring the real table back
-            self.prepare(&ids);
+            let _ = self.prepare(&ids);
             self.main.sync();
             self.main.copy_h2d(self.table, t.as_ptr() as *const u8, t.len() * 4);
             self.main.sync();
@@ -2205,9 +2210,9 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
     }
     /// Brings the state to just before the last token of `ids`, reusing as much of the current sequence as possible.
     /// Returns (tokens reused, tokens processed).
-    pub fn prepare(&mut self, ids: &[u32]) -> (usize, usize) { let (reused, read, _) = self.prepare_part(ids, usize::MAX); (reused, read) }
+    pub fn prepare(&mut self, ids: &[u32]) -> Result<(usize, usize), String> { let (reused, read, _) = self.prepare_part(ids, usize::MAX)?; Ok((reused, read)) }
     /// The same for about `most` tokens at a time. The last value: whether that was all.
-    fn prepare_part(&mut self, ids: &[u32], most: usize) -> (usize, usize, bool) {
+    fn prepare_part(&mut self, ids: &[u32], most: usize) -> Result<(usize, usize, bool), String> {
         let want = ids.len() - 1;
         let same = self.tokens.iter().zip(ids).take_while(|(a, b)| a == b).count().min(want);
         if self.tokens.len() > same { self.go_back(same); }
@@ -2216,7 +2221,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         self.progress_cache = reused;
         self.report_progress();
         let rest = &ids[reused..want];
-        for (at, p) in self.pictures.clone() { if at < want && at + p.tokens() > reused && p.seen().is_none() && !self.cancel.load(Relaxed) { self.read_picture(&p); } }
+        for (at, p) in self.pictures.clone() { if at < want && at + p.tokens() > reused && p.seen().is_none() && !self.cancel.load(Relaxed) { self.read_picture(&p)?; } }
         // what will be missing in the next prompt is read after the checkpoint, together with the last token, when the answer begins
         let (stays, passes) = rest.split_at((ids.len() - self.passing.min(ids.len())).clamp(reused, want) - reused);
         if self.pictures.is_empty() && stays.len() > most.saturating_add(most / 4) {
@@ -2224,7 +2229,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
             // also where no other chat is expected to branch off: the same text may come again with another ending
             let base = self.splits.contains(&self.tokens.len());
             if base || self.complete() { self.mark(base); }
-            return (reused, self.tokens.len() - reused, false);
+            return Ok((reused, self.tokens.len() - reused, false));
         }
         self.passing = 0;
         if stays.len() <= 4 && stays.iter().all(|&t| word(t) == t) { let next = (want + 1).min(self.limit()); self.fit_kv(next); if !stays.is_empty() { self.feed(stays, 1, None); } } else { self.ending = true; self.prefill(stays, None); self.ending = false; }
@@ -2232,7 +2237,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         self.mark(false);
         debug_assert!(passes.len() < 2);
         self.lead = passes.first().copied();
-        (reused, rest.len(), true)
+        Ok((reused, rest.len(), true))
     }
     /// Back to the newest checkpoint that is not after `same`.
     fn go_back(&mut self, same: usize) {
@@ -2270,17 +2275,18 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
             let kv = if self.win > 0 { self.win * self.kvkvb + blocks * self.kv_idxb + 2 * blocks.saturating_sub(self.win) * self.kv_stage } else { blocks * self.kvb };
             if Eyes::room(p) + kv + self.sizes.at(self.fewest()) > self.arena_len { return Err("this picture needs more VRAM than this graphics card can spare: send a smaller one".into()); }
         }
-        if self.eyes.is_none() { self.eyes = Some(Eyes::load(file.ok_or("there is no picture reader")?)?); }
+        if self.eyes.is_none() { self.eyes = Some(Eyes::load_with(file.ok_or("there is no picture reader")?, self.opt.eyes_memory)?); }
         Ok(())
     }
     /// Some experts give way while the picture is read; reading the prompt right after brings them back.
-    fn read_picture(&mut self, p: &Picture) {
+    fn read_picture(&mut self, p: &Picture) -> Result<(), String> {
         let (pos, size) = (self.tokens.len(), Eyes::room(p));
         self.main.sync();
         self.room(pos, size);
         let blocks = pos.div_ceil(KV_POS).max(1);
         let at = if self.win > 0 { self.win_base - (blocks * self.kv_idxb + size) as Ptr } else { self.floor() - size as Ptr };
-        self.eyes.as_ref().expect("open_eyes comes first").read(p, at, self.main, self.copy, &self.ferry);
+        self.eyes.as_mut().expect("open_eyes comes first").read(p, at, self.main, self.copy, &self.ferry)?;
+        Ok(())
     }
     /// Keeps a checkpoint at this position of the next prompt: a point where other conversations are likely to branch off.
     pub fn split_at(&mut self, pos: usize) { if pos >= 1024 { self.splits.push(pos); } }
@@ -2971,7 +2977,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
 }
 
 impl crate::run::Engine for Engine {
-    fn prepare(&mut self, ids: &[u32]) -> (usize, usize) { Engine::prepare(self, ids) }
+    fn prepare(&mut self, ids: &[u32]) -> Result<(usize, usize), String> { Engine::prepare(self, ids) }
     fn generate(&mut self, first: u32, max: usize, sp: &Sampling, rules: Option<&mut Rules>, f: &mut dyn FnMut(u32) -> bool) { Engine::generate(self, first, max, sp, rules, f) }
     fn feed(&mut self, ids: &[u32], n: usize, logits: Option<&mut dyn FnMut(&[f32])>) { Engine::feed(self, ids, n, logits) }
     fn prefill(&mut self, ids: &[u32]) { Engine::prefill(self, ids, None) }
@@ -3018,10 +3024,10 @@ impl crate::run::Engine for Engine {
     fn seat(&mut self, ids: &[u32], pictures: &[(usize, Arc<Picture>)], busy: &[usize]) -> Option<(usize, bool)> { Engine::seat(self, ids, pictures, busy) }
     fn settle(&mut self, busy: &[usize]) -> Vec<usize> { Engine::settle(self, busy) }
     fn select(&mut self, slot: usize) { Engine::select(self, slot) }
-    fn read(&mut self, ids: &[u32], most: usize) -> (usize, usize, bool) {
-        let r = self.prepare_part(ids, most);
+    fn read(&mut self, ids: &[u32], most: usize) -> Result<(usize, usize, bool), String> {
+        let r = self.prepare_part(ids, most)?;
         if r.2 { self.chats[self.cur].goal = 0; }
-        r
+        Ok(r)
     }
     fn begin(&mut self, first: u32, max: usize, sp: &Sampling) { self.chats[self.cur].answer = Some(Writing::new(first, max, sp)); }
     fn write(&mut self, pens: &mut [Pen]) { Engine::write(self, pens) }

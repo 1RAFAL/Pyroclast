@@ -362,6 +362,14 @@ impl Event {
     pub fn free(self) { ck(unsafe { (api().hipEventDestroy)(self.0) }, "hipEventDestroy"); }
     pub fn wait(&self) { ck(unsafe { (api().hipEventSynchronize)(self.0) }, "hipEventSynchronize"); }
 }
+/// A set of events freed when it goes out of scope, also on an error.
+pub struct Events<const N: usize>(pub [Event; N]);
+impl<const N: usize> Events<N> {
+    pub fn new() -> Self { Events(std::array::from_fn(|_| Event::new())) }
+}
+impl<const N: usize> Drop for Events<N> {
+    fn drop(&mut self) { for e in self.0 { e.free(); } }
+}
 
 /// An event that is recorded again and again while others still wait for it. On Linux several take turns, so that none is recorded again
 /// while it is pending and `record` does not have to wait; on Windows it is a single one.
