@@ -125,16 +125,24 @@ mod tests {
         let xs: Vec<Vec<f32>> = (0..5).map(|_| (0..L).map(|_| (rnd() % 20001) as f32 / 1000.0 - 10.0).collect()).collect();
         let s = unsafe { p.add(W_NIB) };
         let run = |wide: bool| unsafe {
-            let (mut one, mut many, mut out) = (vec![0f32; I], vec![vec![0f32; I]; 5], vec![0f32; L]);
+            let (mut one, mut many, mut out) = (vec![0f32; I], vec![0f32; I], vec![0f32; L]);
             let mut v = odd_numbers();
-            let (lat, to): (Vec<_>, Vec<_>) = (xs.iter().map(|x| x.as_ptr()).collect(), many.iter_mut().map(|y| y.as_mut_ptr()).collect());
             let n = v.len();
-            if wide { avx512::gemv::<24>(p, s, xs[0].as_ptr(), 0, I, one.as_mut_ptr()); avx512::act(v.as_mut_ptr(), n); avx512::gemm::<24>(p, s, &lat, I, &to); }
-            else { avx2::gemv::<24>(p, s, xs[0].as_ptr(), 0, I, one.as_mut_ptr()); avx2::act(v.as_mut_ptr(), n); avx2::gemm::<24>(p, s, &lat, I, &to); }
+            if wide { avx512::gemv::<24>(p, s, xs[0].as_ptr(), 0, I, one.as_mut_ptr()); avx512::act(v.as_mut_ptr(), n); }
+            else { avx2::gemv::<24>(p, s, xs[0].as_ptr(), 0, I, one.as_mut_ptr()); avx2::act(v.as_mut_ptr(), n); }
+            // One token uses gemm1; 2, 3, 4 and 5 cover even pairs, an odd last token and the duplicated-last-token path.
+            for tokens in 1..=5 {
+                let xs = &xs[..tokens];
+                let lat: Vec<*const f32> = xs.iter().map(|x| x.as_ptr()).collect();
+                let mut got = vec![vec![0f32; I]; tokens];
+                let to: Vec<*mut f32> = got.iter_mut().map(|y| y.as_mut_ptr()).collect();
+                if wide { avx512::gemm::<24>(p, s, &lat, I, &to); } else { avx2::gemm::<24>(p, s, &lat, I, &to); }
+                for y in got { many.extend(y); }
+            }
             let mut mid = one.clone();
             for (i, m) in mid.iter_mut().enumerate() { *m = if i % 6 == 0 || i / 32 == 9 { m.abs() } else { 0.0 }; }
             for q in 0..PIECES { if wide { avx512::layer2(p, mid.as_ptr(), q, out.as_mut_ptr()) } else { avx2::layer2(p, mid.as_ptr(), q, out.as_mut_ptr()) } }
-            (one, many.concat(), v, out)
+            (one, many, v, out)
         };
         let (a, b) = (run(true), run(false));
         assert!(a.0.iter().chain(&a.1).chain(&a.3).all(|x| x.is_finite()) && a.3.iter().any(|&x| x != 0.0));
