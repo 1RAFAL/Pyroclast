@@ -330,6 +330,31 @@ impl QwenCall {
 }
 
 #[derive(Clone, Copy, PartialEq)]
+enum GemmaStage { Header, Object, Value, String, Nested, PlainString, Scalar, AfterValue, AfterObject }
+
+/// A Gemma call being written as JSON fragments. MARK-delimited strings stream
+/// directly; nested and plain values use the whole reader at their boundary.
+struct GemmaCall {
+    stage: GemmaStage,
+    buf: String,
+    value: String,
+    sent: usize,
+    name: Option<String>,
+    need_open: Option<String>,
+    started: bool,
+    first_param: bool,
+    key: String,
+    forced: bool,
+    done: bool,
+}
+
+impl GemmaCall {
+    fn new(buf: String) -> GemmaCall { GemmaCall { stage: GemmaStage::Header, buf, value: String::new(), sent: 0, name: None, need_open: None, started: false, first_param: true, key: String::new(), forced: false, done: false } }
+    fn forced(buf: String) -> GemmaCall { GemmaCall { forced: true, ..GemmaCall::new(buf) } }
+    fn reset(&mut self) { *self = GemmaCall::new(String::new()); }
+}
+
+#[derive(Clone, Copy, PartialEq)]
 enum DeepStage { BeforeInvoke, InvokeName, AfterInvoke, ParamName, Value, Junk }
 
 const DEEP_OPEN: &str = "<｜DSML｜ invoke name=\"";
@@ -377,6 +402,7 @@ pub struct Answer { mode: Mode, bytes: Vec<u8>, held: String, name: String, args
     deep_streamed: bool, /// a DeepSeek fragment has gone out, so no whole-call fallback
     deep: bool, /// an answer of DeepSeek
     gemma: bool, /// an answer of Gemma
+    gemma_call: Option<GemmaCall>, /// the Gemma call being written, if any
     fresh: bool, /// nothing but white space since the thoughts or the last call
     /// the model ended the answer itself
     pub ended: bool }
@@ -384,7 +410,7 @@ pub struct Answer { mode: Mode, bytes: Vec<u8>, held: String, name: String, args
 impl Answer {
     pub fn new(start: &Start, stops: Vec<String>, one_call: bool, tools: Vec<String>) -> Answer {
         let (mode, name) = match start { Start::Text => (Mode::Text, String::new()), Start::ToolName => (Mode::Name, String::new()), Start::ToolArgs(n) => (Mode::Args, n.clone()) };
-        Answer { mode, bytes: vec![], held: String::new(), name, args: String::new(), stops, one_call, tools, calls: 0, qwen: None, muse: None, muse_call: None, tekken_call: None, qwen_call: None, deep_call: None, deep_streamed: false, deep: false, gemma: false, fresh: false, ended: false }
+        Answer { mode, bytes: vec![], held: String::new(), name, args: String::new(), stops, one_call, tools, calls: 0, qwen: None, muse: None, muse_call: None, tekken_call: None, qwen_call: None, deep_call: None, deep_streamed: false, deep: false, gemma: false, gemma_call: None, fresh: false, ended: false }
     }
     /// An answer of Qwen4. `think`: it begins in the middle of a thought.
     pub fn qwen(start: &Start, stops: Vec<String>, one_call: bool, tools: Vec<String>, schemas: Vec<(String, J)>, think: bool) -> Answer {
@@ -407,20 +433,24 @@ impl Answer {
     }
     /// An answer of Gemma. `think`: it begins in the middle of a thought.
     pub fn gemma(start: &Start, stops: Vec<String>, one_call: bool, tools: Vec<String>, schemas: Vec<(String, J)>, think: bool) -> Answer {
-        Answer { args: crate::gemma::chat::begin(start), gemma: true, ..Answer::qwen(start, stops, one_call, tools, schemas, think) }
+        let args = crate::gemma::chat::begin(start);
+        let call = match start { Start::ToolArgs(_) => GemmaCall::forced(args.clone()), _ => GemmaCall::new(args.clone()) };
+        Answer { args, gemma: true, gemma_call: Some(call), qwen_call: None, ..Answer::qwen(start, stops, one_call, tools, schemas, think) }
     }
     /// A control token of Gemma. A thought is a channel, whose name stands in its first line.
     fn gemma_token(&mut self, id: u32, out: &mut Vec<Piece>) -> bool {
         use tok::gemma::*;
         if !self.rest(out) { return false; }
         match id {
-            QUOTE => return if self.mode == Mode::Tags { self.args.push(crate::gemma::chat::MARK); true } else { self.add("<|\"|>", out) },
+            QUOTE => return if self.mode == Mode::Tags { self.add(&crate::gemma::chat::MARK.to_string(), out) } else { self.add("<|\"|>", out) },
             CHANNEL => { self.end_call(out, true); self.name.clear(); self.mode = Mode::Name; }
             CHANNEL_END => { self.end_call(out, true); (self.mode, self.fresh) = (Mode::Text, true); }
             CALL => {
                 self.end_call(out, true);
                 if self.one_call && self.calls > 0 { return false; }
                 self.mode = Mode::Tags;
+                self.args.clear();
+                self.gemma_call = Some(GemmaCall::new(String::new()));
             }
             CALL_END => { self.end_call(out, true); self.fresh = true; }
             // where the results of its calls belong, it waits for them
@@ -549,7 +579,8 @@ impl Answer {
                     self.deep_feed(s, out, false);
                     if self.one_call && self.calls > 0 { self.end_call(out, true); return false; }
                     if s.contains('>') && crate::deepseek::chat::over(&self.args, self.one_call) { self.end_call(out, true); self.fresh = true; return !self.one_call; }
-                } else if self.qwen_answer() && self.mode == Mode::Tags { self.qwen_feed(s, out, false); }
+                } else if self.gemma && self.mode == Mode::Tags { self.gemma_feed(s, out, false); }
+                else if self.qwen_answer() && self.mode == Mode::Tags { self.qwen_feed(s, out, false); }
                 else if self.muse.is_some() && self.mode == Mode::Tags { self.muse_feed(s, out, false); }
             }
             Mode::Id => {}
@@ -1011,7 +1042,245 @@ impl Answer {
         if let Some(c) = &mut self.deep_call { c.reset(); }
     }
 
-    fn qwen_answer(&self) -> bool { self.qwen.is_some() && self.muse.is_none() && !self.deep }
+    fn gemma_open(c: &mut GemmaCall, out: &mut Vec<Piece>) {
+        if let Some(name) = c.need_open.take() {
+            c.started = true;
+            out.push(Piece::CallDelta { name: Some(name), args: "{".into(), end: false });
+        }
+    }
+    /// Read a key without deciding an incomplete key is invalid. The returned
+    /// byte count includes its colon; quoted keys have the whole reader's rules.
+    fn gemma_key(s: &str) -> Result<Option<(String, usize)>, ()> {
+        let mark = crate::gemma::chat::MARK;
+        if s.is_empty() { return Ok(None); }
+        if s.starts_with(mark) {
+            let rest = &s[mark.len_utf8()..];
+            let Some(at) = rest.find(mark) else { return Ok(None) };
+            let key = rest[..at].to_string();
+            let after = &rest[at + mark.len_utf8()..];
+            let ws = after.len() - after.trim_start().len();
+            let after = &after[ws..];
+            if after.is_empty() { return Ok(None); }
+            if !after.starts_with(':') { return Err(()); }
+            return Ok(Some((key, mark.len_utf8() + at + mark.len_utf8() + ws + 1)));
+        }
+        let q = s.chars().next().unwrap();
+        if q == '"' || q == '\'' {
+            let rest = &s[q.len_utf8()..];
+            let Some(at) = rest.find(q) else { return Ok(None) };
+            let key = rest[..at].to_string();
+            let after = &rest[at + q.len_utf8()..];
+            let ws = after.len() - after.trim_start().len();
+            let after = &after[ws..];
+            if after.is_empty() { return Ok(None); }
+            if !after.starts_with(':') { return Err(()); }
+            return Ok(Some((key, q.len_utf8() + at + q.len_utf8() + ws + 1)));
+        }
+        for (i, c) in s.char_indices() {
+            if c == ':' { return Ok(Some((s[..i].trim().to_string(), i + 1))); }
+            if c == '}' || c == mark { return Err(()); }
+        }
+        Ok(None)
+    }
+    /// Feed Gemma's call syntax. `finalizing` is the whole parser's recovery
+    /// case; a cut-off call is left open by `gemma_flush` instead.
+    fn gemma_feed(&mut self, s: &str, out: &mut Vec<Piece>, finalizing: bool) {
+        if let Some(c) = &mut self.gemma_call {
+            if c.done { return; }
+            if matches!(c.stage, GemmaStage::Nested | GemmaStage::PlainString) { c.value.push_str(s); } else { c.buf.push_str(s); }
+        }
+        loop {
+            let Some(c) = &mut self.gemma_call else { return };
+            if c.done { return; }
+            match c.stage {
+                GemmaStage::Header => {
+                    let Some(at) = c.buf.find('{') else { return };
+                    let raw_name = c.buf[..at].trim();
+                    let name = raw_name.strip_prefix("call:").unwrap_or(raw_name).trim().to_string();
+                    if name.is_empty() { c.done = true; return; }
+                    c.buf.drain(..at + 1);
+                    c.name = Some(name.clone());
+                    c.need_open = Some(name);
+                    c.first_param = true;
+                    c.stage = GemmaStage::Object;
+                }
+                GemmaStage::Object => {
+                    let ws = c.buf.len() - c.buf.trim_start().len();
+                    if ws > 0 { c.buf.drain(..ws); }
+                    if c.buf.is_empty() { return; }
+                    if c.buf.starts_with('}') {
+                        Self::gemma_open(c, out);
+                        c.buf.drain(..1);
+                        c.stage = GemmaStage::AfterObject;
+                        continue;
+                    }
+                    match Self::gemma_key(&c.buf) {
+                        Ok(Some((key, used))) => {
+                            c.buf.drain(..used);
+                            Self::gemma_open(c, out);
+                            let head = format!("{}{}: ", if c.first_param { "" } else { ", " }, crate::json::q(&key));
+                            c.first_param = false;
+                            c.key = key;
+                            out.push(Piece::CallDelta { name: None, args: head, end: false });
+                            c.stage = GemmaStage::Value;
+                        }
+                        Ok(None) => return,
+                        Err(()) => { c.done = true; return; }
+                    }
+                }
+                GemmaStage::Value => {
+                    let ws = c.buf.len() - c.buf.trim_start().len();
+                    if ws > 0 { c.buf.drain(..ws); }
+                    if c.buf.is_empty() { return; }
+                    if c.buf.starts_with(crate::gemma::chat::MARK) {
+                        c.buf.drain(..crate::gemma::chat::MARK.len_utf8());
+                        out.push(Piece::CallDelta { name: None, args: "\"".into(), end: false });
+                        c.stage = GemmaStage::String;
+                    } else if c.buf.starts_with('{') || c.buf.starts_with('[') {
+                        c.value = std::mem::take(&mut c.buf);
+                        c.stage = GemmaStage::Nested;
+                    } else {
+                        let schema = c.name.as_deref().and_then(|n| self.qwen.as_deref().and_then(|q| q.iter().find(|t| t.0 == n).map(|t| &t.1)));
+                        let root = schema.unwrap_or(&J::Null);
+                        let property = schema.and_then(|s| s.get("properties")).and_then(|p| p.get(&c.key));
+                        let kinds = property.map_or(vec![], |p| crate::qwen4::chat::kinds(p, root, 0));
+                        if kinds.len() == 1 && kinds[0] == "string" {
+                            c.value = std::mem::take(&mut c.buf);
+                            c.sent = 0;
+                            out.push(Piece::CallDelta { name: None, args: "\"".into(), end: false });
+                            c.stage = GemmaStage::PlainString;
+                        } else {
+                            c.stage = GemmaStage::Scalar;
+                        }
+                    }
+                }
+                GemmaStage::String => {
+                    let mark = crate::gemma::chat::MARK;
+                    if let Some(at) = c.buf.find(mark) {
+                        let content = c.buf[..at].to_string();
+                        c.buf.drain(..at + mark.len_utf8());
+                        if !content.is_empty() { out.push(Piece::CallDelta { name: None, args: Self::escaped(&content), end: false }); }
+                        out.push(Piece::CallDelta { name: None, args: "\"".into(), end: false });
+                        c.stage = GemmaStage::AfterValue;
+                    } else {
+                        let content = std::mem::take(&mut c.buf);
+                        if !content.is_empty() { out.push(Piece::CallDelta { name: None, args: Self::escaped(&content), end: false }); }
+                        return;
+                    }
+                }
+                GemmaStage::Nested => {
+                    let ready = finalizing || s.contains(['}', ']']) || c.value.chars().last().is_some_and(|c| matches!(c, '}' | ']'));
+                    if !ready { return; }
+                    let raw = std::mem::take(&mut c.value);
+                    let schema = c.name.as_deref().and_then(|n| self.qwen.as_deref().and_then(|q| q.iter().find(|t| t.0 == n).map(|t| &t.1)));
+                    let root = schema.unwrap_or(&J::Null);
+                    let property = schema.and_then(|s| s.get("properties")).and_then(|p| p.get(&c.key));
+                    if let Some((v, used)) = crate::gemma::chat::parse_value_prefix(&raw, property, root) {
+                        c.buf = raw[used..].to_string();
+                        out.push(Piece::CallDelta { name: None, args: v.python(), end: false });
+                        c.stage = GemmaStage::AfterValue;
+                    } else {
+                        c.value = raw;
+                        return;
+                    }
+                }
+                GemmaStage::PlainString => {
+                    let (at, start, trimmed_end, empty) = {
+                        let at = c.value.find([',', '}', ']']);
+                        let raw = &c.value[..at.unwrap_or(c.value.len())];
+                        (at, c.value.len() - c.value.trim_start().len(), raw.trim_end().len(), at.is_some() && raw.trim().is_empty())
+                    };
+                    if empty { c.done = true; return; }
+                    if c.sent < start { c.sent = start; }
+                    if trimmed_end > c.sent {
+                        let content = c.value[c.sent..trimmed_end].to_string();
+                        out.push(Piece::CallDelta { name: None, args: Self::escaped(&content), end: false });
+                        c.sent = trimmed_end;
+                    }
+                    if let Some(at) = at {
+                        c.buf = c.value[at..].to_string();
+                        c.value.clear();
+                        c.sent = 0;
+                        out.push(Piece::CallDelta { name: None, args: "\"".into(), end: false });
+                        c.stage = GemmaStage::AfterValue;
+                    } else {
+                        return;
+                    }
+                }
+                GemmaStage::Scalar => {
+                    if !c.buf.contains([',', '}', ']']) { return; }
+                    let raw = std::mem::take(&mut c.buf);
+                    let schema = c.name.as_deref().and_then(|n| self.qwen.as_deref().and_then(|q| q.iter().find(|t| t.0 == n).map(|t| &t.1)));
+                    let root = schema.unwrap_or(&J::Null);
+                    let property = schema.and_then(|s| s.get("properties")).and_then(|p| p.get(&c.key));
+                    if let Some((v, used)) = crate::gemma::chat::parse_value_prefix(&raw, property, root) {
+                        c.buf = raw[used..].to_string();
+                        out.push(Piece::CallDelta { name: None, args: v.python(), end: false });
+                        c.stage = GemmaStage::AfterValue;
+                    } else {
+                        c.buf = raw;
+                        c.done = true;
+                        return;
+                    }
+                }
+                GemmaStage::AfterValue => {
+                    let ws = c.buf.len() - c.buf.trim_start().len();
+                    if ws > 0 { c.buf.drain(..ws); }
+                    if c.buf.is_empty() { return; }
+                    if c.buf.starts_with(',') {
+                        c.buf.drain(..1);
+                        c.stage = GemmaStage::Object;
+                    } else if c.buf.starts_with('}') {
+                        c.buf.drain(..1);
+                        c.stage = GemmaStage::AfterObject;
+                    } else {
+                        c.done = true;
+                        return;
+                    }
+                }
+                GemmaStage::AfterObject => { c.buf.clear(); return; }
+            }
+        }
+    }
+    fn gemma_close(&mut self, out: &mut Vec<Piece>) {
+        let Some(c) = &mut self.gemma_call else { return };
+        if c.done || c.stage != GemmaStage::AfterObject || !c.started { return; }
+        c.done = true;
+        self.calls += 1;
+        out.push(Piece::CallDelta { name: None, args: "}".into(), end: true });
+    }
+    /// Finish a Gemma call. With no fragment sent, retain the whole-call
+    /// fallback; a cut-off streamed call stays open.
+    fn gemma_flush(&mut self, out: &mut Vec<Piece>, whole: bool, raw: &str) {
+        if self.gemma_call.as_ref().is_some_and(|c| c.done && c.stage == GemmaStage::AfterObject && c.started) {
+            if let Some(c) = &mut self.gemma_call { c.reset(); }
+            return;
+        }
+        if whole {
+            self.gemma_feed("", out, true);
+            let empty = self.gemma_call.as_ref().is_some_and(|c| c.forced && !c.started && c.stage == GemmaStage::Object && c.first_param && c.buf.trim().is_empty());
+            if empty {
+                let c = self.gemma_call.as_mut().unwrap();
+                Self::gemma_open(c, out);
+                c.buf.clear();
+                c.stage = GemmaStage::AfterObject;
+            }
+        } else {
+            self.gemma_feed("", out, false);
+        }
+        // A complete root object is valid even without CALL_END; an unfinished
+        // object remains open when the answer was cut off.
+        if self.gemma_call.as_ref().is_some_and(|c| c.stage == GemmaStage::AfterObject && c.started && !c.done) { self.gemma_close(out); }
+        if self.gemma_call.as_ref().is_some_and(|c| !c.started) {
+            if let Some((name, args)) = crate::gemma::chat::call(raw, self.qwen.as_deref().unwrap_or(&[]), whole) {
+                self.calls += 1;
+                out.push(Piece::Call { name, args });
+            }
+        }
+        if let Some(c) = &mut self.gemma_call { c.reset(); }
+    }
+
+    fn qwen_answer(&self) -> bool { self.qwen.is_some() && self.muse.is_none() && !self.deep && !self.gemma }
     fn qwen_open(&mut self, out: &mut Vec<Piece>) {
         if let Some(name) = self.qwen_call.as_mut().and_then(|c| c.need_open.take()) {
             if let Some(c) = &mut self.qwen_call { c.started = true; }
@@ -1236,7 +1505,7 @@ impl Answer {
     }
 
     /// Whether this is the plain Tekken answer parser, rather than another family's tagged parser.
-    fn tekken_answer(&self) -> bool { self.qwen.is_none() && self.muse.is_none() && !self.deep }
+    fn tekken_answer(&self) -> bool { self.qwen.is_none() && self.muse.is_none() && !self.deep && !self.gemma }
     /// The name is complete at ARGS. Keep any thought before it until a fragment is actually sent.
     fn open_tekken(&mut self) {
         if !self.tekken_answer() || self.mode != Mode::Args || self.tekken_call.is_some() { return; }
@@ -1327,6 +1596,7 @@ impl Answer {
                 return;
             }
             let raw = std::mem::take(&mut self.args);
+            if self.gemma { self.gemma_flush(out, whole, &raw); return; }
             if self.qwen_answer() {
                 self.qwen_flush(out, whole, &raw);
                 return;
@@ -1335,7 +1605,6 @@ impl Answer {
                 self.deep_flush(out, whole, &raw);
                 return;
             }
-            if self.gemma { if let Some((name, args)) = crate::gemma::chat::call(&raw, self.qwen.as_deref().unwrap_or(&[]), whole) { self.calls += 1; out.push(Piece::Call { name, args }); } return; }
             if let Some((name, args)) = crate::qwen4::chat::call(&raw, self.qwen.as_deref().unwrap_or(&[]), whole) { self.calls += 1; out.push(Piece::Call { name, args }); }
             return;
         }
@@ -1410,6 +1679,22 @@ mod tests {
         }
         true
     }
+    /// Feed Gemma text with `~` standing for its QUOTE/MARK token.
+    fn gemma_feed(a: &mut Answer, raw: &str, p: &mut Vec<Piece>, chunk: usize) -> bool {
+        let mut rest = raw;
+        while let Some(at) = rest.find('~') {
+            for b in rest[..at].as_bytes().chunks(chunk) {
+                if !a.token(T, b, false, p) { return false; }
+            }
+            if !a.token(tok::gemma::QUOTE, b"", true, p) { return false; }
+            rest = &rest[at + 1..];
+        }
+        for b in rest.as_bytes().chunks(chunk) {
+            if !a.token(T, b, false, p) { return false; }
+        }
+        true
+    }
+
     /// Join fragments for assertions about the old whole-call result.
     fn joined(p: Vec<Piece>) -> Vec<Piece> {
         let mut out = vec![];
@@ -1444,15 +1729,174 @@ mod tests {
         // an empty thought, then a call, after which it waits for the result
         let mut a = of(false);
         let (p, on) = go(&mut a, &[(CHANNEL, ""), (T, "thought\n"), (CHANNEL_END, ""), (T, "Look."), (CALL, ""), (T, "call:f{a:"), (QUOTE, ""), (T, "x, }"), (QUOTE, ""), (T, ",n:2}"), (CALL_END, ""), (RESULT, "")]);
-        assert_eq!((p, on, a.ended, a.calls), (vec![tx("Look."), Piece::Call { name: "f".into(), args: r#"{"a": "x, }", "n": 2}"#.into() }], false, true, 1));
+        assert_eq!((joined(p), on, a.ended, a.calls), (vec![tx("Look."), Piece::Call { name: "f".into(), args: r#"{"a": "x, }", "n": 2}"#.into() }], false, true, 1));
         // the prompt may have begun the thought already; one that is cut off is still a thought, a call that is cut off is none
         let mut a = of(true);
         assert_eq!(go(&mut a, &[(T, "on it"), (CHANNEL_END, ""), (T, "a STOP b")]), (vec![th("on it"), tx("a ")], false));
         let mut a = of(true);
         let (mut p, _) = go(&mut a, &[(T, "x"), (CHANNEL_END, ""), (CALL, ""), (T, "call:f{a:"), (QUOTE, ""), (T, "un")]);
         a.finish(&mut p);
-        assert_eq!((p, a.calls), (vec![th("x")], 0));
+        assert!(p.contains(&th("x")));
+        assert!(p.iter().any(|x| matches!(x, Piece::CallDelta { .. })));
+        assert!(!p.iter().any(|x| matches!(x, Piece::CallDelta { end: true, .. })));
+        assert_eq!(a.calls, 0);
     }
+    #[test] fn gemma_streams_calls() {
+        use tok::gemma::*;
+        let schemas = vec![("f".to_string(), J::parse(r#"{"properties":{"path":{"type":"string"},"n":{"type":"integer"},"on":{"type":"boolean"},"tags":{"type":"array"},"who":{"type":"object","properties":{"k":{"type":"string"}}}}}"#).unwrap())];
+        let raw = "call:f{path:~a·b~,n:12,on:true,tags:[1,~a~],who:{k:~v~}}";
+        let whole = raw.replace('~', &crate::gemma::chat::MARK.to_string());
+        let (name, args) = crate::gemma::chat::call(&whole, &schemas, true).unwrap();
+        let mut a = Answer::gemma(&Start::Text, vec![], false, vec!["f".into()], schemas, false);
+        let mut p = vec![];
+        assert!(a.token(CALL, b"", true, &mut p));
+        let split = raw.find("a·b").unwrap() + "a·b".len();
+        assert!(gemma_feed(&mut a, &raw[..split], &mut p, 1));
+        assert!(p.iter().any(|x| matches!(x, Piece::CallDelta { .. })));
+        assert!(!p.iter().any(|x| matches!(x, Piece::CallDelta { end: true, .. })));
+        assert!(gemma_feed(&mut a, &raw[split..], &mut p, 1));
+        assert!(a.token(CALL_END, b"", true, &mut p));
+        assert_eq!(joined(p), vec![Piece::Call { name, args }]);
+        assert_eq!(a.calls, 1);
+    }
+    #[test] fn gemma_streaming_matches_whole_parser() {
+        use tok::gemma::*;
+        let schemas = vec![("f".to_string(), J::parse(r#"{"properties":{"path":{"type":"string"},"n":{"type":"integer"},"on":{"type":"boolean"},"off":{"type":"boolean"},"no":{"type":"null"},"x":{"type":"number"},"list":{"type":"array"},"deep":{"type":"object","properties":{"s":{"type":"string"}}}}}"#).unwrap())];
+        let check = |raw: &str| {
+            let whole = raw.replace('~', &crate::gemma::chat::MARK.to_string());
+            let (name, args) = crate::gemma::chat::call(&whole, &schemas, true).unwrap();
+            for chunk in [1, 3, 7] {
+                let mut a = Answer::gemma(&Start::Text, vec![], false, vec!["f".into()], schemas.clone(), false);
+                let mut p = vec![];
+                assert!(a.token(CALL, b"", true, &mut p));
+                assert!(gemma_feed(&mut a, raw, &mut p, chunk), "{raw:?} in {chunk}-byte chunks");
+                assert!(a.token(CALL_END, b"", true, &mut p));
+                assert_eq!(joined(p), vec![Piece::Call { name: name.clone(), args: args.clone() }], "{raw:?} in {chunk}-byte chunks");
+            }
+        };
+        for raw in [
+            "call:f{}",
+            "call:f{path:~a, {b}: \"c\"~,n:12}",
+            "call:f{on:true,off:false,no:null,x:-1.5e3}",
+            "call:f{list:[1,~a~,[],{k:~v~}],deep:{s:12}}",
+            "call:f{ ~a b~: ~x~, \"c\":1, 'd':2 }",
+            "call:f{path:plain/text.rs}",
+            "call:f{path:  plain · text  }",
+            "call:f{path:~~}",
+            "call:f{,a:1}",
+            "call:f{a:1,,b:2}",
+        ] { check(raw); }
+    }
+    #[test] fn gemma_duplicate_forced_and_one_call() {
+        use tok::gemma::*;
+        let schemas = vec![("f".to_string(), J::parse(r#"{"properties":{"path":{"type":"string"},"n":{"type":"integer"}}}"#).unwrap())];
+        let raw = "call:f{n:1,n:2}";
+        let mut a = Answer::gemma(&Start::Text, vec![], false, vec!["f".into()], schemas.clone(), false);
+        let mut p = vec![];
+        assert!(a.token(CALL, b"", true, &mut p));
+        assert!(gemma_feed(&mut a, raw, &mut p, 2));
+        assert!(a.token(CALL_END, b"", true, &mut p));
+        assert_eq!(joined(p), vec![Piece::Call { name: "f".into(), args: "{\"n\": 1, \"n\": 2}".into() }]);
+        let whole = raw.replace('~', &crate::gemma::chat::MARK.to_string());
+        assert_eq!(crate::gemma::chat::call(&whole, &schemas, true).unwrap().1, "{\"n\": 2}");
+        // A forced call with no argument tokens still produces an empty object.
+        let mut a = Answer::gemma(&Start::ToolArgs("f".into()), vec![], false, vec!["f".into()], schemas.clone(), false);
+        let mut p = vec![];
+        assert!(a.token(CALL_END, b"", true, &mut p));
+        assert_eq!(joined(p), vec![Piece::Call { name: "f".into(), args: "{}".into() }]);
+        assert_eq!(a.calls, 1);
+        // A cut-off forced call that has sent fragments stays open.
+        let mut a = Answer::gemma(&Start::ToolArgs("f".into()), vec![], false, vec!["f".into()], schemas.clone(), false);
+        let mut p = vec![];
+        assert!(gemma_feed(&mut a, "path:~unfin", &mut p, 2));
+        assert!(p.iter().any(|x| matches!(x, Piece::CallDelta { .. })));
+        a.finish(&mut p);
+        assert!(!p.iter().any(|x| matches!(x, Piece::CallDelta { end: true, .. })));
+        assert_eq!(a.calls, 0);
+        // one_call stops at the first Gemma call.
+        let mut a = Answer::gemma(&Start::Text, vec![], true, vec!["f".into()], schemas, false);
+        let mut p = vec![];
+        assert!(a.token(CALL, b"", true, &mut p));
+        assert!(gemma_feed(&mut a, "call:f{}", &mut p, 2));
+        assert!(a.token(CALL_END, b"", true, &mut p));
+        assert!(!a.token(CALL, b"", true, &mut p));
+        assert_eq!(joined(p), vec![Piece::Call { name: "f".into(), args: "{}".into() }]);
+        assert_eq!(a.calls, 1);
+    }
+
+    #[test] fn gemma_finish_forced_name_and_multiple_calls() {
+        use tok::gemma::*;
+        let schemas = vec![("f".to_string(), J::parse(r#"{"properties":{"n":{"type":"integer"}}}"#).unwrap())];
+        // A complete root object is valid on finish even without CALL_END.
+        let mut a = Answer::gemma(&Start::Text, vec![], false, vec!["f".into()], schemas.clone(), false);
+        let mut p = vec![];
+        assert!(a.token(CALL, b"", true, &mut p));
+        assert!(gemma_feed(&mut a, "call:f{n:3}", &mut p, 2));
+        a.finish(&mut p);
+        assert_eq!(joined(p), vec![Piece::Call { name: "f".into(), args: "{\"n\": 3}".into() }]);
+        assert_eq!(a.calls, 1);
+        // ToolName starts with call: already in the raw record.
+        let mut a = Answer::gemma(&Start::ToolName, vec![], false, vec!["f".into()], schemas.clone(), false);
+        let mut p = vec![];
+        assert!(gemma_feed(&mut a, "f{n:4}", &mut p, 2));
+        assert!(a.token(CALL_END, b"", true, &mut p));
+        assert_eq!(joined(p), vec![Piece::Call { name: "f".into(), args: "{\"n\": 4}".into() }]);
+        // Unknown names remain valid and use the whole reader without a schema.
+        let mut a = Answer::gemma(&Start::Text, vec![], false, vec![], vec![], false);
+        let mut p = vec![];
+        assert!(a.token(CALL, b"", true, &mut p));
+        assert!(gemma_feed(&mut a, "call:unknown{x:~a~}", &mut p, 1));
+        assert!(a.token(CALL_END, b"", true, &mut p));
+        assert_eq!(joined(p), vec![Piece::Call { name: "unknown".into(), args: "{\"x\": \"a\"}".into() }]);
+        // Separate CALL tokens allow multiple calls when one_call is false.
+        let mut a = Answer::gemma(&Start::Text, vec![], false, vec!["f".into()], schemas, false);
+        let mut p = vec![];
+        for raw in ["call:f{}", "call:f{n:2}"] {
+            assert!(a.token(CALL, b"", true, &mut p));
+            assert!(gemma_feed(&mut a, raw, &mut p, 2));
+            assert!(a.token(CALL_END, b"", true, &mut p));
+        }
+        assert_eq!(joined(p), vec![Piece::Call { name: "f".into(), args: "{}".into() }, Piece::Call { name: "f".into(), args: "{\"n\": 2}".into() }]);
+        assert_eq!(a.calls, 2);
+    }
+    #[test] fn gemma_plain_string_streams_before_its_close() {
+        use tok::gemma::*;
+        let schemas = vec![("f".to_string(), J::parse(r#"{"properties":{"path":{"type":"string"}}}"#).unwrap())];
+        let mut a = Answer::gemma(&Start::ToolArgs("f".into()), vec![], false, vec!["f".into()], schemas.clone(), false);
+        let mut p = vec![];
+        assert!(gemma_feed(&mut a, "path:plain·text", &mut p, 1));
+        let streamed: String = p.iter().filter_map(|x| if let Piece::CallDelta { args, .. } = x { Some(args.as_str()) } else { None }).collect();
+        assert!(streamed.contains("plain·text"));
+        assert!(!p.iter().any(|x| matches!(x, Piece::CallDelta { end: true, .. })));
+        assert!(gemma_feed(&mut a, "}", &mut p, 1));
+        assert!(a.token(CALL_END, b"", true, &mut p));
+        let whole = "call:f{path:plain·text}";
+        let (_, args) = crate::gemma::chat::call(whole, &schemas, true).unwrap();
+        assert_eq!(joined(p), vec![Piece::Call { name: "f".into(), args }]);
+    }
+
+    #[test] fn gemma_malformed_recovery_does_not_duplicate_fallback() {
+        use tok::gemma::*;
+        let schemas = vec![("f".to_string(), J::parse(r#"{"properties":{"path":{"type":"string"}}}"#).unwrap())];
+        // Before any fragment, retain the whole parser's raw recovery.
+        let mut a = Answer::gemma(&Start::Text, vec![], false, vec!["f".into()], schemas.clone(), false);
+        let mut p = vec![];
+        assert!(a.token(CALL, b"", true, &mut p));
+        assert!(gemma_feed(&mut a, "call:f{pa", &mut p, 2));
+        assert!(a.token(CALL_END, b"", true, &mut p));
+        assert_eq!(joined(p), vec![Piece::Call { name: "f".into(), args: "{pa".into() }]);
+        assert_eq!(a.calls, 1);
+        // After fragments, never append a second whole call or close a partial one.
+        let mut a = Answer::gemma(&Start::Text, vec![], false, vec!["f".into()], schemas, false);
+        let mut p = vec![];
+        assert!(a.token(CALL, b"", true, &mut p));
+        assert!(gemma_feed(&mut a, "call:f{path:~unfin", &mut p, 2));
+        assert!(a.token(CALL_END, b"", true, &mut p));
+        assert!(!p.iter().any(|x| matches!(x, Piece::Call { .. })));
+        assert!(!p.iter().any(|x| matches!(x, Piece::CallDelta { end: true, .. })));
+        assert_eq!(a.calls, 0);
+    }
+
     #[test] fn calls_and_thoughts() {
         let mut a = Answer::new(&Start::Text, vec![], false, vec![]);
         let (p, go) = run(&mut a, &[(tok::THINK, b""), (T, b"hm"), (tok::THINK_END, b""), (T, b"Ok."), (tok::CALLS, b""), (T, b"re"), (T, b"ad"), (tok::ARGS, b""), (T, b"{\"a\":"), (T, b" 1}"),
