@@ -201,6 +201,8 @@ impl Engine {
     fn near_next(&mut self, _: &[u32], more: Option<usize>) { self.near.more = more; }
     /// Whether the state has all that the next tokens need.
     fn complete(&self) -> bool { !self.near.holes }
+    /// The newest state inside the chunk of `t` tokens that was just read, and how many tokens before the end it belongs.
+    fn inside(&self, _: usize) -> Option<(usize, Ptr)> { None }
     fn tokens_after(&self, _: usize) -> usize { self.near.after }
     /// Begins to fetch the rows of a chunk: those of the first layer, those of the second.
     fn near_chunk(&self, ids: &[u32]) -> [(Ptr, Arc<Fetched>); 2] {

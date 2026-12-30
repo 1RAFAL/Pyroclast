@@ -351,6 +351,7 @@ pub struct Engine {
     pause: Option<Arc<AtomicBool>>, // several slots: something else wants a turn
     lead: Option<u32>,   // the first of them, which `prepare` leaves for the first pass of `generate`
     splits: Vec<usize>,  // positions of the next prompt to keep a checkpoint at
+    ending: bool,        // the last part of a prompt is being read
     clock: u64,          // counts conversation switches, to find the oldest one
     cancel: Arc<AtomicBool>, // stops a long prompt between two chunks
     /// Optional callback for live prefill progress; `None` disables reporting.
@@ -671,7 +672,7 @@ impl Engine {
         });
         let kv_top = arena + arena_len as Ptr;
         let mut e = Engine {
-            own, habit, fault: None, sizes, lent: 0, k, kt, sk, states, small: sc, look: Lookup::default(), pace: PACE, rest: 0, refused: None, trust: std::array::from_fn(|_| std::array::from_fn(|b| 0.1 + 0.08 * b as f32)), last_h: 0, last_n: 0, last_chunk: false, pairs: 0, main, copy, ferry: Ferry::new(), sc, arena, arena_len, kv_end: arena + arena_len as Ptr, kvb, kvkvb, kv_layer, kv_stage, kv_idxb, stage: 0, win_base: if plan.win > 0 { arena + arena_len as Ptr - (plan.win * kvkvb) as Ptr } else { 0 }, win: plan.win, win_mask: plan.win_mask, first: 0, spill_host, spill_dev, spill_blocks: plan.spill_blocks, spill_src: Relay::new(), spill_dst: Relay::new(), spill_copy: Stream::new(), stage_bufs: [0; 2], stage_ready: [Relay::new(), Relay::new()], stage_free: [Relay::new(), Relay::new()], table, n_slots, state, ring: 0, tokens: vec![], marks: vec![], spare: vec![], parked: vec![], passing: 0, chats: std::iter::once((0, Own::default())).chain(more).zip(shown).map(|((s, o), h)| Chat::new(s, o, kv_top, h)).collect(), cur: 0, ids_at: 0, pays: std::array::from_fn(Pays::new), pause: None, lead: None, splits: vec![], clock: 0, cancel: Arc::new(AtomicBool::new(false)), progress: None, progress_cache: 0,
+            own, habit, fault: None, sizes, lent: 0, k, kt, sk, states, small: sc, look: Lookup::default(), pace: PACE, rest: 0, refused: None, trust: std::array::from_fn(|_| std::array::from_fn(|b| 0.1 + 0.08 * b as f32)), last_h: 0, last_n: 0, last_chunk: false, pairs: 0, main, copy, ferry: Ferry::new(), sc, arena, arena_len, kv_end: arena + arena_len as Ptr, kvb, kvkvb, kv_layer, kv_stage, kv_idxb, stage: 0, win_base: if plan.win > 0 { arena + arena_len as Ptr - (plan.win * kvkvb) as Ptr } else { 0 }, win: plan.win, win_mask: plan.win_mask, first: 0, spill_host, spill_dev, spill_blocks: plan.spill_blocks, spill_src: Relay::new(), spill_dst: Relay::new(), spill_copy: Stream::new(), stage_bufs: [0; 2], stage_ready: [Relay::new(), Relay::new()], stage_free: [Relay::new(), Relay::new()], table, n_slots, state, ring: 0, tokens: vec![], marks: vec![], spare: vec![], parked: vec![], passing: 0, chats: std::iter::once((0, Own::default())).chain(more).zip(shown).map(|((s, o), h)| Chat::new(s, o, kv_top, h)).collect(), cur: 0, ids_at: 0, pays: std::array::from_fn(Pays::new), pause: None, lead: None, splits: vec![], ending: false, clock: 0, cancel: Arc::new(AtomicBool::new(false)), progress: None, progress_cache: 0,
             svc, pool: Pool::new(opt.threads), mails: co((MOE + 1) * VT * MAIL) as _, share: None, replies: co((MOE + 1) * VT * XO * 4) as _, reply_flags: co((MOE + 1) * 64) as _, outs: co(8192) as _,
             step: 0, ev: (0..8).map(|_| Event::new()).collect(), part_done: (0..MAX_PARTS).map(|_| Relay::new()).collect(), belt: vec![], lanes: vec![], leaving: VecDeque::new(), refill: VecDeque::new(), refill_ev: vec![], eager: false, part_ready: (0..MAX_PARTS).map(|_| Relay::new()).collect(), early: vec![], turn: 0, from_ssd: FromSsd { read: vec![0; ALL], ..Default::default() }, coming: vec![], ahead_ready: Relay::new(), ahead_done: Relay::new(), back: Stream::new(), lat_ready: Event::new(), lat_copied: Event::new(),
             h_ids: co(c.max(64) * 4) as _, h_route: co(c * KX * 4) as _, h_wts: co(c * KX * 4) as _, h_lat: co(c * XI * 2) as _, h_on: co(c * KX) as _, h_cpu: co(c * XO * 4) as _,
@@ -2219,11 +2220,13 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         let (stays, passes) = rest.split_at((ids.len() - self.passing.min(ids.len())).clamp(reused, want) - reused);
         if self.pictures.is_empty() && stays.len() > most.saturating_add(most / 4) {
             self.prefill(&stays[..most], None);
-            if self.splits.contains(&self.tokens.len()) { self.mark(true); }
+            // also where no other chat is expected to branch off: the same text may come again with another ending
+            let base = self.splits.contains(&self.tokens.len());
+            if base || self.complete() { self.mark(base); }
             return (reused, self.tokens.len() - reused, false);
         }
         self.passing = 0;
-        if stays.len() <= 4 && stays.iter().all(|&t| word(t) == t) { let next = (want + 1).min(self.limit()); self.fit_kv(next); if !stays.is_empty() { self.feed(stays, 1, None); } } else { self.prefill(stays, None); }
+        if stays.len() <= 4 && stays.iter().all(|&t| word(t) == t) { let next = (want + 1).min(self.limit()); self.fit_kv(next); if !stays.is_empty() { self.feed(stays, 1, None); } } else { self.ending = true; self.prefill(stays, None); self.ending = false; }
         self.splits.clear();
         self.mark(false);
         debug_assert!(passes.len() < 2);
@@ -2451,8 +2454,9 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         self.stage_bufs = [0, 0];
     }
     /// Saves the recurrent state so that a later prompt can branch off here.
-    fn mark(&mut self, base: bool) {
-        let pos = self.tokens.len();
+    fn mark(&mut self, base: bool) { self.mark_at(self.tokens.len(), self.state[self.ring], base) }
+    /// The same with the state after the first `pos` tokens.
+    fn mark_at(&mut self, pos: usize, state: Ptr, base: bool) {
         if pos == 0 || self.marks.last().is_some_and(|m| m.pos >= pos) { return; }
         if self.spare.is_empty() {
             // of the chat that has most of them
@@ -2468,7 +2472,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
             self.spare.push(m.buf);
         }
         let buf = self.spare.pop().unwrap();
-        self.main.copy_d2h(buf, self.state[self.ring], STATE);
+        self.main.copy_d2h(buf, state, STATE);
         self.main.sync();
         self.marks.push(Checkpoint { pos, buf, base });
     }
@@ -2540,6 +2544,8 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
             at += t;
             self.report_progress();
             if at < ids.len() && self.complete() { self.mark(split == Some(t)); }
+            // the end of a prompt is what changes most often: a state shortly before it is still on the card
+            if at == ids.len() && self.ending { if let Some((back, state)) = self.inside(t) { self.mark_at(self.tokens.len() - back, state, false); } }
         }
         self.main.sync();
         self.copy.sync();

@@ -1578,6 +1578,13 @@ impl Engine {
     fn near_over(&mut self) {}
     fn near_next(&mut self, _: &[u32], _: Option<usize>) {}
     fn complete(&self) -> bool { true }
+    /// The newest state inside the chunk of `t` tokens that was just read, and how many tokens before the end it belongs.
+    /// The recurrence leaves one after every SUB tokens, for all layers, until the ring comes round again.
+    fn inside(&self, t: usize) -> Option<(usize, Ptr)> {
+        let subs = t.div_ceil(SUB);
+        let j = (1..subs).rev().find(|j| t - j * SUB >= 64)?;
+        Some((t - j * SUB, self.state[(self.ring + RING - (subs - j)) % RING]))
+    }
     fn tokens_after(&self, t: usize) -> usize { t }
 }
 /// The blocks from a.kv, their end, downwards: `block` bytes each, of which `layer` are the keys and values of a layer.
