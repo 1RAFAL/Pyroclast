@@ -117,6 +117,21 @@ body.chatting #shell { height: 100dvh; overflow: hidden; }
   letter-spacing: -0.01em;
 }
 .rail-brand img { display: block; width: 24px; height: 24px; flex: none; border-radius: 5px; }
+#rail-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+#fold { display: grid; place-items: center; flex: none; width: 32px; height: 32px; min-height: 0; padding: 0; color: var(--muted-foreground); }
+#fold:hover { background-color: var(--ash); color: var(--name); }
+/* folded: the emblem, the button to unfold it and the pages as signs, all on one axis */
+@media (min-width: 861px) {
+  body.folded #shell { --rail-w: 57px; }
+  body.folded #rail { padding: 14px 10px 12px; gap: 12px; }
+  body.folded #rail-top { flex-direction: column; gap: 10px; }
+  body.folded .rail-brand { padding: 0; }
+  body.folded .rail-brand img { width: 32px; height: 32px; border-radius: 6px; box-shadow: 0 0 0 1px var(--hairline-strong); }
+  body.folded #fold { width: 36px; height: 36px; }
+  body.folded #rail > nav a { justify-content: center; padding: 0; }
+  body.folded .rail-title, body.folded #rail > nav a span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  body.folded #rail-engine { display: none; }
+}
 
 #rail > nav {
   display: flex;
@@ -1982,7 +1997,9 @@ dialog#delete-dialog::backdrop { background: rgb(10 7 6 / 0.72); }
     grid-template-rows: auto auto;
     align-items: center;
   }
-  .rail-brand { grid-column: 1; grid-row: 1; padding: 2px 4px; }
+  #rail-top { grid-column: 1; grid-row: 1; }
+  #fold { display: none; }
+  .rail-brand { padding: 2px 4px; }
   #rail-engine {
     grid-column: 2;
     grid-row: 1;

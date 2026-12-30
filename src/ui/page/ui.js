@@ -905,6 +905,22 @@ function frame(ms) {
   if (!$("learnt-panel").hidden) burn(dt);
 }
 
+// ---------------------------------------------------------------- the menu, folded to its signs
+function foldMenu(on) {
+  document.body.classList.toggle("folded", on);
+  const b = $("fold");
+  b.setAttribute("aria-expanded", `${!on}`);
+  b.title = on ? "Expand the menu" : "Collapse the menu";
+  b.setAttribute("aria-label", b.title);
+  for (const a of document.querySelectorAll("#rail > nav a")) a.title = on ? a.textContent : "";
+}
+$("fold").onclick = () => {
+  const on = !document.body.classList.contains("folded");
+  foldMenu(on);
+  lay();
+  try { localStorage.setItem("menu-folded", on ? "1" : "0"); } catch (e) { /* only for now, then */ }
+};
+
 // ---------------------------------------------------------------- start
 async function run() {
   await look();
@@ -914,6 +930,7 @@ async function run() {
 addEventListener("pagehide", () => navigator.sendBeacon("/api/closed"));
 // chat.js comes after this file, so everything begins when both are there
 addEventListener("DOMContentLoaded", () => {
+  try { foldMenu(localStorage.getItem("menu-folded") === "1"); } catch (e) { /* no memory: unfolded */ }
   lay();
   turn();
   if (!["models", "get", "settings"].includes(page)) loadModels();
