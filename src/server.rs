@@ -64,6 +64,8 @@ pub struct Shared {
     connections: AtomicUsize,
     serial: AtomicU64,
     memory: Mutex<prompt::Memory>,
+    storage: Mutex<[usize; 3]>,
+    time_per_token: Mutex<Option<[f64; 5]>>, // ms: all of it, then `Stats::time`
     sees: AtomicBool, // there is a picture reader
     kind: AtomicUsize, // which of KINDS
     /// the model's name, with its quantization
@@ -80,7 +82,13 @@ pub struct Shared {
 }
 impl Shared {
     fn new(name: String, kind: usize, hosts: Vec<String>, https_host: Option<String>, ports: Vec<u16>, open: bool) -> Shared {
-        Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), reading: AtomicUsize::new(0), slots: AtomicUsize::new(1), lanes: Default::default(), front: AtomicUsize::new(0), tokens: AtomicU64::new(0), read_tokens: AtomicU64::new(0), read_us: AtomicU64::new(0), wrote_tokens: AtomicU64::new(0), wrote_us: AtomicU64::new(0), cached: AtomicU64::new(0), just_read: AtomicU64::new(0), just_wrote: AtomicU64::new(0), last: Mutex::new("null".into()), read: Mutex::default(), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind), name, album: Album::default(), words: OnceLock::new(), asks: Mutex::default(), files: AtomicBool::new(false), hosts, https_host, lan: (!open).then(|| Mutex::new((vec![], "0.0.0.0".into(), ports.first().copied().unwrap_or(8083)))), ports, open: AtomicBool::new(open) }
+        Shared { ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), reading: AtomicUsize::new(0), slots: AtomicUsize::new(1), lanes: Default::default(), front: AtomicUsize::new(0), tokens: AtomicU64::new(0), read_tokens: AtomicU64::new(0), read_us: AtomicU64::new(0), wrote_tokens: AtomicU64::new(0), wrote_us: AtomicU64::new(0), cached: AtomicU64::new(0), just_read: AtomicU64::new(0), just_wrote: AtomicU64::new(0), last: Mutex::new("null".into()), read: Mutex::default(), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), storage: Mutex::new([0; 3]), time_per_token: Mutex::new(None), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind), name, album: Album::default(), words: OnceLock::new(), asks: Mutex::default(), files: AtomicBool::new(false), hosts, https_host, lan: (!open).then(|| Mutex::new((vec![], "0.0.0.0".into(), ports.first().copied().unwrap_or(8083)))), ports, open: AtomicBool::new(open) }
+    }
+    fn timing(&self, elapsed: f64, before: crate::run::Stats, after: crate::run::Stats, tokens: u64) {
+        if tokens == 0 { return; }
+        // The parts are measured, not what is left of the whole: what they lack is the start and the end of the answer.
+        let part = |i: usize| after.time[i].saturating_sub(before.time[i]) as f64 / 1e6 / tokens as f64;
+        *self.time_per_token.lock().unwrap() = Some([elapsed * 1000.0 / tokens as f64, part(0), part(1), part(2), part(3)]);
     }
     /// The slots as JSON; none with one slot, where the other numbers say it all.
     fn agents(&self) -> String {
@@ -189,6 +197,7 @@ impl Server {
         self.shared.vram_experts.store(e.vram_experts(), SeqCst);
         self.shared.all_experts.store(e.all_experts(), SeqCst);
         self.shared.slots.store(e.slots(), SeqCst);
+        *self.shared.storage.lock().unwrap() = e.model_storage();
         let _ = self.shared.ready.set((tk.clone(), e.max_ctx()));
         if e.slots() > 1 { return self.run_many(e, tk, eyes, x); }
         let mut sources = crate::source::Sources::default();
@@ -229,11 +238,14 @@ impl Server {
             let (first, max, sp) = (*job.ids.last().unwrap(), job.max, job.sp);
             let mut rules = job.rules.take();
             let mut talk = Talk::new(job, &tk, cached, swapped, read_ms, x.progress);
+            let writing = Instant::now();
             {
                 let _d = Count::new(&self.shared.decoding);
                 e.generate(first, max, &sp, rules.as_mut(), &mut |id| talk.token(id, &tk, &self.shared));
             }
             let s = e.stats();
+            self.shared.timing(writing.elapsed().as_secs_f64(), before, s, talk.n as u64);
+            *self.shared.storage.lock().unwrap() = e.model_storage();
             let told = Told { passes: s.passes - before.passes, guesses: s.guesses.saturating_sub(before.guesses), right: s.right.saturating_sub(before.right), lookups: s.lookups - before.lookups, cold: s.cold - before.cold, fault: e.fault() };
             self.shared.vram_experts.store(e.vram_experts(), SeqCst);
             talk.end(told, rules.as_ref(), &self.shared, e.all_experts() > 0);
@@ -367,7 +379,9 @@ impl Server {
                     (*slot, rules.as_mut(), f)
                 }).collect();
                 let mut pens: Vec<Pen> = takers.iter_mut().map(|(slot, rules, f)| Pen { slot: *slot, rules: rules.as_deref_mut(), f, over: false }).collect();
+                let (before, tokens, started) = (e.stats(), sh.tokens.load(SeqCst), Instant::now());
                 e.write(&mut pens);
+                sh.timing(started.elapsed().as_secs_f64(), before, e.stats(), sh.tokens.load(SeqCst).saturating_sub(tokens));
                 let over: Vec<usize> = pens.iter().filter(|p| p.over).map(|p| p.slot).collect();
                 drop(pens);
                 drop(takers);
@@ -378,6 +392,7 @@ impl Server {
                     let t = talks.remove(i);
                     let told = e.finish(t.slot);
                     sh.vram_experts.store(e.vram_experts(), SeqCst);
+                    *sh.storage.lock().unwrap() = e.model_storage();
                     drop(t._d);
                     sh.lanes[t.slot].doing.store(IDLE, SeqCst);
                     t.talk.end(told, t.rules.as_ref(), sh, e.all_experts() > 0);
@@ -656,7 +671,9 @@ fn serve(mut s: TcpStream, sh: &Arc<Shared>, jobs: &Sender<Job>) -> std::io::Res
             }
             ("GET", "/stats") => {
                 let r = *sh.read.lock().unwrap();
-                let b = format!("{{\"active\":{},\"decoding\":{},\"slots\":{},\"queued\":{},\"agents\":[{}],\"prompt\":{},\"tokens_total\":{},\"read\":[{},{:.1}],\"last\":{},\"learnt\":{},\"now\":{:.3}}}", sh.active.load(SeqCst), sh.decoding.load(SeqCst), sh.slots.load(SeqCst), sh.queued(), sh.agents(), sh.prompt(), sh.tokens.load(SeqCst), r.0, r.1, sh.last.lock().unwrap(), Some(crate::habit::SHOWN.lock().unwrap().as_str()).filter(|x| !x.is_empty()).unwrap_or("null"), now());
+                let storage = *sh.storage.lock().unwrap();
+                let timing = *sh.time_per_token.lock().unwrap();
+                let b = format!("{{\"active\":{},\"decoding\":{},\"slots\":{},\"queued\":{},\"agents\":[{}],\"prompt\":{},\"tokens_total\":{},\"read\":[{},{:.1}],\"last\":{},\"learnt\":{},\"storage\":[{},{},{}],\"token_time\":{},\"now\":{:.3}}}", sh.active.load(SeqCst), sh.decoding.load(SeqCst), sh.slots.load(SeqCst), sh.queued(), sh.agents(), sh.prompt(), sh.tokens.load(SeqCst), r.0, r.1, sh.last.lock().unwrap(), Some(crate::habit::SHOWN.lock().unwrap().as_str()).filter(|x| !x.is_empty()).unwrap_or("null"), storage[0], storage[1], storage[2], timing.map_or("null".into(), |t| format!("[{}]", t.map(|x| format!("{x:.4}")).join(","))), now());
                 reply(&mut s, Some(&rq), 200, &b)?
             }
             ("GET", "/status") => reply(&mut s, Some(&rq), 200, &status(sh))?,

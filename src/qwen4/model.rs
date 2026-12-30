@@ -96,6 +96,7 @@ pub struct Model {
     pub draft: Option<Draft>,
     pub rows: Option<Rows>,   // the n-gram table, if it stays on the SSD
 }
+impl Model { pub fn ssd_bytes(&self) -> usize { self.rows.as_ref().map_or(0, Rows::bytes) } }
 /// The draft head ("MTP"): one more attention + MoE block that guesses the next token from the model's four residual streams.
 pub struct Draft { pub ne: Ptr, pub nh: Ptr, pub join: Mat, pub amix: Mix, pub attn: Attn, pub fmix: Mix, pub moe: Moe, pub head_mix: Mix }
 unsafe impl Send for Model {}

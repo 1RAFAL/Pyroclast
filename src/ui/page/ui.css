@@ -103,14 +103,18 @@ select { padding: 6px 10px; max-width: 100%; }
 #verdict.bad { border-color: var(--bad); color: inherit; }
 #verdict.bad strong { color: var(--bad); }
 
-#vram { display: flex; gap: 2px; height: 20px; border-radius: 2px; overflow: hidden; }
-#vram i { display: block; min-width: 0; flex: 0 1 0; transition: flex-grow .55s linear; }
-#vram-parts { list-style: none; display: flex; flex-wrap: wrap; gap: 4px 26px; margin-top: 10px; font: 14px/1.5 var(--mono); }
-#vram-parts i { display: inline-block; width: 10px; height: 10px; border-radius: 1px; margin-right: 8px; }
+#vram, .division { display: flex; gap: 2px; height: 20px; border-radius: 2px; overflow: hidden; }
+#vram i, .division i { display: block; min-width: 0; flex: 0 1 0; transition: flex-grow .55s linear; }
+#vram-parts, .division-parts { list-style: none; display: flex; flex-wrap: wrap; gap: 4px 26px; margin-top: 10px; font: 14px/1.5 var(--mono); }
+#vram-parts i, .division-parts i { display: inline-block; width: 10px; height: 10px; border-radius: 1px; margin-right: 8px; }
 .part-model { background: var(--rust); }
 .part-experts { background: var(--flame); }
 .part-other { background: var(--dim); }
 .part-free { background: var(--ash); outline: 1px solid var(--line); outline-offset: -1px; }
+.part-ram { background: var(--flame); }
+.part-ssd { background: var(--dim); }
+.part-gpu { background: var(--rust); }
+.part-between { background: var(--ash); outline: 1px solid var(--line); outline-offset: -1px; }
 #facts { padding-left: 18px; }
 #facts li { margin-bottom: 5px; }
 #facts li::marker { color: var(--ember); }

@@ -116,6 +116,7 @@ pub struct Seen {
     quick: Option<f64>, // a prompt that was read between two looks
     past: VecDeque<Past>, // the last minute
     learnt: Option<Learnt>,
+    storage: Option<[f64; 3]>, token_time: Option<[f64; 5]>,
 }
 /// Which experts the chats use, if the engine counts that: see src/habit.rs. `fire`: four numbers for every layer, none above `experts`.
 #[derive(Clone, PartialEq, Debug)]
@@ -164,6 +165,8 @@ impl Seen {
         }
         self.total = total;
         self.learnt = s.get("learnt").and_then(Learnt::of);
+        fn numbers<const N: usize>(s: &J, key: &str) -> Option<[f64; N]> { s.get(key).and_then(|v| v.arr().iter().filter_map(J::num).collect::<Vec<_>>().try_into().ok()) }
+        (self.storage, self.token_time) = (numbers(s, "storage"), numbers(s, "token_time"));
         self.prompt = s.get("prompt").and_then(|p| <[f64; 4]>::try_from(p.arr().iter().filter_map(J::num).collect::<Vec<_>>()).ok());
         // reading is counted after every portion of a prompt, with one chat that is the whole prompt
         if let Some([tokens, ms]) = s.get("read").map(|r| r.arr().iter().filter_map(J::num).collect::<Vec<_>>()).as_deref() {
@@ -325,6 +328,8 @@ pub fn state(ui: &Ui) -> String {
     o += &format!("\"engine_version\":{},\"pictures\":{},\"ctx\":{},\"fit\":{},\"experts\":{},", q(if live { &s.version } else { "" }), live && s.sees, if live { some(s.ctx) } else { "null".into() }, s.fit, s.experts);
     o += &format!("\"doing\":\"{doing}\",\"busy\":{},\"speed\":{:.1},\"tokens\":{},\"active\":{},\"queued\":{},\"slots\":{},\"agents\":[{}],\"prompt\":{},\"chat\":{},", if doing == "idle" { "null".into() } else { secs(s.began) }, if doing == "writing" { steady(&s.marks).unwrap_or(0.0) } else { 0.0 }, (s.total - s.first).max(0.0), s.active, s.queued, s.slots.max(1), if live { agents.join(",") } else { String::new() }, s.prompt.filter(|_| live).map_or("null".into(), |p| format!("[{},{},{},{:.2}]", p[0], p[1], p[2], p[3] / 1000.0)), if live { some(s.chat) } else { "null".into() });
     o += &format!("\"learnt\":{},", s.learnt.as_ref().filter(|_| live).map_or("null".into(), Learnt::json));
+    let numbers = |t: Option<&[f64]>| t.filter(|_| live).map_or("null".into(), |t| format!("[{}]", t.iter().map(|x| format!("{x:.4}")).collect::<Vec<_>>().join(",")));
+    o += &format!("\"storage\":{},\"token_time\":{},", numbers(s.storage.as_ref().map(|t| &t[..])), numbers(s.token_time.as_ref().map(|t| &t[..])));
     o += &format!("\"last\":{},\"ram\":{},", s.last.json(), s.pc.ram.map_or("null".into(), |r| format!("[{},{}]", r.1.saturating_sub(r.0), r.1)));
     // ---- the card, the processor, what the model does with them
     let n = &s.pc.now;
@@ -390,6 +395,10 @@ mod tests {
         assert!(s.prompt.is_none());
         s.stats(&J::parse(r#"{"active":1,"decoding":0,"slots":1,"agents":[],"prompt":[72500,74000,2000,35000],"tokens_total":360,"read":[2000,500],"last":null,"now":110.4}"#).unwrap());
         assert_eq!(s.prompt, Some([72500.0, 74000.0, 2000.0, 35000.0]));
+        // where the weights are and where the time went, from engines that say it
+        assert!(s.storage.is_none() && s.token_time.is_none());
+        s.stats(&J::parse(r#"{"active":0,"agents":[],"tokens_total":360,"last":null,"storage":[5,3,0],"token_time":[6.4,1.1,3.9,0,1.4],"now":110.5}"#).unwrap());
+        assert_eq!((s.storage, s.token_time), (Some([5.0, 3.0, 0.0]), Some([6.4, 1.1, 3.9, 0.0, 1.4])));
         // two agents: between the portions of that prompt the other one wrote, so its time says nothing about the speed; one agent: it does
         assert_eq!(s.last, Speeds { read: Some((2000.0, 2100.0, 0.5)), write: Some((300.0, 150.5)), long: 0.0 });
         let two = |tokens: u32, ms: u32| J::parse(&format!(r#"{{"active":1,"decoding":1,"slots":2,"queued":0,"agents":[],"tokens_total":400,"read":[{tokens},{ms}],"last":null,"now":110.6}}"#)).unwrap();

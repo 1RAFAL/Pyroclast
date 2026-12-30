@@ -15,12 +15,25 @@ On this page you get models, start and stop them, change their settings, chat, a
 
 | | |
 | --- | --- |
-| **Status** | reading and writing speed, how far a long prompt is, graphs of the last minute, every agent, what limits the speed right now, how busy the PC is and what fills the graphics memory. If a model does not start, it says why |
+| **Status** | reading and writing speed, how far a long prompt is, graphs of the last minute, every agent, what limits the speed right now, how busy the PC is, what fills the graphics memory, [where the weights are and where the time goes](#weights-and-time). If a model does not start, it says why |
 | **Chat** | a chat with the running model, which can [look things up on the internet](#looking-things-up-on-the-internet) if you let it |
 | **Models** | the GGUF files in the folder `models` and in one more that you can name. Each says whether Pyroclast can run it, and if not, why. They can be [deleted](#delete-a-model) here too |
 | **Get models** | a search on Hugging Face for the five models and their finetunes. It says whether a file can run and fits your PC, and can be filtered by that and by bits |
 | **Settings** | how a model starts: longest chat, graphics memory left for other programs, agents at once and 16 more (fewer for Muse Glimmer), each one explained. [More](#settings) |
 | **Setup** | three steps for a first start (your PC, a model, start it), and a check of the graphics card, driver, HIP library, processor, RAM and room for models. It opens by itself as long as there is no model. [opencode](#opencode) is connected here too |
+
+### Weights and time
+
+Two bars on the Status page, from `/stats`:
+
+- **Model weights** (`storage`: bytes in graphics memory, RAM and on the SSD). Every weight counts once, where it is used: an expert on the card that also has a copy in RAM counts for the card.
+- **Time per generated token** (`token_time`, in ms: all of it, then the four parts). The whole is the time of the last answer without its prompt, divided by its tokens. The parts are measured, on one clock, by what Pyroclast waits for:
+  - **GPU:** only the card works.
+  - **Experts in RAM (CPU):** the processor reads and calculates those that are not on the card. The card works on its own meanwhile.
+  - **Waiting for SSD:** experts that are neither on the card nor in RAM.
+  - **Sampling, guessing:** from the last layer with experts of one pass to the first of the next.
+
+  What is missing to the whole is the start and the end of the answer. Models without experts (Muse Glimmer, Gemma 4 31B) show the whole only. With several agents it is the time per token of all of them together.
 
 ### Chat
 

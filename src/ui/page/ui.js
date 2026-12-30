@@ -314,6 +314,18 @@ function drawDetails(s) {
     keep($("vram-parts"), parts.filter(x => x[2] >= .05), x => el("li", "", el("i", "part-" + x[0]), el("span"), el("span", "dim")), (e, x) => { put(e.children[1], x[1]); put(e.children[2], `  ${x[2].toFixed(1)} GiB`); });
     put($("vram-note"), `${Math.round(v.all)} GiB`);
   }
+  const division = (id, data, names, unit) => {
+    show($(id + "-panel"), live && Array.isArray(data) && data.some(x => x > 0));
+    if (!live || !Array.isArray(data)) return;
+    const parts = data.map((n, i) => [names[i][0], names[i][1], Math.max(0, n)]);
+    keep($(id), parts, x => el("i", "part-" + x[0]), (e, x) => { e.style.flexGrow = x[2]; show(e, x[2] > 0); });
+    keep($(id + "-parts"), parts, x => el("li", "", el("i", "part-" + x[0]), el("span"), el("span", "dim")), (e, x) => { put(e.children[1], x[1]); put(e.children[2], `  ${unit(x[2])}`); });
+  };
+  division("storage", s.storage, [["model", "Graphics memory"], ["ram", "RAM"], ["ssd", "SSD"]], x => x ? size(x) : "0 GiB");
+  const [whole, ...parts] = s.token_time || [0];
+  division("token-time", parts, [["gpu", "GPU"], ["ram", "Experts in RAM (CPU)"], ["ssd", "Waiting for SSD"], ["between", "Sampling, guessing"]], x => `${x.toFixed(2)} ms`);
+  show($("token-time-panel"), live && whole > 0);
+  put($("token-time-note"), `${whole.toFixed(2)} ms`);
   show($("facts-panel"), s.facts.length > 0);
   if ($("facts").dataset.key !== s.facts.join()) { $("facts").dataset.key = s.facts.join(); $("facts").replaceChildren(...s.facts.map(f => el("li", "", f))); }
 }
