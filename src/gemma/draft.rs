@@ -58,8 +58,7 @@ pub fn bin(p: f32) -> usize { ((p * 10.0) as usize).min(9) }
 impl Draft {
     /// Whether this is the draft model of a Gemma of this width.
     pub fn fits(g: &Gguf, wide: usize) -> bool { g.int("gemma4-assistant.embedding_length_out") == Some(wide as i64) }
-    /// `light`: a file with 8 bits is brought to 4. For the 31B: a guess then takes a quarter less time and is right as often.
-    pub fn load(g: &Gguf, wide: usize, heads: usize, threads: usize, light: bool) -> Result<Draft, String> {
+    pub fn load(g: &Gguf, wide: usize, heads: usize, threads: usize) -> Result<Draft, String> {
         if !Draft::fits(g, wide) { return Err("this draft model belongs to another model".into()); }
         for (k, want) in [("nextn_predict_layers", LAYERS), ("embedding_length", H), ("feed_forward_length", MIDDLE), ("attention.head_count", heads), ("attention.key_length", FAR), ("attention.key_length_swa", NEAR), ("attention.sliding_window", super::WINDOW)] {
             let found = g.int(&format!("gemma4-assistant.{k}"));
@@ -72,12 +71,12 @@ impl Draft {
             let d = if i + 1 == LAYERS { FAR } else { NEAR };
             layers.push(Layer {
                 norm: l.floats(&n("attn_norm"), H)?, q_norm: l.floats(&n("attn_q_norm"), d)?, post: l.floats(&n("post_attention_norm"), H)?, ffn_norm: l.floats(&n("ffn_norm"), H)?, ffn_post: l.floats(&n("post_ffw_norm"), H)?,
-                q: l.few(&n("attn_q"), H, heads * d, light)?, out: l.few(&n("attn_output"), heads * d, H, light)?, pair: [l.few(&n("ffn_gate"), H, MIDDLE, light)?, l.few(&n("ffn_up"), H, MIDDLE, light)?], down: l.few(&n("ffn_down"), MIDDLE, H, light)?,
+                q: l.few(&n("attn_q"), H, heads * d)?, out: l.few(&n("attn_output"), heads * d, H)?, pair: [l.few(&n("ffn_gate"), H, MIDDLE)?, l.few(&n("ffn_up"), H, MIDDLE)?], down: l.few(&n("ffn_down"), MIDDLE, H)?,
                 scale: g.floats(&n("layer_output_scale"))?[0],
             });
         }
-        let (enter, leave) = (l.few("nextn.pre_projection.weight", 2 * wide, H, light)?, l.few("nextn.post_projection.weight", H, wide, light)?);
-        let (head, norm) = (l.few("token_embd.weight", H, VOCAB, light)?, l.floats("output_norm.weight", H)?);
+        let (enter, leave) = (l.few("nextn.pre_projection.weight", 2 * wide, H)?, l.few("nextn.post_projection.weight", H, wide)?);
+        let (head, norm) = (l.few("token_embd.weight", H, VOCAB)?, l.floats("output_norm.weight", H)?);
         run_jobs(g, std::mem::take(&mut l.jobs), threads)?;
         let module = Module::load(hip::gpu().gemmad(wide == super::moe::model::H))?;
         let m = |n: &str| module.get(n);

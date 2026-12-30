@@ -91,11 +91,10 @@ impl<'a> Loader<'a> {
     }
     /// A matrix in the layout of mixed.rs, in any format that has.
     pub fn mix(&mut self, parts: &[(String, usize)], k: usize) -> Result<Mat, String> { self.any(parts, false, k, &mixed::ALL, true) }
-    /// One matrix of a draft model, laid out like those of `mix`. `light`: 8 bits become 4.
-    pub fn few(&mut self, name: &str, k: usize, rows: usize, light: bool) -> Result<Mat, String> { self.shaped(&[(name.to_string(), rows)], false, k, &[Q8_0, Q4_0], true, light) }
+    /// One matrix of a draft model, laid out like those of `mix`.
+    pub fn few(&mut self, name: &str, k: usize, rows: usize) -> Result<Mat, String> { self.any(&[(name.to_string(), rows)], false, k, &[Q8_0, Q4_0], true) }
     pub fn mat(&mut self, parts: &[(String, usize)], pair: bool, k: usize, kinds: &[u32]) -> Result<Mat, String> { self.any(parts, pair, k, kinds, false) }
-    fn any(&mut self, parts: &[(String, usize)], pair: bool, k: usize, kinds: &[u32], mix: bool) -> Result<Mat, String> { self.shaped(parts, pair, k, kinds, mix, false) }
-    fn shaped(&mut self, parts: &[(String, usize)], pair: bool, k: usize, kinds: &[u32], mix: bool, light: bool) -> Result<Mat, String> {
+    fn any(&mut self, parts: &[(String, usize)], pair: bool, k: usize, kinds: &[u32], mix: bool) -> Result<Mat, String> {
         let ty = self.g.tensor(&parts[0].0)?.ty;
         for (name, rows) in parts {
             let t = self.g.tensor(name)?;
@@ -103,7 +102,6 @@ impl<'a> Loader<'a> {
             // the file may name further dimensions of 1
             if t.dims[0] != k || t.count() != k * rows { return Err(format!("{name}: expected {k} x {rows}, found {:?}", t.dims)); }
         }
-        let ty = if light && ty == Q8_0 { Q4_0 } else { ty };
         let rows: usize = parts.iter().map(|p| p.1).sum();
         let n = rows.next_multiple_of(128);
         let w = self.get(Mat::size(ty, mix, n * k))?;

@@ -9,7 +9,7 @@ const fn o(name: &'static str, label: &'static str, who: &'static str, values: &
 /// Who moves graphics memory to RAM when the card is full.
 const MOVER: &str = if cfg!(windows) { "Windows" } else { "the driver" };
 
-pub const OPTIONS: [Opt; 28] = [
+pub const OPTIONS: [Opt; 30] = [
     o("ctx", "Longest chat", "nqmfdxg", &[("", "automatic"), ("16384", "16K tokens"), ("32768", "32K tokens"), ("65536", "64K tokens"), ("98304", "96K tokens"), ("131072", "128K tokens"), ("196608", "192K tokens"), ("262144", "256K tokens"), ("393216", "384K tokens"), ("524288", "512K tokens"), ("786432", "768K tokens"), ("1048576", "1024K tokens")],
         "How long one chat can get. Shorter leaves more room on the card for experts. Your chat program has a limit of its own: it must not be higher than this one."),
     o("kv-spill", "Old chat parts in RAM", "nqmxg", &[("", "off"), ("1", "1 GiB"), ("2", "2 GiB"), ("4", "4 GiB"), ("6", "6 GiB"), ("8", "8 GiB"), ("12", "12 GiB"), ("16", "16 GiB")],
@@ -48,6 +48,10 @@ pub const OPTIONS: [Opt; 28] = [
         "Long chats need not be read again after a restart. Pyroclast saves them while it has nothing else to do, in its folder saved-chats, and the oldest go first. The files hold what was said: delete the folder to be rid of them."),
     o("eyes", "Pictures", "nqmfdxg", &[("", "on"), ("off", "off")],
         "Whether the model can look at pictures. Its picture reader is only loaded when the first one comes, so switching it off gains little."),
+    o("temp", "Temperature", "nqmfdxg", &[("", "automatic"), ("0", "0, always the likeliest word"), ("0.3", "0.3"), ("0.6", "0.6"), ("0.7", "0.7"), ("0.8", "0.8"), ("1", "1.0")],
+        "How freely the model picks its words, for programs that do not say it themselves. Automatic takes what the model's makers advise, but 0.7 for NemoChonk: with the 1.0 of its makers it wrote about 8% slower."),
+    o("top-p", "Unlikely words", "nqmfdxg", &[("", "automatic"), ("0.8", "keep the likeliest 80%"), ("0.9", "keep the likeliest 90%"), ("0.95", "keep the likeliest 95%"), ("1", "keep all")],
+        "Which words the model may pick from (top-p), for programs that do not say it themselves. Automatic takes what the model's makers advise, but 95% for NemoChonk."),
     o("picture-tokens", "Closeness of pictures", "xg", &[("", "280 tokens"), ("70", "70 tokens, coarse"), ("140", "140 tokens"), ("560", "560 tokens"), ("1120", "1,120 tokens, for small print")],
         "How closely the model looks at a picture. More tokens show smaller print, but take longer to read and more room in the chat."),
     o("draft", "Draft model", "nqmfdxg", &[("", "on"), ("off", "off")],

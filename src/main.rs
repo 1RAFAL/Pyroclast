@@ -64,7 +64,7 @@ const USAGE: &str = "Pyroclast - NemoChonk Nano 95B, Qwen4 35B-A3B, Muse Glimmer
   pyroclast probe                                                    hardware checks, no model needed
   pyroclast --version                                                which version this is
 
-Common: --model nemochonk|qwen4|muse|gemma-31b-qat|gemma-26b-qat|DIR  --ple FILE (Qwen4: n-gram table from a separate GGUF)  --lora FILE (Muse: GGUF LoRA adapter)  --lora-scale F (default 1; 0 = off)  --ctx N (longest chat in tokens; without it what the model was made for, if it fits)  --chunk 16384  --reserve GIB (VRAM left for others)  --swaps 16 (8-bit Qwen4: 32)  --guess N (most tokens guessed per pass: 5 for Qwen, 15 for Gemma 31B, otherwise 3; 0 = off)  --draft DIR|off (draft head or draft model)
+Common: --model nemochonk|qwen4|muse|gemma-31b-qat|gemma-26b-qat|DIR  --ple FILE (Qwen4: n-gram table from a separate GGUF)  --parts DIR (where parts of a split model lie that are not beside the others; several folders as in PATH)  --lora FILE (Muse: GGUF LoRA adapter)  --lora-scale F (default 1; 0 = off)  --ctx N (longest chat in tokens; without it what the model was made for, if it fits)  --chunk 16384  --reserve GIB (VRAM left for others)  --swaps 16 (8-bit Qwen4: 32)  --guess N (most tokens guessed per pass: 5 for Qwen, 15 for Gemma 31B, otherwise 3; 0 = off)  --draft DIR|off (draft head or draft model)
         --gpu N (which graphics card, if there are several)  --card GIB (use no more VRAM than a card of this size has)  --ram GIB (use no more RAM than this)
         --ssd auto|on|off (whether the rarest experts may stay on the SSD: if they fit nowhere else, for a longer context too, or never)
         --table auto|ram|disk (Qwen4: whether its word table for the layers lies in RAM or stays on the SSD)
@@ -119,7 +119,7 @@ fn model_dir(a: &Args) -> Result<PathBuf, String> {
         "gemma-26b-8bit" => ("gemma-4-26B-A4B-it-GGUF", "gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf"),
         "gemma-31b-qat" => ("gemma-4-31B-it-qat-GGUF", "gemma-4-31B-it-qat-UD-Q4_K_XL.gguf"),
         "gemma-31b" => ("gemma-4-31B-it-GGUF", "gemma-4-31B-it-Q4_K_S.gguf"),
-        m => return Ok(m.into()),
+        m => return gguf::folder_of_model(m.into()),
     };
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let d = exe.ancestors().map(|d| d.join("models").join(name)).find(|d| d.is_dir()).ok_or_else(|| format!("no models/{name} folder found: use --model DIR"))?;
@@ -319,7 +319,7 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
         (Loaded::X(m), v, None)
     } else if tk.family == tok::Family::Gemma {
         let m = gemma::dense::model::Model::load(&g, 16)?;
-        let d = gemma_draft(a, &g, gemma::dense::model::H).map(|f| gemma::draft::Draft::load(&gguf::Gguf::open_draft(&f)?, gemma::dense::model::H, gemma::dense::model::HEADS, 16, true)).transpose()?;
+        let d = gemma_draft(a, &g, gemma::dense::model::H).map(|f| gemma::draft::Draft::load(&gguf::Gguf::open_draft(&f)?, gemma::dense::model::H, gemma::dense::model::HEADS, 16)).transpose()?;
         let v = m.vram + d.as_ref().map_or(0, |d| d.vram);
         (Loaded::G(m, d), v, None)
     } else if deepseek {
@@ -839,12 +839,17 @@ fn tailscale_discovery() {
     assert!(tailscale_name(r#"{"BackendState":"Running"}"#).is_err());
 }
 
+/// --temp and --top-p: how words are drawn if a request does not say.
+fn drawn(a: &Args) -> Result<server::Drawn, String> {
+    let one = |k: &str, most: f64| a.str(k).map(|_| a.num(k, 0.0f64).and_then(|x| if (0.0..=most).contains(&x) { Ok(x) } else { Err(format!("--{k} {x}: it is a number from 0 to {most}")) })).transpose();
+    Ok(server::Drawn { temp: one("temp", 10.0)?, top_p: one("top-p", 1.0)? })
+}
 fn serve(a: &Args) -> Result<(), String> {
     let ports: Vec<u16> = a.str("port").unwrap_or("8083,8082").split(',').map(|p| p.trim().parse().map_err(|_| format!("--port: '{p}' is not a port"))).collect::<Result<_, _>>()?;
     let hosts = a.str("hosts").unwrap_or("").split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect();
     let progress = progress_interval(a)?;
     let lan = match a.str("lan") { None | Some("off") => false, Some("on") => true, Some(x) => return Err(format!("--lan {x}: it is on or off")) };
-    let s = server::Server::open(&ports, { model_dir(a)?; family_guess(a).0 }, served_name(a)?, hosts, tailscale_host(a.str("tailscale"))?, a.str("bind").unwrap_or("127.0.0.1"), lan)?;
+    let s = server::Server::open(&ports, { model_dir(a)?; family_guess(a).0 }, served_name(a)?, hosts, tailscale_host(a.str("tailscale"))?, a.str("bind").unwrap_or("127.0.0.1"), lan, drawn(a)?)?;
     // Without the engine nothing can be answered: if one of its threads fails, the whole program ends and says why.
     let old = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |i| { old(i); if !std::thread::current().name().is_some_and(|n| n.starts_with("http")) { std::process::exit(3); } }));
@@ -878,7 +883,7 @@ fn validate_progress_interval() {
 fn main() {
     if std::env::args().nth(1).is_some_and(|a| matches!(a.as_str(), "--version" | "-V" | "version")) { return println!("pyroclast {VERSION}"); }
     if std::env::args().nth(1).is_some_and(|a| matches!(a.as_str(), "--help" | "-h" | "help")) { return println!("{USAGE}"); }
-    let r = Args::parse(std::env::args().skip(1)).inspect(|a| NEXT_TESTS.store(a.str("model") == Some("flash-next"), std::sync::atomic::Ordering::Relaxed)).and_then(|a| { picture_tokens(&a)?; Ok(a) }).and_then(|a| match a.pos.first().map(|s| s.as_str()) {
+    let r = Args::parse(std::env::args().skip(1)).inspect(|a| NEXT_TESTS.store(a.str("model") == Some("flash-next"), std::sync::atomic::Ordering::Relaxed)).and_then(|a| { picture_tokens(&a)?; if let Some(p) = a.str("parts") { gguf::look_also(std::env::split_paths(p).collect()); } Ok(a) }).and_then(|a| match a.pos.first().map(|s| s.as_str()) {
         Some("probe") => gpu_wanted(&a).and_then(probe::run),
         Some("chat") => chat(&a),
         Some("serve") => serve(&a),

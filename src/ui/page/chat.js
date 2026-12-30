@@ -135,7 +135,7 @@ function drawChats() {
   show($("earlier"), chats.length > 0); show($("seek"), chats.length > 7 || words.length > 0); show($("none-found"), words.length > 0 && !list.length);
 }
 $("seek").oninput = drawChats;
-const KEPT = ["role", "content", "files", "steps", "reasoning_content", "thought", "numbers", "error"];
+const KEPT = ["role", "content", "files", "steps", "reasoning_content", "thought", "thoughts", "numbers", "error"];
 async function saveChat(c) {
   if (c.gone || !c.messages.length) return;
   const now = Date.now() / 1000, first = c.messages[0];
@@ -161,7 +161,7 @@ async function openChat(id) {
   try {
     const list = await post("/api/chats/open", { id }), known = chats.find(c => c.id === id);
     const text = x => typeof x === "string" ? x : "";
-    showChat({ id, title: known ? known.title : "", messages: list.filter(m => m && (m.role === "user" || m.role === "assistant")).map(m => ({ role: m.role, content: text(m.content), files: Array.isArray(m.files) ? m.files.filter(f => f && typeof f.data === "string" && typeof f.name === "string") : [], steps: savedSteps(m.steps), reasoning_content: text(m.reasoning_content), thought: +m.thought || 0, numbers: text(m.numbers), error: text(m.error), done: true })) });
+    showChat({ id, title: known ? known.title : "", messages: list.filter(m => m && (m.role === "user" || m.role === "assistant")).map(m => ({ role: m.role, content: text(m.content), files: Array.isArray(m.files) ? m.files.filter(f => f && typeof f.data === "string" && typeof f.name === "string") : [], steps: savedSteps(m.steps), reasoning_content: text(m.reasoning_content), thought: +m.thought || 0, thoughts: +m.thoughts || 0, numbers: text(m.numbers), error: text(m.error), done: true })) });
   } catch (e) { complain(e instanceof TypeError ? GONE : e.message); loadChats(); }
 }
 async function dropChat(id) {
@@ -472,7 +472,10 @@ function drawSaid(m, now) {
   m.wasThinking = thinks;
   const tSummary = thoughts.firstChild;
   if (tSummary && tSummary.children.length >= 2) {
-    put(tSummary.children[0], thinks ? "Thinking" : m.thought ? `Thought for ${time(m.thought / 1000)}` : "Thoughts");
+    // the speed now is that of all agents together, so it stands here only if this chat is alone
+    const alone = state && state.engine === "ready" && state.doing === "writing" && state.active === 1 && state.speed > 0;
+    const much = m.thoughts > 0 && m.thought > 0 ? `, ${num(m.thoughts)} tokens at ${speed(m.thoughts / m.thought * 1000)}/s` : "";
+    put(tSummary.children[0], thinks ? `Thinking${alone ? `, ${speed(state.speed)} tokens/s` : ""}` : m.thought ? `Thought for ${time(m.thought / 1000)}${much}` : "Thoughts");
   }
   if (thoughts.open || m.done) put(thoughts.lastChild, all.trim());
   show(looked, !!m.steps); if (m.steps) drawLooked(looked, m);
@@ -611,8 +614,7 @@ function drawIf(a) { if (a.home === chat && a.box) drawSaid(a, performance.now()
 async function answer() {
   const a = { role: "assistant", content: "", reasoning_content: "", numbers: "", shown: 0, born: [], cold: 0, home: chat, kept: performance.now() }, stop = writing = new AbortController();
   const before = talk.filter(m => m.content || m.files && m.files.length || m.steps), looks = onWeb(), effort = $("effort").value;
-  const temperature = document.getElementById("temperature"), systemPrompt = document.getElementById("system-prompt");
-  const sysText = systemPrompt ? systemPrompt.value.trim() : "", tempRaw = temperature ? temperature.value : "", tempNum = tempRaw !== "" ? Number(tempRaw) : NaN;
+  const tuned = tuning(), sysText = tuned.prompt.trim();
   const sysParts = [looks ? webRules() : "", sysText].filter(x => x);
   const sum = { read: 0, readMs: 0, wrote: 0, wroteMs: 0 };
   talk.push(a);
@@ -623,7 +625,8 @@ async function answer() {
   const turn = async () => {
     const body = { stream: true, return_progress: true, messages: [...(sysParts.length ? [{ role: "system", content: sysParts.join("\n\n") }] : []), ...before.flatMap(forModel), ...(a.steps ? forModel(a) : [])] }, calls = [];
     if (effort) body.reasoning_effort = effort;
-    if (Number.isFinite(tempNum)) body.temperature = tempNum;
+    if (tuned.temperature !== "") body.temperature = Number(tuned.temperature);
+    if (tuned.topP !== "") body.top_p = Number(tuned.topP);
     if (looks) body.tools = TOOLS;
     let began = 0;
     const thought = () => { if (began) { a.thought = (a.thought || 0) + performance.now() - began; began = 0; } };
@@ -654,6 +657,7 @@ async function answer() {
           }
         }
         const t = j.timings, long = t ? (t.cache_n || 0) + t.prompt_n + t.predicted_n : 0;
+        if (t && t.thought_n) a.thoughts = (a.thoughts || 0) + t.thought_n;
         if (t) { sum.read += t.prompt_n; sum.readMs += t.prompt_ms; sum.wrote += t.predicted_n; sum.wroteMs += t.predicted_ms; }
         if (t && t.predicted_n) a.numbers = `read ${num(sum.read)} tokens${sum.read >= 20 && sum.readMs > 0 ? ` at ${speed(sum.read / sum.readMs * 1000)}/s` : ""}, wrote ${num(sum.wrote)} at ${speed(sum.wroteMs > 0 ? sum.wrote / sum.wroteMs * 1000 : t.predicted_per_second)}/s${state && state.ctx ? `, chat ${count(long)} of ${count(state.ctx)}` : ""}`;
       }
@@ -727,25 +731,47 @@ $("halt").onclick = () => { if (writing) writing.abort(); };
 $("box").onclick = e => { if (e.target === $("box") || e.target.classList && e.target.classList.contains("row")) $("text").focus(); };
 try { $("effort").value = localStorage.getItem("effort") || ""; } catch (e) { /* no memory: automatic */ }
 $("effort").onchange = () => { try { localStorage.setItem("effort", $("effort").value); } catch (e) { /* only for now, then */ } };
+// ---------------------------------------------------------------- tuning: temperature, top-p and system prompt, and profiles of them
+const TUNES = { temperature: "temperature", topP: "top-p", prompt: "system-prompt" }; // what a profile holds, and the control for it
+const kept = (key, value) => { try { if (value === undefined) return localStorage.getItem(key) || ""; localStorage.setItem(key, value); } catch (e) { /* no memory: only for now */ } return ""; };
+const tuning = () => Object.fromEntries(Object.entries(TUNES).map(([k, id]) => [k, $(id).value]));
+let profiles = [];
+try { const all = JSON.parse(kept("profiles") || "[]"); profiles = all.filter(p => p && typeof p.name === "string" && Object.keys(TUNES).every(k => typeof p[k] === "string")); } catch (e) { /* unreadable: none */ }
+const profileNow = () => profiles.find(p => p.name === $("profile").value);
 function updateTuneSummary() {
-  const d = document.getElementById("chat-tune");
-  if (!d) return;
-  const temperature = document.getElementById("temperature"), systemPrompt = document.getElementById("system-prompt");
-  const active = !!(temperature && temperature.value) || !!(systemPrompt && systemPrompt.value.trim());
-  d.classList.toggle("active", active);
-  const s = d.querySelector("summary");
-  if (s) put(s, active ? "Tune (active)" : "Tune");
-  if ($("menu-tune-label")) put($("menu-tune-label"), active ? "Tuning (active)" : "Tuning");
+  const now = tuning(), active = Object.values(now).some(v => v.trim()), p = profileNow(), changed = p && Object.keys(TUNES).some(k => p[k] !== now[k]);
+  $("chat-tune").classList.toggle("active", active);
+  put($("menu-tune-label"), p ? `Tuning: ${p.name}` : active ? "Tuning (active)" : "Tuning");
+  put($("profile-save"), p && $("profile-name").value.trim() === p.name ? "Save changes" : "Save as profile");
+  $("profile-save").disabled = !$("profile-name").value.trim() || !!p && $("profile-name").value.trim() === p.name && !changed;
+  show($("profile-delete"), !!p);
 }
-if ($("temperature")) {
-  try { $("temperature").value = localStorage.getItem("temperature") || ""; } catch (e) { /* no memory: automatic */ }
-  $("temperature").onchange = () => { try { localStorage.setItem("temperature", $("temperature").value); } catch (e) {} updateTuneSummary(); };
+function drawProfiles(name) {
+  const none = el("option", "", "none"); none.value = "";
+  $("profile").replaceChildren(none, ...profiles.map(p => { const o = el("option", "", p.name); o.value = p.name; return o; }));
+  $("profile").value = profiles.some(p => p.name === name) ? name : "";
+  $("profile-name").value = $("profile").value;
+  kept("profile", $("profile").value);
 }
-if ($("system-prompt")) {
-  try { $("system-prompt").value = localStorage.getItem("system-prompt") || ""; } catch (e) { /* no memory: empty */ }
-  $("system-prompt").oninput = () => { try { localStorage.setItem("system-prompt", $("system-prompt").value); } catch (e) {} updateTuneSummary(); };
-}
-updateTuneSummary();
+$("profile").onchange = () => {
+  const p = profileNow() || { temperature: "", topP: "", prompt: "" };
+  for (const [k, id] of Object.entries(TUNES)) { $(id).value = p[k]; kept(id, $(id).value); }
+  drawProfiles($("profile").value); updateTuneSummary();
+};
+$("profile-name").oninput = updateTuneSummary;
+$("profile-save").onclick = () => {
+  const name = $("profile-name").value.trim(), at = profiles.findIndex(p => p.name === name), mine = { name, ...tuning() };
+  if (!name) return;
+  if (at < 0) profiles.push(mine); else profiles[at] = mine;
+  profiles.sort((a, b) => a.name.localeCompare(b.name));
+  kept("profiles", JSON.stringify(profiles)); drawProfiles(name); updateTuneSummary(); toast("Profile saved");
+};
+$("profile-delete").onclick = () => { // what it held stays set, only the profile goes
+  profiles = profiles.filter(p => p !== profileNow());
+  kept("profiles", JSON.stringify(profiles)); drawProfiles(""); updateTuneSummary(); toast("Profile deleted");
+};
+for (const id of Object.values(TUNES)) { $(id).value = kept(id); $(id).oninput = $(id).onchange = () => { kept(id, $(id).value); updateTuneSummary(); }; }
+drawProfiles(kept("profile")); updateTuneSummary();
 
 // shadcn-style custom popover menus inside PromptInput (+ menu, Model Selector, Effort Selector)
 const EFFORT_LABELS = { "": "Auto", off: "Off", low: "Low", high: "High", max: "Max" };

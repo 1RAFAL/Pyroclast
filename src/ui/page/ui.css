@@ -1873,6 +1873,9 @@ th:last-child, td:last-child { padding-right: 0; }
   padding: 12px 0 2px;
   border-top: 1px solid var(--hairline-subtle);
 }
+.profiles { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: end; gap: 8px 12px; }
+.profiles label { flex: 0 1 190px; }
+#box .profiles input { width: 100%; min-height: 30px; padding: 5px 8px; border: 1px solid var(--border); border-radius: var(--radius-control); background-color: var(--surface-code); color: var(--name); font-size: 13px; }
 #box:has(#chat-tune[open]) > .tune-body { display: grid; animation: in 180ms var(--ease-out); }
 .tune-body label { display: flex; flex-direction: column; gap: 4px; min-width: 0; color: var(--muted-foreground); font-size: 12.5px; white-space: normal; }
 #box .tune-body select { border: 1px solid var(--border); background-color: var(--muted); padding: 5px 28px 5px 8px; background-position: right 8px center; color: var(--name); }
