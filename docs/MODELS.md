@@ -488,7 +488,7 @@ can hold; the makers of such files choose one of them by themselves. Name the fi
 | **Does not work** | experts in 16 bits |
 
 - **Memory:** files up to about 105 GiB should fit like UD-Q4_K_XL on a PC with 96 GB of RAM. Of larger ones, the rarest experts stay on the SSD, which is slower.
-- **Small files save little RAM here:** matrices in IQ1 and IQ2 are kept with 4 bits per number.
+- **Small files:** experts in IQ2_S, as in Unsloth's UD-IQ3_XXS, take as much memory as in the file: [2.0 instead of 2.8 MB each](bench-results/2026-12-30-flash-next-iq2s/README.md). Matrices in IQ1, IQ2_XXS and IQ2_XS are still kept with 4 bits per number and save little RAM.
 - **Draft head and picture reader:** those of the original fit. The page downloads them too if the file has none.
 
 ## DeepSeek V4.1 Flash
