@@ -48,7 +48,6 @@ function drawChatState() {
     const showCtx = !!(state && state.engine === "ready" && state.ctx > 0 && state.chat > 0 && talk.length > 0);
     show($("chat-ctx"), showCtx);
   }
-  if ($("keys")) put($("keys"), writing && growing && growing.home !== chat ? "Still writing in another chat" : "Enter sends, Shift+Enter makes a new line");
   if (typeof syncComposerMenus === "function") syncComposerMenus();
   drawChats(); drawNeed(); drawWelcome();
 }

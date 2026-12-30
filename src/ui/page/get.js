@@ -381,7 +381,6 @@ const anySieve = () => sieve.bits.size > 0 || sieve.fits;
 const inSieve = p => !anySieve() || !p.bits || (p.bits.length ? p.bits.some(b => passes(...b)) : !sieve.bits.size);
 const familyName = f => { const o = f && [...$("family").options].find(o => o.value === f); return o ? o.textContent : null; };
 const daysAgo = t => { const d = Math.floor((Date.now() - Date.parse(t)) / 864e5); return !(d >= 0) ? "" : d < 1 ? "today" : d < 2 ? "yesterday" : d < 60 ? `${d} days ago` : d < 730 ? `${Math.round(d / 30.4)} months ago` : `${Math.floor(d / 365)} years ago`; };
-const inFolder = p => models.some(m => m.where.split(/[\\/]/).includes(p.id.split("/")[1]));
 function drawSieve() {
   const list = found && found.projects || [], there = new Set(sieve.bits);
   for (const p of list) for (const [b] of p.bits || []) there.add(b);

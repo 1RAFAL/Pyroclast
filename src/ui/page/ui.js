@@ -387,26 +387,10 @@ function draw() {
     }
     put($("strip-hw"), hwParts.join("  "));
   }
-  if ($("rail-action")) {
-    show($("rail-action"), s.own && running());
-    if (!$("rail-action").onclick) $("rail-action").onclick = () => act($("rail-action"), () => post("/api/stop"));
-  }
   if ($("model-menu-label")) {
     const m = s.engine === "none" || s.engine === "crashed" ? (typeof preferredModel === "function" ? preferredModel() : null) : modelOf(s);
     const label = m ? m.title : s.engine === "none" || s.engine === "crashed" ? "Select model" : nameNow();
     put($("model-menu-label"), label);
-  }
-  if ($("chat-model-name")) {
-    put($("chat-model-name"), s.engine === "none" ? "No model running" : nameNow());
-  }
-  if ($("chat-model-meta")) {
-    const mineChat = modelOf(s);
-    const meta = s.engine === "ready" ? [
-      mineChat && mineChat.bits ? `${mineChat.bits}-bit` : null,
-      s.pictures ? "vision" : null,
-      writing && s.speed > 0 ? `writing ${speed(s.speed)} t/s` : reading ? "reading prompt" : null
-    ].filter(x => x) : s.engine === "loading" ? [s.stage || "loading"] : [];
-    put($("chat-model-meta"), meta.join(", "));
   }
   if ($("chat-ctx")) {
     const showCtx = s.engine === "ready" && s.ctx > 0 && s.chat > 0 && typeof talk !== "undefined" && talk.length > 0;
