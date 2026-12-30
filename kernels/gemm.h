@@ -21,7 +21,7 @@ DEV f16x2 i8_pair(u32 b, u32 which) { return __builtin_bit_cast(f16x2, __builtin
 // `len`: columns to multiply, if not all K. `at_row`: which row, counted from row0, is number r of the tile (formats that lie row by row).
 struct SameRow { __attribute__((device, always_inline)) int operator()(int r) const { return r; } };
 // `FEW`: tiles are often far from full, so a wave leaves out every 16 tokens that are not there. The numbers are the same.
-template <int FMT, int TW, int NW, int P, int Q, int KS, bool FEW = false, class XRow, class RowAt = SameRow>
+template <int FMT, int TW, int NW, int P, int Q, int KS, bool FEW = false, bool FULL = false, class XRow, class RowAt = SameRow>
 DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, int K, int row0, int rows, int cnt, XRow xrow, Acc<P, Q>& acc, int len = 0, RowAt at_row = {}) {
     constexpr int NT = TW * NW * 32, TT = TW * P * 16, NN = NW * Q * 16;
     const int l = tid(), wave = l >> 5, n = l & 15, lead [[maybe_unused]] = mm_lead(l, n);
@@ -146,8 +146,10 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
                 for (int q = l; q < NN * (KS / 16); q += NT) {
                     const int r = q / (KS / 16), t = q % (KS / 16), bcol = t >> 1, hf = t & 1, row = row0 + at_row(r);
                     f16x8 e[2];
-                    e[0] = e[1] = (f16x8){0, 0, 0, 0, 0, 0, 0, 0};
-                    if (row < rows) {
+                    if constexpr (!FULL) {
+                        e[0] = e[1] = (f16x8){0, 0, 0, 0, 0, 0, 0, 0};
+                    }
+                    if (FULL || row < rows) {
                         const i64 b = ((i64)row * K + k0 + bcol * 32) >> 5;
                         const u32x2 v = ((const u32x2*)p.low)[b * 2 + hf];
                         const f16x2 sup = ((const f16x2*)p.sup)[b >> 3];
@@ -177,9 +179,7 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
             for (int q = l; q < NN * (KS / 32); q += NT) {
                 const int r = q / (KS / 32), off = (q % (KS / 32)) * 32, row = row0 + at_row(r);
                 f16x8 e[4];
-#pragma unroll
-                for (int i = 0; i < 4; ++i) e[i] = (f16x8){0, 0, 0, 0, 0, 0, 0, 0};
-                if (row < rows) {
+                const auto fill = [&] {
                     const i64 b = ((i64)row * K + k0 + off) >> 5;
                     const u32x4 v = ((const u32x4*)p.low)[b];
                     const f16x2 sup = ((const f16x2*)p.sup)[b >> 3];
@@ -200,6 +200,12 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
                             const int at = (i & 1) * 4;
                             d[at] = (f16)((f32)x.x * a + o); d[at + 1] = (f16)((f32)x.y * a + o); d[at + 2] = (f16)((f32)y.x * a + o); d[at + 3] = (f16)((f32)y.y * a + o);
                         }
+                };
+                if constexpr (FULL) fill();
+                else {
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) e[i] = (f16x8){0, 0, 0, 0, 0, 0, 0, 0};
+                    if (row < rows) fill();
                 }
 #pragma unroll
                 for (int i = 0; i < 4; ++i) m.w[off / 8 + i][r] = e[i];
@@ -239,9 +245,7 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
             for (int q = l; q < NN * (KS / 32); q += NT) {
                 const int r = q / (KS / 32), off = (q % (KS / 32)) * 32, row = row0 + at_row(r), c = (k0 + off) >> 5;
                 f16x8 e[4];
-#pragma unroll
-                for (int i = 0; i < 4; ++i) e[i] = (f16x8){0, 0, 0, 0, 0, 0, 0, 0};
-                if (row < rows) {
+                const auto fill = [&] {
                     const Raw g = raw_block<FORM, true>(w + ((i64)row * (K / 256) + (c >> 3)) * raw_bytes(FORM), c & 7);
 #pragma unroll
                     for (int j = 0; j < 8; ++j) {
@@ -257,6 +261,12 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
                         const int at = (j & 1) * 4;
                         d[at] = (f16)((f32)x.x * a + o); d[at + 1] = (f16)((f32)x.y * a + o); d[at + 2] = (f16)((f32)y.x * a + o); d[at + 3] = (f16)((f32)y.y * a + o);
                     }
+                };
+                if constexpr (FULL) fill();
+                else {
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) e[i] = (f16x8){0, 0, 0, 0, 0, 0, 0, 0};
+                    if (row < rows) fill();
                 }
 #pragma unroll
                 for (int i = 0; i < 4; ++i) m.w[off / 8 + i][r] = e[i];
@@ -270,8 +280,11 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
                     for (int q = l; q < NN * (KS / 16); q += NT) {
                         const int r = q / (KS / 16), t = q % (KS / 16), bcol = t >> 1, hf = t & 1;
                         f16x8 e[2];
-                        e[0] = e[1] = (f16x8){0, 0, 0, 0, 0, 0, 0, 0};
-                        at_row.template fill_half<decltype(F)::f>(r, k0 + bcol * 32, hf, e);
+                        if constexpr (FULL) at_row.template fill_half<decltype(F)::f, true>(r, k0 + bcol * 32, hf, e);
+                        else {
+                            e[0] = e[1] = (f16x8){0, 0, 0, 0, 0, 0, 0, 0};
+                            at_row.template fill_half<decltype(F)::f>(r, k0 + bcol * 32, hf, e);
+                        }
                         m.w[bcol * 4 + hf][r] = e[0];
                         m.w[bcol * 4 + 2 + hf][r] = e[1];
                     }
@@ -282,9 +295,12 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
                 for (int q = l; q < NN * (KS / 32); q += NT) {
                     const int r = q / (KS / 32), off = (q % (KS / 32)) * 32;
                     f16x8 e[4];
+                    if constexpr (FULL) at_row.template fill<decltype(F)::f, true>(r, k0 + off, e);
+                    else {
 #pragma unroll
-                    for (int i = 0; i < 4; ++i) e[i] = (f16x8){0, 0, 0, 0, 0, 0, 0, 0};
-                    at_row.template fill<decltype(F)::f>(r, k0 + off, e);
+                        for (int i = 0; i < 4; ++i) e[i] = (f16x8){0, 0, 0, 0, 0, 0, 0, 0};
+                        at_row.template fill<decltype(F)::f>(r, k0 + off, e);
+                    }
 #pragma unroll
                     for (int i = 0; i < 4; ++i) m.w[off / 8 + i][r] = e[i];
                 }

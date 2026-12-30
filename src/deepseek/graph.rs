@@ -60,7 +60,7 @@ const PAIRS: usize = PRING * 2 * HD * 4; // bytes per layer whose keys are made 
 const STATE: usize = LAYERS * WINDOW + 3 * PAIRS;
 /// Prompt tokens that go through a half layer together, and the rings they use meanwhile: with room for them and the window before them.
 const PSUB: usize = 512;
-const TALL: usize = 384; // tokens from which some matrices are multiplied in groups of 256 rows
+const TALL: usize = usize::MAX; // test: no tall kernels // tokens from which some matrices are multiplied in groups of 256 rows
 const PWIN: usize = 1024; // positions
 const WINDOW_KEYS: usize = 128; // positions in the window
 /// Routed experts of a prompt: tokens per group and its threads, then the groups for the rows of the first and of the second layer.
