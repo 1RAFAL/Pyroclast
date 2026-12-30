@@ -51,7 +51,11 @@ DEV u32 fp4_bytes(u32 c) {
     return (v ^ ((neg << 8) - neg)) + neg;
 }
 // The size of four FP4 codes' scale: E4M3 without a sign.
-DEV f32 e4m3_value(u32 b) { const u32 a = b & 127u; return a < 8u ? (f32)a * (1.0f / 512.0f) : as_f32((a << 20) + 0x3C000000u); }
+DEV f32 e4m3_value(u32 b) {
+    const u32 a = b & 127u;
+    const f32 hi = as_f32((a << 20) + 0x3C000000u), lo = (f32)a * (1.0f / 512.0f);
+    return a < 8u ? lo : hi;
+}
 DEV u32 e4m3_code(f32 v) { return v < 0.015625f ? (u32)(v * 512.0f) : (as_u32(v) - 0x3C000000u) >> 20; }
 
 // The sums over the 32 lanes of 32 numbers at once: lane i gets that of v[i]. 31 moves instead of 160.
@@ -1027,7 +1031,7 @@ KERNEL WG(320) void p_attn_mm(AttnArgs a) {
 #pragma unroll
         for (int o = 0; o < 2; ++o) sc[m][o] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
     if (have > 0)
-#pragma unroll 1
+#pragma unroll 2
         for (int s = 0; s < SEGS; ++s) {
 #if RDNA4
             const f16x8 q0 = ((const f16x8*)&big.q[s][0][r])[half], q1 = ((const f16x8*)&big.q[s][1][r])[half];
@@ -1126,6 +1130,9 @@ KERNEL WG(320) void p_attn_mm(AttnArgs a) {
     // 16 x 16 values, a key per lane, become a column per lane: bit b of the lane and of the place change roles, for each of the four bits
     const u32 two = r & 2 ? 0x03020706u : 0x05040100u, one = r & 1 ? 0x03070105u : 0x06020400u; // which bytes of [the other's, one's own]
     const bool b2 = r & 4, b3 = r & 8;
+    const u32 nib_m = b3 ? 0xF0F0F0F0u : 0x0F0F0F0Fu, nib_r = b3 ? 4u : 28u;
+    const u32 tr_take = 0x07060504u, tr_keep = 0x03020100u;
+    const u32 tr3 = b3 ? tr_take : tr_keep, tr2 = b2 ? tr_take : tr_keep, tr1 = (r & 2) ? tr_take : tr_keep;
     auto pair16 = [&](u32 v) { return __builtin_amdgcn_perm(xmask<2>(v), v, two); };
 #if RDNA4
     // Here a lane needs column r of the keys 8 half .. + 8 only: it starts from key 8 half + (r & 7) and columns 8 b3 .. + 8, and bits 0 to 2 change roles.
@@ -1141,7 +1148,7 @@ KERNEL WG(320) void p_attn_mm(AttnArgs a) {
             u32x2 v[4];
             if (!window) {
 #pragma unroll
-                for (int m = 0; m < 4; ++m) { v[m] = ((const u32x2*)far[m].key)[s]; const f16 z = (f16)(0.5f * e4m3_value(far[m].scale[s])); if (n < 16) scales[w][m][r] = z; }
+                for (int m = 0; m < 4; ++m) { v[m] = ((const u32x2*)far[m].key)[s]; const f16 z = (f16)(0.5f * e4m3_value(far[m].scale[s])); scales[w][m][r] = z; }
                 __atomic_signal_fence(__ATOMIC_ACQ_REL);
             }
 #pragma unroll
@@ -1164,8 +1171,11 @@ KERNEL WG(320) void p_attn_mm(AttnArgs a) {
                     const bool own = b3 == (half != 0);
                     x = own ? x : ox; y = own ? y : oy;
                     x = (b3 ? x >> 4 : x) & M; y = (b3 ? y >> 4 : y) & M;
-                    const u32 o = xmask<4>(b2 ? x : y);
-                    x = b2 ? o : x; y = b2 ? y : o;
+                    {
+                        const u32 s2 = b2 ? tr_take : tr_keep, xo = x, yo = y;
+                        x = __builtin_amdgcn_perm(xmask<4>(yo), xo, s2);
+                        y = __builtin_amdgcn_perm(xmask<4>(xo), yo, s2 ^ 0x04040404u);
+                    }
                     x = pair16(x); y = pair16(y);
                     x = __builtin_amdgcn_perm(xmask<1>(x), x, one); y = __builtin_amdgcn_perm(xmask<1>(y), y, one);
                     const u32x4 z0 = ((const u32x4*)scales[w][m])[half];
@@ -1177,21 +1187,39 @@ KERNEL WG(320) void p_attn_mm(AttnArgs a) {
                     const u32x4 y0 = ((const u32x4*)(near[m] + s * 16))[0], y1 = ((const u32x4*)(near[m] + s * 16))[1];
                     Row x = {{y0.x, y0.y, y0.z, y0.w, y1.x, y1.y, y1.z, y1.w}};   // a bit cast from f16x16 would repeat the first two
 #pragma unroll
-                    for (int i = 0; i < 4; ++i) { const u32 o = xmask<8>(b3 ? x.w[i] : x.w[4 + i]); x.w[i] = b3 ? o : x.w[i]; x.w[4 + i] = b3 ? x.w[4 + i] : o; }
+                    for (int i = 0; i < 4; ++i) {
+                        const u32 a = x.w[i], b = x.w[4 + i];
+                        x.w[i] = __builtin_amdgcn_perm(xmask<8>(b), a, tr3);
+                        x.w[4 + i] = __builtin_amdgcn_perm(xmask<8>(a), b, tr3 ^ 0x04040404u);
+                    }
 #pragma unroll
-                    for (int i = 0; i < 8; ++i) if (!(i & 2)) { const u32 o = xmask<4>(b2 ? x.w[i] : x.w[i + 2]); x.w[i] = b2 ? o : x.w[i]; x.w[i + 2] = b2 ? x.w[i + 2] : o; }
+                    for (int i = 0; i < 8; ++i) if (!(i & 2)) {
+                        const u32 a = x.w[i], b = x.w[i + 2];
+                        x.w[i] = __builtin_amdgcn_perm(xmask<4>(b), a, tr2);
+                        x.w[i + 2] = __builtin_amdgcn_perm(xmask<4>(a), b, tr2 ^ 0x04040404u);
+                    }
 #pragma unroll
-                    for (int i = 0; i < 8; i += 2) { const bool b1 = r & 2; const u32 o = xmask<2>(b1 ? x.w[i] : x.w[i + 1]); x.w[i] = b1 ? o : x.w[i]; x.w[i + 1] = b1 ? x.w[i + 1] : o; }
+                    for (int i = 0; i < 8; i += 2) {
+                        const u32 a = x.w[i], b = x.w[i + 1];
+                        x.w[i] = __builtin_amdgcn_perm(xmask<2>(b), a, tr1);
+                        x.w[i + 1] = __builtin_amdgcn_perm(xmask<2>(a), b, tr1 ^ 0x04040404u);
+                    }
 #pragma unroll
                     for (int i = 0; i < 8; ++i) x.w[i] = __builtin_amdgcn_perm(xmask<1>(x.w[i]), x.w[i], r & 1 ? 0x03020706u : 0x05040100u);
                     k = __builtin_bit_cast(f16x16, x);
                 } else {
                     u32 x = v[m].x, y = v[m].y;
-                    const u32 ox = xmask<8>(x), oy = xmask<8>(y), M = 0x0F0F0F0Fu;
-                    x = b3 ? (x & ~M) | (ox >> 4 & M) : (x & M) | (ox & M) << 4;
-                    y = b3 ? (y & ~M) | (oy >> 4 & M) : (y & M) | (oy & M) << 4;
-                    const u32 o = xmask<4>(b2 ? x : y);
-                    x = b2 ? o : x; y = b2 ? y : o;
+                    const u32 ox = xmask<8>(x), oy = xmask<8>(y), mn = ~nib_m;
+                    u32 rx, ry;
+                    __asm__("v_alignbit_b32 %0, %1, %1, %2" : "=v"(rx) : "v"(ox), "v"(nib_r));
+                    __asm__("v_alignbit_b32 %0, %1, %1, %2" : "=v"(ry) : "v"(oy), "v"(nib_r));
+                    x = (x & nib_m) | (rx & mn);
+                    y = (y & nib_m) | (ry & mn);
+                    {
+                        const u32 s2 = b2 ? tr_take : tr_keep, xo = x, yo = y;
+                        x = __builtin_amdgcn_perm(xmask<4>(yo), xo, s2);
+                        y = __builtin_amdgcn_perm(xmask<4>(xo), yo, s2 ^ 0x04040404u);
+                    }
                     x = pair16(x); y = pair16(y);
                     x = __builtin_amdgcn_perm(xmask<1>(x), x, one); y = __builtin_amdgcn_perm(xmask<1>(y), y, one);
                     const u32x4 z0 = ((const u32x4*)scales[w][m])[0], z1 = ((const u32x4*)scales[w][m])[1];
