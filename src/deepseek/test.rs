@@ -344,6 +344,25 @@ fn kept(mem: &[u8], src: usize, j: usize) -> (Vec<f64>, Vec<f64>) {
     let find = (0..ID).map(|d| half(p[n * 288 + i * 64 + d / 64 * 32 + d % 32], d % 64 >= 32) * 2f64.powi(p[n * 352 + i * 4 + d / 32] as i32 - 127)).collect();
     (key, find)
 }
+// Compare the values after rounding to f16. HIP can produce different signs for a rounded
+// zero in p_attn and d_attn. Report those separately, and still reject any unequal value or NaN.
+fn prompt_differences(half: &[u16], decode: &[f64]) -> (usize, usize) {
+    let (mut different, mut signs) = (half.len().abs_diff(decode.len()), 0);
+    for (&h, &g) in half.iter().zip(decode) {
+        let expected = f32_to_f16(g as f32);
+        if f16_to_f32(h) != f16_to_f32(expected) { different += 1; }
+        else if h != expected { signs += 1; }
+    }
+    (different, signs)
+}
+
+#[test]
+fn prompt_differences_report_zero_signs() {
+    assert_eq!(prompt_differences(&[0x8000, 0, 0x3c00], &[0.0, -0.0, 1.0]), (0, 2));
+    assert_eq!(prompt_differences(&[1, 0x3c01, 0x7e00], &[0.0, 1.0, f64::NAN]), (3, 0));
+    assert_eq!(prompt_differences(&[], &[0.0]), (1, 0));
+}
+
 fn attention(l: &mut Lab) {
     println!("Keys, the search among them, attention");
     const STRIDE: usize = 2848;
@@ -468,8 +487,8 @@ fn attention(l: &mut Lab) {
         // for prompts: the same with f16 results
         let half = l.room(T * HEADS * HD * 2);
         l.run("p_attn", (16, T), 160, &AttnArgs { q: dq, win, end, list: if search { lists } else { 0 }, blocks: if later { blocks } else { 0 }, sink: ds, turns: pt, o: half, src: if src > 3 { -1 } else { src as i32 }, pos: pos as i32, n0: pos as i32 + 1, div: div as i32, stride: (HEADS * HD) as i32, ring: 255 });
-        let same = l.get::<u16>(half, T * HEADS * HD).iter().zip(&got).all(|(h, g)| *h == f32_to_f16(*g as f32));
-        l.told(&format!("{what}: attention for prompts"), same, String::new());
+        let (different, signs) = prompt_differences(&l.get::<u16>(half, T * HEADS * HD), &got);
+        l.told(&format!("{what}: attention for prompts"), different == 0, format!("{different} unequal, {signs} zero signs differ"));
         if !hip::gpu().rdna2() {
             l.run("p_attn_mm", (4, T), 320, &AttnArgs { q: dq, win, end, list: if search { lists } else { 0 }, blocks: if later { blocks } else { 0 }, sink: ds, turns: pt, o: half, src: if src > 3 { -1 } else { src as i32 }, pos: pos as i32, n0: pos as i32 + 1, div: div as i32, stride: (HEADS * HD) as i32, ring: 255 });
             let got: Vec<f64> = l.get::<u16>(half, T * HEADS * HD).iter().map(|h| f16_to_f32(*h) as f64).collect();
