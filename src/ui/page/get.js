@@ -1,5 +1,5 @@
 "use strict";
-// "Discover" on the Models page: the search, the downloads, and the steps of a first start. Uses the helpers of ui.js.
+// "Get models": the search, the downloads, and the steps of a first start. Uses the helpers of ui.js.
 let shop = null, jobs = [], asking = 0, found = null, openPlan = null; // openPlan: the model whose files are shown, { at, plan }
 const LEVEL = { good: ["✓", "fits"], slow: ["!", "tight"], no: ["✕", "off"] };
 const fitLine = (level, say) => say ? el("p", "fit " + (LEVEL[level] || ["", ""])[1], `${(LEVEL[level] || [""])[0]} ${say}`.trim()) : null;
@@ -14,7 +14,7 @@ async function loadShop() {
 /// The downloads move on by themselves while their page is open.
 async function watchJobs() {
   clearTimeout(asking);
-  const wanted = page === "models" || page === "setup";
+  const wanted = page === "get" || page === "setup";
   if (wanted && working()) {
     const before = jobs.filter(j => j.now === "done").length;
     try { jobs = await get("/api/get/jobs"); } catch (e) { /* the next one may work */ }
@@ -71,7 +71,7 @@ function planBox(p) {
   const list = el("ul", "", ...p.files.map(f => el("li", "", el("span", "", f.name), el("span", "dim", f.what), el("span", "right", f.there ? "is here already" : size(f.bytes)))));
   const tight = p.room != null && p.room < p.missing + 2 * 2 ** 30;
   const from = el("p", "dim", "From "); from.append(hugging(p.project), `, to ${p.folder}. ${p.room == null ? "" : `${size(p.room)} are free there.`}`);
-  const go = button(p.missing ? "Start download" : "All of it is here", "main", e => act(e.target, async () => { await post("/api/get/start", { plan: p.plan }); openPlan = null; toast("Download started"); await loadShop(); drawFound(); window.scrollTo(0, 0); }));
+  const go = button(p.missing ? "Start download" : "All of it is here", "main", e => act(e.target, async () => { await post("/api/get/start", { plan: p.plan }); openPlan = null; toast("Download started"); await loadShop(); drawFound(); window.scrollTo(0, 0); window.scrollTo(0, 0); }));
   go.disabled = tight || !p.missing;
   box.append(...[fitLine(p.fit, p.say), list, from, tight ? el("p", "off", `There is not enough room on this drive: ${size(p.missing)} are needed.`) : null, el("p", "buttons", go, button("Close", "", closePlan))].filter(x => x));
   return box;
@@ -113,195 +113,27 @@ function familyIcon(family, name) {
   wrap.append(img);
   return wrap;
 }
-let hubSelected = "", hubVariant = {};
-
-function drawHubHw() {
-  const hw = $("hub-hw");
-  if (!hw) return;
-  const pills = [];
-  const totalBytes = models.reduce((acc, m) => acc + (m.bytes || 0), 0);
-  const localCount = models.filter(m => m.ok).length;
-  pills.push(el("span", "hw-pill", `${localCount} Ready`));
-  if (totalBytes > 0) pills.push(el("span", "hw-pill", size(totalBytes)));
-  if (state && state.vram && state.vram.all > 0) {
-    const used = Math.max(0, state.vram.all - state.vram.free);
-    pills.push(el("span", "hw-pill", `${used.toFixed(1)} / ${Math.round(state.vram.all)} GiB VRAM`));
-  } else if (shop && shop.card > 0) {
-    pills.push(el("span", "hw-pill", `${Math.round(shop.card)} GiB VRAM`));
-  }
-  if (state && state.ram && state.ram[1] > 0) {
-    pills.push(el("span", "hw-pill", `${Math.round(gib(state.ram[1] - state.ram[0]))} / ${Math.round(gib(state.ram[1]))} GiB RAM`));
-  }
-  hw.replaceChildren(...pills);
-  if ($("local-count")) put($("local-count"), models.length ? `${models.length}` : "");
+/// One version of a model: what it is, its size, and the button. Only what does not simply fit gets a remark.
+function version(o, family, best) {
+  const have = here(o), at = "offer " + o.id, extra = o.title.replace(family, "").trim();
+  const name = el("p", "version-name", el("strong", "", [`${o.bits}-bit`, extra].filter(x => x).join(", ")), el("span", "dim", o.quant), best ? el("span", "best", "Good first choice") : null);
+  const right = have ? el("span", "have", "✓ On this PC") : coming(o) ? el("span", "dim", "Downloading") : button("Download", best ? "main" : "", () => plan(at, { offer: o.id }));
+  return el("div", "version" + (o.fit === "no" && !have ? " no" : ""), el("div", "", name, el("p", "dim", o.about), have || o.fit === "good" ? null : fitLine(o.fit, o.say)), el("span", "right", size(o.bytes)), el("div", "do", right), boxAt(at));
 }
-
-function buildHubGroups() {
-  const all = shop && Array.isArray(shop.offers) ? shop.offers : [];
-  const map = new Map();
-  for (const o of all) {
-    const k = "offer:" + (o.project || o.title || o.id);
-    if (!map.has(k)) map.set(k, { kind: "offer", key: k, title: o.title, project: o.project || "", family: offerFamily(o), owner: (o.project || "pyroclast").split("/")[0], about: o.about || "", variants: [], verified: true });
-    map.get(k).variants.push(o);
-  }
-  const rank = { good: 0, slow: 1, no: 2 };
-  const groups = [...map.values()].map(g => {
-    g.variants.sort((a, b) => (rank[a.fit] ?? 3) - (rank[b.fit] ?? 3) || a.bytes - b.bytes);
-    g.fit = g.variants[0].fit;
-    g.bestBytes = g.variants[0].bytes;
-    g.bestBits = g.variants[0].bits;
-    g.pictures = g.variants.some(v => /vision|picture/i.test(v.about || ""));
-    return g;
-  });
-  return groups;
-}
-
-function drawHubDetail(entry) {
-  const at = $("hub-detail");
-  if (!at) return;
-  if (!entry) {
-    at.replaceChildren(el("div", "hub-detail-empty dim", "Select a model on the left to inspect variants and download."));
-    return;
-  }
-
-  if (entry.kind === "offer") {
-    const pickedId = hubVariant[entry.key] && entry.variants.some(v => v.id === hubVariant[entry.key]) ? hubVariant[entry.key] : entry.variants[0].id;
-    const o = entry.variants.find(v => v.id === pickedId) || entry.variants[0];
-    const planKey = "offer " + o.id, have = here(o), load = coming(o);
-    const icon = familyIcon(entry.family, entry.title); icon.className = "offer-icon lg";
-    const sub = el("div", "detail-sub", el("span", "dim", `${entry.owner}, Tested with Pyroclast`), entry.project ? (() => { const a = hugging(entry.project); a.textContent = "HF"; a.className = "detail-ext"; return a; })() : null);
-    const head = el("div", "detail-head", icon, el("div", "detail-title-wrap", el("h2", "", entry.title), sub));
-    const tags = el("div", "detail-tags",
-      el("span", "detail-tag " + (o.fit || ""), o.fit === "good" ? "Recommended" : o.fit === "slow" ? "May be slow" : "Too large"),
-      el("span", "detail-tag", "GGUF"),
-      o.bits ? el("span", "detail-tag", `${o.bits}-bit`) : null,
-      entry.pictures ? el("span", "detail-tag", "Vision") : null
-    );
-    let quantEl;
-    if (entry.variants.length <= 1) {
-      quantEl = el("span", "detail-quant-static", `${o.quant} (${size(o.bytes)})`);
-    } else {
-      const wrap = el("div", "detail-quant-wrap");
-      const trig = el("button", "detail-quant-btn");
-      trig.type = "button";
-      trig.setAttribute("aria-haspopup", "listbox");
-      trig.setAttribute("aria-expanded", "false");
-      trig.setAttribute("aria-label", "Select quantization");
-      trig.append(el("span", "detail-quant-label", `${o.quant} (${size(o.bytes)})`), el("span", "detail-quant-caret"));
-      const menu = el("div", "quant-menu");
-      menu.setAttribute("role", "listbox");
-      menu.setAttribute("aria-label", "Quantizations");
-      menu.hidden = true;
-      const closeMenu = () => { menu.hidden = true; trig.setAttribute("aria-expanded", "false"); document.removeEventListener("pointerdown", onOut); document.removeEventListener("keydown", onKey); };
-      const onOut = e => { if (!wrap.contains(e.target)) closeMenu(); };
-      const onKey = e => { if (e.key === "Escape") { closeMenu(); trig.focus(); } };
-      for (const v of entry.variants) {
-        const picked = v.id === o.id;
-        const opt = el("button", "quant-opt" + (picked ? " active" : ""));
-        opt.type = "button";
-        opt.setAttribute("role", "option");
-        opt.setAttribute("aria-selected", `${picked}`);
-        opt.append(el("span", "quant-opt-name", v.quant), el("span", "quant-opt-size", size(v.bytes)));
-        opt.onclick = () => { closeMenu(); hubVariant[entry.key] = v.id; openPlan = null; drawHubDetail(entry); };
-        menu.append(opt);
-      }
-      trig.onclick = () => {
-        if (!menu.hidden) { closeMenu(); return; }
-        menu.hidden = false;
-        trig.setAttribute("aria-expanded", "true");
-        document.addEventListener("pointerdown", onOut);
-        document.addEventListener("keydown", onKey);
-      };
-      wrap.append(trig, menu);
-      quantEl = wrap;
-    }
-    const dlBtn = have
-      ? button("Open in On Device", "", () => { if (typeof setModelsTab === "function") setModelsTab("local"); history.replaceState(null, "", "#models"); })
-      : load
-        ? el("span", "detail-state", "Downloading…")
-        : button(`Download ${size(o.bytes)}`, o.fit === "good" ? "main" : "", () => plan(planKey, { offer: o.id }));
-    const barRow = el("div", "detail-download-bar", quantEl, dlBtn);
-    const about = el("p", "detail-copy", o.about || "");
-    const fitNote = !have && o.say ? el("p", o.fit === "no" ? "off detail-fit" : "dim detail-fit", o.say) : null;
-    const planEl = boxAt(planKey);
-    const base = entry.project ? el("p", "dim detail-base", `Source: ${entry.project}`) : null;
-    at.replaceChildren(...[head, tags, barRow, fitNote, about, base, planEl].filter(Boolean));
-    return;
-  }
-
-  if (entry.kind === "hf") {
-    const p = entry.project;
-    const fam = p.family || offerFamily({ id: p.id });
-    const owner = p.id.includes("/") ? p.id.split("/")[0] : "Hugging Face";
-    const icon = familyIcon(fam, p.id.split("/").pop()); icon.className = "offer-icon lg";
-    const sub = el("div", "detail-sub", el("span", "dim", `${owner}, Community repo (unverified)`), (() => { const a = hugging(p.id); a.textContent = "Open HF"; a.className = "detail-ext"; return a; })());
-    const head = el("div", "detail-head", icon, el("div", "detail-title-wrap", el("h2", "", p.id.includes("/") ? p.id.split("/")[1] : p.id), sub));
-    const tags = el("div", "detail-tags",
-      el("span", "detail-tag", "Unverified"),
-      familyName(p.family) ? el("span", "detail-tag", familyName(p.family)) : null,
-      p.downloads != null ? el("span", "detail-tag", `${count(p.downloads)} downloads`) : null,
-      p.likes ? el("span", "detail-tag", `${count(p.likes)} likes`) : null
-    );
-    const content = found && found.opened === p.id ? el("div", "detail-hf-files", ...projectFiles(p)) : el("div", "detail-action-bar", button("Load GGUF variants", "main", () => project(p.id)));
-    at.replaceChildren(head, tags, content);
-  }
-}
-
+let shopDrawn = "";
+/// Only when something has changed, so that the keyboard's place in the list stays.
 function drawShop() {
   if (!shop) return;
   show($("no-curl"), !shop.curl);
-  drawHubHw();
-  const listEl = $("hub-list"), titleEl = $("hub-list-title"), countEl = $("hub-list-count");
-  if (!listEl) return;
-
-  if ($("words") && !$("words").dataset.hubBound) {
-    $("words").dataset.hubBound = "1";
-    $("words").addEventListener("input", () => drawShop());
-  }
-
-  const q = ($("words") ? $("words").value : "").trim().toLowerCase();
-  const famSel = $("family") ? $("family").value : "";
-  const ordSel = $("order") ? $("order").value : "downloads";
-
-  let groups = buildHubGroups().filter(g => {
-    if (famSel && g.family !== famSel) return false;
-    if (!q) return true;
-    return `${g.title} ${g.project} ${g.about} ${g.variants.map(v => v.quant).join(" ")}`.toLowerCase().includes(q);
-  });
-  const rank = { good: 0, slow: 1, no: 2 };
-  if (ordSel === "lastModified" || ordSel === "createdAt") groups.sort((a, b) => a.bestBytes - b.bestBytes);
-  else groups.sort((a, b) => (rank[a.fit] ?? 3) - (rank[b.fit] ?? 3) || a.bestBytes - b.bestBytes);
-  let entries = groups;
-  if (found && Array.isArray(found.projects)) {
-    const hfList = found.projects.filter(inSieve).map(p => ({ kind: "hf", key: "hf:" + p.id, project: p, title: p.id.includes("/") ? p.id.split("/")[1] : p.id }));
-    entries = [...entries, ...hfList];
-  }
-  if (titleEl) put(titleEl, found && found.projects ? "Tested + Hugging Face" : "Tested with Pyroclast");
-  if (countEl) put(countEl, `${entries.length}`);
-
-  if (!entries.some(e => e.key === hubSelected)) hubSelected = entries[0] ? entries[0].key : "";
-
-  listEl.replaceChildren(...(entries.length ? entries.map(entry => {
-    const active = entry.key === hubSelected;
-    if (entry.kind === "offer") {
-      const icon = familyIcon(entry.family, entry.title);
-      const anyHave = entry.variants.some(here);
-      const rightTop = anyHave ? "Installed" : entry.fit === "good" ? "Fits" : entry.fit === "slow" ? "Slow" : "Large";
-      const row = button("", "hub-row" + (active ? " active" : "") + (entry.fit === "no" && !anyHave ? " dim-row" : ""), () => { hubSelected = entry.key; openPlan = null; drawShop(); });
-      row.setAttribute("role", "option"); row.setAttribute("aria-selected", `${active}`);
-      row.replaceChildren(icon, el("span", "hub-row-main", el("strong", "", entry.title), el("span", "dim", `${entry.owner}, ${entry.variants.length} ${entry.variants.length === 1 ? "variant" : "variants"}`)), el("span", "hub-row-meta", el("span", entry.fit === "good" && !anyHave ? "fit-hi" : "", rightTop), el("span", "dim", size(entry.bestBytes))));
-      return row;
-    }
-    const p = entry.project;
-    const owner = p.id.includes("/") ? p.id.split("/")[0] : "HF";
-    const icon = familyIcon(p.family || offerFamily({ id: p.id }), entry.title);
-    const row = button("", "hub-row" + (active ? " active" : ""), () => { hubSelected = entry.key; project(p.id); drawShop(); });
-    row.setAttribute("role", "option"); row.setAttribute("aria-selected", `${active}`);
-    row.replaceChildren(icon, el("span", "hub-row-main", el("strong", "", entry.title), el("span", "dim", `${owner}, unverified`)), el("span", "hub-row-meta", el("span", "dim", p.downloads != null ? count(p.downloads) : "HF"), el("span", "dim", daysAgo(p.changed || p.made))));
-    return row;
-  }) : [el("p", "dim hub-empty-list", "No tested match. Click Search HF to browse Hugging Face.")]));
-
-  drawHubDetail(entries.find(e => e.key === hubSelected) || null);
+  $("this-pc").replaceChildren(...[shop.card > 0 && `${Math.round(shop.card)} GiB graphics memory`, state && state.ram && `${Math.round(gib(state.ram[1]))} GiB RAM`, shop.room != null && `${size(shop.room)} free on the drive`].filter(x => x).map(x => el("span", "hw-pill", x)));
+  const key = JSON.stringify([shop.offers, shop.offers.map(o => [!!here(o), !!coming(o)]), openPlan]);
+  if (key === shopDrawn) return;
+  shopDrawn = key;
+  const best = models.some(m => m.ok) ? null : advice();
+  $("offers").replaceChildren(...[...new Set(shop.offers.map(offerFamily))].map(f => {
+    const name = familyName(f), list = shop.offers.filter(o => offerFamily(o) === f);
+    return el("section", "offer", el("div", "offer-head", familyIcon(f, name), el("h3", "", name)), ...list.map(o => version(o, name, best && o.id === best.id)));
+  }));
 }
 
 // ---------------------------------------------------------------- the search and its filters
@@ -313,6 +145,7 @@ const anySieve = () => sieve.bits.size > 0 || sieve.fits;
 const inSieve = p => !anySieve() || !p.bits || (p.bits.length ? p.bits.some(b => passes(...b)) : !sieve.bits.size);
 const familyName = f => { const o = f && [...$("family").options].find(o => o.value === f); return o ? o.textContent : null; };
 const daysAgo = t => { const d = Math.floor((Date.now() - Date.parse(t)) / 864e5); return !(d >= 0) ? "" : d < 1 ? "today" : d < 2 ? "yesterday" : d < 60 ? `${d} days ago` : d < 730 ? `${Math.round(d / 30.4)} months ago` : `${Math.floor(d / 365)} years ago`; };
+const inFolder = p => models.some(m => m.where.split(/[\\/]/).includes(p.id.split("/")[1]));
 function drawSieve() {
   const list = found && found.projects || [], there = new Set(sieve.bits);
   for (const p of list) for (const [b] of p.bits || []) there.add(b);
@@ -330,7 +163,7 @@ function choice(p, m) {
   const [mark, cls] = LEVEL[m.fit] || ["", ""], fit = el("span", "fit " + cls, { good: `${mark} fits`, slow: `${mark} slower`, no: `${mark} too large` }[m.fit] || "");
   fit.title = m.say || "";
   return el("div", "choice", el("span", "", m.quant || m.name || m.key), el("span", "dim", m.bits ? `${m.bits}-bit` : ""), fit, el("span", "right", size(m.bytes)),
-    models.some(x => x.name === m.name) ? el("span", "dim right", "on this PC") : button("Check", "small", () => plan(`${p.id} ${m.key}`, { project: p.id, key: m.key })));
+    models.some(x => x.name === m.name) ? el("span", "dim right", "on this PC") : button("Download", "small", () => plan(`${p.id} ${m.key}`, { project: p.id, key: m.key })));
 }
 function projectFiles(p) {
   if (found.why) return [el("p", "off", found.why)];
@@ -341,9 +174,16 @@ function projectFiles(p) {
 }
 function drawFound() {
   drawSieve();
-  if ($("found")) show($("found"), !!(found && found.error));
-  if (found && found.error && $("found")) $("found").replaceChildren(el("p", "off", found.error));
-  drawShop();
+  if (!found) return;
+  if (found.error) { $("found").replaceChildren(el("p", "off", found.error)); return; }
+  if (!found.projects) { $("found").replaceChildren(el("p", "dim", "Searching ...")); return; }
+  const list = found.projects.filter(inSieve), newest = found.order === "createdAt";
+  $("found").replaceChildren(...(list.length ? list.map(p => {
+    const mine = found.opened === p.id, title = el("h4"), day = daysAgo(newest ? p.made : p.changed); title.append(hugging(p.id));
+    const facts = p.downloads == null ? [] : [familyName(p.family), `${count(p.downloads)} downloads`, p.likes ? `${count(p.likes)} likes` : null, day ? `${newest ? "made" : "changed"} ${day}` : null].filter(x => x);
+    const bits = p.bits && p.bits.length ? el("p", "bits", ...p.bits.map(([b, fit]) => el("span", passes(b, fit) ? "" : "out", `${b}-bit`)), inFolder(p) ? el("span", "own", "on this PC") : null) : null;
+    return el("div", "item", el("div", "", title, facts.length ? el("p", "facts", facts.join(", ")) : null, bits), el("div", "do", button(mine ? "Close" : "Show versions", "", () => project(mine ? "" : p.id))), mine ? el("div", "plan", ...projectFiles(p)) : null);
+  }) : [el("p", "dim", found.projects.length ? "None of these projects matches what you chose above." : "Nothing was found.")]));
 }
 async function project(id) {
   Object.assign(found, { opened: id, models: null, why: "" });

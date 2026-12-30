@@ -62,29 +62,12 @@ async function act(b, go) {
 }
 
 // ---------------------------------------------------------------- pages
-const PAGES = ["status", "chat", "models", "settings", "setup"];
-let page = "", slim = false, modelsTab = "local";
-function setModelsTab(tab) {
-  modelsTab = tab === "discover" ? "discover" : "local";
-  const isLocal = modelsTab === "local";
-  const tLocal = $("models-tab-local"), tDisc = $("models-tab-discover");
-  if (tLocal) { tLocal.classList.toggle("active", isLocal); tLocal.setAttribute("aria-selected", `${isLocal}`); }
-  if (tDisc) { tDisc.classList.toggle("active", !isLocal); tDisc.setAttribute("aria-selected", `${!isLocal}`); }
-  if ($("models-toolbar")) show($("models-toolbar"), isLocal);
-  if ($("search")) show($("search"), !isLocal);
-  if ($("models-local-pane")) show($("models-local-pane"), isLocal);
-  if ($("models-discover-pane")) show($("models-discover-pane"), !isLocal);
-  if (typeof drawHubHw === "function") drawHubHw();
-  if (isLocal) drawList();
-  else if (typeof drawShop === "function") drawShop();
-}
-if ($("models-tab-local")) $("models-tab-local").onclick = () => { setModelsTab("local"); if (location.hash === "#get") history.replaceState(null, "", "#models"); };
-if ($("models-tab-discover")) $("models-tab-discover").onclick = () => { setModelsTab("discover"); if (location.hash === "#models") history.replaceState(null, "", "#get"); };
+const PAGES = ["status", "chat", "models", "get", "settings", "setup"];
+let page = "", slim = false;
 function turn() {
   if ($("delete-dialog") && $("delete-dialog").open) { partingReturn = null; $("delete-dialog").close(); }
   const want = location.hash.slice(1);
-  if (want === "get") { page = "models"; modelsTab = "discover"; }
-  else { page = PAGES.includes(want) ? want : "status"; if (want === "models") modelsTab = "local"; }
+  page = PAGES.includes(want) ? want : "status";
   for (const p of PAGES) show($(p), p === page);
   for (const a of document.querySelectorAll("nav a")) { if (a.hash === "#" + page) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current"); }
   show($("strip"), page !== "status");
@@ -93,7 +76,8 @@ function turn() {
   if (page === "status") requestAnimationFrame(lay);
   window.scrollTo(0, 0);
   if (page === "chat" && !models.length) loadModels();
-  if (page === "models") { setModelsTab(modelsTab); loadModels().then(loadShop).then(watchJobs); }
+  if (page === "models") loadModels();
+  if (page === "get") loadModels().then(loadShop).then(watchJobs);
   if (page === "settings") loadModels().then(drawSettings);
   if (page === "setup") { check(); drawLink(); loadModels().then(loadShop).then(watchJobs); }
   draw();
@@ -403,7 +387,7 @@ function draw() {
   if (page !== "status") {
     if (page === "chat") drawChatState();
     if (page === "settings") drawSave();
-    if (page === "models") { drawList(); if (typeof drawHubHw === "function") drawHubHw(); }
+    if (page === "models") drawList();
     return;
   }
   // between two short prompts of an agent it does not say Ready, and not Reading for a blink
@@ -521,7 +505,8 @@ addEventListener("keydown", e => {
       $("history").classList.add("unfolded"); $("earlier").setAttribute("aria-expanded", "true");
     }
     target = $("seek") && !$("seek").hidden ? $("seek") : $("text");
-  } else if (page === "models") target = modelsTab === "discover" ? $("words") : ($("models-search") || $("path"));
+  } else if (page === "models") target = $("models-search");
+  else if (page === "get") target = $("words");
   if (target) { e.preventDefault(); target.focus(); }
 });
 
@@ -660,7 +645,6 @@ function drawList() {
   const fine = models.filter(m => m.ok).length;
   const totalBytes = models.reduce((acc, m) => acc + (m.bytes || 0), 0);
   put($("scan-text"), scanning ? "Scanning…" : models.length ? `${fine} of ${models.length} ready, ${size(totalBytes)}` : "");
-  if ($("local-count")) put($("local-count"), models.length ? `${models.length}` : "");
 
   const visible = models.filter(m => {
     if (modelsFilter === "ready" && !m.ok) return false;
@@ -671,7 +655,7 @@ function drawList() {
   const out = [];
   if (foreign()) out.push(el("p", "models-banner dim", "A model started outside this page is currently running. Stop it there before switching here."));
   if (!visible.length) {
-    out.push(el("p", "models-empty dim", scanning ? "Looking for models…" : models.length ? "No local models match this filter." : "No models found yet. Add a folder below or download one from Discover."));
+    out.push(el("p", "models-empty dim", scanning ? "Looking for models…" : models.length ? "No local models match this filter." : "No models found yet. Add a folder below, or download one under Get models."));
     $("list").replaceChildren(...out);
     return;
   }
@@ -932,7 +916,7 @@ addEventListener("pagehide", () => navigator.sendBeacon("/api/closed"));
 addEventListener("DOMContentLoaded", () => {
   lay();
   turn();
-  if (page !== "models" && page !== "settings") loadModels();
+  if (!["models", "get", "settings"].includes(page)) loadModels();
   loadNetwork();
   run();
   requestAnimationFrame(frame);

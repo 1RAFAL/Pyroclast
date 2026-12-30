@@ -23,6 +23,7 @@
       <a href="#status"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg><span>Status</span></a>
       <a href="#chat"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg><span>Chat</span></a>
       <a href="#models"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 9 5-9 5-9-5 9-5z"/><path d="m3 12 9 5 9-5"/><path d="m3 16 9 5 9-5"/></svg><span>Models</span></a>
+      <a href="#get"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11"/><path d="m7 11 5 5 5-5"/><path d="M4 20h16"/></svg><span>Get models</span></a>
       <a href="#settings"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16"/><path d="M4 12h16"/><path d="M4 18h16"/><circle cx="9" cy="6" r="2" fill="var(--surface-1)"/><circle cx="15" cy="12" r="2" fill="var(--surface-1)"/><circle cx="10" cy="18" r="2" fill="var(--surface-1)"/></svg><span>Settings</span></a>
       <a href="#setup"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L4 17l3 3 5.3-5.3a4 4 0 0 0 5.4-5.4l-2.3 2.3-2-2 2.3-2.3z"/></svg><span>Setup</span></a>
     </nav>
@@ -180,18 +181,11 @@
       </section>
 
       <section id="models" class="page" hidden>
-        <div class="page-head page-head-row hub-page-head">
-          <div><h1>Models</h1><p class="dim">Manage local models and download new ones from Hugging Face.</p></div>
-          <div id="hub-hw" class="hub-hw" aria-label="Hardware summary"></div>
+        <div class="page-head page-head-row">
+          <div><h1>Models</h1><p class="dim">The models on this PC.</p></div>
+          <a class="button" href="#get">Get models</a>
         </div>
-        <div class="panel" id="jobs-panel" hidden><h2>Downloads</h2><div class="jobs"></div></div>
-
         <div id="models-nav-bar">
-          <div class="hub-seg models-main-tabs" role="tablist" aria-label="Models view">
-            <button type="button" id="models-tab-local" class="hub-seg-btn active" role="tab" aria-selected="true" aria-controls="models-local-pane"><span>On Device</span><span id="local-count" class="tab-count"></span></button>
-            <button type="button" id="models-tab-discover" class="hub-seg-btn" role="tab" aria-selected="false" aria-controls="models-discover-pane"><span>Discover</span></button>
-          </div>
-
           <div id="models-toolbar" class="models-context-bar">
             <div class="hub-seg" role="tablist" aria-label="Filter local models">
               <button type="button" id="models-filter-all" class="hub-seg-btn active" role="tab" aria-selected="true">All</button>
@@ -200,41 +194,39 @@
             <input id="models-search" type="search" autocomplete="off" spellcheck="false" placeholder="Filter local models…" aria-label="Filter local models">
             <button type="button" id="rescan" class="small">Scan</button>
           </div>
+        </div>
+        <p id="parted" role="status" hidden></p>
+        <div class="panel models-card" id="here-panel">
+          <div id="list"></div>
+        </div>
+        <div class="panel folders-card">
+          <div class="folders-head">
+            <div><h2>Folders</h2><p class="dim">Directories scanned for .gguf files.</p></div>
+            <span id="scan-text" class="dim" role="status"></span>
+          </div>
+          <ul id="folders"></ul>
+          <form id="folder" class="folder-form"><input id="path" type="text" autocomplete="off" spellcheck="false" placeholder="/path/to/models" aria-label="Add a folder"><button type="submit">Add folder</button></form>
+        </div>
+      </section>
 
-          <form id="search" class="hub-search-form models-context-bar" hidden>
-            <input id="words" type="search" autocomplete="off" spellcheck="false" placeholder="Search models or repo…" aria-label="Search models">
+      <section id="get" class="page" hidden>
+        <div class="page-head page-head-row">
+          <div><h1>Get models</h1><p class="dim">Choose a version and press Download. Everything it needs comes with it.</p></div>
+          <div id="this-pc" class="hub-hw" aria-label="Room on this PC"></div>
+        </div>
+        <p id="no-curl" class="off" hidden>Downloads need curl, which was not found on this PC.</p>
+        <div class="panel" id="jobs-panel" hidden><h2>Downloads</h2><div class="jobs"></div></div>
+        <div class="panel"><h2>Tested with Pyroclast</h2><div id="offers"></div></div>
+        <div class="panel"><h2>More on Hugging Face</h2>
+          <p class="dim">Other versions and finetunes of the same models. Nobody has tested them here, but Pyroclast checks each file before it downloads it.</p>
+          <form id="search" class="hub-search-form">
+            <input id="words" type="search" autocomplete="off" spellcheck="false" placeholder="uncensored, coder, owner/name ..." aria-label="Words in the name, or the address of a project">
             <select id="family" aria-label="Model family"><option value="">All families</option><option value="qwen4">Qwen4 35B-A3B</option><option value="nemochonk">NemoChonk Nano 95B</option><option value="muse">Muse Glimmer 1.5 30B</option><option value="gemma-26b">Gemma 4 26B-A4B</option><option value="gemma-31b">Gemma 4 31B</option><option value="flash-next">Qwen3.8-Flash-Next</option><option value="deepseek">DeepSeek V4.1 Flash</option></select>
-            <select id="order" aria-label="Sort order"><option value="downloads">Recommended</option><option value="likes">Most liked</option><option value="lastModified">Latest</option><option value="createdAt">Newest</option></select>
-            <button type="submit" id="hub-hf-go" class="small">Search HF</button>
+            <select id="order" aria-label="Order"><option value="downloads">Most downloaded</option><option value="likes">Most liked</option><option value="lastModified">Last changed</option><option value="createdAt">Newest</option></select>
+            <button type="submit" class="main">Search</button>
           </form>
-        </div>
-
-        <div id="models-local-pane" role="tabpanel" aria-labelledby="models-tab-local">
-          <p id="parted" role="status" hidden></p>
-          <div class="panel models-card" id="here-panel">
-            <div id="list"></div>
-          </div>
-          <div class="panel folders-card">
-            <div class="folders-head">
-              <div><h2>Folders</h2><p class="dim">Directories scanned for .gguf files.</p></div>
-              <span id="scan-text" class="dim" role="status"></span>
-            </div>
-            <ul id="folders"></ul>
-            <form id="folder" class="folder-form"><input id="path" type="text" autocomplete="off" spellcheck="false" placeholder="/path/to/models" aria-label="Add a folder"><button type="submit">Add folder</button></form>
-          </div>
-        </div>
-
-        <div id="models-discover-pane" role="tabpanel" aria-labelledby="models-tab-discover" hidden>
-          <p id="no-curl" class="off" hidden>Downloads need curl, which was not found on this PC.</p>
-          <div id="hub-split">
-            <div id="hub-list-col">
-              <div class="hub-list-head"><span id="hub-list-title">Tested with Pyroclast</span><span id="hub-list-count" class="dim"></span></div>
-              <div id="hub-list" role="listbox" aria-label="Models"></div>
-              <div id="sieve" hidden><div id="sieve-bits" role="group" aria-label="Bits for each number"></div><button type="button" id="sieve-fit" class="pill" aria-pressed="false">Fits this PC</button><button type="button" id="sieve-off" class="small" hidden>Reset</button><span id="sieve-text" class="dim" role="status"></span></div>
-              <div id="found" hidden></div>
-            </div>
-            <aside id="hub-detail" aria-live="polite"></aside>
-          </div>
+          <div id="sieve" hidden><div id="sieve-bits" role="group" aria-label="Bits for each number"></div><button type="button" id="sieve-fit" class="pill" aria-pressed="false">Fits this PC</button><button type="button" id="sieve-off" class="small" hidden>Reset</button><span id="sieve-text" class="dim" role="status"></span></div>
+          <div id="found"></div>
         </div>
       </section>
 

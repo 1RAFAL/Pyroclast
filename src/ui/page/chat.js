@@ -99,7 +99,7 @@ function drawWelcome() {
       box.append(el("h2", "", "The model is loading"), el("p", "dim stage"), el("div", "bar busy", el("i")));
     } else {
       if (starters) show(starters, false);
-      const a = el("a", "", scanning ? "Looking for models…" : "Discover models");
+      const a = el("a", "", scanning ? "Looking for models…" : "Get models");
       a.href = scanning ? "#models" : "#get";
       box.append(el("h2", "", scanning ? "Looking for models…" : "No local model yet"), el("p", "dim", "Download a model in Models to start chatting."), el("p", "", a));
     }
