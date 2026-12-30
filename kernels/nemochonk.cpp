@@ -50,6 +50,12 @@ enum {
 #else
 #define DENSE_FEW_3072(T, LPR, RW, NW, ACT, w, s, x, group, rows, ...) gemvt<Q8, T, LPR, RW, NW, ACT, true>(w, s, x, group, rows, __VA_ARGS__)
 #endif
+// Kernels for prompts beside i-quants that are faster on RDNA 3 with all registers for 8 waves; as RDNA 4's in gemm.h.
+#if defined(IQ) && !RDNA2 && !RDNA4
+#define RDNA3_W8 __attribute__((amdgpu_waves_per_eu(8, 8)))
+#else
+#define RDNA3_W8
+#endif
 
 #define PER_T(M) M(1) M(2) M(3) M(4) M(5) M(6) M(7) M(8)
 struct GemvArgs { const u8* w; const u8* s; const f32* x; f32* y; i32 rows; };   // x [T][columns], y [T][rows]
@@ -62,7 +68,7 @@ struct GemvArgs { const u8* w; const u8* s; const f32* x; f32* y; i32 rows; };  
     GEMV(d_gemv_1536, T, 16, FEW_RW, 3, false, DENSE_FEW)             /* 2 FEW_RW rows per group */                           \
     GEMV(d_gemv_3072, T, 32, FEW_RW, 3, false, DENSE_FEW_3072)           /* FEW_RW rows per group, the rest 4 */                   \
     GEMV(d_gemv_3072_act, T, 32, 4, 3, true, DENSE)                                                                     \
-    GEMV(d_gemv_4096, T, 32, 4, 4, false, DENSE)                                                                        \
+    GEMV(d_gemv_4096, T, 32, 4, 4, false, DENSE_FEW)                                                                        \
     GEMV(d_gemv_6144, T, 32, 4, 6, false, DENSE)                                                                        \
     GEMV(d_gemv_12288, T, 32, 4, 12, false, DENSE)
 PER_T(GEMVS)
@@ -381,51 +387,59 @@ DEV void columns(const u8* w, const f32* x, int q, f32* y) {
     f32* o = y + q * 128 + lane * 2;
     o[0] = a[0]; o[1] = a[1]; o[64] = a[2]; o[65] = a[3];
 }
-// WHOLE: RDNA 2's kernel for second matrices in i-quants, which are read in whole rows. Together with the room for `columns`, a group would take
-// so much memory that a pair of compute units had place for two or three at a time.
-template <int T, bool WHOLE = false> DEV void ffn2(const FfnArgs& a) {
-#ifdef IQ
-#if RDNA2
-    if constexpr (WHOLE) {                                 // whole rows, X2_ROWS per group
-#else
-    if (!x_mx(x_kind(a.arena) >> 6)) {                     // whole rows, X2_ROWS per group
-#endif
-        const int g = gid(), e = g / X_SECOND, t = e / KX, k = e % KX;
-        if (t >= T) { DENSE_FEW(T, 32, FEW_RW, 4, false, a.sw, a.ss, a.sx, g - T * KX * X_SECOND, H, [&](int t, int r, f32 v) { a.sy[t * H + r] = v; }); return; }
-        const i32 slot = a.route[t].slots[k];
-        if (slot < 0) return;
-        x_whole(x_slot(a.arena, slot) + x_size(x_kind(a.arena) & 63), x_kind(a.arena) >> 6, a.ex + e * I, g % X_SECOND, [&](int r, f32 v) { a.ey[e * L + r] = v; });
-        return;
-    }
-#endif
-    if constexpr (!WHOLE) {                                // the columns that count
-    const int g = gid(), e = g / 6, t = e / KX, k = e % KX;
-    if (t >= T) {                                          // the experts come first: their waves take longest
-        DENSE_FEW(T, 32, FEW_RW, 4, false, a.sw, a.ss, a.sx, g - T * KX * 6, H, [&](int t, int r, f32 v) { a.sy[t * H + r] = v; });
-        return;
-    }
+// Second matrices: the experts' of each token, then, in the groups past them, the shared expert's; the experts come first because their waves take
+// longest. A layer's experts lie in one of three ways (`Layout` in src/nemochonk/iq.rs), and each has a kernel of its own: together they need so much
+// memory a group that a pair of compute units has place for two or three at a time. `second_size` in graph.rs has their groups.
+// PER: groups per expert. shared(group), expert(its slot, input, group, output).
+template <int T, int PER, class Shared, class Expert> DEV void ffn2(const FfnArgs& a, Shared shared, Expert expert) {
+    const int g = gid(), e = g / PER, t = e / KX, k = e % KX;
+    if (t >= T) { shared(g - T * KX * PER); return; }
     const i32 slot = a.route[t].slots[k];
     if (slot < 0) return;
+    expert(slot, a.ex + e * I, g % PER, a.ey + e * L);
+}
+template <int T> DEV void shared2(const FfnArgs& a, int group) {
+    DENSE_FEW(T, 32, FEW_RW, 4, false, a.sw, a.ss, a.sx, group, H, [&](int t, int r, f32 v) { a.sy[t * H + r] = v; });
+}
+template <int T> DEV void ffn2_columns(const FfnArgs& a) {     // only the columns that count
+    ffn2<T, 6>(a, [&](int group) { shared2<T>(a, group); }, [&](i32 slot, const f32* x, int q, f32* y) {
 #ifdef ANY
-    x_columns(x_slot(a.arena, slot) + x_size(x_kind(a.arena) & 63), x_kind(a.arena) >> 6, a.ex + e * I, g % 6, a.ey + e * L);
+        x_columns(x_slot(a.arena, slot) + x_size(x_kind(a.arena) & 63), x_kind(a.arena) >> 6, x, q, y);
 #elif defined(IQ)
-    columns(x_slot(a.arena, slot) + x_size(x_kind(a.arena) & 63), a.ex + e * I, g % 6, a.ey + e * L);
+        columns(x_slot(a.arena, slot) + x_size(x_kind(a.arena) & 63), x, q, y);
 #else
-    columns(a.arena + (u64)slot * SLOT_BYTES + W_NIB + W_SCL, a.ex + e * I, g % 6, a.ey + e * L);
+        columns(a.arena + (u64)slot * SLOT_BYTES + W_NIB + W_SCL, x, q, y);
 #endif
-    }
+    });
 }
 #define FFN(T)                                                  \
     KERNEL WG(96) void d_ffn1_t##T(FfnArgs a) { ffn1<T>(a); }   \
-    KERNEL WG(128) void d_ffn2_t##T(FfnArgs a) { ffn2<T>(a); }
+    KERNEL WG(128) void d_ffn2_t##T(FfnArgs a) { ffn2_columns<T>(a); }
 PER_T(FFN)
-#if RDNA2                                                  // for experts whose second matrix is read whole; without i-quants there are none
 #ifdef IQ
-#define FFN2_WHOLE(T) KERNEL WG(128) void d_ffn2_whole_t##T(FfnArgs a) { ffn2<T, true>(a); }
-#else
-#define FFN2_WHOLE(T) KERNEL WG(128) void d_ffn2_whole_t##T(FfnArgs a) { ffn2<T>(a); }
-#endif
-PER_T(FFN2_WHOLE)
+template <int T> DEV void ffn2_whole(const FfnArgs& a) {       // whole rows, L / X_SECOND per group
+    ffn2<T, X_SECOND>(a, [&](int group) { shared2<T>(a, group); }, [&](i32 slot, const f32* x, int q, f32* y) {
+        x_whole(x_slot(a.arena, slot) + x_size(x_kind(a.arena) & 63), x_kind(a.arena) >> 6, x, q, [&](int r, f32 v) { y[r] = v; });
+    });
+}
+template <int T> DEV void ffn2_col4(const FfnArgs& a) {        // columns by fours, 16 waves per group; of the shared expert it takes 4 x 4 rows
+    LDS union {
+        struct { f32 part[16][128]; u32x2 book[512]; } expert;
+        f32 shared[4][4][4][T];
+    } own;
+    ffn2<T, 6>(a, [&](int group) {
+        const int quarter = tid() >> 7;
+        gemvt_iq_in<T, 32, 4, 4, false>(own.shared[quarter], tid() & 127, a.sw, a.ss, a.sx, group * 4 + quarter, H, [&](int t, int r, f32 v) { a.sy[t * H + r] = v; });
+    }, [&](i32 slot, const f32* x, int q, f32* y) {
+        const u8* w = x_slot(a.arena, slot) + x_size(x_kind(a.arena) & 63);
+        if ((x_kind(a.arena) >> 6) - 32 == F_IQ3S) x_col4<true>(w, x, q, y, own.expert.part, own.expert.book);
+        else x_col4<false>(w, x, q, y, own.expert.part, own.expert.book);
+    });
+}
+#define FFN2_IQ(T)                                                              \
+    KERNEL WG(128) void d_ffn2_whole_t##T(FfnArgs a) { ffn2_whole<T>(a); }      \
+    KERNEL WG(512) void d_ffn2_col4_t##T(FfnArgs a) { ffn2_col4<T>(a); }
+PER_T(FFN2_IQ)
 #endif
 
 // Sums the experts in rank order (no atomics: the same result every run). If some were cold, waits here, on the GPU,
@@ -552,8 +566,8 @@ KERNEL WG(256) void c_gdp(GdpChatsArgs a) { gdp_chats(a.g, a.c); }
 KERNEL WG(128) void p_gemm(GemmArgs a) { dense_any<false, 2, 2, 4, 4, 32>(a); }
 KERNEL WG(128) void p_gemm_act(GemmArgs a) { dense_any<true, 2, 2, 4, 4, 32>(a); }
 #elif defined(IQ)
-KERNEL WG(256) void p_gemm(GemmArgs a) { dense_iq<false>(a); }
-KERNEL WG(256) void p_gemm_act(GemmArgs a) { dense_iq<true>(a); }
+KERNEL WG(256) RDNA3_W8 void p_gemm(GemmArgs a) { dense_iq<false>(a); }
+KERNEL WG(256) RDNA3_W8 void p_gemm_act(GemmArgs a) { dense_iq<true>(a); }
 #else
 KERNEL WG(128) void p_gemm(GemmArgs a) { dense_gemm<Q8, false, 2, 2, 4, 4, 32>(a); }
 KERNEL WG(128) void p_gemm_act(GemmArgs a) { dense_gemm<Q8, true, 2, 2, 4, 4, 32>(a); }
@@ -626,11 +640,16 @@ KERNEL WG(128) void p_expert1(ExpertArgs a) {
 }
 KERNEL WG(128) void p_expert2(ExpertArgs a) {
     LDS Tile<64, 256, 64> m;
+#ifdef IQ
+    LDS u32x2 book[512];
+#endif
     const Group g = a.groups[gidy()];
     const int r0 = gid() * 256;
     Acc<4, 4> c;
-#if defined(ANY) || defined(IQ)
+#if defined(ANY)
     x_expert2<1>(m, g.expert, a.kind, r0, g.cnt, [&](int t) { return a.inter + (i64)(g.off + t) * I; }, c);
+#elif defined(IQ)
+    x_expert2<1>(m, g.expert, a.kind, r0, g.cnt, [&](int t) { return a.inter + (i64)(g.off + t) * I; }, c, book);
 #else
     const u8* w = g.expert + W_NIB + W_SCL;
     gemm<MX4C, 1, 4, 4, 4, 64, FEW_ROWS>(m, w, w + W_NIB, I, r0, L, g.cnt, [&](int t) { return a.inter + (i64)(g.off + t) * I; }, c);
@@ -639,7 +658,7 @@ KERNEL WG(128) void p_expert2(ExpertArgs a) {
 }
 
 // The same for up to 128 tokens: twice as many share each read and unpacking of the weights. The numbers come out the same.
-KERNEL WG(256) void p_expert1_wide(ExpertArgs a) {
+KERNEL WG(256) RDNA3_W8 void p_expert1_wide(ExpertArgs a) {
     LDS Tile<128, 256, 32> m;
     const Group g = a.groups[gidy()];
     const int r0 = gid() * 256;
@@ -653,11 +672,16 @@ KERNEL WG(256) void p_expert1_wide(ExpertArgs a) {
 }
 KERNEL WG(256) void p_expert2_wide(ExpertArgs a) {
     LDS Tile<128, 256, 64> m;
+#ifdef IQ
+    LDS u32x2 book[512];
+#endif
     const Group g = a.groups[gidy()];
     const int r0 = gid() * 256;
     Acc<4, 4> c;
-#if defined(ANY) || defined(IQ)
+#if defined(ANY)
     x_expert2<2>(m, g.expert, a.kind, r0, g.cnt, [&](int t) { return a.inter + (i64)(g.off + t) * I; }, c);
+#elif defined(IQ)
+    x_expert2<2>(m, g.expert, a.kind, r0, g.cnt, [&](int t) { return a.inter + (i64)(g.off + t) * I; }, c, book);
 #else
     const u8* w = g.expert + W_NIB + W_SCL;
     gemm<MX4C, 2, 4, 4, 4, 64, FEW_ROWS>(m, w, w + W_NIB, I, r0, L, g.cnt, [&](int t) { return a.inter + (i64)(g.off + t) * I; }, c);

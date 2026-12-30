@@ -62,7 +62,8 @@ const LENT: usize = 1 << 24; // slot numbers from here on lie in the buffers of 
 
 macro_rules! kernels { ($($n:ident)*) => { #[derive(Clone, Copy)] struct Kernels { $($n: Kernel,)* } impl Kernels { fn new(m: &Module) -> Kernels { Kernels { $($n: m.get(stringify!($n)),)* } } } } }
 
-macro_rules! batch_kernels { ($($n:ident)* $(; $a:ident = $k:expr)?) => { #[derive(Clone, Copy)] struct Batched { $($n: [Kernel; VT],)* $($a: [Kernel; VT],)? } impl Batched { fn new(m: &Module) -> Batched { let get = |n: &str| std::array::from_fn(|i| m.get(&format!("{n}_t{}", i + 1))); Batched { $($n: get(stringify!($n)),)* $($a: get($k),)? } } } } }
+// After `|` those that only some builds of a model's kernels have.
+macro_rules! batch_kernels { ($($n:ident)* $(| $($o:ident)*)? $(; $a:ident = $k:expr)?) => { #[derive(Clone, Copy)] struct Batched { $($n: [Kernel; VT],)* $($a: [Kernel; VT],)? $($($o: Option<[Kernel; VT]>,)*)? } impl Batched { fn new(m: &Module) -> Batched { let get = |n: &str| std::array::from_fn(|i| m.get(&format!("{n}_t{}", i + 1))); Batched { $($n: get(stringify!($n)),)* $($a: get($k),)? $($($o: m.find(concat!(stringify!($o), "_t1")).map(|_| get(stringify!($o))),)*)? } } } } }
 
 
 /// Which experts are in VRAM, and how busy every expert has been lately.

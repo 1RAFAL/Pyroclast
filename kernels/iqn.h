@@ -12,6 +12,8 @@
 #pragma once
 #include "formats.h"
 #define MIXED 100                                          // `gemm` with a format of formats.h: this and its number
+#define COL4_X (MIXED + 100)                               // IQ3_XXS and IQ3_S in columns of four: col4.rs
+#define COL4_S (MIXED + 101)
 #include "gemm.h"
 
 // Rows for each lane's place in a group, for a large matrix read by whole rows. These formats are so small that with 4 rows a group of RDNA 2
@@ -114,9 +116,9 @@ template <int F, int BYTES> DEV void iq_eight(const MixRaw& r, u32 signs, int h,
 // As `gemvt`, with the same shapes and the same order of additions for every T.
 // The shared expert's second matrix (NW = 4) shares its kernel with the experts', which have use for the room.
 template <int NW> constexpr int FEW_BOOK = NW == 3 ? 4096 : 0;
-template <int F, int T, int LPR, int RW, int NW> DEV void mix_rows(const u8* w, i64 n, const f32* x, int first, f32 (&part)[NW][RW * (32 / LPR)][T]) {
+template <int F, int T, int LPR, int RW, int NW> DEV void mix_rows(const u8* w, i64 n, const f32* x, int first, f32 (&part)[NW][RW * (32 / LPR)][T], int l) {
     constexpr int PER = 32 / LPR, K = LPR * 32 * NW, B = T <= 5 ? T : 4;   // 6 would not fit into the registers
-    const int l = tid(), lane = l & 31, wave = l >> 5, sub = lane & (LPR - 1), blk = wave * LPR + sub;
+    const int lane = l & 31, wave = l >> 5, sub = lane & (LPR - 1), blk = wave * LPR + sub;
 #pragma unroll 1
     for (int t0 = 0; t0 < T; t0 += B) {
         f32 xr[B][32], sum[B][2];                          // sum: of the inputs that each scale meets
@@ -165,9 +167,9 @@ template <int F, int T, int LPR, int RW, int NW> DEV void mix_rows(const u8* w, 
 #else
 // ================================================================ large matrices, writing
 // As `gemvt`, with the same shapes and the same order of additions for every T.
-template <int F, int T, int LPR, int RW, int NW> DEV void mix_rows(const u8* w, i64 n, const f32* x, int first, f32 (&part)[NW][RW * (32 / LPR)][T]) {
+template <int F, int T, int LPR, int RW, int NW> DEV void mix_rows(const u8* w, i64 n, const f32* x, int first, f32 (&part)[NW][RW * (32 / LPR)][T], int l) {
     constexpr int PER = 32 / LPR, K = LPR * 32 * NW, B = T <= 5 ? T : 4;   // 6 would not fit into the registers
-    const int l = tid(), lane = l & 31, wave = l >> 5, sub = lane & (LPR - 1), blk = wave * LPR + sub;
+    const int lane = l & 31, wave = l >> 5, sub = lane & (LPR - 1), blk = wave * LPR + sub;
 #pragma unroll 1
     for (int t0 = 0; t0 < T; t0 += B) {
         f32 xr[B][32], sum[B][2];                          // sum: of the inputs that each scale meets
@@ -188,7 +190,7 @@ template <int F, int T, int LPR, int RW, int NW> DEV void mix_rows(const u8* w, 
         for (int r = 0; r < RW; ++r) {
             const i64 at = (i64)(first + r * PER + lane / LPR) * (K / 32) + blk;
             MixRaw m;
-            mix_load<F, false>(m, w, n, at, at >> 3, 0, 0);
+            mix_load<F, false, (T <= 5)>(m, w, n, at, at >> 3, 0, 0);
             const MixScale c = mix_scale<F>(m);
             f32 d[B][2];
 #pragma unroll
@@ -215,23 +217,29 @@ template <int F, int T, int LPR, int RW, int NW> DEV void mix_rows(const u8* w, 
     }
 }
 #endif
-template <int T, int LPR, int RW, int NW, bool ACT, class Store> DEV void gemvt_iq(const u8* w, const u8* s, const f32* x, int group, int rows, Store store) {
-    if (!iq_mixed(s)) { gemvt<Q8, T, LPR, RW, NW, ACT>(w, s, x, group, rows, store); return; }
+// `part` and `l` as in `gemvt_in`.
+template <int T, int LPR, int RW, int NW, bool ACT, class Store>
+DEV void gemvt_iq_in(f32 (&part)[NW][RW * (32 / LPR)][T], int l, const u8* w, const u8* s, const f32* x, int group, int rows, Store store) {
+    if (!iq_mixed(s)) { gemvt_in<Q8, T, LPR, RW, NW, ACT, true>(part, l, w, s, x, group, rows, store); return; }
     constexpr int PER = 32 / LPR, K = LPR * 32 * NW;
-    LDS f32 part[NW][RW * PER][T];
     const int first = group * RW * PER;
     const MatPart m = iq_part(w, s, first);
-    if (first >= m.from + m.rows) return;                  // rows that only keep the layout
-    iq_pick(m.f, [&](auto f) { mix_rows<decltype(f)::FMT, T, LPR, RW, NW>(m.w, (i64)m.rows * K, x, first - m.from, part); });
-    barrier();
+    const bool some = first < m.from + m.rows;             // the rows after them only keep the layout
+    if (some) iq_pick(m.f, [&](auto f) { mix_rows<decltype(f)::FMT, T, LPR, RW, NW>(m.w, (i64)m.rows * K, x, first - m.from, part, l); });
+    barrier();                                             // of the whole group, which may have work of others
+    if (!some) return;
 #pragma unroll
-    for (int j = tid(); j < RW * PER * T; j += NW * 32) {
+    for (int j = l; j < RW * PER * T; j += NW * 32) {
         const int t = j % T, q = j / T, row = first + q;
         f32 v = 0;
 #pragma unroll
         for (int i = 0; i < NW; ++i) v += part[i][q][t];
         if (row < rows) store(t, row, ACT ? act(v) : v);
     }
+}
+template <int T, int LPR, int RW, int NW, bool ACT, class Store> DEV void gemvt_iq(const u8* w, const u8* s, const f32* x, int group, int rows, Store store) {
+    LDS f32 part[NW][RW * (32 / LPR)][T];
+    gemvt_iq_in<T, LPR, RW, NW, ACT>(part, tid(), w, s, x, group, rows, store);
 }
 // ================================================================ large matrices, prompts
 // 256 tokens x 128 rows per group: to unpack these formats takes long, so more tokens share it. One tile for Q8 and for them: a group gets
@@ -447,7 +455,7 @@ template <int GROUP = 0, class Store> DEV void x_rows(const u8* w, int f, const 
 // Rows q * 16 .. + 16 of a second matrix in i-quants. An index stands for 4 or 8 columns, so none can be left out where the input is zero.
 constexpr int X_SECOND = L / 16;                           // groups per expert
 template <class Store> DEV void x_whole(const u8* w, int f, const f32* x, int q, Store store) {
-    x_pick(f, [&](auto f_) { iq_gemv<decltype(f_)::FMT, 8, 4, 4, 4>(w, I * L, I / 32, x, q * 16, tid() >> 5, store); });
+    x_pick(f, [&](auto f_) { iq_gemv<decltype(f_)::FMT, 16, 2, 4, 8>(w, I * L, I / 32, x, q * 16, tid() >> 5, store); });
 }
 #endif
 // The two halves of an expert for a prompt: TW * 64 tokens x 256 rows. Prompts have no use for the draft head, so without MORE none is MXFP4.
@@ -457,8 +465,118 @@ template <int TW, class M, class XRow> DEV void x_expert1(M& m, const u8* expert
 #endif
     x_pick(kind & 63, [&](auto f) { gemm<MIXED + decltype(f)::FMT, TW, 4, 4, 4, 32>(m, expert, 0, L, r0, I, cnt, xrow, c); });
 }
-template <int TW, class M, class XRow> DEV void x_expert2(M& m, const u8* expert, int kind, int r0, int cnt, XRow xrow, Acc<4, 4>& c) {
+// Column-major 4-column W2 decode kernel for IQ3_XXS / IQ3_S (128 rows per group, 4 waves, skips zero 4-col groups).
+template <bool IS_S> DEV void x_col4(const u8* w, const f32* x, int q, f32* y, f32 (&part)[16][128], u32x2 (&bk_lds)[512]) {
+    constexpr int C4_ROWS = 128, C4_G4 = I / 4, C4_B32 = I / 32, C4_B256 = I / 256, C4_P = L / C4_ROWS;
+    constexpr u32 OFF_B = (u32)C4_P * C4_G4 * C4_ROWS;
+    constexpr u32 OFF_N = OFF_B + (u32)C4_P * C4_G4 * 64;
+    constexpr u32 OFF_C = IS_S ? OFF_N + (u32)C4_P * C4_G4 * 16 : OFF_B + (u32)C4_P * C4_G4 * 64;
+    constexpr u32 OFF_S = OFF_C + (u32)C4_P * C4_B32 * 64;
+    constexpr int BK_N = IS_S ? 512 : 256;
+    const u32x2* bk_g = (const u32x2*)((const u8*)MIX3 + (IS_S ? 0 : GRID3_X * 8));
+    if (tid() < BK_N) bk_lds[tid()] = bk_g[tid()];
+    barrier();
+    const int lane = tid() & 31, wave = tid() >> 5, sb = wave;
+    const u8* a_p = w + (u32)q * C4_G4 * C4_ROWS;
+    const u8* b_p = w + OFF_B + (u32)q * C4_G4 * 64;
+    const u8* n_p = w + OFF_N + (u32)q * C4_G4 * 16;
+    const u8* c_p = w + OFF_C + (u32)q * C4_B32 * 64;
+    const u16* s_p = (const u16*)(w + OFF_S + (u32)q * C4_B256 * 256);
+    const f32* xs = x + sb * 256;
+    f32 xv[8];
+    u32 bms[8];
+#pragma unroll
+    for (int b = 0; b < 8; ++b) xv[b] = xs[b * 32 + lane];
+#pragma unroll
+    for (int b = 0; b < 8; ++b) bms[b] = __builtin_amdgcn_ballot_w32(xv[b] != 0.0f);
+    constexpr f32 mult = IS_S ? 1.0f : 0.25f;
+    f32 sb_acc[4] = {0, 0, 0, 0};
+    for (int bi = 0; bi < 8; ++bi) {
+        u32 bm = bms[bi];
+        if (!bm) continue;
+        u32 gm = (bm | (bm >> 1) | (bm >> 2) | (bm >> 3)) & 0x11111111u;
+        const i32 xbits = __builtin_bit_cast(i32, xv[bi]);
+        const int b32 = sb * 8 + bi;
+        f32 b_acc[4] = {0, 0, 0, 0};
+        while (gm) {
+            int gs[4], ng = 0;
+            u32 ms[4];
+#pragma unroll
+            for (int pp = 0; pp < 4; ++pp) {
+                if (!gm) break;
+                const int bit = __builtin_ctz(gm);
+                gm &= gm - 1;
+                gs[ng] = b32 * 8 + (bit >> 2);
+                ms[ng] = (bm >> bit) & 15u;
+                ++ng;
+            }
+            u32 a4[4], s16[4], n4[4];
+#pragma unroll
+            for (int pp = 0; pp < 4; ++pp) if (pp < ng) {
+                a4[pp] = *(const u32*)(a_p + (u32)gs[pp] * C4_ROWS + lane * 4);
+                s16[pp] = *(const u16*)(b_p + (u32)gs[pp] * 64 + lane * 2);
+                if constexpr (IS_S) n4[pp] = (n_p[(u32)gs[pp] * 16 + (lane >> 1)] >> ((lane & 1) * 4)) & 15u;
+            }
+            u32x2 ev[4][4];
+#pragma unroll
+            for (int pp = 0; pp < 4; ++pp) if (pp < ng) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    u32 idx = (a4[pp] >> (j * 8)) & 255u;
+                    if constexpr (IS_S) idx |= ((n4[pp] >> j) & 1u) << 8;
+                    ev[pp][j] = bk_lds[idx];
+                }
+            }
+#pragma unroll
+            for (int pp = 0; pp < 4; ++pp) if (pp < ng) {
+                const u32 m = ms[pp];
+                const int bit0 = (gs[pp] & 7) * 4;
+                f32 xk[4];
+                xk[0] = (m & 1) ? __builtin_bit_cast(f32, __builtin_amdgcn_readlane(xbits, bit0 + 0)) : 0.0f;
+                xk[1] = (m & 2) ? __builtin_bit_cast(f32, __builtin_amdgcn_readlane(xbits, bit0 + 1)) : 0.0f;
+                xk[2] = (m & 4) ? __builtin_bit_cast(f32, __builtin_amdgcn_readlane(xbits, bit0 + 2)) : 0.0f;
+                xk[3] = (m & 8) ? __builtin_bit_cast(f32, __builtin_amdgcn_readlane(xbits, bit0 + 3)) : 0.0f;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const u32 s4 = (s16[pp] >> (j * 4)) & 15u;
+                    const u32 w0 = ev[pp][j].x | ((s4 & 1u) << 15) | ((s4 & 2u) << 30);
+                    const u32 w1 = ev[pp][j].y | ((s4 & 4u) << 13) | ((s4 & 8u) << 28);
+                    const f16x2 h0 = __builtin_bit_cast(f16x2, w0), h1 = __builtin_bit_cast(f16x2, w1);
+                    b_acc[j] += (f32)h0.x * xk[0] + (f32)h0.y * xk[1] + (f32)h1.x * xk[2] + (f32)h1.y * xk[3];
+                }
+            }
+        }
+        const u32 c16 = *(const u16*)(c_p + (u32)b32 * 64 + lane * 2);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) sb_acc[j] += b_acc[j] * (f32)(2u * ((c16 >> (j * 4)) & 15u) + 1u);
+    }
+    const u64 d4 = *(const u64*)(s_p + (u32)sb * C4_ROWS + lane * 4);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) part[wave][lane * 4 + j] = sb_acc[j] * ((f32)__builtin_bit_cast(f16, (u16)(d4 >> (j * 16))) * mult);
+    barrier();
+    if (wave == 0) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int r = lane * 4 + j;
+            f32 sum = 0.0f;
+#pragma unroll
+            for (int wi = 0; wi < 16; ++wi) sum += part[wi][r];
+            y[q * C4_ROWS + r] = sum;
+        }
+    }
+}
+template <int TW, class M, class XRow> DEV void x_expert2(M& m, const u8* expert, int kind, int r0, int cnt, XRow xrow, Acc<4, 4>& c, u32x2 (&book)[512]) {
     const u8* w = expert + x_size(kind & 63);
+    const int f2 = (kind >> 6) - 32;
+    if (f2 == F_IQ3XXS || f2 == F_IQ3S) {
+        const bool is_s = f2 == F_IQ3S;
+        const u32x2* all = (const u32x2*)((const u8*)MIX3 + (is_s ? 0 : GRID3_X * 8));
+        for (int i = tid(); i < (is_s ? 512 : 256); i += TW * 128) book[i] = all[i];
+        barrier();
+        if (is_s) gemm<COL4_S, TW, 4, 4, 4, 64>(m, w, (const u8*)book, I, r0, L, cnt, xrow, c);
+        else gemm<COL4_X, TW, 4, 4, 4, 64>(m, w, (const u8*)book, I, r0, L, cnt, xrow, c);
+        return;
+    }
 #ifdef MORE
     if (x_mx(kind >> 6)) { gemm<MX4C, TW, 4, 4, 4, 64>(m, w, w + W_NIB, I, r0, L, cnt, xrow, c); return; }
 #endif

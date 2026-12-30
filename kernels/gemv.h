@@ -197,11 +197,11 @@ DEV void gemv(const u8* w, const u8* s, const f32* x, int group, int rows, Store
 // group goes over its rows twice, four at a time, and the weights come from the cache the second time.
 // Every T uses the same shape and the same order of additions, so a token's result does not depend on its neighbours.
 // 32 weights per lane, LPR lanes x NW waves per row, RW row-steps per group.
+// `part` and `l`: the group's own memory for it and the thread's number, so that a larger group can do the work of several.
 template <int FMT, int T, int LPR, int RW, int NW, bool ACT, bool NTW = false, class Store>
-DEV void gemvt(const u8* w, const u8* s, const f32* x, int group, int rows, Store store) {
+DEV void gemvt_in(f32 (&part)[NW][RW * (32 / LPR)][T], int l, const u8* w, const u8* s, const f32* x, int group, int rows, Store store) {
     constexpr int PER = 32 / LPR, K = LPR * 32 * NW;
-    LDS f32 part[NW][RW * PER][T];
-    const int l = tid(), lane = l & 31, wave = l >> 5, sub = lane & (LPR - 1), blk = wave * LPR + sub;
+    const int lane = l & 31, wave = l >> 5, sub = lane & (LPR - 1), blk = wave * LPR + sub;
     constexpr int B = T <= 6 ? T : 4; // tokens past T are computed from token T - 1 and dropped
 #pragma unroll 1
     for (int t0 = 0; t0 < T; t0 += B) {
@@ -220,7 +220,7 @@ DEV void gemvt(const u8* w, const u8* s, const f32* x, int group, int rows, Stor
         f32 acc[B];
         if constexpr (FMT == Q8) {
             const u32x4* wp = (const u32x4*)(w + at * 32);
-            // Stream weights of the 3072-column matrices once when there is one pass (T <= 6);
+            // NTW: stream the weights past the cache when there is one pass over them (T <= 6);
             // T = 7, 8 read them twice and keep the cached loads for the second pass. Keep x and scales cached.
             u32x4 w0, w1;
             if constexpr (NTW && T <= 6) { w0 = __builtin_nontemporal_load(wp); w1 = __builtin_nontemporal_load(wp + 1); }
@@ -267,4 +267,9 @@ DEV void gemvt(const u8* w, const u8* s, const f32* x, int group, int rows, Stor
         for (int i = 0; i < NW; ++i) v += part[i][q][t];
         if (row < rows) store(t, row, ACT ? act(v) : v);
     }
+}
+template <int FMT, int T, int LPR, int RW, int NW, bool ACT, bool NTW = false, class Store>
+DEV void gemvt(const u8* w, const u8* s, const f32* x, int group, int rows, Store store) {
+    LDS f32 part[NW][RW * (32 / LPR)][T];
+    gemvt_in<FMT, T, LPR, RW, NW, ACT, NTW>(part, tid(), w, s, x, group, rows, store);
 }

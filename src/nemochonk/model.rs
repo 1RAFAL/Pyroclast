@@ -521,7 +521,7 @@ impl Model {
     pub fn weights(&self, id: usize) -> *const u8 { let (e, k) = (self.expert(id), self.kind(id / EXPERTS)); debug_assert!(e as usize % 4096 == 0); e.wrapping_add(if !iq::is(k) && mix::types(k) == [gguf::MXFP4; 2] { 0 } else { k }) }
     pub fn expert(&self, id: usize) -> *const u8 { self.store.at(id) }
     /// In how many pieces the second matrices of a layer's experts are calculated while writing.
-    pub fn pieces(&self, layer: usize) -> usize { if iq::whole(self.kind(layer)) { iq::WHOLE_PIECES } else { PIECES } }
+    pub fn pieces(&self, layer: usize) -> usize { iq::pieces(self.kind(layer)) }
 }
 
 /// Bytes of an expert of this kind.
