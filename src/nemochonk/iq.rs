@@ -9,6 +9,7 @@
 //
 // Many files have a few matrices of experts in other formats beside them: Q2_K to Q6_K, Q8_0 and IQ4_XS lie the same way here, MXFP4 as in
 // files with nothing else.
+mod col4;
 use super::experts::{self, I, L, PIECES, W_NIB, W_SCL};
 use super::{avx2, avx512};
 use crate::cpu::{sum16, wide};
@@ -47,7 +48,7 @@ pub enum Layout {
     Col4,
 }
 pub const fn layout(kind: usize) -> Layout {
-    if !is(kind) || types(kind)[1] == MXFP4 { Layout::Columns } else if is_col4(types(kind)[1]) { Layout::Col4 } else { Layout::Rows }
+    if !is(kind) || types(kind)[1] == MXFP4 { Layout::Columns } else if col4::is(types(kind)[1]) { Layout::Col4 } else { Layout::Rows }
 }
 /// In how many pieces the processor calculates the second matrix while writing.
 pub const fn pieces(kind: usize) -> usize { if matches!(layout(kind), Layout::Rows) { WHOLE_PIECES } else { PIECES } }
@@ -56,97 +57,12 @@ pub fn more(kind: usize) -> bool { !is(kind) || types(kind).iter().any(|t| !FORM
 pub const fn types(kind: usize) -> [u32; 2] { [of_file(kind & 63), of_file(kind >> 6)] }
 const fn of_file(n: usize) -> u32 { if n == MXFP4 as usize { MXFP4 } else { (n - HERE) as u32 } }
 fn bytes(ty: u32) -> usize { if ty == MXFP4 { W_NIB + W_SCL } else { mixed::size(ty, N) } }
-/// Column-major 4-column W2 layout for IQ3_XXS and IQ3_S (128 rows per piece, 6 pieces): skips 52% zero groups at 15% activation density.
-pub const fn is_col4(ty: u32) -> bool { ty == IQ3_XXS || ty == IQ3_S }
-const C4_ROWS: usize = 128;
-const C4_PIECES: usize = L / C4_ROWS; // 6
-const C4_G4: usize = I / 4;           // 1024
-const C4_B32: usize = I / 32;         // 128
-const C4_B256: usize = I / 256;       // 16
-const C4_OFF_A: usize = 0;
-const C4_OFF_B: usize = C4_PIECES * C4_G4 * C4_ROWS;               // 786,432
-const C4_OFF_C_XXS: usize = C4_OFF_B + C4_PIECES * C4_G4 * 64;     // 1,179,648
-const C4_OFF_S_XXS: usize = C4_OFF_C_XXS + C4_PIECES * C4_B32 * 64; // 1,228,800
-const C4_SIZE_XXS: usize = C4_OFF_S_XXS + C4_PIECES * C4_B256 * 256; // 1,253,376
-const C4_OFF_N_S: usize = C4_OFF_B + C4_PIECES * C4_G4 * 64;       // 1,179,648
-const C4_OFF_C_S: usize = C4_OFF_N_S + C4_PIECES * C4_G4 * 16;     // 1,277,952
-const C4_OFF_S_S: usize = C4_OFF_C_S + C4_PIECES * C4_B32 * 64;    // 1,327,104
-const C4_SIZE_S: usize = C4_OFF_S_S + C4_PIECES * C4_B256 * 256;   // 1,351,680
-const fn col4_size(ty: u32) -> usize { if ty == IQ3_S { C4_SIZE_S } else { C4_SIZE_XXS } }
-
-#[inline]
-fn all_signs_scalar(mut s: u32) -> u32 {
-    s &= 0xEEEEFFFF;
-    let mut x = s ^ (s >> 16);
-    x ^= x >> 2;
-    x ^= x >> 1;
-    s | ((x & 0x1111) << 16)
-}
-
-unsafe fn pack_col4(ty: u32, file: &[u8], to: *mut u8, t: std::ops::Range<usize>) {
-    let rows = (t.end - t.start) * (L / 3);
-    let mut tmp = vec![0u8; mixed::size(ty, rows * I)];
-    mixed::words(ty, file, 0, rows, I, tmp.as_mut_ptr());
-    let m = Matrix::new(ty, tmp.as_ptr(), rows * I);
-    let is_s = ty == IQ3_S;
-    let off_c = if is_s { C4_OFF_C_S } else { C4_OFF_C_XXS };
-    let off_s = if is_s { C4_OFF_S_S } else { C4_OFF_S_XXS };
-    let a_dst = to.add(C4_OFF_A);
-    let b_dst = to.add(C4_OFF_B);
-    let n_dst = to.add(C4_OFF_N_S);
-    let c_dst = to.add(off_c);
-    let s_dst = to.add(off_s) as *mut u16;
-    for q in (t.start * 2)..(t.end * 2) {
-        let base_row = (q - t.start * 2) * C4_ROWS;
-        // Zero packed nibble/bit targets for this piece
-        std::ptr::write_bytes(b_dst.add(q * C4_G4 * 64), 0, C4_G4 * 64);
-        std::ptr::write_bytes(c_dst.add(q * C4_B32 * 64), 0, C4_B32 * 64);
-        if is_s { std::ptr::write_bytes(n_dst.add(q * C4_G4 * 16), 0, C4_G4 * 16); }
-        for r in 0..C4_ROWS {
-            let rl = base_row + r;
-            for sb in 0..C4_B256 {
-                let d_f16 = (m.s.add((rl * C4_B256 + sb) * 2) as *const u16).read_unaligned();
-                *s_dst.add(q * C4_B256 * C4_ROWS + sb * C4_ROWS + r) = d_f16;
-                for bi in 0..8 {
-                    let b32 = sb * 8 + bi;
-                    let raw_b = (m.b.add((rl * C4_B32 + b32) * 4) as *const u32).read_unaligned();
-                    let sg = if is_s { raw_b } else { all_signs_scalar(raw_b) };
-                    let sc = if is_s {
-                        *m.c.add((rl * C4_B256 + sb) * 16 + bi * 2 + 1) & 15
-                    } else {
-                        (((raw_b >> 16) & 0x1111).wrapping_mul(0x1248) >> 12) as u8 & 15
-                    };
-                    let cp = c_dst.add(q * C4_B32 * 64 + b32 * 64 + (r >> 1));
-                    *cp |= sc << ((r & 1) * 4);
-                    let ninth_byte = if is_s { *m.c.add((rl * C4_B256 + sb) * 16 + bi * 2) } else { 0 };
-                    for gi in 0..8 {
-                        let g = b32 * 8 + gi;
-                        *a_dst.add(q * C4_G4 * C4_ROWS + g * C4_ROWS + r) = *m.a.add(rl * C4_G4 + g);
-                        let k0 = (sg >> (15 - 2 * gi)) & 1;
-                        let k1 = (sg >> (31 - 2 * gi)) & 1;
-                        let k2 = (sg >> (15 - (2 * gi + 1))) & 1;
-                        let k3 = (sg >> (31 - (2 * gi + 1))) & 1;
-                        let nib = (k0 | (k1 << 1) | (k2 << 2) | (k3 << 3)) as u8;
-                        let bp = b_dst.add(q * C4_G4 * 64 + g * 64 + (r >> 1));
-                        *bp |= nib << ((r & 1) * 4);
-                        if is_s {
-                            let nb = (ninth_byte >> gi) & 1;
-                            let np = n_dst.add(q * C4_G4 * 16 + g * 16 + (r >> 3));
-                            *np |= nb << (r & 7);
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// Where the second matrix begins, and the bytes of an expert.
 pub fn second_at(kind: usize) -> usize { bytes(types(kind)[0]) }
-pub fn used(kind: usize) -> usize { second_at(kind) + if is_col4(types(kind)[1]) { col4_size(types(kind)[1]) } else { bytes(types(kind)[1]) } }
+pub fn used(kind: usize) -> usize { second_at(kind) + if col4::is(types(kind)[1]) { col4::size(types(kind)[1]) } else { bytes(types(kind)[1]) } }
 /// The thirds `t` of matrix `which` of an expert as the file has it, to their place; `file` begins with the first of them, `to` is the whole matrix.
 pub unsafe fn pack(which: usize, ty: u32, file: &[u8], to: *mut u8, t: std::ops::Range<usize>) {
-    if which == 1 && is_col4(ty) { pack_col4(ty, file, to, t); }
+    if which == 1 && col4::is(ty) { col4::pack(ty, file, to, t); }
     else if ty != MXFP4 { mixed::words(ty, file, t.start * L / 3, L, I, to) } // block after block, however long the rows are
     else if which == 0 { super::model::pack1(file, to, t.start * W_SCL / 3..t.end * W_SCL / 3) } else { experts::pack2(file.as_ptr(), to, t.start * PIECES / 3..t.end * PIECES / 3) }
 }
@@ -168,13 +84,7 @@ pub const WHOLE_PIECES: usize = L / 32;
 pub unsafe fn second(e: *const u8, kind: usize, mid: &[*const f32], q: usize, out: &[*mut f32]) {
     let (ty, m) = part(e, kind, 1);
     if ty == MXFP4 { for (x, o) in mid.iter().zip(out) { experts::layer2(m.wrapping_sub(W_NIB + W_SCL), *x, q, *o); } return; }
-    if is_col4(ty) {
-        debug_assert!(q < C4_PIECES);
-        for (x, o) in mid.iter().zip(out) {
-            if ty == IQ3_S { col4_piece::<IQ3_S>(m, *x, q, *o); } else { col4_piece::<IQ3_XXS>(m, *x, q, *o); }
-        }
-        return;
-    }
+    if col4::is(ty) { return col4::piece(ty, m, mid, q, out); }
     debug_assert!(q < WHOLE_PIECES);
     let to: Vec<*mut f32> = out.iter().map(|o| o.add(q * L / WHOLE_PIECES)).collect();
     few(ty, Matrix::new(ty, m, N), I, q * L / WHOLE_PIECES, (q + 1) * L / WHOLE_PIECES, mid, &to);
@@ -193,18 +103,7 @@ pub unsafe fn expert(e: *const u8, kind: usize, lat: &[*const f32], out: &[*mut 
     for m in &mid { activate(*m, I); }
     let mids: Vec<*const f32> = mid.iter().map(|&m| m as _).collect();
     if t2 == MXFP4 { for q in 0..PIECES { for (m, o) in mid.iter().zip(out) { experts::layer2(w2.wrapping_sub(W_NIB + W_SCL), *m, q, *o); } } return; }
-    if is_col4(t2) {
-        if wide() && lat.len() > 4 {
-            if t2 == IQ3_S { col4_gemm512::<IQ3_S>(w2, &mids, out); } else { col4_gemm512::<IQ3_XXS>(w2, &mids, out); }
-        } else {
-            for q in 0..C4_PIECES {
-                for (x, o) in mids.iter().zip(out) {
-                    if t2 == IQ3_S { col4_piece::<IQ3_S>(w2, *x, q, *o); } else { col4_piece::<IQ3_XXS>(w2, *x, q, *o); }
-                }
-            }
-        }
-        return;
-    }
+    if col4::is(t2) { return col4::whole(t2, w2, &mids, out); }
     many(t2, Matrix::new(t2, w2, N), I, 0, L, &mids, out);
 }
 
@@ -561,219 +460,6 @@ unsafe fn gemm512<const TY: u32>(m: Matrix, kb: usize, r0: usize, r1: usize, x: 
         }
     });
 }
-/// Piece `q` (128 rows) of a col4-packed IQ3_XXS or IQ3_S second matrix, skipping all-zero 4-column groups.
-#[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn col4_piece<const TY: u32>(w: *const u8, x: *const f32, q: usize, out: *mut f32) {
-    let is_s = TY == IQ3_S;
-    let t = tables();
-    let mut nz_g = [0u16; C4_G4];
-    let mut n = 0usize;
-    let zero = _mm_setzero_ps();
-    for g in 0..C4_G4 {
-        let v = _mm_loadu_ps(x.add(g * 4));
-        let m = _mm_movemask_ps(_mm_cmp_ps::<_CMP_NEQ_OQ>(v, zero));
-        if m != 0 { nz_g[n] = ((g as u16) << 4) | (m as u16); n += 1; }
-    }
-    let a_base = w.add(C4_OFF_A + q * C4_G4 * C4_ROWS);
-    let b_base = w.add(C4_OFF_B + q * C4_G4 * 64);
-    let n_base = w.add(C4_OFF_N_S + q * C4_G4 * 16);
-    let c_base = w.add((if is_s { C4_OFF_C_S } else { C4_OFF_C_XXS }) + q * C4_B32 * 64);
-    let s_base = w.add((if is_s { C4_OFF_S_S } else { C4_OFF_S_XXS }) + q * C4_B256 * 256) as *const u16;
-    let mut acc = [_mm256_setzero_ps(); 16];
-    let sh = _mm256_setr_epi32(31, 27, 23, 19, 15, 11, 7, 3);
-    let ms = _mm256_set1_epi32(i32::MIN);
-    let mul = _mm256_set1_ps(if is_s { 1.0 } else { 0.25 });
-    let mut i = 0usize;
-    while i < n {
-        let sb = ((nz_g[i] >> 4) as usize) >> 6;
-        let mut sb_acc = [_mm256_setzero_ps(); 16];
-        while i < n && (((nz_g[i] >> 4) as usize) >> 6) == sb {
-            let b32 = ((nz_g[i] >> 4) as usize) >> 3;
-            let mut b_acc = [_mm256_setzero_ps(); 16];
-            while i < n && (((nz_g[i] >> 4) as usize) >> 3) == b32 {
-                let entry = nz_g[i];
-                let g = (entry >> 4) as usize;
-                let mask = entry & 15;
-                i += 1;
-                if i + 4 < n {
-                    let gn = (nz_g[i + 4] >> 4) as usize;
-                    _mm_prefetch::<_MM_HINT_T0>(a_base.add(gn * C4_ROWS) as _);
-                    _mm_prefetch::<_MM_HINT_T0>(a_base.add(gn * C4_ROWS + 64) as _);
-                    _mm_prefetch::<_MM_HINT_T0>(b_base.add(gn * 64) as _);
-                    if is_s { _mm_prefetch::<_MM_HINT_T0>(n_base.add(gn * 16) as _); }
-                }
-                let ap = a_base.add(g * C4_ROWS);
-                let bp = b_base.add(g * 64);
-                let np = n_base.add(g * 16);
-                let mut mleft = mask;
-                while mleft != 0 {
-                    let kk = mleft.trailing_zeros() as usize;
-                    mleft &= mleft - 1;
-                    let lut = if is_s { t.four_col_s[kk].as_ptr() } else { t.four_col_x[kk].as_ptr() };
-                    let xvec = _mm256_set1_ps(*x.add(g * 4 + kk));
-                    for r8 in 0..16 {
-                        let r0 = r8 * 8;
-                        let nb = if is_s { *np.add(r8) as usize } else { 0 };
-                        let wv = _mm256_setr_ps(
-                            *lut.add(*ap.add(r0) as usize | ((nb & 1) << 8)),
-                            *lut.add(*ap.add(r0 + 1) as usize | (((nb >> 1) & 1) << 8)),
-                            *lut.add(*ap.add(r0 + 2) as usize | (((nb >> 2) & 1) << 8)),
-                            *lut.add(*ap.add(r0 + 3) as usize | (((nb >> 3) & 1) << 8)),
-                            *lut.add(*ap.add(r0 + 4) as usize | (((nb >> 4) & 1) << 8)),
-                            *lut.add(*ap.add(r0 + 5) as usize | (((nb >> 5) & 1) << 8)),
-                            *lut.add(*ap.add(r0 + 6) as usize | (((nb >> 6) & 1) << 8)),
-                            *lut.add(*ap.add(r0 + 7) as usize | (((nb >> 7) & 1) << 8)),
-                        );
-                        let s4 = (bp.add(r8 * 4) as *const u32).read_unaligned() >> kk;
-                        let sm = _mm256_and_si256(_mm256_sllv_epi32(_mm256_set1_epi32(s4 as i32), sh), ms);
-                        let xs = _mm256_xor_ps(xvec, _mm256_castsi256_ps(sm));
-                        b_acc[r8] = _mm256_fmadd_ps(wv, xs, b_acc[r8]);
-                    }
-                }
-            }
-            let cp = c_base.add(b32 * 64);
-            for r8 in 0..16 {
-                let b4 = (cp.add(r8 * 4) as *const u32).read_unaligned();
-                let wv = _mm256_setr_epi32((b4 & 15) as i32, ((b4 >> 4) & 15) as i32, ((b4 >> 8) & 15) as i32, ((b4 >> 12) & 15) as i32,
-                    ((b4 >> 16) & 15) as i32, ((b4 >> 20) & 15) as i32, ((b4 >> 24) & 15) as i32, ((b4 >> 28) & 15) as i32);
-                let sc = _mm256_cvtepi32_ps(_mm256_or_si256(_mm256_slli_epi32::<1>(wv), _mm256_set1_epi32(1)));
-                sb_acc[r8] = _mm256_fmadd_ps(b_acc[r8], sc, sb_acc[r8]);
-            }
-        }
-        let sp = s_base.add(sb * C4_ROWS);
-        for r8 in 0..16 {
-            let d = _mm256_mul_ps(_mm256_cvtph_ps(_mm_loadu_si128(sp.add(r8 * 8) as _)), mul);
-            acc[r8] = _mm256_fmadd_ps(sb_acc[r8], d, acc[r8]);
-        }
-    }
-    for r8 in 0..16 { _mm256_storeu_ps(out.add(q * C4_ROWS + r8 * 8), acc[r8]); }
-}
-
-/// Many tokens (prefill) over a col4-packed IQ3_XXS or IQ3_S second matrix.
-/// Transposes x once into [I][npad] and unpacks each 32-column x 16-row col4 tile
-/// once per block using 4-wide codebook loads + SSE 4x4 transpose, then runs
-/// branchless AVX-512 FMAs in 16-token batches.
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma,f16c")]
-unsafe fn col4_gemm512<const TY: u32>(w_base: *const u8, x: &[*const f32], y: &[*mut f32]) {
-    let is_s = TY == IQ3_S;
-    let (t, n) = (tables(), x.len());
-    let npad = n.div_ceil(16) * 16;
-    let off_c = if is_s { C4_OFF_C_S } else { C4_OFF_C_XXS };
-    let off_s = if is_s { C4_OFF_S_S } else { C4_OFF_S_XXS };
-    let mul = _mm512_set1_ps(if is_s { 1.0 } else { 0.25 });
-    let one_i = _mm512_set1_epi32(1);
-    let sc_sh = _mm512_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28, 0, 4, 8, 12, 16, 20, 24, 28);
-    let mask_f = _mm512_set1_epi32(15);
-    let zero = _mm512_setzero_ps();
-    let slut: [__m128i; 16] = std::array::from_fn(|sg| _mm_setr_epi32(
-        ((sg & 1) as i32) << 31, (((sg >> 1) & 1) as i32) << 31,
-        (((sg >> 2) & 1) as i32) << 31, (((sg >> 3) & 1) as i32) << 31,
-    ));
-    let four_base = if is_s { t.four.as_ptr() } else { t.four.as_ptr().add(X3_AT) };
-
-    thread_local! {
-        static XT: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
-        static SBA: std::cell::RefCell<Vec<__m512>> = const { std::cell::RefCell::new(Vec::new()) };
-        static OUT: std::cell::RefCell<Vec<__m512>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
-    XT.with(|xtc| SBA.with(|sbac| OUT.with(|outc| {
-        let mut xt = xtc.borrow_mut();
-        xt.clear();
-        xt.resize(I * npad, 0.0);
-        for (i, &xp) in x.iter().enumerate() {
-            for k in 0..I { *xt.get_unchecked_mut(k * npad + i) = *xp.add(k); }
-        }
-        let mut sba = sbac.borrow_mut();
-        sba.resize(npad * 8, zero);
-        let mut out = outc.borrow_mut();
-        out.resize(npad * 8, zero);
-
-        for q in 0..C4_PIECES {
-            let a_p = w_base.add(C4_OFF_A + q * C4_G4 * C4_ROWS);
-            let b_p = w_base.add(C4_OFF_B + q * C4_G4 * 64);
-            let n_p = w_base.add(C4_OFF_N_S + q * C4_G4 * 16);
-            let c_p = w_base.add(off_c + q * C4_B32 * 64);
-            let s_p = w_base.add(off_s + q * C4_B256 * 256) as *const u16;
-            out[..npad * 8].fill(zero);
-            for sb in 0..C4_B256 {
-                sba[..npad * 8].fill(zero);
-                for bi in 0..8 {
-                    let b32 = sb * 8 + bi;
-                    let cp = c_p.add(b32 * 64);
-                    for r16 in 0..8 {
-                        let ro = r16 * 16;
-                        let mut w4 = [zero; 32];
-                        for gi in 0..8 {
-                            let g = b32 * 8 + gi;
-                            let ap = a_p.add(g * C4_ROWS + ro);
-                            let bp = b_p.add(g * 64 + r16 * 8);
-                            let nb = if is_s { (n_p.add(g * 16 + r16 * 2) as *const u16).read_unaligned() as usize } else { 0 };
-                            let mut ccols = [[_mm_setzero_ps(); 4]; 4];
-                            for j in 0..4 {
-                                let sb2 = (bp.add(j * 2) as *const u16).read_unaligned() as usize;
-                                let nj = if is_s { (nb >> (j * 4)) & 15 } else { 0 };
-                                let i0 = *ap.add(j * 4) as usize | ((nj & 1) << 8);
-                                let i1 = *ap.add(j * 4 + 1) as usize | (((nj >> 1) & 1) << 8);
-                                let i2 = *ap.add(j * 4 + 2) as usize | (((nj >> 2) & 1) << 8);
-                                let i3 = *ap.add(j * 4 + 3) as usize | (((nj >> 3) & 1) << 8);
-                                let mut r0 = _mm_xor_ps(_mm_load_ps((*four_base.add(i0)).as_ptr()), _mm_castsi128_ps(slut[sb2 & 15]));
-                                let mut r1 = _mm_xor_ps(_mm_load_ps((*four_base.add(i1)).as_ptr()), _mm_castsi128_ps(slut[(sb2 >> 4) & 15]));
-                                let mut r2 = _mm_xor_ps(_mm_load_ps((*four_base.add(i2)).as_ptr()), _mm_castsi128_ps(slut[(sb2 >> 8) & 15]));
-                                let mut r3 = _mm_xor_ps(_mm_load_ps((*four_base.add(i3)).as_ptr()), _mm_castsi128_ps(slut[(sb2 >> 12) & 15]));
-                                let t0 = _mm_unpacklo_ps(r0, r1); let t2 = _mm_unpacklo_ps(r2, r3);
-                                let t1 = _mm_unpackhi_ps(r0, r1); let t3 = _mm_unpackhi_ps(r2, r3);
-                                r0 = _mm_movelh_ps(t0, t2); r1 = _mm_movehl_ps(t2, t0);
-                                r2 = _mm_movelh_ps(t1, t3); r3 = _mm_movehl_ps(t3, t1);
-                                ccols[0][j] = r0; ccols[1][j] = r1; ccols[2][j] = r2; ccols[3][j] = r3;
-                            }
-                            for kk in 0..4 {
-                                let lo = _mm256_insertf128_ps::<1>(_mm256_castps128_ps256(ccols[kk][0]), ccols[kk][1]);
-                                let hi = _mm256_insertf128_ps::<1>(_mm256_castps128_ps256(ccols[kk][2]), ccols[kk][3]);
-                                w4[gi * 4 + kk] = _mm512_insertf32x8::<1>(_mm512_castps256_ps512(lo), hi);
-                            }
-                        }
-                        let cpr = cp.add(r16 * 8);
-                        let c_lo = (cpr as *const u32).read_unaligned();
-                        let c_hi = (cpr.add(4) as *const u32).read_unaligned();
-                        let cv = _mm512_inserti32x8::<1>(
-                            _mm512_castsi256_si512(_mm256_set1_epi32(c_lo as i32)),
-                            _mm256_set1_epi32(c_hi as i32),
-                        );
-                        let sc = _mm512_cvtepi32_ps(_mm512_or_si512(_mm512_slli_epi32::<1>(_mm512_and_si512(_mm512_srlv_epi32(cv, sc_sh), mask_f)), one_i));
-                        for tb in (0..npad).step_by(16) {
-                            let mut ba = [zero; 16];
-                            for k in 0..32 {
-                                let wk = w4[k];
-                                let xp = xt.as_ptr().add((b32 * 32 + k) * npad + tb);
-                                for tt in 0..16 {
-                                    ba[tt] = _mm512_fmadd_ps(wk, _mm512_set1_ps(*xp.add(tt)), ba[tt]);
-                                }
-                            }
-                            for tt in 0..16 {
-                                let slot = sba.get_unchecked_mut((tb + tt) * 8 + r16);
-                                *slot = _mm512_fmadd_ps(ba[tt], sc, *slot);
-                            }
-                        }
-                    }
-                }
-                let s0 = s_p.add(sb * C4_ROWS);
-                for r16 in 0..8 {
-                    let d = _mm512_mul_ps(_mm512_cvtph_ps(_mm256_loadu_si256(s0.add(r16 * 16) as _)), mul);
-                    for ti in 0..n {
-                        let slot = out.get_unchecked_mut(ti * 8 + r16);
-                        *slot = _mm512_fmadd_ps(*sba.get_unchecked(ti * 8 + r16), d, *slot);
-                    }
-                }
-            }
-            for ti in 0..n {
-                for r16 in 0..8 {
-                    _mm512_storeu_ps(y.get_unchecked(ti).add(q * C4_ROWS + r16 * 16), *out.get_unchecked(ti * 8 + r16));
-                }
-            }
-        }
-    })));
-}
-
 /// Rows of a matrix of type `ty` (IQ1_S counts as IQ1_M) with `k` columns times each x, a few tokens at a time. A token's bits do not depend on the others.
 pub unsafe fn few(ty: u32, m: Matrix, k: usize, r0: usize, r1: usize, x: &[*const f32], y: &[*mut f32]) {
     for (x, y) in x.chunks(4).zip(y.chunks(4)) {
