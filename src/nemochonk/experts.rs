@@ -34,6 +34,10 @@ pub const TIMED: (f64, f64) = (38.2, 133.0);
 /// The same for i-quants, on a Ryzen 7 5800X3D (8 cores, AVX2). Less than what it takes for an expert alone: with these numbers prompts were read fastest.
 pub const IQ_COST: (f64, f64) = (60.0, 9.5);
 pub const IQ_TIMED: (f64, f64) = (124.0, 670.0);
+/// And where iq512.rs calculates them, on a Ryzen 7 7800X3D: an expert with few tokens takes less time, with many it is the same code. With lower numbers
+/// the first prompt after loading was read more slowly.
+pub const IQ512_COST: (f64, f64) = (45.0, 9.5);
+pub const IQ512_TIMED: (f64, f64) = (45.3, 526.0);
 /// Piece `q` of the second layer: rows q * 128 .. + 128. Reads only the columns whose input is not zero.
 pub unsafe fn layer2(e: *const u8, inter: *const f32, q: usize, out: *mut f32) { if wide() { avx512::layer2(e, inter, q, out) } else { avx2::layer2(e, inter, q, out) } }
 /// The same for the tokens that share an expert while writing, one after the other.

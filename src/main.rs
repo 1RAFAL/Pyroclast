@@ -347,7 +347,7 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
         let own = dir.is_none() && a.str("draft") != Some("off") && g.tensors.contains_key(&format!("blk.{}.nextn.eh_proj.weight", nemochonk::model::BLOCKS));
         let dg = if own { Some(gguf::Gguf::open(&model_dir(a)?)?) } else { dir.map(|d| gguf::Gguf::open_draft(&d)).transpose()? };
         let m = nemochonk::model::Model::load(&g, dg.as_ref(), 16, card > 18.0)?;
-        if m.iq { paced = "Ryzen 7 5800X3D"; }
+        if m.iq { paced = if m.quick() { "Ryzen 7 7800X3D" } else { "Ryzen 7 5800X3D" }; }
         let v = m.vram;
         (Loaded::N(m), v, dg)
     };
