@@ -31,7 +31,7 @@ and, if the model can see them, pictures. Word, Excel and PDF files cannot be re
 
 - **Below a message** are buttons to copy it, to have the last answer written again, and to change one of your own messages. A changed message replaces the old one and everything after it.
 - **Code** has a button to copy it.
-- **Below the message** you choose the model and how much it thinks. The plus sign has files, the web and **Tune**: the temperature and a system prompt, which count for all chats on this browser.
+- **Below the message** you choose the model and how much it thinks. The plus sign has files, the web and **Tuning**: temperature, top-p and a system prompt, which count for all chats on this browser. They can be saved together as a profile with a name, to switch between them.
 
 #### Looking things up on the internet
 
@@ -201,6 +201,8 @@ For `pyroclast serve`, `chat` and the other commands. Most of them are also on t
 | `--belt` | auto | how many batches of experts move between RAM and the graphics card at once. More than 1 also lets the card calculate some experts straight from RAM (Qwen4 only). `auto` is 4 where few experts fit on the card, otherwise 1. The answers are as good either way |
 | `--port` | 8083,8082 | ports to listen on |
 | `--bind` | 127.0.0.1 | address to listen on. `0.0.0.0` opens Pyroclast to your network: **every device there can use it, without password or encryption** |
+| `--temp`, `--top-p` | what suits the model | temperature and top-p for requests that name none. [More](#how-words-are-chosen) |
+| `--parts` | none | another folder in which parts of a split model may lie, for example on another drive; several as in `PATH`. The page looks in all its folders by itself |
 | `--lan` | off | `on`: other devices in this PC's network can use the model too, **without password or encryption**. The Setup page switches it while the model runs. While it is off, Pyroclast does not listen on the network at all |
 | `--progress` | 0 (off) | print a line in the terminal every so many seconds while a prompt is read and while an answer is written: the speed since the last line and the average. With `--slots`, the lines of an answer carry its slot, and reading is not shown |
 | `--tailscale` | off | `on`: learn this PC's name from Tailscale at the start, so that `tailscale serve --bg 8083`, which you run yourself, can pass requests on. Everyone your tailnet lets in can then use the model |
@@ -330,7 +332,7 @@ Clients reading the stream line by line should ignore lines starting with `:`. T
 Muse Glimmer also takes `medium` and `xhigh` as `reasoning_effort`; without it, it thinks at `xhigh`, as its own template does.
 
 <a id="how-words-are-chosen"></a>
-**How words are chosen** if your program does not say it. These are the values from the model cards, except for NemoChonk. What your program sends always counts instead, each value by itself.
+**How words are chosen** if your program does not say it. These are the values from the model cards, except for NemoChonk. What your program sends always counts instead, each value by itself. To change temperature and top-p for programs that send none, use the Settings page or `--temp` and `--top-p`.
 
 | Model | `temperature` | `top_p` | `min_p` | `top_k` |
 | --- | ---: | ---: | ---: | ---: |
@@ -341,7 +343,7 @@ Muse Glimmer also takes `medium` and `xhigh` as `reasoning_effort`; without it, 
 | [DeepSeek V4.1 Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash) | 1.0 | 1.0 | off | off |
 | [Gemma 4](https://huggingface.co/google/gemma-4-31B-it) | 1.0 | 0.95 | off | 64 |
 
-**NemoChonk:** Mistral recommends `temperature` 1.0 and `top_p` 1.0. Answers get more varied that way, but the next words are harder to guess: here it wrote about 187 instead of 203 tok/s. To use these values, send them with the request.
+**NemoChonk:** Mistral recommends `temperature` 1.0 and `top_p` 1.0. Answers get more varied that way, but the next words are harder to guess: here it wrote about 187 instead of 203 tok/s. To use these values, choose them on the Settings page, or send them with the request.
 
 For Qwen without thinking the makers also name a `presence_penalty` of 1.5 against endless repetition. Pyroclast does not set it by itself, because they warn that it can mix languages and make answers slightly worse.
 

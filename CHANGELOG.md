@@ -2,6 +2,25 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
+## 0.7.3 - 2026-12-31
+
+**New**
+- **Temperature and top-p can be set for programs that send none**, on the Settings page or with `--temp` and `--top-p` (#154). What a model uses by itself has not changed.
+- **Profiles in the chat:** temperature, top-p and system prompt can be saved under a name (#172).
+- **The chat shows how fast the model thinks**, while it does and afterwards (#168).
+- **The parts of a model may lie on different drives** (#190): the page looks in all its folders for a missing part. Without the page, `--parts` names the other folder.
+
+**Faster**
+- **NemoChonk in i-quants writes faster on processors with AVX-512**, by [mldixdev](https://github.com/mldixdev) (#191): 10 to 19%\* with the IQ3_S file on a Ryzen 7 7800X3D.
+
+**Changed**
+- **Gemma 4 31B leaves its draft model in the bits of the file.** In 0.7.2 an 8-bit one became 4 bits without a word. It is as fast without that.
+
+**Fixed**
+- A folder that holds only a picture reader, with the model in a folder in it, starts the model (#178).
+
+\* Measured by the author.
+
 ## 0.7.2 - 2026-12-31
 
 Almost everything in this version was written by other people. Thank you! Speeds marked with \* are the author's, on the card named there.
