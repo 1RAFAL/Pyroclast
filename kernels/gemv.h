@@ -197,7 +197,7 @@ DEV void gemv(const u8* w, const u8* s, const f32* x, int group, int rows, Store
 // group goes over its rows twice, four at a time, and the weights come from the cache the second time.
 // Every T uses the same shape and the same order of additions, so a token's result does not depend on its neighbours.
 // 32 weights per lane, LPR lanes x NW waves per row, RW row-steps per group.
-template <int FMT, int T, int LPR, int RW, int NW, bool ACT, class Store>
+template <int FMT, int T, int LPR, int RW, int NW, bool ACT, bool NTW = false, class Store>
 DEV void gemvt(const u8* w, const u8* s, const f32* x, int group, int rows, Store store) {
     constexpr int PER = 32 / LPR, K = LPR * 32 * NW;
     LDS f32 part[NW][RW * PER][T];
@@ -220,7 +220,11 @@ DEV void gemvt(const u8* w, const u8* s, const f32* x, int group, int rows, Stor
         f32 acc[B];
         if constexpr (FMT == Q8) {
             const u32x4* wp = (const u32x4*)(w + at * 32);
-            const u32x4 w0 = wp[0], w1 = wp[1];
+            // Stream weights of the 3072-column matrices once when there is one pass (T <= 6);
+            // T = 7, 8 read them twice and keep the cached loads for the second pass. Keep x and scales cached.
+            u32x4 w0, w1;
+            if constexpr (NTW && T <= 6) { w0 = __builtin_nontemporal_load(wp); w1 = __builtin_nontemporal_load(wp + 1); }
+            else { w0 = wp[0]; w1 = wp[1]; }
             const f32 sc = (f32)((const f16*)s)[at];
 #pragma unroll
             for (int t = 0; t < B; ++t) acc[t] = 0;
