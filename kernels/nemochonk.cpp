@@ -518,6 +518,12 @@ DEV void gdp_chats(const GdpArgs& g, const Chats& c) {
 }
 KERNEL WG(256) void c_gdp(GdpChatsArgs a) { gdp_chats(a.g, a.c); }
 
+// The kernels *_ahead give the same numbers as those without it, sooner: see `gemm_ahead`. `Module::get` prefers them.
+#if defined(__GFX11__) && !RDNA4 && !RDNA2 && !defined(ANY) && !defined(IQ)
+#define READS_AHEAD 1
+#else
+#define READS_AHEAD 0
+#endif
 // 128 tokens x 128 rows per group; shape picked by measurement
 #ifdef ANY
 KERNEL WG(128) void p_gemm(GemmArgs a) { dense_any<false, 2, 2, 4, 4, 32>(a); }
@@ -529,23 +535,40 @@ KERNEL WG(256) void p_gemm_act(GemmArgs a) { dense_iq<true>(a); }
 KERNEL WG(128) void p_gemm(GemmArgs a) { dense_gemm<Q8, false, 2, 2, 4, 4, 32>(a); }
 KERNEL WG(128) void p_gemm_act(GemmArgs a) { dense_gemm<Q8, true, 2, 2, 4, 4, 32>(a); }
 #endif
+#if READS_AHEAD
+KERNEL WG(128) void p_gemm_ahead(GemmArgs a) { dense_gemm<Q8, false, 2, 2, 4, 4, 32, true>(a); }
+KERNEL WG(128) void p_gemm_act_ahead(GemmArgs a) { dense_gemm<Q8, true, 2, 2, 4, 4, 32, true>(a); }
+#endif
 
 struct GateArgs { const f16* gate; const f16* x; f32* y; i32 T; };
 // Eight waves with 4 x 2 blocks each: two sums of 4 x 4 would not fit into a wave's registers, and what the compiler then keeps in memory
 // made this take four times as long.
-KERNEL WG(256) void p_gate(GateArgs a) {
+template <bool AHEAD> DEV void gate_rows(const GateArgs& a) {
     LDS Tile<128, 128, 32> m;
     const int t0 = gidy() * 128, r0 = gid() * 128;
     auto xr = [&](int t) { return a.x + (i64)(t0 + t) * H; };
     Acc<4, 2> hi, lo;
-    gemm<F16P, 2, 4, 4, 2, 32>(m, (const u8*)a.gate, 0, H, r0, EXPERTS, a.T - t0, xr, hi);
-    gemm<F16P, 2, 4, 4, 2, 32>(m, (const u8*)(a.gate + EXPERTS * H), 0, H, r0, EXPERTS, a.T - t0, xr, lo);
+    const u8 *w = (const u8*)a.gate, *w2 = (const u8*)(a.gate + EXPERTS * H);
+#if READS_AHEAD
+    if constexpr (AHEAD) {
+        gemm_ahead<F16P, 2, 4, 4, 2, 32, true>(m, w, 0, H, r0, EXPERTS, a.T - t0, xr, hi);
+        gemm_ahead<F16P, 2, 4, 4, 2, 32, true>(m, w2, 0, H, r0, EXPERTS, a.T - t0, xr, lo);
+    } else
+#endif
+    {
+        gemm<F16P, 2, 4, 4, 2, 32>(m, w, 0, H, r0, EXPERTS, a.T - t0, xr, hi);
+        gemm<F16P, 2, 4, 4, 2, 32>(m, w2, 0, H, r0, EXPERTS, a.T - t0, xr, lo);
+    }
 #pragma unroll
     for (int j = 0; j < 4; ++j)
 #pragma unroll
         for (int i = 0; i < 2; ++i) hi.c[j][i] += lo.c[j][i] * (1.0f / 4096.0f);
     gemm_out<2>(hi, [&](int t, int r, f32 v) { if (t0 + t < a.T) a.y[(i64)(t0 + t) * EXPERTS + r0 + r] = v; });
 }
+KERNEL WG(256) void p_gate(GateArgs a) { gate_rows<false>(a); }
+#if READS_AHEAD
+KERNEL WG(256) void p_gate_ahead(GateArgs a) { gate_rows<true>(a); }
+#endif
 
 struct PRouteArgs { const f32* logits; const f32* bias; u32* ids; f32* wts; };
 KERNEL WG(32) void p_route(PRouteArgs a) {
@@ -618,6 +641,17 @@ KERNEL WG(256) void p_expert2_wide(ExpertArgs a) {
 #endif
     gemm_out<2>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * L + r0 + r] = v; });
 }
+#if READS_AHEAD
+KERNEL WG(256) void p_expert2_wide_ahead(ExpertArgs a) {
+    LDS Tile<128, 256, 32> m;
+    const Group g = a.groups[gidy()];
+    const int r0 = gid() * 256;
+    Acc<4, 4> c;
+    const u8* w = g.expert + W_NIB + W_SCL;
+    gemm_ahead<MX4C, 2, 4, 4, 4, 32, true, FEW_ROWS>(m, w, w + W_NIB, I, r0, L, g.cnt, [&](int t) { return a.inter + (i64)(g.off + t) * I; }, c);
+    gemm_out<2>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * L + r0 + r] = v; });
+}
+#endif
 
 // on_gpu[task] = 1 where `part` holds a GPU result; the CPU's experts are already summed per token in `cpu`.
 struct PMergeArgs { const f32* wts; const u8* on_gpu; const f32* part; const f32* cpu; const f32* norm; f16* out; f32 eps; };
