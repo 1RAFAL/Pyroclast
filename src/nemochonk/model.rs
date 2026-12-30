@@ -513,10 +513,12 @@ impl Model {
     /// Microseconds a thread pool needs for one expert from RAM, and for one token of one expert.
     /// See `Lists`: the kernels need no expert's number.
     pub fn mark(&self) -> u32 { 0 }
-    pub fn cost(&self) -> (f64, f64) { if self.iq { super::experts::IQ_COST } else { super::experts::COST } }
+    pub fn cost(&self) -> (f64, f64) { if self.quick() { super::experts::IQ512_COST } else if self.iq { super::experts::IQ_COST } else { super::experts::COST } }
+    /// Whether iq512.rs has kernels for all experts but the draft head's, and this processor for them.
+    pub fn quick(&self) -> bool { self.iq && self.kinds.iter().take(MOE).all(|&k| iq::quick(k as usize)) }
     /// How often each expert is used, if that is known before the first word.
     pub fn usual() -> Option<Vec<f32>> { Some(USAGE.iter().map(|&x| (x as f32 / 255.0).powi(2)).collect()) }
-    pub fn timed(&self) -> Option<(f64, f64)> { Some(if self.iq { super::experts::IQ_TIMED } else { super::experts::TIMED }) }
+    pub fn timed(&self) -> Option<(f64, f64)> { Some(if self.quick() { super::experts::IQ512_TIMED } else if self.iq { super::experts::IQ_TIMED } else { super::experts::TIMED }) }
     /// An expert for the maths of experts.rs: its address and, in the lower bits, its kind if that is not MXFP4 throughout.
     pub fn weights(&self, id: usize) -> *const u8 { let (e, k) = (self.expert(id), self.kind(id / EXPERTS)); debug_assert!(e as usize % 4096 == 0); e.wrapping_add(if !iq::is(k) && mix::types(k) == [gguf::MXFP4; 2] { 0 } else { k }) }
     pub fn expert(&self, id: usize) -> *const u8 { self.store.at(id) }

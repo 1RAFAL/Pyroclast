@@ -1,4 +1,4 @@
-// Rows of an expert in i-quants times a vector, with AVX2 on every processor, FP32 sums. The numbers of the file lie as muse/mixed.rs sorts
+// Rows of an expert in i-quants times a vector, FP32 sums: with AVX2, and four of the formats with AVX-512 (iq512.rs). The numbers of the file lie as muse/mixed.rs sorts
 // them, row after row: A with the indices into a codebook (IQ2_*: 4 bytes of them, then 4 of signs), B with the signs of IQ3_* or the upper
 // bits of IQ1's indices, C with scales, S with the f16 of 256 weights. Nothing is rounded: a weight is its entry's number times a scale, which
 // comes in after the sum over the 16 or 32 weights that share it.
@@ -20,6 +20,8 @@ use crate::qwen4::grids::{M_AT, S_AT, X3_AT, XS_AT};
 use crate::qwen4::iq;
 use std::arch::x86_64::*;
 use std::sync::OnceLock;
+#[path = "iq512.rs"]
+mod iq512;
 
 /// Weights per matrix of an expert.
 pub const N: usize = I * L;
@@ -54,6 +56,8 @@ pub const fn layout(kind: usize) -> Layout {
 pub const fn pieces(kind: usize) -> usize { if matches!(layout(kind), Layout::Rows) { WHOLE_PIECES } else { PIECES } }
 /// Whether prompts need the kernels that know more than i-quants (nemochonkm).
 pub fn more(kind: usize) -> bool { !is(kind) || types(kind).iter().any(|t| !FORMS.contains(t)) }
+/// Whether iq512.rs has kernels for both matrices, and this processor for them.
+pub fn quick(kind: usize) -> bool { is(kind) && types(kind).iter().all(|&t| iq512::knows(t)) && iq512::can() }
 pub const fn types(kind: usize) -> [u32; 2] { [of_file(kind & 63), of_file(kind >> 6)] }
 const fn of_file(n: usize) -> u32 { if n == MXFP4 as usize { MXFP4 } else { (n - HERE) as u32 } }
 fn bytes(ty: u32) -> usize { if ty == MXFP4 { W_NIB + W_SCL } else { mixed::size(ty, N) } }
@@ -462,11 +466,13 @@ unsafe fn gemm512<const TY: u32>(m: Matrix, kb: usize, r0: usize, r1: usize, x: 
 }
 /// Rows of a matrix of type `ty` (IQ1_S counts as IQ1_M) with `k` columns times each x, a few tokens at a time. A token's bits do not depend on the others.
 pub unsafe fn few(ty: u32, m: Matrix, k: usize, r0: usize, r1: usize, x: &[*const f32], y: &[*mut f32]) {
+    if iq512::knows(ty) && iq512::can() { return iq512::few(ty, m, k, r0, r1, x, y); }
     for (x, y) in x.chunks(4).zip(y.chunks(4)) {
         match x.len() { 1 => by_type!(ty, rows, 1(m, k / 256, r0, r1, x, y)), 2 => by_type!(ty, rows, 2(m, k / 256, r0, r1, x, y)), 3 => by_type!(ty, rows, 3(m, k / 256, r0, r1, x, y)), _ => by_type!(ty, rows, 4(m, k / 256, r0, r1, x, y)) }
     }
 }
 pub unsafe fn many(ty: u32, m: Matrix, k: usize, r0: usize, r1: usize, x: &[*const f32], y: &[*mut f32]) {
+    if x.len() <= 6 && iq512::knows(ty) && iq512::can() { return iq512::few(ty, m, k, r0, r1, x, y); } // with more, reading the weights once pays
     if wide() { by_type!(ty, gemm512(m, k / 256, r0, r1, x, y)) } else { by_type!(ty, gemm(m, k / 256, r0, r1, x, y)) }
 }
 
@@ -558,6 +564,45 @@ pub mod tests {
             let top = want.iter().fold(0f64, |a, b| a.max(b.abs()));
             for r in 0..L { assert!(top > 1e-3 && (want[r] - out[t][r] as f64).abs() < top * 4e-6, "t {t}, r {r}: {} instead of {}", out[t][r], want[r]); }
         }
+    }
+    /// AVX-512 against AVX2 and the exact sums, for every number of tokens at once, wide and narrow rows, and inputs of all sizes. The number of tokens
+    /// and the rows calculated at once do not change a bit.
+    #[test] fn avx512_and_avx2_against_the_exact_sums() {
+        if !iq512::can() { return; }
+        let mut next = dice(9);
+        for ty in FORMS.into_iter().filter(|t| iq512::knows(*t)) { let mut worst = [0f64; 2]; for kb in [3usize, 16] {
+            let n = 24;
+            let file: Vec<u8> = (0..n * kb).flat_map(|_| mixed::made_up(ty, &mut next)).collect();
+            let w: Vec<f64> = file.chunks_exact(mixed::bytes(ty)).flat_map(|b| mixed::weights(ty, b)).collect();
+            let mut b = vec![0u8; mixed::size(ty, n * kb * 256) + 4096];
+            let to = mixed::places(ty, n * kb * 256);
+            for (i, f) in file.chunks_exact(mixed::bytes(ty)).enumerate() { unsafe { mixed::store(ty, &mixed::read(ty, f), std::array::from_fn(|j| b.as_mut_ptr().add(to[j])), i, |c| i * 8 + c) }; }
+            let m = unsafe { Matrix::new(ty, b.as_ptr(), n * kb * 256) };
+            let xs: Vec<Vec<f32>> = (0..7).map(|t| (0..kb * 256).map(|_| { let v = next(); if t % 2 == 1 && v % 100 < 85 { 0.0 } else { ((v / 100 % 20001) as f32 / 1000.0 - 10.0) * [1.0, 1e-3, 1e4][(v / 7 % 3) as usize * (t % 3) / 2] } }).collect()).collect();
+            let run = |wide: bool, ts: std::ops::Range<usize>, r0: usize, r1: usize| {
+                let mut y = vec![vec![0f32; r1 - r0]; ts.len()];
+                let (x, to): (Vec<_>, Vec<_>) = xs[ts].iter().zip(&mut y).map(|(x, y)| (x.as_ptr(), y.as_mut_ptr())).unzip();
+                unsafe { if wide { iq512::few(ty, m, kb * 256, r0, r1, &x, &to) } else {
+                    for (x, y) in x.chunks(4).zip(to.chunks(4)) { match x.len() { 1 => by_type!(ty, rows, 1(m, kb, r0, r1, x, y)), 2 => by_type!(ty, rows, 2(m, kb, r0, r1, x, y)), 3 => by_type!(ty, rows, 3(m, kb, r0, r1, x, y)), _ => by_type!(ty, rows, 4(m, kb, r0, r1, x, y)) } }
+                } }
+                y
+            };
+            let (all, old) = (run(true, 0..7, 0, n), run(false, 0..7, 0, n));
+            for t in 0..7 {
+                let term = |r: usize| (0..kb * 256).map(move |c| (r, c));
+                let want: Vec<f64> = (0..n).map(|r| term(r).map(|(r, c)| w[r * kb * 256 + c] * xs[t][c] as f64).sum()).collect();
+                let size: Vec<f64> = (0..n).map(|r| term(r).map(|(r, c)| (w[r * kb * 256 + c] * xs[t][c] as f64).powi(2)).sum::<f64>().sqrt()).collect();
+                for r in 0..n { for (i, got) in [&all, &old].into_iter().enumerate() {
+                    let off = (got[t][r] as f64 - want[r]).abs() / size[r];
+                    worst[i] = worst[i].max(off);
+                    assert!(size[r] > 0.0 && off < 4e-6, "type {ty}, {kb} blocks per row, token {t}, row {r}: {} instead of {}", got[t][r], want[r]);
+                } }
+                for (r0, r1) in [(0, n), (5, 6), (7, 20)] { for n in 1..=4.min(7 - t) {
+                    let some = run(true, t..t + n, r0, r1);
+                    assert!((0..n).all(|i| some[i].iter().zip(&all[t + i][r0..r1]).all(|(a, b)| a.to_bits() == b.to_bits())), "type {ty}, {kb} blocks per row, tokens {t}..{}, rows {r0}..{r1}: other bits", t + n);
+                } }
+            }
+        } println!("type {ty}: at most {:.1e} off with AVX-512, {:.1e} with AVX2", worst[0], worst[1]); }
     }
     /// Second matrices with as many zeros at the input as the model has, or none, or nothing else: the sums, and that a token's bits are its own.
     #[test] fn second_matrices() {

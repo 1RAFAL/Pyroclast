@@ -214,12 +214,14 @@ are as good as with enough RAM. The same imitated PCs as above, with AVX-512:
 - 🟡 **Should work, but nobody has reported trying one yet.** Windows 11 itself officially asks for a Ryzen 2000, an 8th-generation Core or newer.
 
 Pyroclast finds out by itself what the processor can do and how many cores it has. The answers are the same either way: AVX2 and AVX-512 give
-identical results, to the last bit.
+identical results, to the last bit. Two exceptions: with DeepSeek and with NemoChonk files in i-quants (IQ2, IQ3) AVX-512 adds in another
+order. The last bits differ then, and it is as exact.
 
 **How much does the processor matter?** Less than one might think, because it mostly waits for RAM. [Measured](bench-results/2026-12-21-avx2/README.md)
 on the Ryzen 9 9950X3D:
 
-- **AVX2 instead of AVX-512:** no difference beyond the usual variation.
+- **AVX2 instead of AVX-512:** no difference beyond the usual variation. That was before NemoChonk files in i-quants had code for AVX-512: with it the
+  IQ3_S file writes [about 15% faster](bench-results/2026-12-30-nemochonk-iq-avx512/README.md) on a Ryzen 7 7800X3D.
 - **8 cores instead of 16, with AVX2:** NemoChonk reads 8% slower and writes as fast. Qwen4 reads as fast.
 
 **Pyroclast times the processor at the start** and gives a slower one less of a prompt to do, the graphics card more
