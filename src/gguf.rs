@@ -299,18 +299,6 @@ impl Gguf {
     pub fn int(&self, k: &str) -> Option<i64> { match self.meta.get(k) { Some(Value::Int(i)) => Some(*i), _ => None } }
     pub fn tensor(&self, name: &str) -> Result<&Tensor, String> { self.tensors.get(name).ok_or_else(|| format!("the model has no tensor {name}")) }
 
-    /// Reads elements [first, first + n) of a tensor into `dst`, for a handle opened through the page cache.
-    pub fn read_into(&self, t: &Tensor, first: usize, n: usize, dst: &mut [u8]) -> Result<(), String> {
-        let len = t.bytes_of(n);
-        if dst.len() < len { return Err(format!("reading {}: buffer too small", t.name)); }
-        let (mut got, off) = (0, t.off + t.bytes_of(first) as u64);
-        while got < len {
-            let r = pread(&self.files[t.file], &mut dst[got..len], off + got as u64).map_err(|e| format!("reading {}: {e}", t.name))?;
-            if r == 0 { return Err(format!("reading {}: unexpected end of file", t.name)); }
-            got += r;
-        }
-        Ok(())
-    }
     /// The same files opened once more, for a thread of its own: Windows does the reads through one open file one after another.
     pub fn twin(&self) -> Result<Gguf, String> {
         let files = self.paths.iter().map(|p| open_raw(p).map_err(|e| format!("{}: {e}", p.display()))).collect::<Result<Vec<_>, _>>()?;

@@ -5,7 +5,7 @@
 // picture is read. If RAM is short (or when asked with --eyes-memory file), they stay in the file and stream from there; the
 // page cache holds what fits and gives it back when RAM is short. No VRAM is taken from the experts for good.
 use crate::gguf::{self, Aligned, Gguf};
-use crate::hip::{self, Event, Events, Ferry, Kernel, Module, Ptr, Stream};
+use crate::hip::{self, Events, Ferry, Kernel, Module, Ptr, Stream};
 use crate::mem;
 use crate::nemochonk::model::H;
 use std::collections::{hash_map::DefaultHasher, VecDeque};
@@ -54,11 +54,59 @@ impl EyesMemory {
     }
 }
 const RAM_SPARE: usize = 512 << 20;
+/// Fills piece `i` of a reader's weights, in the order its kernels read them: a layer, or after the last one all that comes behind the layers.
+type Fill = Box<dyn Fn(&Gguf, usize, &mut [u8], &mut Aligned) -> Result<(), String> + Send + Sync>;
+enum Home { Ram { w: *mut u8, locked: bool }, File { g: Gguf, piece: Vec<u8>, buf: Aligned } }
+/// A reader's weights, wherever `EyesMemory` puts them: `layers` pieces of `layer` bytes, then one of `tail`.
+pub struct Weights { home: Home, fill: Fill, layers: usize, layer: usize, tail: usize }
+impl Weights {
+    pub fn load(file: &Path, memory: EyesMemory, [layers, layer, tail]: [usize; 3], fill: Fill) -> Result<Weights, String> {
+        let size = (layers * layer + tail).next_multiple_of(4096);
+        let mut w = if memory.in_ram(size) { mem::big_host(size) } else { Err(String::new()) };
+        if let (Err(e), EyesMemory::Ram) = (&w, memory) { return Err(e.clone()); }
+        let home = match &mut w {
+            Ok(w) => {
+                let (g, locked) = (Gguf::open(file)?, mem::lock(*w, 1, size, 256 << 20) == 1);
+                let (next, err, to) = (AtomicUsize::new(0), Mutex::new(None), *w as usize);
+                std::thread::scope(|s| for _ in 0..8 {
+                    s.spawn(|| {
+                        let mut buf = Aligned::new();
+                        loop {
+                            let i = next.fetch_add(1, Relaxed);
+                            if i > layers { break; }
+                            let piece = unsafe { std::slice::from_raw_parts_mut((to + i * layer) as *mut u8, if i < layers { layer } else { tail }) };
+                            if let Err(e) = fill(&g, i, piece, &mut buf) { *err.lock().unwrap() = Some(e); break; }
+                        }
+                    });
+                });
+                if let Some(e) = err.into_inner().unwrap() { return Err(e); }
+                Home::Ram { w: *w, locked }
+            }
+            Err(_) => Home::File { g: Gguf::open_cached(file)?, piece: vec![0; layer.max(tail)], buf: Aligned::new() },
+        };
+        memory.say(size, w.is_ok());
+        Ok(Weights { home, fill, layers, layer, tail })
+    }
+    /// Sends piece `i` to `to`. If reading it from the file fails, both streams have come to rest when the error is returned.
+    pub fn send(&mut self, i: usize, to: Ptr, main: &Stream, copy: &Stream, ferry: &Ferry) -> Result<(), String> {
+        let n = if i < self.layers { self.layer } else { self.tail };
+        match &mut self.home {
+            Home::Ram { w, locked } => {
+                let from = unsafe { w.add(i * self.layer) };
+                if *locked { copy.copy_h2d(to, from, n) } else { ferry.copy_h2d(copy, to, from, n) }
+            }
+            Home::File { g, piece, buf } => {
+                if let Err(e) = (self.fill)(g, i, &mut piece[..n], buf) { main.sync(); copy.sync(); return Err(e); }
+                ferry.copy_h2d(copy, to, piece.as_ptr(), n);
+            }
+        }
+        Ok(())
+    }
+}
 /// A model's picture reader. It borrows VRAM and streams its weights from RAM or, if RAM is short, from the file only while it reads.
 pub trait Reader: Sized {
-    fn load(file: &Path) -> Result<Self, String>;
-    /// Loads with the requested memory policy; readers that always stay in RAM ignore it.
-    fn load_with(file: &Path, memory: EyesMemory) -> Result<Self, String> { let _ = memory; Self::load(file) }
+    /// Muse's, DeepSeek's and Gemma's are always in RAM.
+    fn load(file: &Path, memory: EyesMemory) -> Result<Self, String>;
     /// VRAM needed to read this picture.
     fn room(p: &Picture) -> usize;
     /// Reads the picture, using the VRAM from `at` on.
@@ -506,8 +554,7 @@ fn unpack_q8(d: &[u8], k: usize, r: usize, to: &mut [u8]) {
     }
 }
 
-struct Ram { w: *mut u8, locked: bool, tail: *mut u8 }
-pub struct Eyes { g: Gguf, tail: Vec<u8>, stage: Vec<u8>, first: Vec<f32>, stop: Vec<f32>, eps: f32, k: Kernels, forms: [Form; 7], ends: [Form; 2], layer: usize, tail_len: usize, ram: Option<Ram> }
+pub struct Eyes { w: Weights, first: Vec<f32>, stop: Vec<f32>, eps: f32, k: Kernels, forms: [Form; 7], ends: [Form; 2] }
 unsafe impl Send for Eyes {}
 #[derive(Clone, Copy)]
 struct Kernels { norm: Kernel, gemm: Kernel, gemm_q8: Kernel, split: Kernel, dot: Kernel, soft: Kernel, val: Kernel, sum: Kernel, gate: Kernel, fold: Kernel }
@@ -522,17 +569,6 @@ pub fn as_bf16<'a>(d: &'a [u8], ty: u32, name: &str) -> Result<std::borrow::Cow<
     let v: Vec<f32> = d.chunks_exact(2).map(|c| gguf::f16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect();
     Ok(exact_bf16(&v, name)?.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>().into())
 }
-/// Turns F16 weights into BF16 in place; an error if a value has bits BF16 cannot hold.
-fn bf16_in_place(buf: &mut [u8], ty: u32, name: &str) -> Result<(), String> {
-    if ty == gguf::BF16 { return Ok(()); }
-    if ty != gguf::F16 { return Err(format!("{name}: unexpected type {ty}")); }
-    for c in buf.chunks_exact_mut(2) {
-        let bits = gguf::f16_to_f32(u16::from_le_bytes([c[0], c[1]])).to_bits();
-        if bits & 0xffff != 0 { return Err(format!("{name} has more precision than expected")); }
-        c.copy_from_slice(&((bits >> 16) as u16).to_le_bytes());
-    }
-    Ok(())
-}
 /// Whether the picture reader in this file can be used, from its list of tensors alone: said at the start, not at the first picture.
 pub fn usable(file: &Path, kind: Kind, width: usize) -> Result<(), String> {
     let g = Gguf::open(file)?;
@@ -545,46 +581,41 @@ pub fn usable(file: &Path, kind: Kind, width: usize) -> Result<(), String> {
     }
 }
 
-fn floats_as(g: &Gguf, name: &str, len: usize) -> Result<Vec<f32>, String> {
+pub fn floats_as(g: &Gguf, name: &str, len: usize) -> Result<Vec<f32>, String> {
     g.floats(name).and_then(|v| if v.len() == len { Ok(v) } else { Err(format!("{name}: unexpected size")) })
 }
-fn put_floats(dst: &mut [u8], at: usize, v: &[f32]) {
-    for (i, x) in v.iter().enumerate() { dst[at + i * 4..at + i * 4 + 4].copy_from_slice(&x.to_le_bytes()); }
+pub fn put_floats(to: &mut [u8], v: &[f32]) { for (o, x) in to.chunks_exact_mut(4).zip(v) { o.copy_from_slice(&x.to_le_bytes()); } }
+/// The matrices of piece `i` (see `Fill`): name, columns, rows, and how they lie in memory.
+fn matrices(i: usize, forms: [Form; 7], ends: [Form; 2]) -> Vec<(String, usize, usize, Form)> {
+    if i < LAYERS { return PARTS.into_iter().zip(forms).map(|((n, k, r), f)| (format!("v.blk.{i}.{n}.weight"), k, r, f)).collect(); }
+    vec![("mm.1.weight".into(), D, H, ends[0]), ("mm.2.weight".into(), H, H, ends[1])]
 }
-/// Reads one matrix into `dst` in the order the kernels read it; `raw` holds a Q8_0 tensor as it is in the file.
-fn read_form(g: &Gguf, name: &str, k: usize, r: usize, form: Form, dst: &mut [u8], raw: &mut Vec<u8>) -> Result<(), String> {
+fn matrix<'a>(g: &'a Gguf, name: &str, k: usize, r: usize, form: Form) -> Result<&'a gguf::Tensor, String> {
     let t = g.tensor(name)?;
     if Form::of(t)? != form || t.dims.first() != Some(&k) || t.count() != k * r { return Err(format!("{name}: unexpected type or size")); }
-    match form {
-        Form::Bf16 => { g.read_into(t, 0, k * r, dst)?; bf16_in_place(dst, t.ty, name) }
-        Form::Q8 => {
-            raw.resize(t.bytes_of(k * r), 0);
-            g.read_into(t, 0, k * r, raw)?;
-            unpack_q8(raw, k, r, dst);
-            Ok(())
-        }
-    }
+    Ok(t)
 }
-/// Fills `buf` with one layer in the order the kernels read it.
-fn stage_nemo_layer(g: &Gguf, l: usize, forms: [Form; 7], layer: usize, buf: &mut [u8], raw: &mut Vec<u8>) -> Result<(), String> {
+/// `Fill` for this reader. The last piece is the merger, the projector and the norms of the input and of the merger.
+fn fill(g: &Gguf, i: usize, forms: [Form; 7], ends: [Form; 2], to: &mut [u8], buf: &mut Aligned) -> Result<(), String> {
     let mut at = 0;
-    for ((name, k, r), f) in PARTS.into_iter().zip(forms) {
-        let n = format!("v.blk.{l}.{name}.weight");
-        let bytes = f.bytes(k, r);
-        read_form(g, &n, k, r, f, &mut buf[at..at + bytes], raw)?;
-        at += bytes;
+    if i == LAYERS {
+        let name = "mm.patch_merger.weight";
+        for (o, x) in to.chunks_exact_mut(2).zip(exact_bf16(&floats_as(g, name, 4 * D * D)?, name)?) { o.copy_from_slice(&x.to_le_bytes()); }
+        at = 4 * D * D * 2;
     }
-    for i in 0..2 {
-        let n = format!("v.blk.{l}.ln{}.weight", i + 1);
-        let v = floats_as(g, &n, D)?;
-        put_floats(buf, layer - (2 - i) * D * 4, &v);
+    for (name, k, r, form) in matrices(i, forms, ends) {
+        let t = matrix(g, &name, k, r, form)?;
+        let (d, to) = (g.read(t, 0, k * r, buf)?, &mut to[at..at + form.bytes(k, r)]);
+        match form { Form::Q8 => unpack_q8(d, k, r, to), Form::Bf16 => to.copy_from_slice(&as_bf16(d, t.ty, &name)?) }
+        at += form.bytes(k, r);
     }
+    let norms = if i < LAYERS { [1, 2].map(|n| format!("v.blk.{i}.ln{n}.weight")) } else { ["v.pre_ln.weight".into(), "mm.input_norm.weight".into()] };
+    for name in norms { put_floats(&mut to[at..at + D * 4], &floats_as(g, &name, D)?); at += D * 4; }
     Ok(())
 }
 
 impl Reader for Eyes {
-    fn load(file: &Path) -> Result<Eyes, String> { Self::load_with(file, EyesMemory::Auto) }
-    fn load_with(file: &Path, memory: EyesMemory) -> Result<Eyes, String> {
+    fn load(file: &Path, memory: EyesMemory) -> Result<Eyes, String> {
         let g = Gguf::open(file)?;
         let int = |k: &str| g.int(&format!("clip.vision.{k}")).unwrap_or(-1) as usize;
         if (int("block_count"), int("embedding_length"), int("feed_forward_length"), int("attention.head_count"), int("patch_size"), int("spatial_merge_size"), int("projection_dim"), int("preproc_image_size")) != (LAYERS, D, F, HEADS, PATCH, 2, H, LONGEST) || Kind::of(&g) != Some(Kind::Nemo) {
@@ -595,85 +626,9 @@ impl Reader for Eyes {
         for (f, (n, _, _)) in forms.iter_mut().zip(PARTS) { *f = Form::of(g.tensor(&format!("v.blk.0.{n}.weight"))?)?; }
         let ends = [Form::of(g.tensor("mm.1.weight")?)?, Form::of(g.tensor("mm.2.weight")?)?];
         let layer = PARTS.iter().zip(forms).map(|(&(_, k, r), f)| f.bytes(k, r)).sum::<usize>() + 2 * D * 4;
-        let tail_len = 4 * D * D * 2 + ends[0].bytes(D, H) + ends[1].bytes(H, H) + 2 * D * 4;
-        let size = (LAYERS * layer + tail_len).next_multiple_of(4096);
-        for l in 0..LAYERS {
-            for ((n, k, r), f) in PARTS.into_iter().zip(forms) {
-                let name = format!("v.blk.{l}.{n}.weight");
-                let t = g.tensor(&name)?;
-                if Form::of(t)? != f || t.dims.first() != Some(&k) || t.count() != k * r { return Err(format!("{name}: unexpected type or size")); }
-            }
-        }
-        for (name, k, r, f) in [("mm.1.weight", D, H, ends[0]), ("mm.2.weight", H, H, ends[1])] {
-            let t = g.tensor(name)?;
-            if Form::of(t)? != f || t.dims.first() != Some(&k) || t.count() != k * r { return Err(format!("{name}: unexpected type or size")); }
-        }
-        let mut fallback = false;
-        if memory.in_ram(size) {
-            match mem::big_host(size) {
-                Ok(w) => {
-                    let locked = mem::lock(w, 1, size, 256 << 20) == 1;
-                    // (tensor, columns, rows, where it goes, how)
-                    let mut jobs: Vec<(String, usize, usize, usize, Form)> = vec![];
-                    for l in 0..LAYERS {
-                        let mut at = l * layer;
-                        for ((n, k, r), f) in PARTS.into_iter().zip(forms) { jobs.push((format!("v.blk.{l}.{n}.weight"), k, r, at, f)); at += f.bytes(k, r); }
-                    }
-                    let tail_off = LAYERS * layer;
-                    jobs.push(("mm.1.weight".into(), D, H, tail_off + 4 * D * D * 2, ends[0]));
-                    jobs.push(("mm.2.weight".into(), H, H, tail_off + 4 * D * D * 2 + ends[0].bytes(D, H), ends[1]));
-                    jobs.sort_by_key(|j| g.tensor(&j.0).unwrap().off);
-                    let (next, err, to) = (AtomicUsize::new(0), Mutex::new(None), w as usize);
-                    std::thread::scope(|s| for _ in 0..8 {
-                        s.spawn(|| {
-                            let mut buf = Aligned::new();
-                            while let Some(j) = jobs.get(next.fetch_add(1, Relaxed)) {
-                                let t = g.tensor(&j.0).unwrap();
-                                let dst = unsafe { std::slice::from_raw_parts_mut((to + j.3) as *mut u8, j.4.bytes(j.1, j.2)) };
-                                let done = g.read(t, 0, j.1 * j.2, &mut buf).and_then(|d| match j.4 {
-                                    Form::Q8 => { unpack_q8(d, j.1, j.2, dst); Ok(()) }
-                                    Form::Bf16 => as_bf16(d, t.ty, &j.0).map(|d| dst.copy_from_slice(&d)),
-                                });
-                                if let Err(e) = done { *err.lock().unwrap() = Some(e); break; }
-                            }
-                        });
-                    });
-                    if let Some(e) = err.into_inner().unwrap() { return Err(e); }
-                    let put = |at: usize, v: &[f32]| unsafe { std::ptr::copy_nonoverlapping(v.as_ptr() as *const u8, w.add(at), v.len() * 4) };
-                    for l in 0..LAYERS { for i in 0..2 { put((l + 1) * layer - (2 - i) * D * 4, &floats_as(&g, &format!("v.blk.{l}.ln{}.weight", i + 1), D)?); } }
-                    let m = exact_bf16(&floats_as(&g, "mm.patch_merger.weight", 4 * D * D)?, "mm.patch_merger.weight")?;
-                    unsafe { std::ptr::copy_nonoverlapping(m.as_ptr() as *const u8, w.add(tail_off), m.len() * 2) };
-                    put(tail_off + tail_len - 2 * D * 4, &floats_as(&g, "v.pre_ln.weight", D)?);
-                    put(tail_off + tail_len - D * 4, &floats_as(&g, "mm.input_norm.weight", D)?);
-                    // first matrix, turned: for each of the 588 values of a patch its 2048 weights
-                    let p = floats_as(&g, "v.patch_embd.weight", PX * D)?;
-                    let mut first = vec![0f32; PX * D];
-                    for o in 0..D { for k in 0..PX { first[k * D + o] = p[o * PX + k]; } }
-                    let module = Module::load(hip::gpu().nemochonk())?;
-                    let k = |n: &str| module.get(n);
-                    let k = Kernels { norm: k("v_norm"), gemm: k("v_gemm"), gemm_q8: k("v_gemm_q8"), split: k("v_split"), dot: k("v_dot"), soft: k("v_soft"), val: k("v_val"), sum: k("v_sum"), gate: k("v_gate"), fold: k("v_fold") };
-                    std::mem::forget(module);
-                    let eps = match g.meta.get("clip.vision.attention.layer_norm_epsilon") { Some(gguf::Value::Float(f)) => *f as f32, _ => 1e-5 };
-                    let stop = floats_as(&g, "v.token_embd.img_break", H)?;
-                    memory.say(size, true);
-                    return Ok(Eyes { g, tail: Vec::new(), stage: Vec::new(), first, stop, eps, k, forms, ends, layer, tail_len, ram: Some(Ram { w, locked, tail: unsafe { w.add(tail_off) } }) });
-                }
-                Err(e) if memory == EyesMemory::Auto => { eprintln!("  RAM is short: {e}; reading the picture reader from the file on demand"); fallback = true; }
-                Err(e) => return Err(e),
-            }
-        }
-        if !fallback { memory.say(size, false); }
-        let g = Gguf::open_cached(file)?;
-        let mut tail = vec![0u8; tail_len];
-        let mut raw = Vec::new();
-        let m = exact_bf16(&floats_as(&g, "mm.patch_merger.weight", 4 * D * D)?, "mm.patch_merger.weight")?;
-        for (i, x) in m.iter().enumerate() { tail[i * 2..i * 2 + 2].copy_from_slice(&x.to_le_bytes()); }
-        let one = 4 * D * D * 2;
-        read_form(&g, "mm.1.weight", D, H, ends[0], &mut tail[one..one + ends[0].bytes(D, H)], &mut raw)?;
-        let two = one + ends[0].bytes(D, H);
-        read_form(&g, "mm.2.weight", H, H, ends[1], &mut tail[two..two + ends[1].bytes(H, H)], &mut raw)?;
-        put_floats(&mut tail, tail_len - 2 * D * 4, &floats_as(&g, "v.pre_ln.weight", D)?);
-        put_floats(&mut tail, tail_len - D * 4, &floats_as(&g, "mm.input_norm.weight", D)?);
+        let tail = 4 * D * D * 2 + ends[0].bytes(D, H) + ends[1].bytes(H, H) + 2 * D * 4;
+        for (name, k, r, form) in (0..=LAYERS).flat_map(|i| matrices(i, forms, ends)) { matrix(&g, &name, k, r, form)?; }
+        let w = Weights::load(file, memory, [LAYERS, layer, tail], Box::new(move |g, i, to, buf| fill(g, i, forms, ends, to, buf)))?;
         // first matrix, turned: for each of the 588 values of a patch its 2048 weights
         let p = floats_as(&g, "v.patch_embd.weight", PX * D)?;
         let mut first = vec![0f32; PX * D];
@@ -684,13 +639,12 @@ impl Reader for Eyes {
         std::mem::forget(module);
         let eps = match g.meta.get("clip.vision.attention.layer_norm_epsilon") { Some(gguf::Value::Float(f)) => *f as f32, _ => 1e-5 };
         let stop = floats_as(&g, "v.token_embd.img_break", H)?;
-        Ok(Eyes { g, tail, stage: vec![0u8; layer], first, stop, eps, k, forms, ends, layer, tail_len, ram: None })
+        Ok(Eyes { w, first, stop, eps, k, forms, ends })
     }
 
     fn room(p: &Picture) -> usize { Self::lay(0, p.gw * p.gh * 4).1 as usize }
     fn read(&mut self, pic: &Picture, at: Ptr, main: Stream, copy: Stream, ferry: &Ferry) -> Result<(), String> {
         if pic.seen.get().is_some() { return Ok(()); }
-        if let Some(ram) = &self.ram { return self.read_ram(ram, pic, at, main, copy, ferry); }
         let (gw, gh) = (pic.gw * 2, pic.gh * 2);
         let n = gw * gh;
         let np = n.next_multiple_of(32);
@@ -715,7 +669,7 @@ impl Reader for Eyes {
         } }
         main.copy_h2d(x, e.as_ptr() as _, e.len() * 4);
         main.copy_h2d(rot, r.as_ptr() as _, r.len() * 4);
-        ferry.copy_h2d(&copy, wa, self.tail.as_ptr(), self.tail_len);
+        self.w.send(LAYERS, wa, &main, &copy, ferry)?;
         copy.sync();
         main.zero(v, np * D * 4);
         main.sync();
@@ -727,20 +681,14 @@ impl Reader for Eyes {
             Form::Q8 => main.launch(k.gemm_q8, (g(t, 128), g(n, 128)), 256, &MulQ8 { w, s: w + (kk * n) as Ptr, x: a.x, add: a.add, y: a.y, t: t as i32, k: kk as i32, n: n as i32, gelu: a.gelu }),
         };
         let m0 = Mul { w: 0, x: 0, add: 0, y: 0, t: 0, k: 0, n: 0, gelu: 0 };
-        norm(wa + (self.tail_len - 2 * D * 4) as Ptr, x);
+        norm(wa + (self.w.tail - 2 * D * 4) as Ptr, x);
         main.sync();
         let ev = Events::<4>::new();
-        let mut raw = Vec::new();
         for l in 0..LAYERS {
             // one layer's weights travel while the one before computes
             let (i, w) = (l % 2, [wa, wb][l % 2]);
             copy.wait_event(ev.0[2 + i]);
-            if let Err(e) = stage_nemo_layer(&self.g, l, self.forms, self.layer, &mut self.stage, &mut raw) {
-                main.sync();
-                copy.sync();
-                return Err(e);
-            }
-            ferry.copy_h2d(&copy, w, self.stage.as_ptr(), self.layer);
+            self.w.send(l, w, &main, &copy, ferry)?;
             copy.record(ev.0[i]);
             main.wait_event(ev.0[i]);
             let mut at = w;
@@ -772,10 +720,10 @@ impl Reader for Eyes {
         // four patches become one, then the model's own width
         main.sync();
         copy.sync();
-        ferry.copy_h2d(&copy, wa, self.tail.as_ptr(), self.tail_len);
+        self.w.send(LAYERS, wa, &main, &copy, ferry)?;
         copy.sync();
         let cells = n / 4;
-        norm(wa + (self.tail_len - D * 4) as Ptr, h);
+        norm(wa + (self.w.tail - D * 4) as Ptr, h);
         main.launch(k.fold, (cells as u32, 1), 256, &Fold { x: h, y: q, gw: gw as i32 });
         let one = wa + (4 * D * D * 2) as Ptr;
         mul(cells, 4 * D, D, (wa, Form::Bf16), Mul { x: q, y: h, ..m0 });
@@ -793,104 +741,6 @@ impl Reader for Eyes {
     }
 }
 impl Eyes {
-    fn read_ram(&self, ram: &Ram, pic: &Picture, at: Ptr, main: Stream, copy: Stream, ferry: &Ferry) -> Result<(), String> {
-        if pic.seen.get().is_some() { return Ok(()); }
-        let (gw, gh) = (pic.gw * 2, pic.gh * 2);
-        let n = gw * gh;
-        let np = n.next_multiple_of(32);
-        let k = &self.k;
-        let ([wa, wb, x, h, q, kk, v, ta, tb, s, p, z, part, rot], _) = Self::lay(at, n);
-        // the first layer on the CPU, in strips of outputs that stay in its cache
-        let mut e = vec![0f32; n * D];
-        let first = &self.first;
-        pic.with_patches(|px| each_chunk(&mut e, 64 * D, |c, out| {
-            for strip in (0..D).step_by(128) {
-                for (i, o) in out.chunks_mut(D).enumerate() {
-                    let o = &mut o[strip..strip + 128];
-                    for (j, &a) in px[(c * 64 + i) * PX..][..PX].iter().enumerate() { let w = &first[j * D + strip..][..128]; for (o, w) in o.iter_mut().zip(w) { *o += a * w; } }
-                }
-            }
-        }));
-        // cosine and sine for every place and frequency; rows turn the first half of a head, columns the second
-        let mut r = vec![0f32; LONGEST / PATCH * HD];
-        for pos in 0..LONGEST / PATCH { for i in 0..HD / 2 {
-            let f = 10000f64.powf(-2.0 * (i % 32) as f64 / 64.0 - if i >= 32 { 2.0 / 128.0 } else { 0.0 });
-            (r[pos * HD + i * 2], r[pos * HD + i * 2 + 1]) = ((pos as f64 * f).cos() as f32, (pos as f64 * f).sin() as f32);
-        } }
-        main.copy_h2d(x, e.as_ptr() as _, e.len() * 4);
-        main.copy_h2d(rot, r.as_ptr() as _, r.len() * 4);
-        let fetch = |to: Ptr, from: *const u8, n: usize| if ram.locked { copy.copy_h2d(to, from, n) } else { ferry.copy_h2d(&copy, to, from, n) };
-        fetch(wa, ram.tail, self.tail_len);
-        copy.sync();
-        main.zero(v, np * D * 4);
-        main.sync();
-        drop(e);
-        let g = |n: usize, per: usize| n.div_ceil(per) as u32;
-        let norm = |w: Ptr, y: Ptr| main.launch(k.norm, (n as u32, 1), 256, &Norm { x, w, y, n: D as i32, eps: self.eps });
-        let mul = |t: usize, kk: usize, n: usize, (w, f): (Ptr, Form), a: Mul| match f {
-            Form::Bf16 => main.launch(k.gemm, (g(t, 128), g(n, 128)), 256, &Mul { w, t: t as i32, k: kk as i32, n: n as i32, ..a }),
-            Form::Q8 => main.launch(k.gemm_q8, (g(t, 128), g(n, 128)), 256, &MulQ8 { w, s: w + (kk * n) as Ptr, x: a.x, add: a.add, y: a.y, t: t as i32, k: kk as i32, n: n as i32, gelu: a.gelu }),
-        };
-        let m0 = Mul { w: 0, x: 0, add: 0, y: 0, t: 0, k: 0, n: 0, gelu: 0 };
-        norm(wa + (self.tail_len - 2 * D * 4) as Ptr, x);
-        main.sync();
-        let (ready, done) = ([Event::new(), Event::new()], [Event::new(), Event::new()]);
-        for l in 0..LAYERS {
-            // one layer's weights travel while the one before computes
-            let (i, w) = (l % 2, [wa, wb][l % 2]);
-            copy.wait_event(done[i]);
-            fetch(w, unsafe { ram.w.add(l * self.layer) }, self.layer);
-            copy.record(ready[i]);
-            main.wait_event(ready[i]);
-            let mut at = w;
-            let mat: [(Ptr, Form); 7] = std::array::from_fn(|i| { let ((_, a, b), f) = (PARTS[i], self.forms[i]); let p = at; at += f.bytes(a, b) as Ptr; (p, f) });
-            norm(at, h);
-            for (j, (m, y)) in [(mat[0], q), (mat[1], kk), (mat[2], v)].into_iter().enumerate() {
-                mul(n, D, D, m, Mul { x: h, y: ta, ..m0 });
-                main.launch(k.split, (n as u32, 1), 256, &Split { x: ta, rot, y, n: n as i32, np: np as i32, gw: gw as i32, v: (j == 2) as i32 });
-            }
-            for q0 in (0..n).step_by(QUERIES) {
-                let cnt = QUERIES.min(n - q0);
-                let a = Look { q, k: kk, v, s, p, z, part, o: h, n: n as i32, np: np as i32, q0: q0 as i32, cnt: cnt as i32, parts: np.div_ceil(PART) as i32 };
-                main.launch(k.dot, ((HEADS * QUERIES / 128) as u32, g(n, 128)), 256, &a);
-                main.launch(k.soft, (cnt as u32, HEADS as u32), 256, &a);
-                main.launch(k.val, ((HEADS * QUERIES / 128) as u32, a.parts as u32), 256, &a);
-                main.launch(k.sum, (cnt as u32, HEADS as u32), 128, &a);
-            }
-            mul(n, D, D, mat[3], Mul { x: h, add: x, ..m0 });
-            norm(at + (D * 4) as Ptr, h);
-            for o in (0..n).step_by(MLP) {
-                let (c, from) = (MLP.min(n - o), h + (o * D * 4) as Ptr);
-                mul(c, D, F, mat[4], Mul { x: from, y: ta, ..m0 });
-                mul(c, D, F, mat[5], Mul { x: from, y: tb, ..m0 });
-                main.launch(k.gate, (g(c * F, 256), 1), 256, &Gated { a: ta, b: tb, y: s });
-                mul(c, F, D, mat[6], Mul { x: s, add: x + (o * D * 4) as Ptr, ..m0 });
-            }
-            main.record(done[i]);
-        }
-        // four patches become one, then the model's own width
-        main.sync();
-        copy.sync();
-        fetch(wa, ram.tail, self.tail_len);
-        copy.sync();
-        let cells = n / 4;
-        norm(wa + (self.tail_len - D * 4) as Ptr, h);
-        main.launch(k.fold, (cells as u32, 1), 256, &Fold { x: h, y: q, gw: gw as i32 });
-        let one = wa + (4 * D * D * 2) as Ptr;
-        mul(cells, 4 * D, D, (wa, Form::Bf16), Mul { x: q, y: h, ..m0 });
-        mul(cells, D, H, (one, self.ends[0]), Mul { x: h, y: q, gelu: 1, ..m0 });
-        mul(cells, H, H, (one + self.ends[0].bytes(D, H) as Ptr, self.ends[1]), Mul { x: q, y: x, ..m0 });
-        let mut c = vec![0f32; cells * H];
-        main.sync();
-        main.copy_d2h(c.as_mut_ptr() as _, x, c.len() * 4);
-        main.sync();
-        let mut out = Vec::with_capacity(pic.tokens() * H);
-        for (i, row) in c.chunks(pic.gw * H).enumerate() { if i > 0 { out.extend(&self.stop); } out.extend(row); }
-        for e in ready.into_iter().chain(done) { e.free(); }
-        pic.set_seen(out);
-        drop(pic.take_patches());
-        Ok(())
-    }
     /// Hands out the working memory for `n` patches from `at` on; returns it and where it ends.
     fn lay(at: Ptr, n: usize) -> ([Ptr; 14], Ptr) {
         let np = n.next_multiple_of(32);
@@ -981,7 +831,7 @@ fn see_with<E: Reader>(kind: Kind, reader: &Path, file: &str, out: Option<&str>,
     let used = crate::win::of_card(&crate::win::vram_in_use(), hip::gpu().luid, &hip::gpu().pci).unwrap_or(0.0);
     println!("needs {:.2} GiB of VRAM for now; in use by all programs {used:.2}, free {:.2}", need as f64 / g, free as f64 / g);
     if !fits(need, used, total) { return Err("not enough free VRAM for this picture now".into()); }
-    let mut e = E::load_with(reader, memory)?;
+    let mut e = E::load(reader, memory)?;
     println!("reader loaded in {:.2} s", t.elapsed().as_secs_f64());
     let (at, main, copy) = (hip::try_malloc(need)?, Stream::new(), Stream::new());
     for _ in 0..2 { // the second time without warm-up

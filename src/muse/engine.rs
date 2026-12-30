@@ -1238,7 +1238,7 @@ impl Engine {
     /// Loads the picture reader into RAM if it is not there yet. Needed before a prompt with these pictures.
     fn open_eyes(&mut self, file: Option<&std::path::Path>, pictures: &[(usize, Arc<Picture>)]) -> Result<(), String> {
         if pictures.iter().any(|(_, p)| Eyes::room(p) > MOST) { return Err("this picture is too large: send a smaller one".into()); }
-        if self.eyes.is_none() { self.eyes = Some((Eyes::load(file.ok_or("there is no picture reader")?)?, Stream::new(), hip::Ferry::new())); }
+        if self.eyes.is_none() { self.eyes = Some((Eyes::load(file.ok_or("there is no picture reader")?, self.opt.eyes_memory)?, Stream::new(), hip::Ferry::new())); }
         Ok(())
     }
     /// The picture is read where the first weights lie, which come back from RAM afterwards. They were the first on the card, so Windows has

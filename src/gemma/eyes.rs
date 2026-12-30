@@ -4,7 +4,7 @@
 use crate::gguf::{self, Aligned, Gguf};
 use crate::hip::{self, Event, Ferry, Kernel, Module, Ptr, Stream};
 use crate::mem;
-use crate::picture::{each_chunk, Kind, Picture, Reader, GEMMA_FOLD as FOLD, GEMMA_PATCH as PATCH};
+use crate::picture::{each_chunk, EyesMemory, GEMMA_FOLD as FOLD, GEMMA_PATCH as PATCH, Kind, Picture, Reader};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering::*};
 use std::sync::Mutex;
@@ -66,7 +66,7 @@ impl Eyes {
 }
 
 impl Reader for Eyes {
-    fn load(file: &Path) -> Result<Eyes, String> {
+    fn load(file: &Path, _: EyesMemory) -> Result<Eyes, String> {
         let g = Gguf::open(file)?;
         let int = |k: &str| g.int(&format!("clip.vision.{k}")).unwrap_or(-1) as usize;
         let wide = int("projection_dim");

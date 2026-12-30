@@ -2275,7 +2275,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
             let kv = if self.win > 0 { self.win * self.kvkvb + blocks * self.kv_idxb + 2 * blocks.saturating_sub(self.win) * self.kv_stage } else { blocks * self.kvb };
             if Eyes::room(p) + kv + self.sizes.at(self.fewest()) > self.arena_len { return Err("this picture needs more VRAM than this graphics card can spare: send a smaller one".into()); }
         }
-        if self.eyes.is_none() { self.eyes = Some(Eyes::load_with(file.ok_or("there is no picture reader")?, self.opt.eyes_memory)?); }
+        if self.eyes.is_none() { self.eyes = Some(Eyes::load(file.ok_or("there is no picture reader")?, self.opt.eyes_memory)?); }
         Ok(())
     }
     /// Some experts give way while the picture is read; reading the prompt right after brings them back.

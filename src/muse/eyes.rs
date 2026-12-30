@@ -5,7 +5,7 @@ use super::model::H;
 use crate::gguf::{self, Aligned, Gguf};
 use crate::hip::{self, Event, Ferry, Kernel, Module, Ptr, Stream};
 use crate::mem;
-use crate::picture::{each_chunk, Kind, Picture, Reader, MUSE_PATCH as PATCH};
+use crate::picture::{each_chunk, EyesMemory, Kind, MUSE_PATCH as PATCH, Picture, Reader};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering::*};
 use std::sync::Mutex;
@@ -94,7 +94,7 @@ impl Eyes {
 }
 
 impl Reader for Eyes {
-    fn load(file: &Path) -> Result<Eyes, String> {
+    fn load(file: &Path, _: EyesMemory) -> Result<Eyes, String> {
         let g = Gguf::open(file)?;
         let int = |k: &str| g.int(&format!("clip.vision.{k}")).unwrap_or(-1) as usize;
         if (int("block_count"), int("embedding_length"), int("feed_forward_length"), int("attention.head_count"), int("patch_size"), int("spatial_merge_size"), int("projection_dim")) != (LAYERS, D, F, HEADS, PATCH, 2, H) || Kind::of(&g) != Some(Kind::Muse) {
