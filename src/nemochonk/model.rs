@@ -72,10 +72,10 @@ pub struct Block { pub mixer: Mixer, pub ffn: Ffn, pub aread: ReadOp, pub awrite
 
 /// The draft head ("MTP"): one more attention + MoE block that guesses the next token from the model's last hidden state.
 pub struct Draft { pub e_norm: Ptr, pub h_norm: Ptr, pub join: Mat, pub attn_norm: Ptr, pub attn: Attn, pub ffn_norm: Ptr, pub moe: Moe, pub norm: Ptr,
-    /// Where the output head is plain Q8_0: its first `FEW` rows, mostly as signs. Only for guesses, which the model checks: an eighth of the bits.
+    /// Where the output head is plain Q8_0, and in files with i-quants: its first `FEW` rows, mostly as signs. Only for guesses, which the model checks: an eighth of the bits.
     /// In ten chats as many guesses were right as with 4 bits per weight (62.1 and 62.0%), in 106 instead of 266 us.
     pub signs: Option<Signs>,
-    /// For other formats of the head, on cards with room for it: weights and scales of those rows in MXFP4.
+    /// In files with any other formats, on cards with room for it: weights and scales of those rows in MXFP4.
     pub few: Option<(Ptr, Ptr)> }
 /// SignsArgs in kernels/nemochonk.cpp: the first `FEW` rows of the output head as signs, and `BIG` columns in 8 bits.
 #[repr(C)] #[derive(Clone, Copy)] pub struct Signs { pub signs: Ptr, pub big: Ptr, pub by: Ptr, pub rest: Ptr, pub which: Ptr, pub unit: Ptr }
@@ -168,7 +168,7 @@ impl Loader<'_> {
         Ok(self.dev(unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }))
     }
     /// Stacks Q8_0 tensors with the same number of columns into one matrix.
-    /// Tensors the file keeps at BF16/F16, or at F32 and no bigger than KEEP16, convert here, so every row of a Mat is Q8_0 however it shipped.
+    /// What the file holds as F16, BF16 or in a format of `to_eight` becomes Q8_0 while loading, and small F32 tensors too.
     fn mat(&mut self, names: &[(String, usize)], k: usize) -> Result<Mat, String> {
         if self.way == Way::Any { return self.any_mat(names, k); }
         let n: usize = names.iter().map(|x| x.1).sum();
@@ -178,13 +178,10 @@ impl Loader<'_> {
         for (name, rows) in names {
             if name.is_empty() { at += rows; continue; } // unused rows that only keep the layout
             let t = self.g.tensor(name)?;
-            // The official MXFP4 file keeps its dense weights at BF16; other files may use F16 or F32.
-            // Small F32 tensors convert synchronously here. BF16/F16 can far exceed KEEP16, so they convert in chunks via Job::Q8 (see run()).
-            let convert = t.ty == gguf::F32 && t.count() <= KEEP16;
-            let chunked = t.ty == gguf::Q8_0 || t.ty == gguf::BF16 || t.ty == gguf::F16 || self.way == Way::Iq && to_eight(t);
-            if t.dims[0] != k || t.count() != k * rows || (!convert && !chunked) {
-                return Err(format!("{name}: expected Q8_0, BF16 or F16 (F32 up to KEEP16) {k} x {rows}, found type {} {:?}", t.ty, t.dims));
-            }
+            let convert = t.ty == gguf::F32 && t.count() <= KEEP16; // right here; all others in parts, by `run`
+            let in_parts = matches!(t.ty, gguf::Q8_0 | gguf::F16 | gguf::BF16) || self.way == Way::Iq && to_eight(t);
+            if !(convert || in_parts) { return Err(format!("{name}: weights of type {} cannot be used here", t.ty)); }
+            if (t.dims[0], t.count()) != (k, k * rows) { return Err(format!("{name}: {k} x {rows} expected, but the file has {:?}", t.dims)); }
             if convert && self.v.dry {
             } else if convert {
                 let x = self.g.floats(name)?;
@@ -361,10 +358,8 @@ impl Model {
         for (k, want) in [("embedding_length", H), ("expert_count", EXPERTS), ("expert_used_count", 10)] {
             if g.int(&format!("nemochonk.{k}")).is_some_and(|v| v as usize != want) { return Err(format!("nemochonk.{k} is not {want}: only NemoChonk Nano 95B is supported")); }
         }
-        // block_count is BLOCKS, or BLOCKS+1 when the file carries its own MTP block at blk.40
-        if let Some(v) = g.int("nemochonk.block_count") {
-            if v != BLOCKS as i64 && v != BLOCKS as i64 + 1 { return Err(format!("nemochonk.block_count is not {BLOCKS} or {BLOCKS}+1 (built-in MTP block): only NemoChonk Nano 95B is supported")); }
-        }
+        // a file may bring its MTP block along as one more
+        if g.int("nemochonk.block_count").is_some_and(|n| n != BLOCKS as i64 && n != BLOCKS as i64 + 1) { return Err(format!("this file does not have the {BLOCKS} blocks of NemoChonk Nano 95B, the only size that is supported")); }
         Ok(())
     }
     /// Whether the file can be loaded, or why not, by its header alone.
@@ -389,7 +384,8 @@ impl Model {
         let mut later = [l.run(threads, embed)?, vec![]];
         let mut vram = l.v.total;
         let draft = match draft { None => None, Some(g) => { let (mut d, n, jobs, kinds) = Draft::load(g, threads, way, l.round)?; l.kinds.extend(kinds); vram += n; later[1] = jobs; 
-            if any || few_bits && head.s & FEW_BITS != 0 { if roomy { d.few = Some(few_of(&l.s, l.g, threads, &mut vram)?); } }
+            if any { if roomy { d.few = Some(few_of(&l.s, l.g, threads, &mut vram)?); } }
+            else if head.s & FEW_BITS != 0 { d.signs = Some(signs_of_file(&l.s, l.g, head_read.norm, threads, &mut vram)?); }
             else { d.signs = Some(signs(&l.s, &head, head_read.norm, threads, &mut vram)); }
             Some(d) } };
         let eps = match g.meta.get("nemochonk.attention.layer_norm_rms_epsilon") { Some(gguf::Value::Float(f)) => *f as f32, _ => 1e-5 };
@@ -522,6 +518,8 @@ impl Model {
     /// An expert for the maths of experts.rs: its address and, in the lower bits, its kind if that is not MXFP4 throughout.
     pub fn weights(&self, id: usize) -> *const u8 { let (e, k) = (self.expert(id), self.kind(id / EXPERTS)); debug_assert!(e as usize % 4096 == 0); e.wrapping_add(if !iq::is(k) && mix::types(k) == [gguf::MXFP4; 2] { 0 } else { k }) }
     pub fn expert(&self, id: usize) -> *const u8 { self.store.at(id) }
+    /// In how many pieces the second matrices of a layer's experts are calculated while writing.
+    pub fn pieces(&self, layer: usize) -> usize { if iq::whole(self.kind(layer)) { iq::WHOLE_PIECES } else { PIECES } }
 }
 
 /// Bytes of an expert of this kind.
@@ -562,19 +560,34 @@ fn four_bits(q: &[i8], unit: f32) -> ([u8; 16], u8) {
 /// `Draft::signs`, made from the head as it lies in VRAM. `s`: the loader's stream, since one more would share a queue with the others. What all rows have in common changes no choice, so it is taken off first. The columns
 /// that differ most between the rows, times what the model's last norm makes of the state there, keep 8 bits.
 pub fn signs(s: &Stream, head: &Mat, norm: Ptr, threads: usize, vram: &mut usize) -> Signs {
-    let (mut w, mut sc, mut by_col) = (vec![0i8; FEW * H], vec![0u16; FEW * H / 32], vec![0f32; H]);
+    let (mut w, mut sc) = (vec![0i8; FEW * H], vec![0u16; FEW * H / 32]);
     s.copy_d2h(w.as_mut_ptr() as _, head.w, w.len());
     s.copy_d2h(sc.as_mut_ptr() as _, head.s, sc.len() * 2);
+    s.sync();
+    signs_by(s, norm, threads, vram, &|r: usize, to: &mut [f32]| for (b, to) in to.chunks_exact_mut(32).enumerate() {
+        let unit = gguf::f16_to_f32(sc[r * H / 32 + b]);
+        for (t, &q) in to.iter_mut().zip(&w[r * H + b * 32..][..32]) { *t = q as f32 * unit; }
+    })
+}
+/// The same from the file, for a head that is no plain Q8_0 on the card.
+fn signs_of_file(s: &Stream, g: &Gguf, norm: Ptr, threads: usize, vram: &mut usize) -> Result<Signs, String> {
+    let t = g.tensor("output.weight")?;
+    let mut buf = Aligned::new();
+    Ok(signs_of(s, t.ty, g.read(t, 0, FEW * H, &mut buf)?, norm, threads, vram))
+}
+/// `d`: `FEW` rows in the format `ty`, as files have them.
+pub fn signs_of(s: &Stream, ty: u32, d: &[u8], norm: Ptr, threads: usize, vram: &mut usize) -> Signs {
+    let one = d.len() / FEW;
+    signs_by(s, norm, threads, vram, &|r, to| to.copy_from_slice(&numbers(ty, &d[r * one..][..one])))
+}
+/// `row(r, to)`: the numbers of row r.
+fn signs_by(s: &Stream, norm: Ptr, threads: usize, vram: &mut usize, row: &(dyn Fn(usize, &mut [f32]) + Sync)) -> Signs {
+    let mut by_col = vec![0f32; H];
     s.copy_d2h(by_col.as_mut_ptr() as _, norm, H * 4);
     s.sync();
     let rows = FEW.div_ceil(threads.max(1));
-    let row = |r: usize, to: &mut [f32]| for (b, to) in to.chunks_exact_mut(32).enumerate() {
-        let unit = gguf::f16_to_f32(sc[r * H / 32 + b]);
-        for (t, &q) in to.iter_mut().zip(&w[r * H + b * 32..][..32]) { *t = q as f32 * unit; }
-    };
     let (mut sum, mut sq) = (vec![0f64; H], vec![0f64; H]);
     std::thread::scope(|t| {
-        let row = &row;
         let parts: Vec<_> = (0..FEW).step_by(rows).map(|a| t.spawn(move || {
             let (mut sum, mut sq, mut v) = (vec![0f64; H], vec![0f64; H], vec![0f32; H]);
             for r in a..(a + rows).min(FEW) { row(r, &mut v); for i in 0..H { sum[i] += v[i] as f64; sq[i] += (v[i] * v[i]) as f64; } }
@@ -591,7 +604,7 @@ pub fn signs(s: &Stream, head: &Mat, norm: Ptr, threads: usize, vram: &mut usize
     for &i in &which { rest[i as usize / 32] &= !(1 << (i % 32)); }
     let (mut bits, mut big, mut by, mut most) = (vec![0u32; FEW * H / 32], vec![0f32; FEW * BIG], vec![[0f32; 2]; FEW], [0f32; BIG]);
     std::thread::scope(|t| for (i, ((bits, big), by)) in bits.chunks_mut(rows * H / 32).zip(big.chunks_mut(rows * BIG)).zip(by.chunks_mut(rows)).enumerate() {
-        let (row, mean, rest, which) = (&row, &mean, &rest, &which);
+        let (mean, rest, which) = (&mean, &rest, &which);
         t.spawn(move || {
             let mut v = vec![0f32; H];
             for (j, ((bits, big), by)) in bits.chunks_exact_mut(H / 32).zip(big.chunks_exact_mut(BIG)).zip(by).enumerate() {
@@ -636,7 +649,7 @@ fn few_of(s: &Stream, g: &Gguf, threads: usize, vram: &mut usize) -> Result<(Ptr
             let step = 256 * H / 32; // blocks of 32 weights
             for (j, (to, ts)) in to.chunks_mut(step).zip(ts.chunks_mut(step)).enumerate() {
                 match g.read(t, (i * part + j * step) * 32, to.len() * 32, &mut buf) {
-                    Ok(d) => for (k, w) in numbers(t.ty, d).chunks_exact(32).enumerate() { let (unit, q) = q8_block(w.try_into().unwrap()); (to[k], ts[k]) = four_bits(&q, gguf::f16_to_f32(unit)); },
+                    Ok(d) => for (k, w) in numbers(t.ty, d).chunks_exact(32).enumerate() { let (unit, q) = eight_bits(w); (to[k], ts[k]) = four_bits(&q, gguf::f16_to_f32(unit)); },
                     Err(e) => { *bad.lock().unwrap() = Some(e); return; }
                 }
             }
@@ -654,7 +667,11 @@ fn few_of(s: &Stream, g: &Gguf, threads: usize, vram: &mut usize) -> Result<(Ptr
 /// The numbers of whole blocks of a tensor in a format that `held` or `to_eight` knows.
 fn numbers(ty: u32, d: &[u8]) -> Vec<f32> {
     match ty {
-        gguf::F32 | gguf::F16 | gguf::BF16 => (0..d.len() / if ty == gguf::F32 { 4 } else { 2 }).map(|i| dec_el(ty, d, i)).collect(),
+        gguf::F32 => d.chunks_exact(4).map(|x| f32::from_le_bytes([x[0], x[1], x[2], x[3]])).collect(),
+        gguf::F16 | gguf::BF16 => {
+            let wide: fn(u16) -> f32 = if ty == gguf::F16 { gguf::f16_to_f32 } else { gguf::bf16_to_f32 };
+            d.chunks_exact(2).map(|x| wide(u16::from_le_bytes([x[0], x[1]]))).collect()
+        }
         _ if !any::fits(ty) && few_bits(ty) => d.chunks_exact(mixed::bytes(ty)).flat_map(|b| mixed::weights(ty, b)).map(|v| v as f32).collect(),
         _ => d.chunks_exact(kq::bytes(ty)).flat_map(|b| kq::values(ty, b)).collect(),
     }
@@ -676,66 +693,42 @@ impl Draft {
 }
 
 fn kq_floats(ty: u32) -> bool { matches!(ty, gguf::F16 | gguf::BF16) }
-/// Decode one element of a raw tensor read, at element index `ei`.
-#[inline]
-fn dec_el(ty: u32, d: &[u8], ei: usize) -> f32 {
-    match ty {
-        gguf::BF16 => gguf::bf16_to_f32(u16::from_le_bytes(d[ei * 2..ei * 2 + 2].try_into().unwrap())),
-        gguf::F16 => gguf::f16_to_f32(u16::from_le_bytes(d[ei * 2..ei * 2 + 2].try_into().unwrap())),
-        _ => f32::from_le_bytes(d[ei * 4..ei * 4 + 4].try_into().unwrap()),
-    }
+/// 32 numbers in Q8_0: the unit as F16, and how many of it each number is. Counted in the unit after its rounding, because that is the one the card multiplies with.
+fn eight_bits(v: &[f32]) -> (u16, [i8; 32]) {
+    let unit = f32_to_f16(v.iter().map(|x| x.abs()).fold(0.0, f32::max) / 127.0);
+    if unit == 0 { return (0, [0; 32]); }
+    let per = 1.0 / gguf::f16_to_f32(unit);
+    (unit, std::array::from_fn(|i| (v[i] * per).round().clamp(-127.0, 127.0) as i8))
 }
-
-/// Quantize 32 f32 values into one Q8_0 block:
-/// the max-abs scale is rounded to f16 first, then values are scaled by the reciprocal of that f16 scale.
-#[inline]
-fn q8_block(vals: &[f32; 32]) -> (u16, [i8; 32]) {
-    let s = f32_to_f16(vals.iter().fold(0f32, |m, &x| m.max(x.abs())) / 127.0);
-    let up = if s == 0 { 0.0 } else { gguf::f16_to_f32(s).recip() };
-    let mut q = [0i8; 32];
-    for i in 0..32 { q[i] = if s == 0 { 0 } else { (vals[i] * up).round().clamp(-127.0, 127.0) as i8 }; }
-    (s, q)
+/// Hands `put` the bytes `d` of a tensor as Q8_0, block by block: number of the block, unit, numbers.
+fn as_eight(ty: u32, d: &[u8], mut put: impl FnMut(usize, [u8; 2], [i8; 32])) {
+    // plain numbers in small parts, so that no thread needs RAM for all of them
+    let part = if matches!(ty, gguf::F32 | gguf::F16 | gguf::BF16) { 8192 } else { d.len().max(1) };
+    let mut b = 0;
+    for d in d.chunks(part) {
+        for v in numbers(ty, d).chunks_exact(32) {
+            let (unit, q) = eight_bits(v);
+            put(b, unit.to_le_bytes(), q);
+            b += 1;
+        }
+    }
 }
 
 fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, store: &Store, embed: *mut u8) -> Result<(), String> {
     match j {
         Job::Q8 { name, from, rows, to, at } => {
-            let k = to.k;
-            let t = g.tensor(name)?;
-            let n = rows * k;
-            let nb = n / 32;
+            let (t, k) = (g.tensor(name)?, to.k);
+            let (n, first) = (rows * k, at * k);
             let d = g.read(t, from * k, n, buf)?;
-            let sc = unsafe { stage.add(n) };
-            if t.ty == gguf::Q8_0 {
-                for b in 0..nb {
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(d.as_ptr().add(b * 34), sc.add(b * 2), 2);
-                        std::ptr::copy_nonoverlapping(d.as_ptr().add(b * 34 + 2), stage.add(b * 32), 32);
-                    }
-                }
-            } else if to_eight(t) {
-                for (i, v) in numbers(t.ty, d).chunks_exact(32).enumerate() {
-                    let (sf, q) = q8_block(v.try_into().unwrap());
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(sf.to_le_bytes().as_ptr(), sc.add(i * 2), 2);
-                        std::ptr::copy_nonoverlapping(q.as_ptr() as *const u8, stage.add(i * 32), 32);
-                    }
-                }
-            } else {
-                // BF16 / F16 dense weights: decode, then quantize each 32-element block to Q8_0
-                let mut vals = [0f32; 32];
-                for b in 0..nb {
-                    for i in 0..32 { vals[i] = dec_el(t.ty, d, b * 32 + i); }
-                    let (sf, q) = q8_block(&vals);
-                    let sfb = sf.to_le_bytes();
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(sfb.as_ptr(), sc.add(b * 2), 2);
-                        std::ptr::copy_nonoverlapping(q.as_ptr() as *const u8, stage.add(b * 32), 32);
-                    }
-                }
-            }
-            s.copy_h2d(to.w + (at * k) as Ptr, stage, n);
-            s.copy_h2d(to.s + (at * k / 32 * 2) as Ptr, sc, nb * 2);
+            let units = unsafe { stage.add(n) }; // behind the numbers
+            let put = |b: usize, unit: *const u8, q: *const u8| unsafe {
+                std::ptr::copy_nonoverlapping(q, stage.add(32 * b), 32);
+                std::ptr::copy_nonoverlapping(unit, units.add(2 * b), 2);
+            };
+            if t.ty == gguf::Q8_0 { for (b, x) in d.chunks_exact(34).enumerate() { put(b, x.as_ptr(), x[2..].as_ptr()); } }
+            else { as_eight(t.ty, d, |b, unit, q| put(b, unit.as_ptr(), q.as_ptr() as _)); }
+            s.copy_h2d(to.w + first as Ptr, stage, n);
+            s.copy_h2d(to.s + (first / 16) as Ptr, units, n / 16);
             s.sync();
         }
         Job::Rows { name, from, rows, to, n, at, ty } => {
@@ -816,31 +809,14 @@ fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, store: 
         }
         Job::Embed { from, rows } => {
             let t = g.tensor("token_embd.weight")?;
-            let n = rows * H;
-            let d = g.read(t, from * H, n, buf)?;
-            let out = unsafe { embed.add(from * 96 * 34) };
-            if t.ty == gguf::Q8_0 {
-                unsafe { std::ptr::copy_nonoverlapping(d.as_ptr(), out, d.len()) };
-            } else if to_eight(t) {
-                for (b, v) in numbers(t.ty, d).chunks_exact(32).enumerate() {
-                    let (sf, q) = q8_block(v.try_into().unwrap());
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(sf.to_le_bytes().as_ptr(), out.add(b * 34), 2);
-                        std::ptr::copy_nonoverlapping(q.as_ptr() as *const u8, out.add(b * 34 + 2), 32);
-                    }
-                }
-            } else {
-                // BF16 / F32 / F16 token_embd: decode and quantize each block into the Q8_0-row layout
-                let mut vals = [0f32; 32];
-                for b in 0..n / 32 {
-                    for i in 0..32 { vals[i] = dec_el(t.ty, d, b * 32 + i); }
-                    let (sf, q) = q8_block(&vals);
-                    let sfb = sf.to_le_bytes();
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(sfb.as_ptr(), out.add(b * 34), 2);
-                        std::ptr::copy_nonoverlapping(q.as_ptr() as *const u8, out.add(b * 34 + 2), 32);
-                    }
-                }
+            let d = g.read(t, from * H, rows * H, buf)?;
+            let to = unsafe { embed.add(from * (H / 32 * 34)) }; // in RAM as Q8_0 has it in a file: unit, numbers, unit, numbers
+            if t.ty == gguf::Q8_0 { unsafe { std::ptr::copy_nonoverlapping(d.as_ptr(), to, d.len()) } }
+            else {
+                as_eight(t.ty, d, |b, unit, q| unsafe {
+                    std::ptr::copy_nonoverlapping(unit.as_ptr(), to.add(34 * b), 2);
+                    std::ptr::copy_nonoverlapping(q.as_ptr() as *const u8, to.add(34 * b + 2), 32);
+                });
             }
         }
     }
@@ -859,7 +835,7 @@ pub(super) unsafe fn pack1(src: &[u8], dst: *mut u8, bs: std::ops::Range<usize>)
 fn q8_0(x: &[f32]) -> (Vec<u8>, Vec<u8>) {
     let (mut q, mut d) = (Vec::with_capacity(x.len()), Vec::with_capacity(x.len() / 32 * 2));
     for c in x.chunks_exact(32) {
-        let (s, v) = q8_block(c.try_into().unwrap());
+        let (s, v) = eight_bits(c);
         d.extend(s.to_le_bytes());
         q.extend(v.map(|x| x as u8));
     }
@@ -868,7 +844,7 @@ fn q8_0(x: &[f32]) -> (Vec<u8>, Vec<u8>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{dec_el, four_bits, q8_0, q8_block};
+    use super::{as_eight, four_bits, numbers, q8_0};
     use crate::gguf;
 
     #[test]
@@ -900,13 +876,10 @@ mod tests {
         let f32s: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
         let (q, d) = q8_0(&x);
         for (ty, bytes) in [(gguf::BF16, bf16), (gguf::F16, f16), (gguf::F32, f32s)] {
-            for b in 0..3 {
-                let vals: [f32; 32] = std::array::from_fn(|i| dec_el(ty, &bytes, b * 32 + i));
-                assert_eq!(vals[..], x[b * 32..b * 32 + 32], "type {ty}, block {b}");
-                let (s, v) = q8_block(&vals);
-                assert_eq!(s.to_le_bytes(), d[b * 2..b * 2 + 2]);
-                assert_eq!(v.map(|x| x as u8), q[b * 32..b * 32 + 32]);
-            }
+            assert_eq!(numbers(ty, &bytes), x, "type {ty}");
+            let (mut units, mut all) = (vec![], vec![]);
+            as_eight(ty, &bytes, |b, unit, v| { assert_eq!(b * 32, all.len()); units.extend(unit); all.extend(v.map(|x| x as u8)); });
+            assert_eq!((&all, &units), (&q, &d), "type {ty}");
         }
     }
 

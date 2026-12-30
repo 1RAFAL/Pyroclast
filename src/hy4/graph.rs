@@ -326,6 +326,8 @@ impl Engine {
     }
     fn complete(&self) -> bool { true }
     fn tokens_after(&self, t: usize) -> usize { t }
+    /// Tokens of a chunk from position `now` on, at most `t`: only Gemma must not cut a picture.
+    fn uncut(&self, _: usize, t: usize) -> usize { t }
     fn prompt_pairs(&mut self, ids: &[u32], at: usize, t: usize) {
         let m = self.m.clone();
         let Some(draft::Drafter::Nextn(nx)) = m.draft.as_ref() else { return; };
@@ -698,7 +700,8 @@ impl Engine {
         self.nextn_cache_pairs(nx, ids, self.last_h, pos, c, at);
         self.pairs += c;
     }
-    fn draft(&mut self, input: u32, most: usize, luck: (f32, [f32; ROWS])) -> (Ptr, Vec<(u32, f32)>) {
+    fn draft(&mut self, input: u32, most: usize, (sp, us): (&Sampling, [f32; ROWS])) -> (Ptr, Vec<(u32, f32)>) {
+        let luck = (if draw_mode(sp) == 2 { 1.0 / sp.temp } else { 0.0 }, us);
         let m = self.m.clone();
         match m.draft.as_ref() {
             Some(draft::Drafter::Dfly(d)) => self.draft_dfly(d, input, most, luck),

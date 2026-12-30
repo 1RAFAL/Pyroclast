@@ -41,6 +41,8 @@ Pyroclast was built on one PC with Windows and has been tested on [two with Linu
 - 🧪 **RDNA 2 (RX 6000) has no matrix units.** Ordinary instructions do their work, so it reads prompts more slowly. That code
   [passed all checks on an RX 7900 XTX](bench-results/2026-12-21-rdna2/README.md), and `probe` and `check` on [an RX 6800 XT](bench-results/2026-12-22-rx-6800-xt/README.md) with Windows 10, [an RX 6950 XT](https://github.com/AlienTekOrigin/Pyroclast/issues/120) and [an RX 6800M](https://github.com/AlienTekOrigin/Pyroclast/issues/122), the last two with Linux. AMD's [list for Windows](https://rocm.docs.amd.com/projects/install-on-windows/en/latest/reference/system-requirements.html)
   shows these cards as not supported by ROCm.
+  On Linux, prompts [hung on one PC](https://github.com/AlienTekOrigin/Pyroclast/issues/32) with such a card, and the cause is not known. With a single hardware queue they did not, so Pyroclast uses one there
+  and says so at the start. The environment variable `GPU_MAX_HW_QUEUES` changes it: 4 is what ROCm uses by itself.
 - ⚠️ **8 GB is very tight.** It starts only if other programs use hardly any graphics memory, and may need `--reserve 2`.
 
 **How fast is it on these cards?** [Speeds measured by their owners](benchmarks/community.md)
@@ -226,7 +228,7 @@ on the Ryzen 9 9950X3D:
 An older processor also has slower cores and often slower RAM, so it loses more than that. With the same graphics card, model and settings, tanc's
 Ryzen 9 5950X on Linux wrote [about a quarter slower](bench-results/2026-12-21-avx2/README.md#a-processor-without-avx-512), at 110 to 127 tok/s, and read 7% slower at 16K tokens and 21% slower at 4K.
 
-**Intel processors with fast and slow cores:** Pyroclast uses up to 16 cores, the fast ones first. If it seems slow, try `--threads` with the number of fast cores.
+**Intel processors with fast and slow cores:** Pyroclast uses up to 16 cores by itself, the fast ones first. If it seems slow, try `--threads` with the number of fast cores.
 
 ## DeepSeek on an RX 9000 card: testers wanted
 

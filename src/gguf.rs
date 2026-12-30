@@ -209,6 +209,10 @@ pub fn table_near(dir: &Path) -> Option<PathBuf> {
 /// Files that lie beside a model without being part of it: draft models and picture readers.
 pub fn is_draft(name: &str) -> bool { let n = name.to_lowercase(); n.starts_with("mtp") || n.starts_with("dspark") || n.starts_with("dflash") || n.starts_with("dfly") || n.ends_with("-dflash.gguf") || n.ends_with("-dfly.gguf") }
 pub fn is_companion(name: &str) -> bool { is_draft(name) || name.to_lowercase().contains("mmproj") }
+/// A LoRA or other adapter file, not a model or a model shard.
+fn is_adapter(path: &Path) -> bool {
+    open_one(path).is_ok_and(|(_, meta, _)| matches!(meta.get("general.type"), Some(Value::Str(t)) if t.as_slice() == b"adapter"))
+}
 /// A draft model (or a picture reader) for the model in `dir`: a file whose name `is` one, in that folder or, if there is none, in the folder of another model
 /// that lies in the same `models` folder and that `fits`. Finetunes rarely come with one, and that of the model they were made from still
 /// guesses well. What it guesses is checked, so it changes how fast the text comes and not the text.
@@ -241,6 +245,7 @@ fn shards(path: &Path) -> Result<Vec<PathBuf>, String> {
         .filter(|p| match key { Some(k) => shard_key(p) == Some(k), None => !ple_only(p) }).collect();
     if key.is_none() && v.iter().any(|p| !is_companion(&name_of(p))) {
         v.retain(|p| !is_companion(&name_of(p)));
+        v.retain(|p| !is_adapter(p));
     }
     v.sort();
     if v.is_empty() { Err(format!("no .gguf file in {}", dir.display())) } else { Ok(v) }
@@ -312,7 +317,7 @@ impl Gguf {
         }
         Ok(&buf.slice()[skip..skip + len])
     }
-    /// A small tensor as f32 (F32, F16 or BF16).
+    /// The numbers of a small tensor that the file holds as F32, F16 or BF16.
     pub fn floats(&self, name: &str) -> Result<Vec<f32>, String> {
         let t = self.tensor(name)?;
         let mut b = Aligned::new();
@@ -320,7 +325,7 @@ impl Gguf {
         Ok(match t.ty {
             F32 => d.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect(),
             F16 => d.chunks_exact(2).map(|c| f16_to_f32(u16::from_le_bytes(c.try_into().unwrap()))).collect(),
-            BF16 => d.chunks_exact(2).map(|c| bf16_to_f32(u16::from_le_bytes(c.try_into().unwrap()))).collect(),
+            BF16 => d.chunks_exact(2).map(|x| bf16_to_f32(u16::from_le_bytes([x[0], x[1]]))).collect(),
             t => return Err(format!("{name}: expected floats, found type {t}")),
         })
     }
@@ -334,8 +339,8 @@ pub fn f32_to_f16(x: f32) -> u16 {
     use std::arch::x86_64::*;
     unsafe { _mm_extract_epi16::<0>(_mm_cvtps_ph::<0>(_mm_set_ss(x))) as u16 }
 }
-/// BF16 is the top half of an f32; widening it is a shift.
-pub fn bf16_to_f32(b: u16) -> f32 { f32::from_bits((b as u32) << 16) }
+/// BF16 is F32 without the lower 16 bits.
+pub fn bf16_to_f32(h: u16) -> f32 { f32::from_bits(u32::from(h) << 16) }
 
 /// A 4096-byte aligned, growable byte buffer.
 pub struct Aligned { p: *mut u8, n: usize }

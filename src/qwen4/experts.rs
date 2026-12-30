@@ -41,7 +41,7 @@ pub unsafe fn layer1(e: *const u8, x: *const f32, r0: usize, r1: usize, mid: *mu
         glu(g.as_ptr(), u.as_ptr(), mid.add(b), 32);
     }
 }
-pub const PIECES: usize = 16;
+pub const PIECES: usize = super::sizes::PIECES;
 /// The same for the first layer.
 pub const PARTS: usize = super::sizes::FIRST;
 /// Microseconds a thread pool needs for one expert from RAM, and for one token of one expert.
@@ -68,10 +68,14 @@ pub unsafe fn expert(e: *const u8, x: &[*const f32], out: &[*mut f32], tmp: &mut
     gemm::<{ M / 32 }>(w, w.add(W2), &mid, H, out);
 }
 
+/// What the gate goes through, for tests.
+#[cfg(test)]
+pub fn act(g: f64) -> f64 { g / (1.0 + (-if super::sizes::GELU { 2.0 * (2.0 / std::f64::consts::PI).sqrt() * (g + 0.044715 * g * g * g) } else { g }).exp()) }
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test] fn one_token_or_many() {
+        if M % 256 != 0 && super::super::sizes::GELU { return; } // no file of Gemma has its experts like this
         let mut seed = 1u32;
         let mut next = || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); seed >> 8 };
         let mut e = vec![0u8; SLOT];
@@ -86,7 +90,7 @@ mod tests {
             let mid: Vec<f64> = (0..M).map(|r| {
                 let (mut g, mut u) = (row(0, r), row(1, r));
                 if super::super::sizes::CLAMP { g = g.min(10.0); u = u.clamp(-10.0, 10.0); }
-                g / (1.0 + (-g).exp()) * u
+                super::super::experts::act(g) * u
             }).collect();
             let want: Vec<f64> = (0..H).map(|r| (0..M).map(|i| w(W1 + S1, r, M, i, W1 + S1 + W2) * mid[i]).sum()).collect();
             let top = want.iter().fold(0f64, |a, b| a.max(b.abs()));
@@ -117,7 +121,8 @@ mod tests {
         let mut t = [[0f32; H / 16]; 2];
         unsafe { avx512::sums(xp[0], &mut t[0]); avx2::sums(xp[0], &mut t[1]); }
         same(&t[0], &t[1], "sums");
-        for which in 0..4 {
+        // the first is the layout in whole tiles, which no file of Gemma has: its 1408 rows would reach beyond the end
+        for which in if M % 256 != 0 && super::super::sizes::GELU { 1 } else { 0 }..4 {
             let run = |wide: bool| unsafe {
                 let mut one = vec![[0f32; 32]; 2 * M / 32];
                 let mut many = vec![vec![0f32; 2 * M]; 5];
@@ -136,6 +141,7 @@ mod tests {
         }
     }
     #[test] fn clamp_glu_boundaries_and_kernels_agree() {
+        if !super::super::sizes::CLAMP || super::super::sizes::GELU { return; } // Hy4's routed experts only
         let gs = [-100.0f32, -5.0, -1.0, 0.0, 1.0, 9.0, 9.999, 10.0, 10.001, 100.0];
         let us = [-100.0f32, -10.0, -9.999, -1.0, 0.0, 1.0, 9.999, 10.0, 10.001, 100.0];
         let n = 160;

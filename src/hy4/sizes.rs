@@ -5,6 +5,10 @@ pub const NAME: &str = "Hy4.1 flash";
 pub const H: usize = 1536;
 /// Their SwiGLU middle width.
 pub const M: usize = 1536;
+/// Its experts have silu where Gemma's have gelu.
+pub const GELU: bool = false;
+/// Pieces of an expert's second half on the processor, as in Qwen4.
+pub const PIECES: usize = 16;
 /// Pieces of an expert's first half on the processor, as in Qwen4.
 pub const FIRST: usize = 16;
 /// Routed SwiGLU clamps gate from above at 10 and up to [-10, 10].

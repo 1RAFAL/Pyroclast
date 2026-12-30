@@ -493,6 +493,8 @@ impl Model {
     pub fn moe_blocks(&self) -> Vec<usize> { (MOE_START..BLOCKS).collect() }
     pub fn code(&self) -> &'static [u8] { crate::hip::gpu().hy4() }
     pub fn places(&self) -> Sizes { self.classes.1.clone() }
+    /// In how many pieces the second matrices of a layer's experts are calculated while writing.
+    pub fn pieces(&self, _: usize) -> usize { maths::PIECES }
     pub fn class(&self, id: usize) -> u8 { self.classes.0[id / EXPERTS] }
     pub fn size(&self, id: usize) -> usize {
         match self.kinds[id / EXPERTS] { NEXTN_KIND => experts::SLOT, k if self.expert_any => any::used(k as usize), k => kq::used(k as usize) }
@@ -527,7 +529,7 @@ impl Model {
 
     /// Loads the experts into `places` places in RAM; the ones with an address in `direct` end up there, in VRAM, and only there.
     /// Those in `skip` stay on the SSD.
-    pub fn load_experts(&mut self, g: &Gguf, threads: usize, places: usize, direct: Vec<Ptr>, skip: &[bool]) -> Result<(), String> {
+    pub fn load_experts(&mut self, g: &Gguf, threads: usize, (_seats, places): (Sizes, usize), direct: Vec<Ptr>, skip: &[bool]) -> Result<(), String> {
         let (t, all) = (std::time::Instant::now(), direct.len());
         let (sizes, class) = (self.places(), (0..all).map(|e| self.class(e)).collect());
         let group = sizes.group() * if places < all { 1 } else { 8 };

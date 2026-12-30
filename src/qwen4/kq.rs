@@ -875,6 +875,7 @@ pub mod tests {
         }
     }
     #[test] fn experts_of_all_kinds() {
+        if super::super::sizes::GELU { return; } // no file of Gemma has its experts like this
         let mut seed = 7u32;
         let mut next = move || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); seed >> 8 };
         for kind in Sort::ALL.iter().flat_map(|s| s.kinds()) {
@@ -902,7 +903,7 @@ pub mod tests {
                 let mid: Vec<f64> = (0..M).map(|r| {
                     let (mut g, mut u) = (row(&want[0], r), row(&want[1], r));
                     if super::super::sizes::CLAMP { g = g.min(10.0); u = u.clamp(-10.0, 10.0); }
-                    g / (1.0 + (-g).exp()) * u
+                    super::super::experts::act(g) * u
                 }).collect();
                 let out: Vec<f64> = (0..H).map(|r| (0..M).map(|i| want[2][r * M + i] * mid[i]).sum()).collect();
                 let top = out.iter().fold(0f64, |a, b| a.max(b.abs()));
@@ -914,6 +915,7 @@ pub mod tests {
     }
     #[test] fn routed_glu_follows_sizes() {
         if super::super::sizes::NEXT { return; } // Flash-Next's down rows are not multiples of 256
+        if super::super::sizes::GELU { return; } // no file of Gemma has its experts like this
         let kind = 6; // gate, up and down in Q4_K
         let n = H * M;
         let block = round(Q4_K, &[0.1f32; 256]);

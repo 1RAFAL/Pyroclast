@@ -5,7 +5,9 @@ use std::path::Path;
 use std::sync::{atomic::AtomicBool, Arc};
 
 /// Live prefill progress: (cached prefix, processed tokens).
-pub type ProgressCallback = Box<dyn FnMut(usize, usize) + Send>;
+/// Hears of a prompt that is being read: tokens known from before, tokens known by now, and whether those are really read (true) or
+/// estimated from the layers that are done (false).
+pub type ProgressCallback = Box<dyn FnMut(usize, usize, bool) + Send>;
 
 #[derive(Default, Clone, Copy)]
 pub struct Stats { pub lookups: u64, pub cold: u64, pub reads: u64, pub swaps: u64, pub cpu_us: u64, pub passes: u64, pub guesses: u64, pub right: u64, /// experts read from the SSD while writing, and how long the GPU waited for them
@@ -36,7 +38,8 @@ impl Kv {
 /// `cpu_pace`: how much longer than on the PC of the estimates (`COST`) the processor takes to read an expert, and to calculate with it;
 /// None: the engine measures it. `cpu_times`: what it measured, microseconds per expert with 1 token and with 32 tokens;
 /// None: use `COST` scaled by `cpu_pace` (fixed `--prefill-cpu-cost*` or no reference times).
-pub struct Options { pub ssd: Option<bool>, pub cpu_pace: Option<(f64, f64)>, pub cpu_times: Option<(f64, f64)>, pub prefill_cpu_cost: f64, pub prefill_cpu_cost_1k: Option<f64>, pub ram: Option<usize>, pub chunk: usize, pub reserve: f64, pub card: usize, pub threads: usize, pub ctx: usize, /// whether --ctx was given
+pub struct Options { pub ssd: Option<bool>, pub cpu_pace: Option<(f64, f64)>, pub cpu_times: Option<(f64, f64)>, pub prefill_cpu_cost: f64, pub prefill_cpu_cost_1k: Option<f64>, pub ram: Option<usize>, pub chunk: usize, /// whether --chunk was given
+    pub chunk_asked: bool, pub reserve: f64, pub card: usize, pub threads: usize, pub ctx: usize, /// whether --ctx was given
     pub ctx_asked: bool, pub swaps: usize, pub belt: Option<usize>, pub checkpoints: usize, pub park: usize, pub kv: Kv, pub guess: usize, pub copy: usize, pub bar: f32, pub memory: f32, pub profile: Option<std::path::PathBuf>, pub kv_spill: usize, pub kv_window: usize, /// chats at once
     pub slots: usize }
 
@@ -79,7 +82,8 @@ pub enum Part<'a> { Head(&'a Head), Bytes(&'a [u8]) }
 pub struct Pen<'a> { pub slot: usize, pub rules: Option<&'a mut Rules>, pub f: &'a mut dyn FnMut(u32) -> bool, pub over: bool }
 /// How an answer was written. A pass for several chats counts for each of them, and so do the experts it looked up.
 #[derive(Default, Clone, Copy)]
-pub struct Told { pub passes: u64, pub guesses: u64, pub right: u64, pub lookups: u64, pub cold: u64 }
+pub struct Told { pub passes: u64, pub guesses: u64, pub right: u64, pub lookups: u64, pub cold: u64, /// why it had to be broken off
+    pub fault: Option<&'static str> }
 
 /// One model on one GPU, with one conversation at a time or, with --slots, several. src/engine.rs implements it once per model.
 pub trait Engine: Send {
@@ -122,6 +126,9 @@ pub trait Engine: Send {
     fn verify_indexer(&mut self) -> Result<String, String>;
     /// With several chats: does a token get the same bits in a pass with other chats as alone? Empty: `chats-test` answers that.
     fn verify_chats(&mut self) -> Result<String, String> { Ok(String::new()) }
+    fn verify_faults(&mut self, _ids: &[u32]) -> Result<String, String> { Ok(String::new()) }
+    /// Why the answer of the last `generate` had to be broken off, if it was.
+    fn fault(&mut self) -> Option<&'static str> { None }
     fn verify_sampler(&mut self) -> Result<String, String>;
     fn verify_experts(&mut self) -> Result<String, String>;
     fn profile(&mut self);

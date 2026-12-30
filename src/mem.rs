@@ -31,7 +31,9 @@ fn free_host(p: *mut u8, n: usize) {
     #[cfg(windows)] unsafe { let _ = n; VirtualFree(p, 0, 0x8000) };
     #[cfg(not(windows))] unsafe { munmap(p, n) };
 }
-pub const ENGINE_PINS: usize = 1 << 30; // more than the loader's and the engine's own page-locked buffers take
+/// Stays free below that limit: the loader's and the engine's own page-locked buffers take less than 1 GiB of it. The rest is for the driver.
+/// With 1 GiB it gave up at the first calculation (error 719) on a PC with 96 GiB, with 1.3 GiB it worked.
+pub const ENGINE_PINS: usize = 2 << 30;
 /// Windows limits how much RAM one program may page-lock: 76 GiB on a PC with 96, about 46.5 on one with 64. So what the GPU reads
 /// directly comes first, then the experts: they are only ever copied. If not all fit, the draft head's stay behind, which reading a
 /// prompt never needs.
@@ -47,7 +49,7 @@ pub static MUCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 pub fn told(n: usize, left: usize, t: std::time::Instant) {
     if n >= 4 << 30 { MUCH.store(true, std::sync::atomic::Ordering::Relaxed); }
     eprintln!("  page-locked {:.1} GiB of RAM in {:.1} s{}", n as f64 / (1u64 << 30) as f64, t.elapsed().as_secs_f32(),
-        if left > 0 { format!("; {}, {left} experts take a detour", if pins::LESS.load(Relaxed) { "this PC gets no more" } else { "Windows allows no more" }) } else { String::new() });
+        if left > 0 { format!("; {}, {left} experts take a detour", if std::env::var_os("PYROCLAST_LOCK").is_some() { "PYROCLAST_LOCK allows no more" } else if pins::LESS.load(Relaxed) { "this PC gets no more" } else { "Windows allows no more" }) } else { String::new() });
 }
 /// RAM in whole pages, to be page-locked.
 pub fn big_host(n: usize) -> Result<*mut u8, String> {

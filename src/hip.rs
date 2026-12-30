@@ -82,8 +82,8 @@ fn ck(r: i32, what: &str) {
     if r != 0 {
         let s = unsafe { CStr::from_ptr((api().hipGetErrorString)(r)) }.to_string_lossy();
         // at a start with much page-locked RAM that is the first suspect, and the next start will lock less
-        if let Some((had, most)) = if r == 719 { crate::pins::gave_up() } else { None } { panic!("HIP {what} failed: {s} ({r})\n{}", less(had, most)); }
-        let several = match GPU.get() { Some(g) if r == 719 && std::env::var_os("HIP_VISIBLE_DEVICES").is_none() && g.siblings > 1 => format!("\nThis PC has {} AMD graphics units. On one such PC this went away once HIP saw only the card: set the environment variable HIP_VISIBLE_DEVICES to {}.", g.siblings, g.index), _ => String::new() };
+        if let Some((had, most)) = if r == 719 { crate::pins::gave_up() } else { None } { panic!("HIP {what} failed: {s} ({r})\n{}{}", less(had, most), several()); }
+        let several = if r == 719 { several() } else { String::new() };
         let hint = if r == 719 && crate::mem::MUCH.load(std::sync::atomic::Ordering::Relaxed) { "\nIf this happens at every start: some PCs do not cope with so much page-locked RAM. Set the environment variable PYROCLAST_LOCK to the most GiB to\nlock, for example 16, or 0. That is slower, but the answers are as good." } else { "" };
         panic!("HIP {what} failed: {s} ({r}){several}{hint}");
     }
@@ -91,10 +91,20 @@ fn ck(r: i32, what: &str) {
 fn try_ck(r: i32, what: &str) -> Result<(), String> {
     if r == 0 { return Ok(()); }
     let s = unsafe { CStr::from_ptr((api().hipGetErrorString)(r)) }.to_string_lossy().into_owned();
-    let more = if r == 719 { crate::pins::gave_up() } else { None }.map_or(String::new(), |(had, most)| format!("\n{}", less(had, most)));
+    let more = if r == 719 { crate::pins::gave_up() } else { None }.map_or(String::new(), |(had, most)| format!("\n{}{}", less(had, most), several()));
     Err(format!("HIP {what}: {s} ({r}){more}"))
 }
-fn less(had: f64, most: f64) -> String { format!("The graphics driver gave up with {had:.1} GiB of RAM page-locked, which is too much on some PCs. Pyroclast has noted that and will lock at most {most:.1} GiB\non this PC: please start the model again. Reading gets a little slower that way, the answers are as good.") }
+/// Another suspect if the driver gives up: more than one graphics unit, the card and the one inside the processor.
+fn several() -> String {
+    match GPU.get() { Some(g) if g.siblings > 1 && std::env::var_os("HIP_VISIBLE_DEVICES").is_none() => format!("\nThis PC has {} AMD graphics units. On one such PC this went away once HIP saw only the card: set the environment variable HIP_VISIBLE_DEVICES to {}.", g.siblings, g.index), _ => String::new() }
+}
+/// `most`: None if there is nothing left that could stay unlocked.
+fn less(had: f64, most: Option<f64>) -> String {
+    match most {
+        Some(most) => format!("The graphics driver gave up with {had:.1} GiB of RAM page-locked, which is too much on some PCs. Pyroclast has noted that and will lock at most {most:.1} GiB\non this PC: please start the model again. Reading gets a little slower that way, the answers are as good."),
+        None => format!("The graphics driver gave up with {had:.1} GiB of RAM page-locked. The graphics card reads all of that by itself, so Pyroclast cannot lock less: starting again will hardly help.\nWith a Qwen4 model the option --table disk does, because its word table then stays on the SSD. Otherwise a smaller model file is needed."),
+    }
+}
 /// For tests: as if HIP had returned this error.
 pub fn pretend(r: i32) { ck(r, "nothing, for a test") }
 
@@ -121,8 +131,9 @@ fn hip_library_in(dir: &Path) -> Option<PathBuf> {
 /// (chip, NemoChonk's kernels, Qwen4's, probe kernels, Qwen4's for 4-bit files, Muse's, Qwen4's for files with NVFP4 experts, Qwen4's for
 /// 3-bit files, Qwen4's for files with experts in i-quants, Qwen4's for files with mixed experts, DeepSeek's, Qwen4's for Flash-Next,
 /// Qwen4's for any format, NemoChonk's for any format, NemoChonk's for files with experts in i-quants, Qwen3.8-Flash-Next in any of the
-/// common formats, DeepSeek's for mixed formats, NemoChonk's for mixed i-quant files, Hy4's), one entry per chip build.rs compiled for.
-type Code = (&'static str, &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8]);
+/// common formats, DeepSeek's for mixed formats, NemoChonk's for mixed i-quant files, Gemma's, Gemma's for 26B-A4B, their draft models',
+/// Hy4's), one entry per chip build.rs compiled for.
+type Code = (&'static str, &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8]);
 static CODES: &[Code] = include!(concat!(env!("OUT_DIR"), "/codes.rs"));
 
 /// `siblings`: how many graphics units HIP sees, with this one.
@@ -176,8 +187,13 @@ impl Gpu {
     pub fn qwen4g(&self) -> &'static [u8] { self.codes().unwrap().15 }
     /// DeepSeek with experts in IQ1_S, IQ2_S or IQ3_XXS, see deepseek/raw.rs
     pub fn deepseekm(&self) -> &'static [u8] { self.codes().unwrap().16 }
+    /// Gemma 4's: 31B, and 26B-A4B
+    pub fn gemma(&self) -> &'static [u8] { self.codes().unwrap().18 }
+    pub fn gemmax(&self) -> &'static [u8] { self.codes().unwrap().19 }
+    /// and their draft models'
+    pub fn gemmad(&self, experts: bool) -> &'static [u8] { let c = self.codes().unwrap(); if experts { c.21 } else { c.20 } }
     /// Hy4.1-flash
-    pub fn hy4(&self) -> &'static [u8] { self.codes().unwrap().18 }
+    pub fn hy4(&self) -> &'static [u8] { self.codes().unwrap().22 }
     pub fn probe(&self) -> &'static [u8] { self.codes().unwrap().3 }
 }
 /// The card to use: the wanted one, else the largest supported one, graphics inside a processor last.
@@ -200,9 +216,10 @@ fn choose(want: Option<usize>, all: Vec<Gpu>, built: impl Fn(&str) -> bool) -> R
     }
 }
 
-/// Whether these are RDNA 2 cards only. The numbers are Linux's gfx_target_version: 100300 for gfx1030, 0 for a processor.
+/// Whether the cards that Pyroclast can use are all RDNA 2. The numbers are Linux's gfx_target_version: 100300 for gfx1030, 0 for a processor.
+/// Older graphics do not count: Pyroclast never takes them, and many Ryzens have some inside (90012).
 #[cfg(any(test, not(windows)))]
-fn only_rdna2(versions: &[u32]) -> bool { let mut v = versions.iter().filter(|&&v| v > 0).peekable(); v.peek().is_some() && v.all(|v| v / 100 == 1003) }
+fn only_rdna2(versions: &[u32]) -> bool { let mut v = versions.iter().filter(|&&v| v >= 100300).peekable(); v.peek().is_some() && v.all(|v| v / 100 == 1003) }
 /// On Linux, prompts hung on an RDNA 2 card in most runs, but in none of ten with a single hardware queue (issue 32; the cause is not known).
 /// The runtime reads this when it is loaded. Someone's own setting stays.
 #[cfg(not(windows))]
@@ -214,7 +231,7 @@ fn settle_queues() {
 }
 #[cfg(test)]
 #[test] fn finds_rdna2_alone() {
-    for (v, want) in [(&[0, 100300][..], true), (&[0, 100302, 100301], true), (&[0, 110000], false), (&[0, 100300, 110000], false), (&[0, 120001], false), (&[0, 90010], false), (&[0], false), (&[], false)] { assert_eq!(only_rdna2(v), want, "{v:?}"); }
+    for (v, want) in [(&[0, 100300][..], true), (&[0, 100302, 100301], true), (&[0, 110000], false), (&[0, 100300, 110000], false), (&[0, 120001], false), (&[0, 90010], false), (&[90012, 100301], true), (&[90012, 110000], false), (&[0], false), (&[], false)] { assert_eq!(only_rdna2(v), want, "{v:?}"); }
 }
 pub fn init(want: Option<usize>) -> Result<(), String> {
     if API.get().is_some() { return Ok(()); }
@@ -248,6 +265,8 @@ pub fn init(want: Option<usize>) -> Result<(), String> {
         let _ = API.set(a);
         try_ck((api().hipInit)(0), "hipInit")?;
         let _ = GPU.set(choose(want, Gpu::all(), |chip| CODES.iter().any(|c| c.0 == chip))?);
+        #[cfg(not(windows))]
+        if gpu().chip.starts_with("gfx103") && std::env::var_os("GPU_MAX_HW_QUEUES").is_none() { eprintln!("  RDNA 2 on Linux: if a prompt hangs, set the environment variable GPU_MAX_HW_QUEUES to 1 and start again"); }
         try_ck((api().hipSetDevice)(gpu().index), "hipSetDevice")?;
         (api().hipFree)(null_mut()); // warms up the context: the first hipMemGetInfo can fail without it
     }

@@ -159,7 +159,8 @@ DEV u64 x_size(int f) {
 }
 // Rows row0 .. of a matrix in i-quants with kb blocks of 32 columns, times x: LPR lanes work on a row, each on BPL blocks, and NW waves share it
 // (with NW = 1 every wave has rows of its own). RW steps. store(row, value).
-template <int F, int LPR, int BPL, int NW, int RW, class Store> DEV void iq_gemv(const u8* w, int kb, const f32* x, int row0, int wave, Store store) {
+// n: weights of the whole matrix.
+template <int F, int LPR, int BPL, int NW, int RW, class Store> DEV void iq_gemv(const u8* w, i64 n, int kb, const f32* x, int row0, int wave, Store store) {
     constexpr int PER = 32 / LPR;
     const int lane = tid() & 31, sub = lane & (LPR - 1), blk0 = ((NW > 1 ? wave : 0) * LPR + sub) * BPL;
     f32x4 xv[BPL * 8];
@@ -182,7 +183,7 @@ template <int F, int LPR, int BPL, int NW, int RW, class Store> DEV void iq_gemv
         const i64 at = (i64)(row0 + q) * kb + blk0;
         MixRaw m[BPL];
 #pragma unroll
-        for (int b = 0; b < BPL; ++b) mix_load<F, false>(m[b], w, I * L, at + b, (at + b) >> 3, 0, 0);
+        for (int b = 0; b < BPL; ++b) mix_load<F, false>(m[b], w, n, at + b, (at + b) >> 3, 0, 0);
         f32 v = 0;
 #pragma unroll
         for (int b = 0; b < BPL; ++b) {
@@ -214,15 +215,21 @@ template <int F, int LPR, int BPL, int NW, int RW, class Store> DEV void iq_gemv
         }
     }
 }
+// One row of a large matrix, whose `k` columns are 96 for each lane of a wave.
+template <class Store> DEV void row_iq(const u8* w, const u8* s, const f32* x, int k, int row, int rows, Store store) {
+    if (!iq_mixed(s)) { gemv<Q8, 32, 3, 1, 1, false>(w, s, x, row, rows, store); return; }
+    const MatPart m = iq_part(w, s, row);
+    iq_pick(m.f, [&](auto f) { iq_gemv<decltype(f)::FMT, 32, 3, 1, 1>(m.w, (i64)m.rows * k, k / 32, x, row - m.from, 0, store); });
+}
 // Rows unit * 64 .. + 64 of a first matrix: one wave.
 template <class Store> DEV void x_rows(const u8* w, int f, const f32* x, int unit, Store store) {
     if (x_mx(f)) { gemv<MX4, 8, 3, 16, 1, true>(w, w + W_NIB, x, unit, I, store); return; }
-    x_pick(f, [&](auto f_) { iq_gemv<decltype(f_)::FMT, 8, 3, 1, 16>(w, L / 32, x, unit * 64, 0, [&](int r, f32 v) { store(r, act(v)); }); });
+    x_pick(f, [&](auto f_) { iq_gemv<decltype(f_)::FMT, 8, 3, 1, 16>(w, I * L, L / 32, x, unit * 64, 0, [&](int r, f32 v) { store(r, act(v)); }); });
 }
 // Rows q * 16 .. + 16 of a second matrix in i-quants. An index stands for 4 or 8 columns, so none can be left out where the input is zero.
 constexpr int X_SECOND = L / 16;                           // groups per expert
 template <class Store> DEV void x_whole(const u8* w, int f, const f32* x, int q, Store store) {
-    x_pick(f, [&](auto f_) { iq_gemv<decltype(f_)::FMT, 8, 4, 4, 4>(w, I / 32, x, q * 16, tid() >> 5, store); });
+    x_pick(f, [&](auto f_) { iq_gemv<decltype(f_)::FMT, 8, 4, 4, 4>(w, I * L, I / 32, x, q * 16, tid() >> 5, store); });
 }
 // The two halves of an expert for a prompt: TW * 64 tokens x 256 rows. Prompts have no use for the draft head, so without MORE none is MXFP4.
 template <int TW, class M, class XRow> DEV void x_expert1(M& m, const u8* expert, int kind, int r0, int cnt, XRow xrow, Acc<4, 4>& c) {

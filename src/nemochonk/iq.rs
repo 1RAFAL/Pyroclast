@@ -4,11 +4,12 @@
 // comes in after the sum over the 16 or 32 weights that share it.
 //
 // An expert is its two matrices, one after the other, wherever it lies: at most 4% more than in the file. No column of the second can be
-// skipped as in MXFP4, because an index stands for 4 or 8 of them. The kernels are in kernels/iqn.h.
+// skipped as in MXFP4, because an index stands for 4 or 8 of them. More than half of all fours of columns meet nothing but zeros, but to leave
+// those out was no faster as long as the numbers lie row after row. The kernels are in kernels/iqn.h.
 //
 // Many files have a few matrices of experts in other formats beside them: Q2_K to Q6_K, Q8_0 and IQ4_XS lie the same way here, MXFP4 as in
 // files with nothing else.
-use super::experts::{self, I, L, PIECES, ROWS, W_NIB, W_SCL};
+use super::experts::{self, I, L, PIECES, W_NIB, W_SCL};
 use super::{avx2, avx512};
 use crate::cpu::{sum16, wide};
 use crate::gguf::{IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_XS, MXFP4, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0};
@@ -61,13 +62,16 @@ pub unsafe fn first(e: *const u8, kind: usize, x: &[*const f32], r0: usize, r1: 
     few(ty, Matrix::new(ty, m, N), L, r0, r1, x, &to);
     for m in to { activate(m, r1 - r0); }
 }
-/// Piece `q` of the second one: rows q * 128 .. + 128.
+/// Pieces of a second matrix that is read whole, 32 rows each. It takes as long as the first, and often a layer misses one or two experts alone: with
+/// as few pieces as in MXFP4 most threads had nothing to do at the end.
+pub const WHOLE_PIECES: usize = L / 32;
+/// Piece `q` of the second one: of `WHOLE_PIECES`, or in MXFP4 of `PIECES`.
 pub unsafe fn second(e: *const u8, kind: usize, mid: &[*const f32], q: usize, out: &[*mut f32]) {
-    debug_assert!(q < PIECES);
-    let to: Vec<*mut f32> = out.iter().map(|o| o.add(q * ROWS)).collect();
     let (ty, m) = part(e, kind, 1);
     if ty == MXFP4 { for (x, o) in mid.iter().zip(out) { experts::layer2(m.wrapping_sub(W_NIB + W_SCL), *x, q, *o); } return; }
-    few(ty, Matrix::new(ty, m, N), I, q * ROWS, (q + 1) * ROWS, mid, &to);
+    debug_assert!(q < WHOLE_PIECES);
+    let to: Vec<*mut f32> = out.iter().map(|o| o.add(q * L / WHOLE_PIECES)).collect();
+    few(ty, Matrix::new(ty, m, N), I, q * L / WHOLE_PIECES, (q + 1) * L / WHOLE_PIECES, mid, &to);
 }
 /// One whole expert for many tokens.
 pub unsafe fn expert(e: *const u8, kind: usize, lat: &[*const f32], out: &[*mut f32], tmp: &mut Vec<f32>) {
@@ -84,20 +88,15 @@ pub unsafe fn expert(e: *const u8, kind: usize, lat: &[*const f32], out: &[*mut 
 
 /// `four`: entries for 4 weights, IQ3_S's 512, then IQ3_XXS's 256. `eight`: for 8 weights, IQ2_XXS's 256, then IQ2_XS's 512. As bytes, so that
 /// they fit into the first-level cache: `small`, IQ2_S's 1024, and `one`, IQ1's 4096, which have their signs.
-/// `sign`: for a byte with the signs of 8 weights the bits to turn over; `seven`: the same where the last one follows from the others.
 #[repr(C, align(64))]
-struct Tables { four: [[f32; 4]; 768], eight: [[f32; 8]; 768], sign: [[u32; 8]; 256], seven: [[u32; 8]; 256], small: [u64; 1024], one: [u64; 4096] }
+struct Tables { four: [[f32; 4]; 768], eight: [[f32; 8]; 768], small: [u64; 1024], one: [u64; 4096] }
 fn tables() -> &'static Tables {
     static T: OnceLock<Box<Tables>> = OnceLock::new();
     T.get_or_init(|| {
         let g = iq::tables();
-        // mixed.rs has the signs of weights 2k at bit 15 - k and of 2k + 1 at bit 31 - k; `open` puts the four of each kind side by side
-        let bit = |m: usize, i: usize| (m >> (3 - i / 2 + i % 2 * 4) & 1) as u32;
         Box::new(Tables {
             four: std::array::from_fn(|e| std::array::from_fn(|i| (g.four[e] >> (8 * i)) as u8 as f32)),
             eight: std::array::from_fn(|e| std::array::from_fn(|i| (g.eight[e] >> (8 * i)) as u8 as f32)),
-            sign: std::array::from_fn(|m| std::array::from_fn(|i| bit(m, i) << 31)),
-            seven: std::array::from_fn(|m| std::array::from_fn(|i| if i < 7 { bit(m, i) << 31 } else { (0..7).map(|i| bit(m, i)).sum::<u32>() << 31 })),
             small: std::array::from_fn(|e| g.eight[S_AT + e]),
             one: std::array::from_fn(|e| g.eight[M_AT + e]),
         })
@@ -109,13 +108,33 @@ fn tables() -> &'static Tables {
 pub struct Matrix { a: *const u8, b: *const u8, c: *const u8, s: *const u8 }
 impl Matrix { pub unsafe fn new(ty: u32, p: *const u8, n: usize) -> Matrix { let at = mixed::places(ty, n); Matrix { a: p, b: p.add(at[1]), c: p.add(at[2]), s: p.add(at[3]) } } }
 
-/// 256 weights: entries (one per 4 weights with IQ3_*, else per 8), a byte of signs per 8 weights, a scale per 16.
+/// 256 weights: entries (one per 4 weights with IQ3_*, else per 8), the signs of every 32 as formats.h has them, a scale per 16.
 #[repr(C, align(64))]
-struct Open { idx: [u16; 64], sgn: [u8; 32], sc: [f32; 16] }
-const EMPTY: Open = Open { idx: [0; 64], sgn: [0; 32], sc: [0.0; 16] };
+struct Open { idx: [u16; 64], signs: [u32; 8], sc: [f32; 16] }
+const EMPTY: Open = Open { idx: [0; 64], signs: [0; 8], sc: [0.0; 16] };
 const fn fours(ty: u32) -> bool { ty == IQ3_S || ty == IQ3_XXS }
 /// Do the two halves of 32 weights have scales of their own?
 const fn two(ty: u32) -> bool { ty == IQ2_S || ty == IQ2_XS || ty == IQ1_M }
+/// The signs of block `b` of 256 weights, 32 bits for every 32: weight 2k at bit 15 - k, 2k + 1 at bit 31 - k. See `even` for the eighths.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn sign_words<const TY: u32>(m: Matrix, b: usize) -> __m256i {
+    if const { fours(TY) } { _mm256_loadu_si256(m.b.add(b * 32) as _) } else {
+        let p = m.a.add(b * 64);
+        _mm256_permute4x64_epi64::<0b11011000>(_mm256_castps_si256(_mm256_shuffle_ps::<0b11011101>(_mm256_loadu_ps(p as _), _mm256_loadu_ps(p.add(32) as _))))
+    }
+}
+/// In most formats something else lies in the place of every eighth sign, which makes the number of them even.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn even<const TY: u32>(s: __m256i) -> __m256i {
+    if TY == IQ3_S || TY == IQ2_S { return s; }
+    let s = _mm256_and_si256(s, _mm256_set1_epi32(0xEEEEFFFFu32 as i32));
+    let v = _mm256_xor_si256(s, _mm256_srli_epi32::<16>(s));
+    let v = _mm256_xor_si256(v, _mm256_srli_epi32::<2>(v));
+    let v = _mm256_xor_si256(v, _mm256_srli_epi32::<1>(v));
+    _mm256_or_si256(s, _mm256_slli_epi32::<16>(_mm256_and_si256(v, _mm256_set1_epi32(0x1111))))
+}
 /// Block `b` of 256 weights.
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c")]
@@ -146,11 +165,7 @@ unsafe fn open<const TY: u32>(m: Matrix, b: usize, o: &mut Open) {
         let sort = |x: __m256| _mm256_permute4x64_epi64::<0b11011000>(_mm256_castps_si256(x));
         (sort(_mm256_shuffle_ps::<0b10001000>(u, v)), sort(_mm256_shuffle_ps::<0b11011101>(u, v)))
     };
-    // half a byte of each half of a word to every byte, the first weights' first
-    let spread = |v: __m256i| { let v = _mm256_and_si256(_mm256_or_si256(v, _mm256_slli_epi32::<8>(v)), _mm256_set1_epi32(0x00FF00FF)); _mm256_and_si256(_mm256_or_si256(v, _mm256_slli_epi32::<4>(v)), _mm256_set1_epi8(15)) };
-    let y = _mm256_or_si256(spread(_mm256_and_si256(s, _mm256_set1_epi32(0xFFFF))), _mm256_slli_epi32::<4>(spread(_mm256_srli_epi32::<16>(s))));
-    let y = _mm256_shuffle_epi8(y, _mm256_broadcastsi128_si256(_mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12)));
-    _mm256_storeu_si256(o.sgn.as_mut_ptr() as _, y);
+    _mm256_store_si256(o.signs.as_mut_ptr() as _, even::<TY>(sign_words::<TY>(m, b)));
     // what lies in the place of every eighth sign: bits 16, 20, 24, 28
     let spare = |s: __m256i| _mm256_and_si256(_mm256_srli_epi32::<12>(_mm256_mullo_epi32(_mm256_and_si256(_mm256_srli_epi32::<16>(s), _mm256_set1_epi32(0x1111)), _mm256_set1_epi32(0x1248))), _mm256_set1_epi32(15));
     match TY {
@@ -175,7 +190,12 @@ unsafe fn open<const TY: u32>(m: Matrix, b: usize, o: &mut Open) {
             _mm256_store_si256(ip.add(16) as _, _mm256_cvtepu8_epi16(_mm256_extracti128_si256::<1>(idx)));
             each(spare(s));
         }
-        IQ2_XS => { // the ninth bits lie in the spare places, which `spread` has brought to bit 4 of each byte
+        IQ2_XS => {
+            // half a byte of each half of a word to every byte, the first weights' first
+            let spread = |v: __m256i| { let v = _mm256_and_si256(_mm256_or_si256(v, _mm256_slli_epi32::<8>(v)), _mm256_set1_epi32(0x00FF00FF)); _mm256_and_si256(_mm256_or_si256(v, _mm256_slli_epi32::<4>(v)), _mm256_set1_epi8(15)) };
+            let y = _mm256_or_si256(spread(_mm256_and_si256(s, _mm256_set1_epi32(0xFFFF))), _mm256_slli_epi32::<4>(spread(_mm256_srli_epi32::<16>(s))));
+            let y = _mm256_shuffle_epi8(y, _mm256_broadcastsi128_si256(_mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12)));
+            // the ninth bits lie in the spare places, which are now bit 4 of each byte
             let ninth = |h: __m128i| _mm256_and_si256(_mm256_slli_epi16::<4>(_mm256_cvtepu8_epi16(h)), _mm256_set1_epi16(256));
             let put = |i: usize, q: __m128i, h: __m128i| _mm256_store_si256(ip.add(i * 16) as _, _mm256_add_epi16(_mm256_or_si256(_mm256_cvtepu8_epi16(q), ninth(h)), _mm256_set1_epi16(XS_AT as i16)));
             put(0, _mm256_castsi256_si128(idx), _mm256_castsi256_si128(y));
@@ -196,18 +216,26 @@ unsafe fn open<const TY: u32>(m: Matrix, b: usize, o: &mut Open) {
 /// For the compiler: what was stored is read from memory. Left alone, it replaces the cheap loads of single indices by twice as many shuffles.
 #[inline(always)]
 unsafe fn keep(o: &mut Open) { std::arch::asm!("/* {0} */", in(reg) o as *mut Open, options(nostack, preserves_flags)); }
-/// Weights 8l .. 8l + 7 of an opened block, without their scale.
+/// Weights 32c .. 32c + 31 of an opened block, without their scale.
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn eight<const TY: u32>(o: &Open, t: &Tables, l: usize) -> __m256 {
+unsafe fn block<const TY: u32>(o: &Open, t: &Tables, c: usize) -> [__m256; 4] {
     let bytes = |e: &u64| _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(e as *const u64 as _)));
-    if TY == IQ1_M { return bytes(t.one.get_unchecked(*o.idx.get_unchecked(l) as usize)); }
-    let minus = if TY == IQ3_S || TY == IQ2_S { &t.sign } else { &t.seven }.get_unchecked(*o.sgn.get_unchecked(l) as usize).as_ptr() as *const f32;
-    let size = if const { fours(TY) } {
-        let e = |j: usize| t.four.get_unchecked(*o.idx.get_unchecked(l * 2 + j) as usize).as_ptr();
-        _mm256_insertf128_ps::<1>(_mm256_castps128_ps256(_mm_load_ps(e(0))), _mm_load_ps(e(1)))
-    } else if TY == IQ2_S { bytes(t.small.get_unchecked(*o.idx.get_unchecked(l) as usize)) } else { _mm256_load_ps(t.eight.get_unchecked(*o.idx.get_unchecked(l) as usize).as_ptr()) };
-    _mm256_xor_ps(size, _mm256_load_ps(minus))
+    let one = |l: usize| *o.idx.get_unchecked(c * 4 + l) as usize;
+    if TY == IQ1_M { return [bytes(t.one.get_unchecked(one(0))), bytes(t.one.get_unchecked(one(1))), bytes(t.one.get_unchecked(one(2))), bytes(t.one.get_unchecked(one(3)))]; }
+    let size: [__m256; 4] = if const { fours(TY) } {
+        let four = |i: u64, j: u32| t.four.as_ptr().byte_add((i >> (16 * j) & 0xFFFF) as usize) as *const f32;
+        let ip = o.idx.as_ptr().add(c * 8) as *const u64;
+        let pair = |i: u64, j: u32| _mm256_insertf128_ps::<1>(_mm256_castps128_ps256(_mm_load_ps(four(i, j))), _mm_load_ps(four(i, j + 1)));
+        // four indices at a time, times the 16 bytes of an entry
+        let (a, b) = (*ip << 4, *ip.add(1) << 4);
+        [pair(a, 0), pair(a, 2), pair(b, 0), pair(b, 2)]
+    } else if TY == IQ2_S { [bytes(t.small.get_unchecked(one(0))), bytes(t.small.get_unchecked(one(1))), bytes(t.small.get_unchecked(one(2))), bytes(t.small.get_unchecked(one(3)))] }
+    else { let e = |l: usize| _mm256_load_ps(t.eight.get_unchecked(one(l)).as_ptr()); [e(0), e(1), e(2), e(3)] };
+    let (s, minus) = (_mm256_set1_epi32(*o.signs.get_unchecked(c) as i32), _mm256_set1_epi32(i32::MIN));
+    let left = |l: i32| _mm256_setr_epi32(16 + l, l, 17 + l, 1 + l, 18 + l, 2 + l, 19 + l, 3 + l);
+    let with = |v: __m256, l: i32| _mm256_xor_ps(v, _mm256_castsi256_ps(_mm256_and_si256(_mm256_sllv_epi32(s, left(l)), minus)));
+    [with(size[0], 0), with(size[1], 4), with(size[2], 8), with(size[3], 12)]
 }
 #[inline]
 #[target_feature(enable = "avx2,fma")]
@@ -284,7 +312,7 @@ unsafe fn rows<const TY: u32, const T: usize>(m: Matrix, kb: usize, r0: usize, r
             at += 1;
             for c in 0..8 {
                 let mut d = [[_mm256_setzero_ps(); 2]; T];
-                let w = [eight::<TY>(&o, t, c * 4), eight::<TY>(&o, t, c * 4 + 1), eight::<TY>(&o, t, c * 4 + 2), eight::<TY>(&o, t, c * 4 + 3)];
+                let w = block::<TY>(&o, t, c);
                 for i in 0..T {
                     let xp = x.get_unchecked(i).add(b * 256 + c * 32);
                     let v = |l: usize| _mm256_loadu_ps(xp.add(l * 8));
@@ -328,7 +356,7 @@ unsafe fn gemm<const TY: u32>(m: Matrix, kb: usize, r0: usize, r1: usize, x: &[*
             } else { for r in 0..have {
                 open::<TY>(m, (q + r) * kb + b, &mut o);
                 keep(&mut o);
-                for l in 0..32 { _mm256_store_ps(w.add(r * 256 + l * 8), _mm256_mul_ps(eight::<TY>(&o, t, l), _mm256_broadcast_ss(o.sc.get_unchecked(l / 2)))); }
+                for c in 0..8 { for (l, v) in block::<TY>(&o, t, c).into_iter().enumerate() { _mm256_store_ps(w.add(r * 256 + c * 32 + l * 8), _mm256_mul_ps(v, _mm256_broadcast_ss(o.sc.get_unchecked(c * 2 + l / 2)))); } }
             } }
             for part in 0..have.div_ceil(3) {
                 let (w, s) = (w.add(part * 3 * 256), sums.as_mut_ptr().add(part * 3));
@@ -402,7 +430,7 @@ pub mod tests {
                 let (mp, op): (Vec<_>, Vec<_>) = (m.iter_mut().map(|m| m.as_mut_ptr()).collect(), o.iter_mut().map(|o| o.as_mut_ptr()).collect());
                 for q in 0..16 { first(e, k, &from[ts.clone()], q * I / 16, (q + 1) * I / 16, &mp); }
                 let mp: Vec<_> = mp.iter().map(|&m| m as *const f32).collect();
-                for q in 0..PIECES { second(e, k, &mp, q, &op); }
+                for q in 0..if whole(k) { WHOLE_PIECES } else { PIECES } { second(e, k, &mp, q, &op); }
                 o
             };
             let (all, one) = (run(0..8), run(2..3));
@@ -440,6 +468,85 @@ pub mod tests {
             let top = want.iter().fold(0f64, |a, b| a.max(b.abs()));
             for r in 0..L { assert!(top > 1e-3 && (want[r] - out[t][r] as f64).abs() < top * 4e-6, "t {t}, r {r}: {} instead of {}", out[t][r], want[r]); }
         }
+    }
+    /// Second matrices with as many zeros at the input as the model has, or none, or nothing else: the sums, and that a token's bits are its own.
+    #[test] fn second_matrices() {
+        let mut next = dice(6);
+        for ty in [IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M] {
+            let k = kind([MXFP4, ty]).unwrap();
+            let (b, [_, w]) = made_up_expert(k, &mut next);
+            // of 100 numbers so many are not zero
+            let xs: Vec<Vec<f32>> = [15, 15, 100, 0, 3, 15, 50, 15].iter().map(|&n| (0..I).map(|_| { let v = next(); if v % 100 < n { (v / 100 % 1000) as f32 / 37.0 } else { 0.0 } }).collect()).collect();
+            let run = |ts: std::ops::Range<usize>| {
+                let mut o = vec![vec![7f32; L]; ts.len()];
+                let (x, y): (Vec<_>, Vec<_>) = (xs[ts].iter().map(|x| x.as_ptr()).collect(), o.iter_mut().map(|o| o.as_mut_ptr()).collect());
+                for q in 0..WHOLE_PIECES { unsafe { second(b.as_ptr(), k, &x, q, &y) }; }
+                o
+            };
+            let all = run(0..8);
+            for t in 0..8 {
+                assert!(run(t..t + 1)[0].iter().zip(&all[t]).all(|(a, b)| a.to_bits() == b.to_bits()), "type {ty}: token {t} alone comes out differently");
+                let want: Vec<f64> = (0..L).map(|r| w[r * I..(r + 1) * I].iter().zip(&xs[t]).map(|(w, x)| w * *x as f64).sum()).collect();
+                let top = want.iter().fold(0f64, |a, b| a.max(b.abs()));
+                for r in 0..L { assert!((want[r] - all[t][r] as f64).abs() <= top * 2e-6, "type {ty}, token {t}, row {r}: {} instead of {}", all[t][r], want[r]); }
+            }
+        }
+    }
+    /// The whole pool with experts from RAM, 15% of the inputs of the second matrix not zero; every way in turns. `at once`: experts that a
+    /// layer misses, `rows`: how many of the second matrix make a job. `cargo test --release ram_speed -- --ignored --nocapture`.
+    #[test] #[ignore] fn ram_speed() {
+        use std::sync::atomic::{AtomicU32, Ordering::*};
+        let pool = crate::cpu::Pool::new(crate::cpu::cores().len().clamp(1, 16));
+        pool.hot(true);
+        let mut next = dice(8);
+        let x: Vec<f32> = (0..L).map(|_| (next() % 2001) as f32 / 1000.0 - 1.0).collect();
+        let mid: Vec<f32> = (0..I).map(|_| { let v = next(); if v % 100 < 15 { (v / 100 % 1000) as f32 / 37.0 } else { 0.0 } }).collect();
+        for ty in [[MXFP4, MXFP4], [IQ3_S, IQ3_XXS], [IQ3_S, IQ3_S], [IQ3_S, IQ2_S]] {
+            let k = kind(ty).unwrap();
+            let (one, _) = made_up_expert(k, &mut next);
+            let (slot, own) = (used(k).next_multiple_of(4096), ty == [MXFP4; 2]);
+            let all = (1usize << 30) / slot;
+            let l = std::alloc::Layout::from_size_align(all * slot, 4096).unwrap();
+            let mem = unsafe { std::alloc::alloc(l) } as usize;
+            pool.run(all, &|j| unsafe { std::ptr::copy_nonoverlapping(one.as_ptr(), (mem + j * slot) as *mut u8, used(k)) });
+            let mut at = 0;
+            let mut run = |what: usize, n: usize, rows: usize| { // what: 1 first matrix, 2 second
+                const E: usize = 4;
+                let (mut m, mut o) = (vec![0f32; E * I], vec![0f32; E * L]);
+                let (mp, op) = (m.as_mut_ptr() as usize, o.as_mut_ptr() as usize);
+                let did: [AtomicU32; E] = std::array::from_fn(|_| AtomicU32::new(0));
+                let e: [usize; E] = std::array::from_fn(|i| mem + (at + i * 7) * 97 % all * slot);
+                at += E * 7 + 1;
+                let (parts, pieces) = (if what & 1 != 0 { 16 } else { 0 }, if what & 2 != 0 { L / rows } else { 0 });
+                let t = std::time::Instant::now();
+                pool.run(n * (parts + pieces), &|j| unsafe {
+                    if j < n * parts {
+                        let (i, q) = (j / parts, j % parts);
+                        let to = (mp as *mut f32).add(i * I);
+                        if own { experts::layer1(e[i] as _, x.as_ptr(), q * I / parts, (q + 1) * I / parts, to) } else { first(e[i] as _, k, &[x.as_ptr()], q * I / parts, (q + 1) * I / parts, &[to]) }
+                        did[i].fetch_add(1, Release);
+                    } else {
+                        let (i, q) = ((j - n * parts) / pieces, (j - n * parts) % pieces);
+                        while did[i].load(Acquire) < parts as u32 { std::hint::spin_loop(); }
+                        let (x, to) = ([mid.as_ptr()], (op as *mut f32).add(i * L));
+                        if own { return experts::layer2(e[i] as _, x[0], q, to); }
+                        let (ty, m) = part(e[i] as _, k, 1);
+                        few(ty, Matrix::new(ty, m, N), I, q * rows, (q + 1) * rows, &x, &[to.add(q * rows)]);
+                    }
+                });
+                t.elapsed().as_secs_f64() * 1e6 / n as f64
+            };
+            for n in 1..4 { for rows in [128, 64, 32] {
+                if own && rows != experts::ROWS { continue; }
+                let ways = [1, 2, 3];
+                let mut us = ways.map(|_| vec![]);
+                for _ in 0..300 { for (w, us) in ways.iter().zip(&mut us) { us.push(run(*w, n, rows)); } }
+                let m = us.map(|mut v| { v.sort_by(f64::total_cmp); v[v.len() / 2] });
+                println!("types {ty:?}, {n} at once, {rows:3} rows: us per expert: first {:.0}, second {:.0}, both {:.0}", m[0], m[1], m[2]);
+            } }
+            unsafe { std::alloc::dealloc(mem as *mut u8, l) };
+        }
+        pool.hot(false);
     }
     /// What one core can do with weights from its own cache: `cargo test --release nemochonk::iq::tests::speed -- --ignored --nocapture`.
     #[test] #[ignore] fn speed() {

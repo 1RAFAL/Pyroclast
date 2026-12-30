@@ -12,3 +12,4 @@ downloads.json
 /saved-chats/
 expert-use/
 page-lock.txt
+.env
