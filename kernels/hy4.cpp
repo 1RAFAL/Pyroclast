@@ -1094,10 +1094,7 @@ template <int F> DEV void groups_s1_wmma_fmt(const PGroupsS1Args& a, const SGrou
     for (int chunk = 0; chunk < (int)g.cnt; chunk += TT) {
         const int rem = (int)g.cnt - chunk < TT ? (int)g.cnt - chunk : TT;
         Acc<P, Q> c;
-#pragma unroll
-        for (int j = 0; j < P; ++j)
-#pragma unroll
-            for (int i = 0; i < Q; ++i) c.c[j][i] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
+        gemm_begin(c, t0, n0);
 #pragma unroll 1
         for (int k0 = 0; k0 < LAT; k0 += KS) {
 #pragma unroll
@@ -1151,7 +1148,7 @@ template <int F> DEV void groups_s1_wmma_fmt(const PGroupsS1Args& a, const SGrou
             }
             barrier();
         }
-        gemm_out<TW, P, Q>(c, [&](int t, int r, f32 v) { res[t][r] = v; });
+        gemm_out(c, [&](int t, int r, f32 v) { res[t][r] = v; });
         barrier();
         for (int idx = l; idx < rem * 32; idx += 128) {
             const int t = idx / 32, ot = idx % 32;
@@ -1173,10 +1170,7 @@ template <int F> DEV void groups_s2_wmma_fmt(const PGroupsS2Args& a, const SGrou
     for (int chunk = 0; chunk < (int)g.cnt; chunk += TT) {
         const int rem = (int)g.cnt - chunk < TT ? (int)g.cnt - chunk : TT;
         Acc<P, Q> c;
-#pragma unroll
-        for (int j = 0; j < P; ++j)
-#pragma unroll
-            for (int i = 0; i < Q; ++i) c.c[j][i] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
+        gemm_begin(c, t0, n0);
 #pragma unroll 1
         for (int k0 = 0; k0 < XM; k0 += KS) {
 #pragma unroll
@@ -1229,7 +1223,7 @@ template <int F> DEV void groups_s2_wmma_fmt(const PGroupsS2Args& a, const SGrou
             }
             barrier();
         }
-        gemm_out<TW, P, Q>(c, [&](int t, int r, f32 v) {
+        gemm_out(c, [&](int t, int r, f32 v) {
             if (t < rem) {
                 const u32 task = a.tasks[g.off + chunk + t];
                 a.part[(i64)task * LAT + grp * 64 + r] = v;
@@ -1248,10 +1242,7 @@ DEV void gemm_f32_any(Tile<TW * P * 16, NW * Q * 16, KS>& m, RowAt rows, int K, 
     constexpr int TT = TW * P * 16, NN = NW * Q * 16, NT = TW * NW * 32;
     const int l = tid(), wave = l >> 5, n = l & 15;
     const int t0 = (wave % TW) * P * 16, n0 = (wave / TW) * Q * 16;
-#pragma unroll
-    for (int j = 0; j < P; ++j)
-#pragma unroll
-        for (int i = 0; i < Q; ++i) c.c[j][i] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
+    gemm_begin(c, t0, n0);
 #pragma unroll 1
     for (int k0 = 0; k0 < K; k0 += KS) {
 #pragma unroll
@@ -1306,8 +1297,8 @@ DEV void gemm_f32_any(Tile<TW * P * 16, NW * Q * 16, KS>& m, RowAt rows, int K, 
 // Tile K depth of the prompt expert and attention value kernels: 64 (48 KB, one workgroup per CU) or 32 (24 KB, two per CU).
 static constexpr int KS_GROUPS = 32, KS_ATTN_V = 32;
 
-template <int TW, class Store> DEV void pair_out_clamp(const Acc<4, 4>& c, Store store) {
-    const int l = tid(), wave = l >> 5, n = l & 31;
+template <class Store> DEV void pair_out_clamp(const Acc<4, 4>& c, Store store) {
+    const int n = tid() & 31;
 #pragma unroll
     for (int j = 0; j < 4; ++j)
 #pragma unroll
@@ -1317,7 +1308,7 @@ template <int TW, class Store> DEV void pair_out_clamp(const Acc<4, 4>& c, Store
                 f32 g = c.c[j][i][q], u = c.c[j][i + 2][q];
                 g = g < CLAMP ? g : CLAMP;
                 u = u < -CLAMP ? -CLAMP : (u > CLAMP ? CLAMP : u);
-                store(mm_token((wave % TW) * 64 + j * 16, n, q), (wave / TW) * 32 + i * 16 + (n & 15), silu(g) * u);
+                store(mm_token(c.t0 + j * 16, n, q), c.n0 / 2 + i * 16 + (n & 15), silu(g) * u);
             }
 }
 
@@ -1334,7 +1325,7 @@ KERNEL WG(256) void p_groups_s1_wmma(PGroupsW1Args a) {
     AnyRows<false, true> rows{{w, fmt}, {w, fmt}, 2 * XM, LAT, y * 256};
     Acc<4, 4> c;
     gemm_f32_any<2, 4, 4, 4, KS_GROUPS>(m, rows, LAT, g.cnt, [&](int t, int k) { return f16_of_8(a.x + (i64)tok[t] * LAT + k); }, c);
-    pair_out_clamp<2>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.mid[(i64)(g.off + t) * XM + y * 128 + r] = v; });
+    pair_out_clamp(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.mid[(i64)(g.off + t) * XM + y * 128 + r] = v; });
 }
 
 KERNEL WG(256) void p_groups_s1_any_wmma(PGroupsW1Args a) {
@@ -1348,7 +1339,7 @@ KERNEL WG(256) void p_groups_s1_any_wmma(PGroupsW1Args a) {
     AnyRows<true, true> rows{gate, up, XM, LAT, y * 128};
     Acc<4, 4> c;
     gemm_f32_any<2, 4, 4, 4, KS_GROUPS>(m, rows, LAT, g.cnt, [&](int t, int k) { return f16_of_8(a.x + (i64)tok[t] * LAT + k); }, c);
-    pair_out_clamp<2>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.mid[(i64)(g.off + t) * XM + y * 128 + r] = v; });
+    pair_out_clamp(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.mid[(i64)(g.off + t) * XM + y * 128 + r] = v; });
 }
 
 KERNEL WG(256) void p_groups_s2_wmma(PGroupsW2Args a) {
@@ -1360,7 +1351,7 @@ KERNEL WG(256) void p_groups_s2_wmma(PGroupsW2Args a) {
     AnyRows<false, true> rows{{g.expert, fmt}, {g.expert, fmt}, LAT, XM, y * 256};
     Acc<4, 4> c;
     gemm_f32_any<2, 4, 4, 4, KS_GROUPS>(m, rows, XM, g.cnt, [&](int t, int k) { return *(const f16x8*)(a.mid + (i64)(g.off + t) * XM + k); }, c);
-    gemm_out<2, 4, 4>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * LAT + y * 256 + r] = v; });
+    gemm_out(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * LAT + y * 256 + r] = v; });
 }
 
 KERNEL WG(256) void p_groups_s2_any_wmma(PGroupsW2Args a) {
@@ -1371,7 +1362,7 @@ KERNEL WG(256) void p_groups_s2_any_wmma(PGroupsW2Args a) {
     AnyRows<false, true> rows{down, down, LAT, XM, y * 256};
     Acc<4, 4> c;
     gemm_f32_any<2, 4, 4, 4, KS_GROUPS>(m, rows, XM, g.cnt, [&](int t, int k) { return *(const f16x8*)(a.mid + (i64)(g.off + t) * XM + k); }, c);
-    gemm_out<2, 4, 4>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * LAT + y * 256 + r] = v; });
+    gemm_out(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * LAT + y * 256 + r] = v; });
 }
 
 KERNEL WG(192) void p_groups_s1(PGroupsS1Args a) {
@@ -2398,10 +2389,7 @@ KERNEL WG(128) void p_q8_wmma(P8Args a) {
     const int l = tid(), wave = l >> 5, n = l & 15;
     const int t0 = (wave % TW) * P * 16, n0 = (wave / TW) * Q * 16;
     const int cnt = a.T - tile_t;
-#pragma unroll
-    for (int j = 0; j < P; ++j)
-#pragma unroll
-        for (int i = 0; i < Q; ++i) c.c[j][i] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
+    gemm_begin(c, t0, n0);
 #pragma unroll 1
     for (int k0 = 0; k0 < a.k; k0 += KS) {
 #pragma unroll
@@ -2470,7 +2458,7 @@ KERNEL WG(128) void p_q8_wmma(P8Args a) {
         }
         barrier();
     }
-    gemm_out<TW, P, Q>(c, [&](int t, int r, f32 v) {
+    gemm_out(c, [&](int t, int r, f32 v) {
         const int tg = tile_t + t, rg = tile_r + r;
         if (tg < a.T && rg < a.rows) {
             f32 y = v * a.scale;
@@ -2542,10 +2530,7 @@ KERNEL WG(128) void p_q8_glu_up_wmma(P8GluArgs a) {
     const int l = tid(), wave = l >> 5, n = l & 15;
     const int t0 = (wave % TW) * P * 16, n0 = (wave / TW) * Q * 16;
     const int cnt = a.T - tile_t;
-#pragma unroll
-    for (int j = 0; j < P; ++j)
-#pragma unroll
-        for (int i = 0; i < Q; ++i) c.c[j][i] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
+    gemm_begin(c, t0, n0);
 #pragma unroll 1
     for (int k0 = 0; k0 < a.k; k0 += KS) {
 #pragma unroll
@@ -2608,7 +2593,7 @@ KERNEL WG(128) void p_q8_glu_up_wmma(P8GluArgs a) {
         }
         barrier();
     }
-    gemm_out<TW, P, Q>(c, [&](int t, int r, f32 v) {
+    gemm_out(c, [&](int t, int r, f32 v) {
         const int tg = tile_t + t, rg = tile_r + r;
         if (tg < a.T && rg < a.rows) {
             const i64 at = (i64)tg * a.rows + rg;
@@ -2921,10 +2906,7 @@ KERNEL WG(128) void p_f32_rows_wmma(PF32Args a) {
     const int l = tid(), wave = l >> 5, n = l & 15;
     const int t0 = (wave % TW) * P * 16, n0 = (wave / TW) * Q * 16;
     const int cnt = a.T - tile_t;
-#pragma unroll
-    for (int j = 0; j < P; ++j)
-#pragma unroll
-        for (int i = 0; i < Q; ++i) c.c[j][i] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
+    gemm_begin(c, t0, n0);
 #pragma unroll 1
     for (int k0 = 0; k0 < a.k; k0 += KS) {
 #pragma unroll
@@ -2977,7 +2959,7 @@ KERNEL WG(128) void p_f32_rows_wmma(PF32Args a) {
         }
         barrier();
     }
-    gemm_out<TW, P, Q>(c, [&](int t, int r, f32 v) {
+    gemm_out(c, [&](int t, int r, f32 v) {
         const int tg = tile_t + t, rg = tile_r + r;
         if (tg < a.T && rg < a.rows) a.y[(i64)tg * a.rows + rg] = v;
     });
@@ -3102,10 +3084,7 @@ KERNEL WG(256) void p_absorb_q_wmma(PAbsorbArgs a) {
     const u8* w = a.kw + (i64)head * KVR * NOPE;
     const u8* s = a.ks + (i64)head * (KVR * NOPE / 16);
     Acc<4, 4> c;
-#pragma unroll
-    for (int j = 0; j < 4; ++j)
-#pragma unroll
-        for (int i = 0; i < 4; ++i) c.c[j][i] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
+    gemm_begin(c, tloc, n0);
 #pragma unroll 1
     for (int k0 = 0; k0 < NOPE; k0 += KS) {
 #pragma unroll
@@ -3166,7 +3145,7 @@ KERNEL WG(256) void p_absorb_q_wmma(PAbsorbArgs a) {
         }
         barrier();
     }
-    gemm_out<TW, P, Q>(c, [&](int t, int r, f32 v) {
+    gemm_out(c, [&](int t, int r, f32 v) {
         if (t < cnt) a.qcur[((i64)(t0 + t) * a.heads + head) * KEY_LEN + row0 + r] = v;
     });
     for (int i = l; i < cnt * ROT; i += NT) {
@@ -3637,10 +3616,7 @@ KERNEL WG(256) void p_attn_v_wmma(PVProjArgs a) {
     const u8* w = a.vw + (i64)head * VAL_MLA * KVR;
     const u8* s = a.vs + (i64)head * (VAL_MLA * KVR / 16);
     Acc<4, 4> c;
-#pragma unroll
-    for (int j = 0; j < 4; ++j)
-#pragma unroll
-        for (int i = 0; i < 4; ++i) c.c[j][i] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
+    gemm_begin(c, tloc, n0);
 #pragma unroll 1
     for (int k0 = 0; k0 < KVR; k0 += KS) {
 #pragma unroll
@@ -3702,7 +3678,7 @@ KERNEL WG(256) void p_attn_v_wmma(PVProjArgs a) {
         }
         barrier();
     }
-    gemm_out<TW, P, Q>(c, [&](int t, int r, f32 v) {
+    gemm_out(c, [&](int t, int r, f32 v) {
         if (t < cnt) a.out[((i64)(t0 + t) * a.heads + head) * VAL_MLA + r] = v;
     });
 }

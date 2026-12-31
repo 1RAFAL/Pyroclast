@@ -173,6 +173,7 @@ pub struct Model {
     /// Format of the Engram table in the second shard: F8 or IQ4_NL.
     pub table_ty: u32,
 }
+impl Model { pub fn ssd_bytes(&self) -> usize { self.rows.bytes() } }
 unsafe impl Send for Model {}
 unsafe impl Sync for Model {}
 

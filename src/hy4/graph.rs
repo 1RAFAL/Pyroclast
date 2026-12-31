@@ -30,6 +30,7 @@ const WARMED: f32 = 1.0;
 const TURNS: bool = false;
 const HINT: usize = 0;
 const SSD_CHUNK: usize = PVT;
+const LONG_CHUNK: usize = 16384; // what the model reads in: no larger chunks here
 const MAX_PARTS: usize = 40;
 const RING_DIV: usize = 32; // tokens per extra staging-ring part, see `lent`
 fn prompt_c(t: usize, chunk: usize) -> usize { t.min(chunk) }
