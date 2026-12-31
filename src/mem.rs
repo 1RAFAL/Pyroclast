@@ -32,8 +32,8 @@ fn free_host(p: *mut u8, n: usize) {
     #[cfg(not(windows))] unsafe { munmap(p, n) };
 }
 /// Stays free below that limit: the loader's and the engine's own page-locked buffers take less than 1 GiB of it. The rest is for the driver.
-/// With 1 GiB it gave up at the first calculation (error 719) on a PC with 96 GiB, and with 2 GiB at times while DeepSeek's loader began.
-pub const ENGINE_PINS: usize = 3 << 30;
+/// With 1 GiB it gave up at the first calculation (error 719) on a PC with 96 GiB, with 1.3 GiB it worked.
+pub const ENGINE_PINS: usize = 2 << 30;
 /// Windows limits how much RAM one program may page-lock: 76 GiB on a PC with 96, about 46.5 on one with 64. So what the GPU reads
 /// directly comes first, then the experts: they are only ever copied. If not all fit, the draft head's stay behind, which reading a
 /// prompt never needs.
@@ -74,16 +74,49 @@ pub fn big_host(n: usize) -> Result<*mut u8, String> {
 pub fn lock(p: *mut u8, parts: usize, each: usize, spare: usize) -> usize {
     assert!(each % 4096 == 0);
     let Ok(hold) = big_host(spare) else { return 0 };
-    // piece by piece: Windows refused 3 GiB at once where it allowed 72 in small ones
-    let pieces: Vec<(*mut u8, usize)> = (0..spare).step_by(1 << 30).map(|at| (unsafe { hold.add(at) }, (spare - at).min(1 << 30))).collect();
-    let got = pieces.iter().take_while(|p| hip::host_register(p.0, p.1).is_ok()).count();
-    let held = got == pieces.len();
+    let held = hip::host_register(hold, spare).is_ok();
     // PYROCLAST_LOCK: GiB at most, for PCs whose driver does not cope with more, and to try what a PC with less RAM does
     let parts = match std::env::var("PYROCLAST_LOCK").ok().and_then(|v| v.parse::<f64>().ok()) { Some(g) => parts.min((g * (1u64 << 30) as f64) as usize / each), None => pins::allow(parts, each) };
     let n = if held { (0..parts).take_while(|i| hip::host_register(unsafe { p.add(i * each) }, each).is_ok()).count() } else { 0 };
-    for p in &pieces[..got] { hip::host_unregister(p.0); }
+    if held { hip::host_unregister(hold); }
     free_host(hold, spare);
+    let n = settled(n, each, |i| hip::host_unregister(unsafe { p.add(i * each) }), win::free_commit, std::time::Duration::from_secs(4));
     pins::LOCKED.fetch_add(n * each, Relaxed);
     pins::pretend();
     n
+}
+/// Windows counts page-locked RAM twice in what it can promise to all programs, and makes the page file larger for it. With little room on the
+/// drive nothing is left after a large model, and the driver gives up at its next request (error 719). So this waits until some is left again,
+/// and if that does not come, releases pieces from the end. `n` pieces are locked; returns how many stay.
+fn settled(mut n: usize, each: usize, release: impl Fn(usize), left: impl Fn() -> Option<usize>, patience: std::time::Duration) -> usize {
+    const LEAST: usize = 3 << 30;
+    let before = n;
+    let mut until = std::time::Instant::now() + patience;
+    while n > 0 && left().is_some_and(|l| l < LEAST) {
+        if std::time::Instant::now() < until { std::thread::sleep(patience / 80); continue; }
+        for _ in 0..((1 << 30) / each).clamp(1, n) { n -= 1; release(n); }
+        until = std::time::Instant::now() + patience / 20;
+    }
+    if n < before { eprintln!("  Windows is short of memory for all programs together: {:.1} GiB less is page-locked. A larger page file or more room on its drive helps", ((before - n) * each) as f64 / (1u64 << 30) as f64); }
+    n
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    #[test] fn locked_ram_leaves_windows_room() {
+        const G: usize = 1 << 30;
+        let run = |n: usize, start: usize, grows: usize| {
+            let (left, gone) = (Cell::new(start), Cell::new(0));
+            let r = settled(n, G / 4, |_| { left.set(left.get() + G / 4); gone.set(gone.get() + 1); }, || { left.set(left.get() + grows); Some(left.get()) }, std::time::Duration::from_millis(80));
+            assert_eq!(r + gone.get(), n);
+            r
+        };
+        assert_eq!(run(100, 5 * G, 0), 100);      // enough from the start
+        assert_eq!(run(100, 0, G / 4), 100);      // the page file grows meanwhile
+        assert_eq!(run(100, G, 0), 92);           // it does not: 2 GiB go
+        assert_eq!(run(2, 0, 0), 0);              // nothing more to give
+        assert_eq!(settled(7, G, |_| unreachable!(), || None, std::time::Duration::ZERO), 7); // Linux
+    }
 }
