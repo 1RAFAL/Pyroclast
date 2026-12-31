@@ -32,8 +32,8 @@ fn free_host(p: *mut u8, n: usize) {
     #[cfg(not(windows))] unsafe { munmap(p, n) };
 }
 /// Stays free below that limit: the loader's and the engine's own page-locked buffers take less than 1 GiB of it. The rest is for the driver.
-/// With 1 GiB it gave up at the first calculation (error 719) on a PC with 96 GiB, with 1.3 GiB it worked.
-pub const ENGINE_PINS: usize = 2 << 30;
+/// With 1 GiB it gave up at the first calculation (error 719) on a PC with 96 GiB, and with 2 GiB at times while DeepSeek's loader began.
+pub const ENGINE_PINS: usize = 3 << 30;
 /// Windows limits how much RAM one program may page-lock: 76 GiB on a PC with 96, about 46.5 on one with 64. So what the GPU reads
 /// directly comes first, then the experts: they are only ever copied. If not all fit, the draft head's stay behind, which reading a
 /// prompt never needs.
