@@ -676,6 +676,121 @@ DEV void gemm_ahead(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8
     }
 }
 #endif
+
+#ifdef RAW
+// The experts' matrix multiply with waves of two roles: four waves unpack the next 64 columns (the tokens and the weights)
+// into one buffer of the tile while four waves multiply the other buffer, so that no wave waits on the other's memory.
+// TW=2, NW=2, P=Q=4, KS=64: a group does 128 tokens x 128 rows; the groups of `gemm` stay the same. Full rows.
+template <int FMT, class XRow, class RowAt = SameRow>
+DEV void gemm_expert(Tile<128, 128, 64> (&m)[2], const u8* w, const u8* s, int K, int row0, i64 rows, int cnt, XRow xrow, Acc<4, 4>& acc, RowAt at_row = {}) {
+    constexpr int TW = 2, NW = 2, P = 4, Q = 4, KS = 64, NT = 128, TT = 128, NN = 128;
+    constexpr int FORM = FMT >= RAW3 ? FMT - RAW3 + 3 : FMT - RAW0;
+    const int l = tid(), prod = l >> 7;
+    const int pl = l & 127, wave = pl >> 5, n = pl & 15, lead [[maybe_unused]] = mm_lead(pl, n);
+    const int t0 = (wave % TW) * P * 16, n0 = (wave / TW) * Q * 16;
+    if (prod == 0) {
+#pragma unroll
+        for (int j = 0; j < P; ++j)
+#pragma unroll
+            for (int i = 0; i < Q; ++i) acc.c[j][i] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
+    }
+    auto fill = [&](Tile<128, 128, 64>& tile, int k0) {
+        // the tokens of the tile, one row a lane, 64 columns each
+        {
+            const int t = pl;
+            f16x8 vs[8];
+            if (cnt >= TT) {
+                const f16* xr = xrow(t);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) vs[i] = *(const f16x8*)(xr + k0 + i * 8);
+            } else {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) vs[i] = (f16x8){0, 0, 0, 0, 0, 0, 0, 0};
+                if (t < cnt) {
+                    const f16* xr = xrow(t);
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) vs[i] = *(const f16x8*)(xr + k0 + i * 8);
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) tile.x[i][t] = vs[i];
+        }
+        // the weights: two blocks of 32 a lane, as gemm's RAW branch
+#pragma unroll
+        for (int q = pl; q < NN * (KS / 32); q += NT) {
+            const int r = q / (KS / 32), off = (q % (KS / 32)) * 32, c = (k0 + off) >> 5;
+            const int rowr = row0 + at_row(r), row = rowr < rows ? rowr : rows > 0 ? rows - 1 : 0;
+            f16x8 e[4];
+            const Raw g = raw_block<FORM, true>(w + ((i64)row * (K / 256) + (c >> 3)) * raw_bytes(FORM), c & 7);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                // the byte weight + 128 below 0x64 is the f16 number 1152 + weight; one multiply-add then gives the weight, rounded to f16 once
+                const u32 b = FORM < 7 ? g.g.w[j] : g.g.w[j] ^ 0x80808080u;
+                const f16x2 x = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0x64646464u, b, 0x04010400u)), y = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0x64646464u, b, 0x04030402u));
+#ifdef MORE
+                const f32 a = g.s[j >> 2], o = -1152.0f * a - g.o[j >> 2];
+#else
+                const f32 a = g.s[j >> 2], o = -1152.0f * a;
+#endif
+                f16x8& d = e[j >> 1];
+                const int at = (j & 1) * 4;
+                d[at] = (f16)((f32)x.x * a + o); d[at + 1] = (f16)((f32)x.y * a + o); d[at + 2] = (f16)((f32)y.x * a + o); d[at + 3] = (f16)((f32)y.y * a + o);
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) tile.w[off / 8 + i][r] = e[i];
+        }
+    };
+    if (prod) fill(m[0], 0);
+    barrier();
+#pragma unroll 1
+    for (int k0 = 0; k0 < K; k0 += KS) {
+        Tile<128, 128, 64>& tile = m[(k0 / KS) & 1];
+        if (prod == 0) {
+            if (t0 < cnt)
+#pragma unroll
+            for (int st = 0; st < KS / 16; ++st) {
+                Operand fb[Q];
+#if RDNA4
+                const int half = (pl >> 4) & 1;            // a lane needs only its 8 of the 16 columns
+#pragma unroll
+                for (int i = 0; i < Q; ++i) fb[i] = tile.w[st * 2 + half][n0 + i * 16 + n];
+#else
+#pragma unroll
+                for (int i = 0; i < Q; ++i) {
+                    fb[i].lo = tile.w[st * 2][n0 + i * 16 + n];
+                    fb[i].hi = tile.w[st * 2 + 1][n0 + i * 16 + n];
+                }
+#endif
+#pragma unroll
+                for (int j = 0; j < P; ++j) {
+                    Operand fa;
+#if RDNA4
+                    fa = tile.x[st * 2 + half][t0 + j * 16 + n];
+#else
+                    const int at = t0 + j * 16 + lead;
+                    fa.lo = tile.x[st * 2][at];
+                    fa.hi = tile.x[st * 2 + 1][at];
+#endif
+#if RDNA2
+                    mmuls_led<Q>(__builtin_bit_cast(Row16, fa), (const Row16 (&)[Q])fb, acc.c[j]);
+#else
+#pragma unroll
+                    for (int i = 0; i < Q; ++i) acc.c[j][i] = mmul_led(fa, fb[i], acc.c[j][i]);
+#endif
+                }
+            }
+        } else if (k0 + KS < K) {
+            fill(m[(k0 / KS + 1) & 1], k0 + KS);
+        }
+        barrier();
+    }
+}
+#endif
+        }
+        barrier();
+    }
+}
+#endif
 // Calls store(token in tile, weight row in tile, value) for every result of this lane.
 template <int TW, int P, int Q, class Store> DEV void gemm_out(const Acc<P, Q>& acc, Store store) {
     const int l = tid(), wave = l >> 5, n = l & 31;

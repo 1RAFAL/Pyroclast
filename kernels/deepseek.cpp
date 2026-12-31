@@ -1576,25 +1576,25 @@ KERNEL WG(256) void p_shared1(PSharedArgs a) {
 // Routed experts: up to 128 tokens of one expert per group. task = token * 6 + rank.
 struct Group { const u8* expert; u32 off; u32 cnt; };
 struct ExpertArgs { const Group* groups; const u32* tasks; const f16* x; f16* inter; f16* part; i32 kind, pad; };
-KERNEL WG(128) void p_expert1(ExpertArgs a) {
-    LDS Tile<128, 128, 64> m;
+KERNEL WG(256) void p_expert1(ExpertArgs a) {
+    LDS Tile<128, 128, 64> m[2];
     const Group g = a.groups[gidy()];
     const int y = gid();
     Acc<4, 4> c;
-    const u32 tok = tid() < g.cnt ? a.tasks[g.off + tid()] / KX : 0;
+    const u32 tok = (tid() & 127) < g.cnt ? a.tasks[g.off + (tid() & 127)] / KX : 0;
     const auto x = [&](int) { return a.x + (i64)tok * H; };
 #ifdef MORE
-#define ONE(F) case F: gemm<(F < 3 ? RAW0 + F : RAW3 + F - 3), 2, 2, 4, 4, 64, false, true>(m, g.expert, 0, H, y * 64, 2 * XM, g.cnt, x, c, 0, GateUp{}); break;
+#define ONE(F) case F: gemm_expert<(F < 3 ? RAW0 + F : RAW3 + F - 3)>(m, g.expert, 0, H, y * 64, 2 * XM, g.cnt, x, c, GateUp{}); break;
     switch (a.kind % FORMS) { EVERY_FORM(ONE) }
 #undef ONE
 #else
     switch (a.kind % 3) {
-        case 0: gemm<RAW0, 2, 2, 4, 4, 64, false, true>(m, g.expert, 0, H, y * 64, 2 * XM, g.cnt, x, c, 0, GateUp{}); break;
-        case 1: gemm<RAW1, 2, 2, 4, 4, 64, false, true>(m, g.expert, 0, H, y * 64, 2 * XM, g.cnt, x, c, 0, GateUp{}); break;
-        default: gemm<RAW2, 2, 2, 4, 4, 64, false, true>(m, g.expert, 0, H, y * 64, 2 * XM, g.cnt, x, c, 0, GateUp{});
+        case 0: gemm_expert<RAW0>(m, g.expert, 0, H, y * 64, 2 * XM, g.cnt, x, c, GateUp{}); break;
+        case 1: gemm_expert<RAW1>(m, g.expert, 0, H, y * 64, 2 * XM, g.cnt, x, c, GateUp{}); break;
+        default: gemm_expert<RAW2>(m, g.expert, 0, H, y * 64, 2 * XM, g.cnt, x, c, GateUp{});
     }
 #endif
-    meet_out<2>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.inter[(i64)(g.off + t) * XM + y * 64 + r] = (f16)v; });
+    if (tid() < 128) meet_out<2>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.inter[(i64)(g.off + t) * XM + y * 64 + r] = (f16)v; });
 }
 KERNEL WG(128) void p_expert2(ExpertArgs a) {
     LDS Tile<128, 128, 64> m;

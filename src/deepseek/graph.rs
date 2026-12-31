@@ -64,7 +64,9 @@ const TALL: usize = usize::MAX; // test: no tall kernels // tokens from which so
 const PWIN: usize = 1024; // positions
 const WINDOW_KEYS: usize = 128; // positions in the window
 /// Routed experts of a prompt: tokens per group and its threads, then the groups for the rows of the first and of the second layer.
-const XT: (usize, u32) = (128, 128);
+const XT: (usize, u32) = (128, 256);
+/// The second expert layer keeps the plain gemm: its 36 steps are too few to pay for the roles.
+const XT2: (usize, u32) = (128, 128);
 const XG: (u32, u32) = ((XM / 64) as u32, (H / 128) as u32);
 /// Numbers per token that the query's matrices give: attention's, then the search's.
 const QS: usize = 64 * HD + 32 * 128;
@@ -218,7 +220,7 @@ impl Engine {
         let (sc, n) = (&self.sc, (b.g1 - b.g0) as u32);
         let x = ExpertArgs { groups: sc.groups + (b.g0 * 16) as Ptr, tasks: sc.tasks + (b.t0 * 4) as Ptr, x: sc.lat, inter: sc.inter, part: sc.part, kind: self.m.number(layer), pad: 0 };
         self.main.launch(first, (XG.0, n), th, &x);
-        self.main.launch(second, (XG.1, n), th, &x);
+        self.main.launch(second, (XG.1, n), XT2.1, &x);
     }
     fn expert_shape(&self, _: usize) -> (usize, u32, Kernel, Kernel) { (XT.0, XT.1, self.k.p_expert1, self.k.p_expert2) }
     /// `n` rows of a matrix times the f16 inputs of `t` tokens; results are FP32, except those of p_outa.
