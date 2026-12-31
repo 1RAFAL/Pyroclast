@@ -6,7 +6,7 @@
 
 ## Page in the browser
 
-<img src="img/page.png" width="820" alt="The Status page of Pyroclast with 4-bit Qwen4 at work: reading 5,737 and writing about 420 tokens per second in total, four agents with their speeds, graphs of the last minute, what limits the speed, the load of the PC and what fills the graphics memory">
+<img src="img/page.png" width="820" alt="The Status page of Pyroclast with 4-bit Qwen4 at work: reading 6,521 and writing 417 tokens per second in total, four agents with their speeds, graphs of the last minute, the load of the PC, and a picture of the PC that shows which part limits the speed, what fills the graphics memory, and where the model is">
 
 On this page you get models, start and stop them, change their settings, chat, and see what Pyroclast is doing. It is part of `pyroclast.exe`: nothing else has to be installed.
 
@@ -21,7 +21,7 @@ On this page you get models, start and stop them, change their settings, chat, a
 | **Chat** | a chat with a model, which can [look things up on the internet](#looking-things-up-on-the-internet) if you let it. If none runs, the first message starts the one that is chosen below it |
 | **Models** | the GGUF files in the folder `models` and in one more that you can name. Each says whether Pyroclast can run it, and if not, why. They can be [deleted](#delete-a-model) here too |
 | **Get models** | a search on Hugging Face for the models and their finetunes, and a list of those that were tested. It says whether a file can run and fits your PC |
-| **Settings** | how a model starts: longest chat, graphics memory left for other programs, agents at once and 16 more (fewer for Muse Glimmer), each one explained. [More](#settings) |
+| **Settings** | how a model starts: longest chat, graphics memory left for other programs, agents at once and many more, each one explained. [More](#settings) |
 | **Setup** | three steps for a first start (your PC, a model, start it), and a check of the graphics card, driver, HIP library, processor, RAM and room for models. It opens by itself as long as there is no model. [opencode](#opencode) is connected here too, and other programs find their address here |
 
 ### What limits the speed
@@ -48,7 +48,7 @@ parts in ms, passes, experts looked up, those not on the card, and bytes: read f
 
 ### Chat
 
-<img src="img/page-chat.png" width="820" alt="The Chat page: earlier chats at the side, what the model looked up on the internet, its answer with the sources, and its speed below">
+<img src="img/page-chat.png" width="820" alt="The Chat page: earlier chats at the side, an answer with its sources on the internet, and its speed below">
 
 Earlier chats are at the side. They are kept in the folder `chats` beside `pyroclast.ps1`, on this PC only, until you delete them. You can attach text files (code, notes, CSV, up to 4 MiB)
 and, if the model can see them, pictures. Word, Excel and PDF files cannot be read.
@@ -138,7 +138,6 @@ With `--api-key KEY` only those who know the key get in. Without it nobody is as
 - **A page that a script opened** has no window. It ends by itself when no model runs and nobody has had it open for ten minutes, and a model that the script started runs on without it.
   The page can stop and restart that one too, but not a model of another copy of Pyroclast.
 - **Only this PC can open it.** Without a desktop, for example over SSH, open it on your own PC through a tunnel: `ssh -L 8090:127.0.0.1:8090 NAME`. Or let the server show it: [`serve --ui`](#page-and-api-on-one-address).
-- **It has not been tried on Linux yet.** If something looks wrong there, please open an issue.
 
 | Option of `pyroclast ui` | |
 | --- | --- |
@@ -151,7 +150,7 @@ With `--api-key KEY` only those who know the key get in. Without it nobody is as
 On Linux a script starts a model in the background and opens the page:
 
 ```sh
-./pyroclast.sh start qwen4-4bit     # the other names: nemochonk, qwen4, qwen4-3bit, qwen4-unbound, flash-next, deepseek, muse, muse-int4, muse-3bit, gemma-26b-qat, gemma-31b
+./pyroclast.sh start qwen4-4bit     # the other names: nemochonk, qwen4, qwen4-3bit, qwen4-unbound, flash-next, deepseek, muse, muse-int4, muse-3bit, muse-ora, gemma-26b-qat, gemma-31b
 ./pyroclast.sh start --model /models/x.gguf --port 8080 --kv int8   # any model name or file, and any option of the engine
 ./pyroclast.sh stop                 # also: status, restart (with the model and options of the last start)
 ```

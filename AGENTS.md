@@ -1,8 +1,8 @@
 # AGENTS.md
 
-Pyroclast: a from-scratch inference engine in Rust (no crates) with HIP C++ kernels, written for three
-models, NemoChonk Nano 95B A7B (MXFP4_MOE), Qwen4 35B-A3B (UD-Q8_K_XL and UD-Q4_K_XL) and Muse Glimmer 1.5 30B (Q4_K_M), on one Radeon with RDNA 2, 3 or 4. Developed and tested on one PC with Windows;
-the Linux version (docs/LINUX-PORT.md) and RDNA 2 (docs/bench-results/2026-12-22-rx-6800-xt) were tested by others. Every other number comes from this PC:
+Pyroclast: a from-scratch inference engine in Rust (no crates) with HIP C++ kernels, written for six
+families of models, NemoChonk Nano 95B A7B, Qwen4 35B-A3B, Qwen3.8-Flash-Next, DeepSeek V4.1 Flash, Muse Glimmer 1.5 30B and Gemma 4 (26B-A4B and 31B), with their finetunes in the common formats, on one Radeon with RDNA 2, 3 or 4. Developed and tested on one PC with Windows;
+the Linux version (docs/LINUX-PORT.md) and all other cards were tested by others (docs/HARDWARE.md, docs/benchmarks/community.md). Every other number comes from this PC:
 Radeon RX 7900 XTX, Ryzen 9 9950X3D, 96 GB RAM.
 See [README.md](README.md) and [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
@@ -10,8 +10,8 @@ Layout:
 
 - `src/main.rs` commands: `serve`, `chat`, `bench`, `logits`, `check`, `same`, `tune`, `profile`,
   `tokens`, `see`, `probe`, `prompt`, `gdn-test`, `attn-test`, `tiles-test`, `search-test`, `nv-test`, `kv-test`, `iq-test`
-- `src/engine.rs` the engine (prefill/decode, expert cache, draft guessing), shared by NemoChonk and Qwen4: it is included by
-  `src/nemochonk/mod.rs` and `src/qwen4/mod.rs`. Each of these folders holds what is the model's own: `model.rs` shapes and weight
+- `src/engine.rs` the engine (prefill/decode, expert cache, draft guessing), shared by all models with experts: it is included by
+  the `mod.rs` of `src/nemochonk/`, `src/qwen4/`, `src/flash/` (Qwen3.8-Flash-Next, with most of Qwen4's code), `src/deepseek/` and `src/gemma/moe/`. Each of these folders holds what is the model's own: `model.rs` shapes and weight
   loading, `graph.rs` what a pass launches on the GPU, `experts.rs` the experts on the CPU, their maths
   twice: `avx512.rs` and `avx2.rs`, chosen at the start (`src/cpu.rs`)
 - `src/source.rs` texts to guess from besides the chat (`Lookup::ready` in `engine.rs`): files with numbered lines without the numbers, for NemoChonk also as a
@@ -20,6 +20,7 @@ Layout:
   With 7 or 8 its kernels spill registers, and a pass costs more per token than with 6. Tests must not assume that `VT` divides anything
 - `src/muse/` Muse Glimmer: a dense model that lies in VRAM as a whole, so it has an engine of its own (`engine.rs`), its draft model
   (`draft.rs`), chat layout (`chat.rs`), several chats at once (`chats.rs`) and picture reader (`eyes.rs`). Kernels: `kernels/muse.cpp`, `kernels/museeyes.h`
+- `src/gemma/dense/` Gemma 4 31B, dense as well, with an engine of its own; what both Gemma models share is in `src/gemma/`. Kernels: `gemma`, `gemmax`, `gemmad`, `gemmadx`
 - `src/qwen4/nv.rs` Qwen4 files with NVFP4 experts (made for the Ember engine: experts NVFP4, word table FP8, the rest Q8_0). Their word
   table takes 19.6 GiB of RAM, so with 32 GB most of their experts live in VRAM alone (`src/store.rs`): they are loaded like any others.
   `src/qwen4/kvq.rs` keys and values of the context in 8 or 4 bits (`--kv int8|nvfp4|q4_0`), the same rounding as the kernels, and its tests
@@ -93,7 +94,7 @@ Rules of the road:
   A full-precision reference must cover every format of the file: see `llama-exact.patch` in `2026-12-22-qwen4-3bit`.
   Their readers must give the weights gguf-py gives (`iq::tests::real_files` with `tools/gguf_weights.py`), their kernels what `iq.rs` computes
   (`iq-test`). A kernel must never spread the bits of a codebook entry with a product: its copies overlap and carry (`iq_two`, `iq_three`).
-- NemoChonk with i-quants was tested on one PC (RX 7900 XTX, Ryzen 7 5800X3D, 64 GB of RAM, Windows) with one file, IQ3_S, and `iq512.rs` on another with a Ryzen 7 7800X3D
+- NemoChonk with i-quants was made on one PC (RX 7900 XTX, Ryzen 7 5800X3D, 64 GB of RAM, Windows) with one file, IQ3_S (others have run IQ2_S, IQ2_XXS and IQ3_XXS since), and `iq512.rs` on another with a Ryzen 7 7800X3D
   (`docs/bench-results/2026-12-30-nemochonk-iq-avx512`). `iq-test` compares the card's kernels with f64.
   A kernel gets group memory for every tile it declares, used or not: with one tile for Q8 and one for the other formats, half as many groups ran side by side and
   even Q8 took twice as long. In Rust, a `const fn` in a hot loop may stay a call (`const { }` around it prevents that).
@@ -104,7 +105,7 @@ Rules of the road:
   elsewhere need `d_sums` first, or the scores are wrong without any warning: `check` shows it. `PYROCLAST_STAMPS=1` with `bench` or `tune` prints the GPU's time per step of an answer.
 - With the INT4 files of Muse Glimmer one check of the server test fails ("context grows while writing"): the model repeats the list instead of counting, and full
   precision prefers that too (`docs/bench-results/2026-12-22-muse-int4`).
-- Only the RX 7900 XTX is tested here, and an RX 6800 XT by its owner. Never claim that another card works, or how fast it is, without a run on that card.
+- Only the RX 7900 XTX is tested here, other cards by their owners (docs/HARDWARE.md says which, and with what). Never claim that another card works, or how fast it is, without a run on that card.
 - After changing a kernel, check that it still fits into the registers: `llvm-readelf --notes FILE.co` must show `.vgpr_spill_count: 0`. Values the compiler
   keeps in memory made one prompt kernel take four times as long, without any warning. `PYROCLAST_STAMPS=1` with `bench` shows the GPU's time per step.
 - Do not open another HIP stream without need, and take one that is there instead: all streams share a few hardware queues, and one more changes which of them share.
@@ -176,7 +177,7 @@ Rules of the road:
 `version` in `Cargo.toml` is the only place the program takes it from (`--version`, the first line at the start, `/health`). Before 1.0 the second
 number rises when something gets faster, new or different, the third for corrections. For a new version, in this order:
 
-1. Raise `version` in `Cargo.toml`, build, run the checks (unit tests, `check`, `same`, `tools/server_test.py` with both models).
+1. Raise `version` in `Cargo.toml`, build, run the checks (unit tests, `check`, `same`, `tools/server_test.py` with every model the change can touch).
 2. `python tools/version_bench.py --models DIR`: BetterBench `--quick` with every model file, two to seven minutes each, to `docs/bench-results/vX.Y.Z`.
    `--only NAME,NAME` if a change cannot touch the others: the charts then keep their last run.
    Same PC, same power limit, same settings as the version before, or say so on the page.

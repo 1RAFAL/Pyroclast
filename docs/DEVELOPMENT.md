@@ -4,10 +4,10 @@
 
 | Where | What |
 | --- | --- |
-| `src/engine.rs` | the engine of NemoChonk and Qwen4: reading, writing, expert cache, guessing |
-| `src/nemochonk/`, `src/qwen4/` | each model's weights, its layers and its experts on the processor (`avx512.rs`, `avx2.rs`) |
+| `src/engine.rs` | the engine of all models with experts: reading, writing, expert cache, guessing. It is compiled once for each of them |
+| `src/nemochonk/`, `src/qwen4/`, `src/flash/` (Qwen3.8-Flash-Next), `src/deepseek/`, `src/gemma/moe/` | each of these models: its weights, its layers and its experts on the processor (`avx512.rs`, `avx2.rs`) |
 | `src/source.rs` | files from the chat the way the model would write them, for guesses |
-| `src/muse/` | Muse Glimmer: its own engine, draft model, chat layout and picture reader |
+| `src/muse/`, `src/gemma/dense/` | Muse Glimmer and Gemma 4 31B, which have no experts: engines of their own |
 | `kernels/` | the GPU code (C++/HIP), compiled by `build.rs` |
 | `src/picture.rs`, `src/qwen4/eyes.rs` | opening pictures; the picture readers |
 | `src/grammar.rs` | JSON schemas as rules for the next token |

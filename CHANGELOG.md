@@ -17,6 +17,22 @@ Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from versio
 - **NemoChonk reads very long prompts about 1% faster** (96K tokens), by [NickyADuck](https://github.com/NickyADuck) (#205).
 - **Muse Glimmer writes faster on RDNA 3**, by [fritanga](https://github.com/fritanga) (#211). It depends on the power limit: 1% on our card with the INT4 file, 3 to 8% on the author's RX 7900 XTX at 300 and 400 W. RDNA 2 and 4 calculate as before until somebody has tried it there.
 
+All models were measured again with BetterBench, in tok/s, against the last version that was measured with the same file. Reading is the average of 2K to 32K prompts. [All numbers](docs/bench-results/v0.7.6/README.md)
+
+| Model | Before | Writing | Reading |
+|---|---|--:|--:|
+| NemoChonk 95B | 0.6.3 | 225 -> **237** | 5,175 -> **5,694** |
+| Qwen4 4-bit | 0.6.3 | 306 -> **312** | 7,287 -> **7,625** |
+| Qwen4 8-bit | 0.6.3 | 211 -> **209** | 6,550 -> **6,591** |
+| Qwen4 3-bit | 0.6.3 | 324 -> **315** | 7,309 -> **7,695** |
+| Muse Glimmer 4-bit | 0.6.3 | 177 -> **199** | 1,650 -> **1,666** |
+| Muse Glimmer INT4 | 0.6.3 | 227 -> **258** | 1,658 -> **1,682** |
+| Muse Glimmer 3-bit | 0.6.3 | 241 -> **269** | 1,548 -> **1,530** |
+| Gemma 4 26B-A4B | 0.7.0 | 384 -> **404** | 5,933 -> **6,434** |
+| Gemma 4 31B | 0.7.0 | 159 -> **176** | 1,079 -> **1,110** |
+| DeepSeek V4.1 Flash, 2-bit | 0.5.11 | 48 -> **48** | 1,549 -> **1,744** |
+| Qwen3.8-Flash-Next, UD-IQ4_XS | none | **100** | **3,046** |
+
 **Fixed**
 - **Docker:** one card out of several can be chosen, Pyroclast's notes outlive the container, and errors are clearer, by [ramontriton](https://github.com/ramontriton) (#209).
 - **Every page fits narrow windows.** At about 900 pixels the Models page lost the names of the models, and the chat its send button.
