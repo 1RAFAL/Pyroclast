@@ -208,7 +208,7 @@ impl SpillKernels {
 kernels! {
     d_few d_wide p_wide p_wide_peek p_wide_both d_embed d_route d_table
     d_merge d_merge_ahead d_gdp p_gemm p_gemm_act p_gate p_route p_expert1 p_expert2 p_expert1_wide p_expert2_wide p_merge p_conv p_gdp p_gdp_blocks p_gdp_scan p_gdp_exact p_attn_exact p_gdp_norm d_attn_prep p_attn_prep d_idx_norm
-    p_idx_norm p_idx_score p_idx_tiles p_sift_few p_sift_floor p_sift p_sift_best p_dot_tiles t_row a_dot a_soft a_soft_short a_val d_attn_sum p_attn_sum t_hist t_pick t_count t_emit v_put s_adjust s_max s_gum s_sum s_pick d_token
+    p_idx_norm p_idx_score p_idx_tiles p_sift_few p_sift_floor p_sift p_sift_best p_dot_tiles t_row a_dot a_soft a_soft_short a_val p_val d_attn_sum p_attn_sum t_hist t_pick t_count t_emit v_put s_adjust s_max s_gum s_sum s_pick d_token
     d_copy d_flag d_stamp m_norm m_norm_many m_norm_half m_sum m_pick d_planes d_signs d_finalists d_draw_final
     c_gdp c_attn_prep c_dot c_soft c_soft_short c_val c_attn_sum
     d_attn_prep_i8 p_attn_prep_i8 a_dot_i8 a_val_i8 p_dot_tiles_i8 p_attn_exact_i8
@@ -2372,7 +2372,7 @@ impl Engine {
                 s.launch(if tiles { k.p_dot_tiles } else { k.a_dot }, g, 32, &t);
                 self.stamp("attention, keys");
                 s.launch(soft, (16, c as u32), soft_threads, &t);
-                s.launch(k.a_val, (g.0 * 4, g.1), 32, &t);
+                if hip::gpu().rdna2() { s.launch(k.a_val, (g.0 * 4, g.1), 32, &t); } else { s.launch(k.p_val, g, 32, &t); } // RDNA 2 gains nothing from it
                 s.launch(k.p_attn_sum, (16, c as u32), 256, &t);
                 self.stamp("attention, softmax and values");
             }

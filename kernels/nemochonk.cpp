@@ -1328,6 +1328,44 @@ KERNEL WG(32) void p_dot_tiles(AttnArgs a) {
 #define ATTN_KERNEL(N, NAME) KERNEL WG(N) void c_##NAME(AttnChatsArgs all) { const AttnArgs a = of_row(all, gidy());
 #include "attend.h"
 #undef ATTN_KERNEL
+// An f16 that many multiplications in f32 share. The compiler would convert it inside each of them, and RDNA 3 and 4 cannot issue those two at
+// a time as they can plain ones. RDNA 2 issues one at a time anyway.
+DEV f32 shared_f32(f16 x) {
+    f32 v = (f32)x;
+#if !RDNA2
+    __asm__("" : "+v"(v));
+#endif
+    return v;
+}
+// a_val for prompts, the same sums in the same order. A wave does all heads, so that they share the reading and the conversion of a value, and
+// places and weights come 32 at a time, from whose lanes each key's go to all others.
+KERNEL WG(32) void p_val(AttnArgs a) {
+    const int t = gidy(), lane = tid(), n = keys_of(a, t), g = gid(), i0 = g * a.chunk;
+    if (i0 >= n) return;
+    const int chunks = (TOPN + a.chunk - 1) / a.chunk, i1 = i0 + a.chunk < n ? i0 + a.chunk : n;
+    const f32* dots = a.dots + (i64)t * AH * TOPN;
+    f32x4 acc[AH][2];
+#pragma unroll
+    for (int h = 0; h < AH; ++h) acc[h][0] = acc[h][1] = (f32x4){0, 0, 0, 0};
+#pragma unroll 1
+    for (int from = i0; from < i1; from += 32) {
+        const u32 places = a.list ? (u32)a.list[(i64)t * TOPN + from + lane] : (u32)(from + lane);
+        u32 weights[AH];
+#pragma unroll
+        for (int h = 0; h < AH; ++h) weights[h] = as_u32(dots[h * TOPN + from + lane]);
+        const int most = i1 - from < 32 ? i1 - from : 32;
+#pragma unroll 4
+        for (int i = 0; i < most; ++i) {
+            const f16x8 v = *(const f16x8*)(kv_v(a.kv, a.layer, __builtin_amdgcn_readlane(places, i)) + lane * 8);
+            const f32x4 v0 = {shared_f32(v[0]), shared_f32(v[1]), shared_f32(v[2]), shared_f32(v[3])}, v1 = {shared_f32(v[4]), shared_f32(v[5]), shared_f32(v[6]), shared_f32(v[7])};
+#pragma unroll
+            for (int h = 0; h < AH; ++h) { const f32 w = as_f32(__builtin_amdgcn_readlane(weights[h], i)); acc[h][0] += v0 * w; acc[h][1] += v1 * w; }
+        }
+    }
+    f32* out = a.part + ((i64)t * chunks + g) * AH * AD;
+#pragma unroll
+    for (int h = 0; h < AH; ++h) { f32x4* o = (f32x4*)(out + h * AD + lane * 8); o[0] = acc[h][0]; o[1] = acc[h][1]; }
+}
 template <class F> DEV void attn_sum(const AttnArgs& a) {
     const int t = gidy(), d = gid() * 256 + tid(), n = keys_of(a, t);
     const int chunks = (TOPN + a.chunk - 1) / a.chunk, used = (n + a.chunk - 1) / a.chunk;
