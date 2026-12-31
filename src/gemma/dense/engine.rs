@@ -30,6 +30,7 @@ use std::time::Instant;
 
 pub const WIDEST: usize = 16; // most tokens in one pass: the rows of a matrix operand
 const CHUNK: usize = 1024; // prompt tokens per pass
+const LONG_CHUNK: usize = 2048; // the same if there is room: the products of a prompt keep all of the card busy for longer, which reads 3 to 4% faster
 const BATCH: [usize; 2] = [512, 256]; // of them per attention launch, near and far
 const PARTS: [usize; 2] = [1, 4]; // parts the keys are cut into for each group of a prompt's tokens; far, all tokens of a launch share a part in the caches
 const LOGITS: usize = VOCAB; // floats per row of logits
@@ -171,7 +172,12 @@ impl Engine {
         let k = Kernels::new(&module);
         let own = std::cell::Cell::new(m.vram + draft.as_ref().map_or(0, |d| d.vram));
         let budget = opt.card.saturating_sub((opt.reserve * (1u64 << 30) as f64) as usize);
-        let chunk = opt.chunk.clamp(256, CHUNK).max(crate::picture::GEMMA_TOKENS.load(Relaxed)); // a picture has to fit into one
+        let usual = opt.chunk.clamp(256, if opt.chunk_asked { LONG_CHUNK } else { CHUNK });
+        // The larger one must not cost any of the context that was asked for. 256 MiB are for the buffers that do not depend on it, and to spare.
+        let buffers = |c: usize| c * (6 * H + 4 * qkv(true).max(qkv(false)) + 2 * MIDDLE) + 2 * (WINDOW + c + 32) * SLOT;
+        let needed = buffers(LONG_CHUNK) + HELD + FULL_LAYERS * form.both() * opt.ctx.min(m.ctx) + (256 << 20);
+        let long = !opt.chunk_asked && opt.chunk >= CHUNK && opt.slots == 1 && opt.kv_spill == 0 && needed <= budget.saturating_sub(own.get()).min(hip::mem_info().0.saturating_sub(256 << 20));
+        let chunk = if long { LONG_CHUNK } else { usual }.max(crate::picture::GEMMA_TOKENS.load(Relaxed)); // a picture has to fit into one
         let get = |n: usize| -> Result<Ptr, String> { let n = n.next_multiple_of(256); own.set(own.get() + n); hip::try_malloc(n).map_err(|e| format!("not enough VRAM: {e}")) };
         let part = [BATCH[0] * PARTS[0] * sizes(false).0, BATCH[1] * PARTS[1] * sizes(true).0, WIDEST * UNITS * sizes(true).0].into_iter().max().unwrap() * 4;
         let sc = Scratch {
