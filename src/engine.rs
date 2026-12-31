@@ -2810,7 +2810,11 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         let lay = mi * EXPERTS;
         let keep = (1.0 - 1.0 / 160.0f32).powi(t as i32);
         c.idle.clear();
-        for e in 0..EXPERTS { c.heat[lay + e] = c.heat[lay + e] * keep + (1.0 - keep) * count(e) as f32 / t as f32; if count(e) > 0 { c.last[lay + e] = c.pass; } }
+        // Of a long chunk only the last part counts, as if it had been read in usual ones: what a text began with says little about what comes.
+        let recent = t.min(USUAL_CHUNK);
+        let mut uses = [0u32; EXPERTS];
+        for &e in &route[(t - recent) * KX..] { uses[e as usize] += 1; }
+        for e in 0..EXPERTS { c.heat[lay + e] = c.heat[lay + e] * keep + (1.0 - keep) * uses[e] as f32 / recent as f32; if count(e) > 0 { c.last[lay + e] = c.pass; } }
         if self.last_chunk {
             // What comes next resembles the end of the prompt more than its average.
             let d = 1.0 - 1.0 / 300.0f32;
