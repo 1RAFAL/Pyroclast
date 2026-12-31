@@ -563,7 +563,7 @@ impl Engine {
         let extra = besides(LONG_CHUNK, 0).saturating_sub(besides(opt.chunk, 0));
         let mut long = !opt.chunk_asked && opt.chunk == USUAL_CHUNK && LONG_CHUNK > USUAL_CHUNK && opt.slots == 1 && opt.kv_spill == 0 && buffers(LONG_CHUNK) <= long_room(arena_len);
         if let Some(ram) = &mut opt.ram {
-            long &= if SSD_CHUNK >= USUAL_CHUNK { extra <= *ram / 100 } else { *ram >= besides(opt.chunk, opt.checkpoints) + opt.kv_spill + m.places().at(m.all()) + extra };
+            long &= if SSD_CHUNK >= USUAL_CHUNK { extra <= *ram / 50 } else { *ram >= besides(opt.chunk, opt.checkpoints) + opt.kv_spill + m.places().at(m.all()) + extra };
             if long { *ram -= extra; }
         }
         // Experts take most of the RAM. If it is short, some live in VRAM alone; the smaller the buffers of a prompt, the more can.
