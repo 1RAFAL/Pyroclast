@@ -25,7 +25,7 @@ fn model_details(sh: &Shared) -> String {
     let input = if sh.sees.load(SeqCst) { "[\"text\",\"image\"]" } else { "[\"text\"]" };
     format!("{{\"id\":{},\"object\":\"model\",\"created\":0,\"owned_by\":\"pyroclast\",\"context_length\":{ctx},\"max_model_len\":{ctx},\"meta\":{{\"n_ctx\":{ctx}}},\"architecture\":{{\"input_modalities\":{input},\"output_modalities\":[\"text\"]}}}}", q(model(sh).0))
 }
-const KINDS: [(Family, &str); 5] = [(Family::Tekken, "nemochonk"), (Family::Qwen, "qwen4"), (Family::Muse, "muse"), (Family::DeepSeek, "deepseek"), (Family::Gemma, "gemma")];
+const KINDS: [(Family, &str); 6] = [(Family::Tekken, "nemochonk"), (Family::Qwen, "qwen4"), (Family::Muse, "muse"), (Family::DeepSeek, "deepseek"), (Family::Gemma, "gemma"), (Family::Hy4, "hy4")];
 fn kind(f: Family) -> usize { KINDS.iter().position(|k| k.0 == f).unwrap() }
 const MAX_BODY: usize = 256 << 20;
 const MAX_CONNECTIONS: usize = 64;
@@ -489,6 +489,7 @@ impl Talk {
             Family::Muse => Answer::muse(&job.start, stops, job.one_call, tools, schemas, crate::muse::chat::within(&job.ids)),
             Family::DeepSeek => Answer::deepseek(&job.start, stops, job.one_call, tools, schemas, job.ids.last() == Some(&tk.c.think)),
             Family::Gemma => Answer::gemma(&job.start, stops, job.one_call, tools, schemas, job.begun.contains(&tk.c.think)),
+            Family::Hy4 => Answer::hy4(&job.start, stops, job.one_call, tools, schemas, within_thought(&job.ids, &job.begun, tk)),
             Family::Tekken => Answer::new(&job.start, stops, job.one_call, tools),
         };
         Talk { pace: Pace::new(progress, Instant::now()), a, muse: tk.family == Family::Muse, slot: None, cached, swapped, pictures: job.seen, read_ms, n: 0, over: false, first: Instant::now(), thinking: within_thought(&job.ids, &job.begun, tk), thought: 0, out: vec![], wrote: std::mem::take(&mut job.begun), said: Default::default(), job }

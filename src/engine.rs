@@ -43,6 +43,7 @@ const DETOURS: usize = 4; // of those, how many may go to places in RAM where th
 const BELT: usize = 4; // batches of swaps on their way at once where many experts are missing
 const REFILL: usize = 64; // experts per batch that go back to VRAM after a prompt
 const CPU_TASKS: usize = 24576; // routed pairs the CPU may take per layer pass
+const LAT: usize = if LAT_F32 { 4 } else { 2 }; // bytes per number of what the processor's experts get of a prompt
 const LENT: usize = 1 << 24; // slot numbers from here on lie in the buffers of a prompt, see `lent`
 
 // ---------------------------------------------------------------- kernel arguments (same layout as in kernels/)
@@ -63,6 +64,7 @@ const LENT: usize = 1 << 24; // slot numbers from here on lie in the buffers of 
 macro_rules! kernels { ($($n:ident)*) => { #[derive(Clone, Copy)] struct Kernels { $($n: Kernel,)* } impl Kernels { fn new(m: &Module) -> Kernels { Kernels { $($n: m.get(stringify!($n)),)* } } } } }
 
 // After `|` those that only some builds of a model's kernels have.
+#[allow(unused_macros)]
 macro_rules! batch_kernels { ($($n:ident)* $(| $($o:ident)*)? $(; $a:ident = $k:expr)?) => { #[derive(Clone, Copy)] struct Batched { $($n: [Kernel; VT],)* $($a: [Kernel; VT],)? $($($o: Option<[Kernel; VT]>,)*)? } impl Batched { fn new(m: &Module) -> Batched { let get = |n: &str| std::array::from_fn(|i| m.get(&format!("{n}_t{}", i + 1))); Batched { $($n: get(stringify!($n)),)* $($a: get($k),)? $($($o: m.find(concat!(stringify!($o), "_t1")).map(|_| get(stringify!($o))),)*)? } } } } }
 
 
@@ -138,7 +140,7 @@ fn sound(v: &[u8]) -> bool { v.chunks(4096).all(|c| !c.chunks_exact(4).fold(fals
 fn draw_mode(sp: &Sampling) -> i32 { if sp.temp <= 0.0 { 1 } else if sp.top_p >= 1.0 && sp.top_k <= 0 { 2 } else { 0 } }
 /// If slots have classes, a prompt's staging ring cannot borrow any slot: the ones beyond `PARTS` get so many bytes beside the buffers
 /// of a chunk of `t` tokens.
-fn lent(sizes: &Sizes, t: usize) -> usize { if sizes.classes() == 1 { 0 } else { ((t / 128).clamp(PARTS, MAX_PARTS) - PARTS) * STAGE * sizes.large() } }
+fn lent(sizes: &Sizes, t: usize) -> usize { if sizes.classes() == 1 { 0 } else { ((t / RING_DIV).clamp(PARTS, MAX_PARTS) - PARTS) * STAGE * sizes.large() } }
 /// Who moves in for whom: the hottest of `want` for the coldest of `have` of the same class. Both are sorted.
 fn pairs(want: Vec<(f32, usize)>, have: Vec<(f32, usize)>, sizes: &Sizes, class: impl Fn(usize) -> u8) -> Vec<((f32, usize), (f32, usize))> {
     let mut of: Vec<VecDeque<(f32, usize)>> = vec![VecDeque::new(); sizes.classes()];
@@ -254,7 +256,7 @@ impl Parked {
     fn bytes(&self) -> usize { self.kv.len() + self.state.len() * (1 + self.marks.len()) }
 }
 
-const ROWS: usize = 8; // most tokens drawn in one launch; VT or more
+const ROWS: usize = 16; // most tokens drawn in one launch; VT or more
 const PENALIZED: usize = 1 << 16; // most tokens the penalties can cover
 /// What the penalties count. Control tokens are exempt: an answer must be able to end.
 pub(crate) struct Repeats { p: Penalty, usual: std::ops::Range<u32>, text: Vec<u32>, near: HashMap<u32, u32>, said: HashMap<u32, u32> }
@@ -518,7 +520,7 @@ pub const USUAL_CHUNK: usize = 16384;
 /// How much of the arena the buffers of a long chunk may take together with the chat.
 fn long_room(arena: usize) -> usize { arena / 10 * 7 }
 /// Bytes of RAM besides the model and parked chats, for chunks of `c` tokens and so many checkpoints.
-pub fn besides(c: usize, marks: usize) -> usize { c * (KX * 17 + XI * 6 + XO * 4) + CPU_TASKS * XO * 4 + marks * STATE + (512 << 20) }
+pub fn besides(c: usize, marks: usize) -> usize { c * (KX * 17 + XI * (4 + LAT) + XO * 4) + CPU_TASKS * XO * 4 + marks * STATE + (512 << 20) }
 
 impl Engine {
     /// `load` loads the experts, see `Model::load_experts`.
@@ -528,7 +530,7 @@ impl Engine {
         let (k, kt) = (Kernels::new(&module), Batched::new(&module));
         let (main, copy) = (Stream::new(), Stream::new());
         let mut v = Vram::new();
-        let zero = Scratch::fixed(&mut v);
+        let zero = Scratch::fixed(&mut v, &m);
         let sc = zero.sized(&mut |n| v.get(n), VT, opt.ctx.min(m.ctx));
         main.zero(sc.hist, ABATCH * 2048 * 4); main.zero(sc.token, 256);
         if VOCAB < LOGITS { // rows past the vocabulary stay impossible
@@ -693,7 +695,7 @@ impl Engine {
             own, habit, fault: None, sizes, lent: 0, k, kt, sk, states, small: sc, look: Lookup::default(), pace: PACE, rest: 0, refused: None, trust: std::array::from_fn(|_| std::array::from_fn(|b| 0.1 + 0.08 * b as f32)), last_h: 0, last_n: 0, last_chunk: false, pairs: 0, main, copy, ferry: Ferry::new(), sc, arena, arena_len, kv_end: arena + arena_len as Ptr, kvb, kvkvb, kv_layer, kv_stage, kv_idxb, stage: 0, win_base: if plan.win > 0 { arena + arena_len as Ptr - (plan.win * kvkvb) as Ptr } else { 0 }, win: plan.win, win_mask: plan.win_mask, first: 0, spill_host, spill_dev, spill_blocks: plan.spill_blocks, spill_src: Relay::new(), spill_dst: Relay::new(), spill_copy: Stream::new(), stage_bufs: [0; 2], stage_ready: [Relay::new(), Relay::new()], stage_free: [Relay::new(), Relay::new()], table, n_slots, state, ring: 0, tokens: vec![], marks: vec![], spare: vec![], parked: vec![], passing: 0, chats: std::iter::once((0, Own::default())).chain(more).zip(shown).map(|((s, o), h)| Chat::new(s, o, kv_top, h)).collect(), cur: 0, ids_at: 0, pays: std::array::from_fn(Pays::new), pause: None, lead: None, splits: vec![], ending: false, clock: 0, cancel: Arc::new(AtomicBool::new(false)), progress: None, progress_cache: 0,
             svc, pool: Pool::new(opt.threads), mails: co((MOE + 1) * VT * MAIL) as _, share: None, replies: co((MOE + 1) * VT * XO * 4) as _, reply_flags: co((MOE + 1) * 64) as _, outs: co(8192) as _,
             step: 0, ev: (0..8).map(|_| Event::new()).collect(), part_done: (0..MAX_PARTS).map(|_| Relay::new()).collect(), belt: vec![], lanes: vec![], leaving: VecDeque::new(), refill: VecDeque::new(), refill_ev: vec![], eager: false, part_ready: (0..MAX_PARTS).map(|_| Relay::new()).collect(), early: vec![], turn: 0, from_ssd: FromSsd { read: vec![0; ALL], ..Default::default() }, coming: vec![], ahead_ready: Relay::new(), ahead_done: Relay::new(), back: Stream::new(), lat_ready: Event::new(), lat_copied: Event::new(),
-            h_ids: co(c.max(64) * 4) as _, h_route: co(c * KX * 4) as _, h_wts: co(c * KX * 4) as _, h_lat: co(c * XI * 2) as _, h_on: co(c * KX) as _, h_cpu: co(c * XO * 4) as _,
+            h_ids: co(c.max(64) * 4) as _, h_route: co(c * KX * 4) as _, h_wts: co(c * KX * 4) as _, h_lat: co(c * XI * LAT) as _, h_on: co(c * KX) as _, h_cpu: co(c * XO * 4) as _,
             h_groups: co(1 << 20) as _, h_tasks: co(c * KX * 4 + 4096) as _, h_table: co(ALL * 4) as _, flag: co(4096) as _, flag_seq: 0,
             h_adjust: std::ptr::null_mut(), adjust: [0; VT], usual: 0..VOCAB as u32, pictures: vec![], eyes: None, placed: (0, 0, 0),
             cpu_part: vec![0.0; CPU_TASKS * XO], cpu_lat: vec![0.0; c * XI], longest_chunk: c, opt, pcie: 0.0, ram: 0.0, sent: AtomicU64::new(0), came: AtomicU64::new(0), times: [0.0; 6], near: Near::new(&m, c), m: Arc::new(m),
@@ -1256,7 +1258,7 @@ impl Engine {
     /// Queues one pass over `n` consecutive tokens (1 to `widest`), whose ids are at `ids` (GPU or page-locked memory), from
     /// position `pos` on. The weights are read once for all of them. With `sample`, draws the successor of every token.
     fn pass(&mut self, ids: Ptr, pos: usize, n: usize, sample: Option<(&Sampling, &[f32])>, want_logits: bool) {
-        let (m, s, sc, step) = (self.m.clone(), self.main, &self.sc, self.step);
+        let (m, s, sc, step) = (self.m.clone(), self.main, self.sc, self.step);
         self.svc.target.store(seq_of(self.step + 1, 0), Release); // the GPU may start before all is queued, and then needs answers
         self.graph(ids, pos, n, None);
         let lg = self.logits_at(step, n, 0);
@@ -1325,7 +1327,7 @@ impl Engine {
         let write = |e: &mut Engine, harm: usize| -> Result<(Vec<u32>, Option<&'static str>, usize), String> {
             if harm == 0 { e.reset(); }
             e.prepare(ids)?;
-            if harm == 1 { let bad = vec![f32::NAN; STATE / 4]; e.main.copy_h2d(e.state[e.ring], bad.as_ptr() as _, STATE); e.main.sync(); }
+            if harm == 1 { e.poison(); }
             if harm == 2 { e.svc.lost.store(true, Release); }
             let mut out = vec![];
             e.generate(*ids.last().unwrap(), N, &sp, None, &mut |t| { out.push(t); true });
@@ -2538,8 +2540,8 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
     fn lat_to_ram(&self, t: usize) {
         self.main.record(self.lat_ready);
         self.back.wait_event(self.lat_ready);
-        self.back.copy_d2h(self.h_lat as *mut u8, self.sc.lat, t * XI * 2);
-        self.came.fetch_add((t * XI * 2) as u64, Relaxed);
+        self.back.copy_d2h(self.h_lat as *mut u8, self.sc.lat, t * XI * LAT);
+        self.came.fetch_add((t * XI * LAT) as u64, Relaxed);
         self.back.record(self.lat_copied);
     }
 
@@ -2570,7 +2572,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
             // at most an eighth of the experts in VRAM, and no more than a layer streams
             let streamed = self.missing().saturating_sub(self.svc.cache.lock().unwrap().0.ahead.len());
             let most = if self.sizes.classes() == 1 { self.loose() / (8 * STAGE) } else { MAX_PARTS };
-            self.ring_of((t / 128).min(most).min(streamed.div_ceil(STAGE)).clamp(PARTS, MAX_PARTS));
+            self.ring_of((t / RING_DIV).min(most).min(streamed.div_ceil(STAGE)).clamp(PARTS, MAX_PARTS));
             if self.svc.cache.lock().unwrap().0.slots.contains(&-1) { self.fill(); }
             self.last_chunk = at + t == ids.len();
             self.early.clear();
@@ -2621,7 +2623,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
     fn floor(&self) -> Ptr { self.arena + (self.arena_len - (self.others() + self.chats[self.cur].held) * self.kvb) as Ptr }
     /// Makes room for `t` more positions and for the buffers to read them with.
     fn prompt_room(&mut self, t: usize) {
-        let c = t.next_multiple_of(SUB).min(self.longest_chunk);
+        let c = prompt_c(t, self.longest_chunk);
         let (pos, size) = (self.tokens.len() + t, self.small.size(c));
         self.main.sync();
         let blocks = pos.div_ceil(KV_POS).max(1);
@@ -2785,7 +2787,11 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         self.lat_copied.wait();
         self.pool.run(t.div_ceil(64), &|j| unsafe {
             let (a, b) = (j * 64, ((j + 1) * 64).min(t));
-            cpu::half_to_f32((hl as *const u16).add(a * XI), (cl as *mut f32).add(a * XI), (b - a) * XI);
+            if LAT_F32 {
+                std::ptr::copy_nonoverlapping((hl as *const f32).add(a * XI), (cl as *mut f32).add(a * XI), (b - a) * XI);
+            } else {
+                cpu::half_to_f32((hl as *const u16).add(a * XI), (cl as *mut f32).add(a * XI), (b - a) * XI);
+            }
         });
         self.pool.run(cold.len(), &|j| unsafe {
             thread_local! { static TMP: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) }; }
@@ -3452,7 +3458,8 @@ mod tests {
         assert_eq!(p.len(), 3);
         for (w, h) in &p { assert_eq!(class[w.1], s.class(h.1)); }
         assert!(p[0].1.1 < p[1].1.1); // the hottest gets the coldest
-        assert_eq!((lent(&s, 100), lent(&s, 1 << 20)), (0, (MAX_PARTS - PARTS) * STAGE * 8192));
+        let first = ((100 / RING_DIV).clamp(PARTS, MAX_PARTS) - PARTS) * STAGE * 8192;
+        assert_eq!((lent(&s, 100), lent(&s, 1 << 20)), (first, (MAX_PARTS - PARTS) * STAGE * 8192));
     }
     #[test] fn the_lowest_come_first() {
         let of = |n: usize| { let mut v: Vec<(f32, u32)> = (0..1000u32).map(|i| ((i * 37 % 101) as f32 - 1.0, i)).collect(); lowest(&mut v, n); v };

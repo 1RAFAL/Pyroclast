@@ -235,7 +235,11 @@ mod tests {
             unsafe { expert(e.as_ptr(), kind, &xs.iter().map(|x| x.as_ptr()).collect::<Vec<_>>(), &many.iter_mut().map(|y| y.as_mut_ptr()).collect::<Vec<_>>(), &mut vec![]) };
             for (x, y) in xs.iter().zip(&many) {
                 let row = |w: &[f64], r: usize| (0..H).map(|i| w[r * H + i] * x[i] as f64).sum::<f64>();
-                let mid: Vec<f64> = (0..M).map(|r| { let g = row(&want[0], r); super::super::experts::act(g) * row(&want[1], r) }).collect();
+                let mid: Vec<f64> = (0..M).map(|r| {
+                    let (mut g, mut u) = (row(&want[0], r), row(&want[1], r));
+                    if super::super::sizes::CLAMP { g = g.min(10.0); u = u.clamp(-10.0, 10.0); }
+                    super::super::experts::act(g) * u
+                }).collect();
                 let out: Vec<f64> = (0..H).map(|r| (0..M).map(|i| want[2][r * M + i] * mid[i]).sum()).collect();
                 let top = out.iter().fold(0f64, |a, b| a.max(b.abs()));
                 let (mut m, mut one) = (vec![0f32; M], vec![0f32; H]);

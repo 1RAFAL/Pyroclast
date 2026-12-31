@@ -86,6 +86,8 @@ const HINT: usize = if NEXT { 12288 } else { 0 }; // where in a mail the guess a
 const SSD_CHUNK: usize = 8192; // the longest chunk of a prompt if some experts stay on the SSD
 const LONG_CHUNK: usize = 32768; // of a long prompt, if there is room: reads faster
 const MAX_PARTS: usize = if NEXT { 20 } else { PARTS }; // of the staging ring while a prompt is read: few experts are missing per layer of the 35B, more parts only take slots away
+const RING_DIV: usize = 128; // tokens per extra staging-ring part, see `lent`
+fn prompt_c(t: usize, chunk: usize) -> usize { t.next_multiple_of(SUB).min(chunk) }
 const ABATCH: usize = 128; // prompt tokens per attention batch
 const FA_SPLIT: u32 = 8; // parts of the keys of a prompt token, each its own workgroups; kernels know this number too
 const N_FLASH: u32 = 2 * NA.div_ceil(16) * FA_SPLIT; // a workgroup takes up to eight query heads of one key head
@@ -130,6 +132,7 @@ const CONV: usize = GCONV * 3 * 4;
 const SSM: usize = HV * 128 * 128 * 4;
 const PAST: usize = GDNS * (CONV + SSM); // where the nine tokens the n-gram convolution looks back on begin
 const STATE: usize = PAST + 9 * WIDE * 4;
+const LAT_F32: bool = false;
 
 #[repr(C)] #[derive(Clone, Copy)] struct Mul { w: Ptr, s: Ptr, x: Ptr, y: Ptr, rows: i32, scale: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct MulK { w: Ptr, x: Ptr, y: Ptr, rows: i32, n: i32, fmt: i32 }
@@ -1945,7 +1948,7 @@ impl Own { fn new(v: &mut Vram) -> Own { Own { dkv: v.get((KV_POS + SEEN) * 1024
 
 impl Scratch {
     /// The buffers whose size is always the same.
-    fn fixed(v: &mut Vram) -> Scratch {
+    fn fixed(v: &mut Vram, _m: &Model) -> Scratch {
         Scratch {
             route: v.get(2048), sy: v.get(VT * XM * 4), ey: v.get(VT * KX * XM * 4), sg: v.get(256), hist: v.get(ABATCH * 2048 * 4), meta: v.get(ABATCH * 16), cnt: v.get(ABATCH * 1024),
             red: v.get(VT * 2048), vocab: v.get(VT * LOGITS * 4), token: v.get(256), past: v.get((1 << 20) * 4 + 4096), place: v.get((LONG_CHUNK + 8) * 8),
@@ -2545,6 +2548,12 @@ impl Engine {
     }
     /// Tokens of a chunk from position `now` on, at most `t`: only Gemma must not cut a picture.
     fn uncut(&self, _: usize, t: usize) -> usize { t }
+    /// For checks: makes the chat's state hold no numbers, so that the next pass has none.
+    fn poison(&mut self) {
+        let bad = vec![f32::NAN; STATE / 4];
+        self.main.copy_h2d(self.state[self.ring], bad.as_ptr() as _, STATE);
+        self.main.sync();
+    }
     /// After a chunk of the prompt: the draft head sees its last pairs, as far as it looks back. Only their keys and values count.
     fn prompt_pairs(&mut self, ids: &[u32], at: usize, t: usize) {
         let m = self.m.clone();

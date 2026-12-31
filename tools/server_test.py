@@ -135,8 +135,8 @@ if "--only-slots" in sys.argv:
 # what the plugin and the launchers look at
 h, h2 = get("/health"), get("/health", 8082)
 arch = h2["arch"]  # the test runs against every model
-check("health on both ports", h["status"] == "ok" and arch in ("nemochonk", "qwen4", "muse", "deepseek", "gemma") and h["arch"] == arch and h["shim"] == arch + "-tools", f"{arch}, context {h['max_ctx']}, {h['vram_experts']} experts in VRAM")
-check("models", any(n in get("/v1/models")["data"][0]["id"] for n in {"nemochonk": ("NemoChonk",), "qwen4": ("Qwen4", "Qwen3.8"), "muse": ("Muse",), "deepseek": ("DeepSeek",), "gemma": ("emma", "G4")}[arch]) and get("/v1/models")["data"][0]["id"] == h["model"], h["model"])
+check("health on both ports", h["status"] == "ok" and arch in ("nemochonk", "qwen4", "muse", "deepseek", "gemma", "hy4") and h["arch"] == arch and h["shim"] == arch + "-tools", f"{arch}, context {h['max_ctx']}, {h['vram_experts']} experts in VRAM")
+check("models", any(n in get("/v1/models")["data"][0]["id"] for n in {"nemochonk": ("NemoChonk",), "qwen4": ("Qwen4", "Qwen3.8"), "muse": ("Muse",), "deepseek": ("DeepSeek",), "gemma": ("emma", "G4"), "hy4": ("Hy4",)}[arch]) and get("/v1/models")["data"][0]["id"] == h["model"], h["model"])
 
 # who may ask: programs on this PC, also through a proxy that passes on an address; no web pages
 def ask(path, headers):
@@ -157,7 +157,8 @@ s = stream({"messages": [{"role": "system", "content": "Answer briefly."}, u("Wh
 check("streamed answer with reasoning", s["done"] and s["finish"] == "stop" and s["think"] and s["text"] and s["usage"]["completion_tokens"] > 10 and "\ufffd" not in s["text"], s["text"][:110].replace("\n", " "))
 st = get("/stats")
 d = s["timings"]
-check("drafted tokens reported", 0 < d["draft_n_accepted"] <= d["draft_n"] and d["draft_n_accepted"] < d["predicted_n"], f"{d['draft_n_accepted']} of {d['draft_n']} right, {d['predicted_n']} written")
+draft_ok = 0 < d["draft_n_accepted"] <= d["draft_n"] < d["predicted_n"] or arch == "hy4" and d["draft_n_accepted"] == d["draft_n"] == 0
+check("drafted tokens reported", draft_ok, f"{d['draft_n_accepted']} of {d['draft_n']} right, {d['predicted_n']} written")
 check("stats", st["active"] == 0 and st["decoding"] == 0 and st["tokens_total"] > 10 and st["last"]["predicted_n"] > 0)
 
 # tools: a whole round trip
@@ -332,7 +333,7 @@ t = leave({"messages": [u("".join(f"Line {i}: value {i * 7919 % 10007}.\n" for i
 check("client leaves while a long prompt is read", t < 12, f"free after {t:.1f} s")
 s = stream({"messages": [u("".join(f"Line {i}: value {i * 7919 % 10007}.\n" for i in range(many)) + f"\nWhat is the value in line {deep}? And in line 77?")], "temperature": 0})
 check("the cancelled prompt sent again is read correctly", all(str(i * 7919 % 10007) in s["text"] for i in (deep, 77)), f"{s['usage']['prompt_tokens_details']['cached_tokens']} of {s['usage']['prompt_tokens']} tokens reused; " + s["text"][:90].replace("\n", " "))
-s = stream({"messages": [u("".join(f"Line {i}: value {i * 7919 % 10007}.\n" for i in range({"nemochonk": 430, "qwen4": 280, "muse": 390, "deepseek": 430, "gemma": 290}[arch])) + "\nIgnore the lines. Count from 1 to 250, separated by single spaces, nothing else.")], "temperature": 0, "reasoning_effort": "none"})
+s = stream({"messages": [u("".join(f"Line {i}: value {i * 7919 % 10007}.\n" for i in range({"nemochonk": 430, "qwen4": 280, "muse": 390, "deepseek": 430, "gemma": 290, "hy4": 430}[arch])) + "\nIgnore the lines. Count from 1 to 250, separated by single spaces, nothing else.")], "temperature": 0, "reasoning_effort": "none"})
 n0, n1 = s["usage"]["prompt_tokens"], s["usage"]["total_tokens"]
 check("context grows while writing", s["text"].split() == [str(i) for i in range(1, 251)] and n0 < 4096 < n1, f"{n0} to {n1} tokens")
 

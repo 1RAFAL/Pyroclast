@@ -152,8 +152,11 @@ fn hip_library_in(dir: &Path) -> Option<PathBuf> {
 }
 
 /// (chip, NemoChonk's kernels, Qwen4's, probe kernels, Qwen4's for 4-bit files, Muse's, Qwen4's for files with NVFP4 experts, Qwen4's for
-/// 3-bit files, Qwen4's for files with experts in i-quants, Qwen4's for files with mixed experts, DeepSeek's, and so on as the functions of `Gpu` say), one entry per chip build.rs compiled for.
-type Code = (&'static str, &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8]);
+/// 3-bit files, Qwen4's for files with experts in i-quants, Qwen4's for files with mixed experts, DeepSeek's, Qwen4's for Flash-Next,
+/// Qwen4's for any format, NemoChonk's for any format, NemoChonk's for files with experts in i-quants, Qwen3.8-Flash-Next in any of the
+/// common formats, DeepSeek's for mixed formats, NemoChonk's for mixed i-quant files, Gemma's, Gemma's for 26B-A4B, their draft models',
+/// Hy4's), one entry per chip build.rs compiled for.
+type Code = (&'static str, &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8]);
 static CODES: &[Code] = include!(concat!(env!("OUT_DIR"), "/codes.rs"));
 
 /// `siblings`: how many graphics units HIP sees, with this one.
@@ -212,6 +215,8 @@ impl Gpu {
     pub fn gemmax(&self) -> &'static [u8] { self.codes().unwrap().19 }
     /// and their draft models'
     pub fn gemmad(&self, experts: bool) -> &'static [u8] { let c = self.codes().unwrap(); if experts { c.21 } else { c.20 } }
+    /// Hy4.1-flash
+    pub fn hy4(&self) -> &'static [u8] { self.codes().unwrap().22 }
     pub fn probe(&self) -> &'static [u8] { self.codes().unwrap().3 }
 }
 /// The card to use: the wanted one, else the largest supported one, graphics inside a processor last.

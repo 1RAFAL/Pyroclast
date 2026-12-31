@@ -35,6 +35,16 @@ unsafe fn act8(x: __m256) -> __m256 {
 pub unsafe fn glu(g: *const f32, u: *const f32, out: *mut f32, n: usize) {
     for i in (0..n).step_by(8) { _mm256_storeu_ps(out.add(i), _mm256_mul_ps(act8(_mm256_loadu_ps(g.add(i))), _mm256_loadu_ps(u.add(i)))); }
 }
+/// The same with Hy4's routed-expert clamps: gate = min(gate, 10), up = clamp(up, -10, 10).
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn glu_clamp(g: *const f32, u: *const f32, out: *mut f32, n: usize) {
+    let s = |v: f32| _mm256_set1_ps(v);
+    for i in (0..n).step_by(8) {
+        let g = _mm256_min_ps(_mm256_loadu_ps(g.add(i)), s(10.0));
+        let u = _mm256_max_ps(_mm256_min_ps(_mm256_loadu_ps(u.add(i)), s(10.0)), s(-10.0));
+        _mm256_storeu_ps(out.add(i), _mm256_mul_ps(over8(g, g), u));
+    }
+}
 /// Eight weights, not yet scaled.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
