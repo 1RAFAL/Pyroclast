@@ -235,8 +235,8 @@ function burn(dt) {
 }
 
 /// The last minute as two curves that move on by themselves, reading and writing, each with a scale of its own. They run a little late, so
-/// that the next number is always there before it is needed. How fast a prompt was read is only known when that is done: until then a low
-/// mark says that it is being read, then the curve grows out of it.
+/// that the next number is always there before it is needed. How fast a prompt is read is known after a second, or when that is done if it
+/// takes less: until then a low mark says that it is being read, then the curve grows out of it.
 const PASTS = [
   { id: "read-past", at: 2, step: 500, line: "#4fa3e0", fill: ["rgb(79 163 224 / .24)", "rgb(79 163 224 / 0)"], mark: "#2f6590", what: "reading" },
   { id: "write-past", at: 3, step: 50, line: "#ffa04d", fill: ["rgb(255 160 77 / .26)", "rgb(255 160 77 / 0)"], what: "writing" }];
