@@ -41,8 +41,13 @@ template <int FMT> DEV Operand whole_numbers(const u32x4* v, u32x2 e, int h, int
         f16 off;
         if constexpr (FMT == Q8T) { c = v[h][k] ^ 0x80808080u; off = (f16)1152; }
         else { c = kq_codes<BITS_OF<FMT>>(v[0][k], e.x, e.y, k, h != 0); off = FMT != K6T ? (f16)1032 : (f16)1056; }
-        p[2 * i] = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0x64646464u, c, 0x04010400u)) - off;
-        p[2 * i + 1] = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0x64646464u, c, 0x04030402u)) - off;
+        if constexpr (FMT == K4T) {
+            p[2 * i] = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0u, c, 0x04010400u));
+            p[2 * i + 1] = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0u, c, 0x04030402u));
+        } else {
+            p[2 * i] = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0x64646464u, c, 0x04010400u)) - off;
+            p[2 * i + 1] = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0x64646464u, c, 0x04030402u)) - off;
+        }
     }
     return __builtin_bit_cast(Operand, p);
 }
@@ -107,10 +112,10 @@ template <int FMT, class S> DEV void mul16(const MulArgs& a, typename S::Parts& 
                 acc[q] += mmul_led(now.x[1], w1, none) * k.a1;
             } else {
                 u = mmul_led(now.x[1], w1, u);
-                if constexpr (FMT == K4T) {                // weight = a q - c = a (q - 8) - (c - 8 a)
+                if constexpr (FMT == K4T) {                // subnormal f16 weight = q * 2^-24, exact in f32
                     const KScale k = kq_scale<4>(now.sc[q], now.sup[q]);
-                    acc[q] += u * k.a0;
-                    acc[q] -= now.sx * (k.c0 - 8.0f * k.a0);
+                    acc[q] += u * (k.a0 * 16777216.0f);
+                    acc[q] -= now.sx * k.c0;
                 } else acc[q] += u * (f32)__builtin_bit_cast(f16, (u16)now.sc[q]);
             }
         }
@@ -145,7 +150,7 @@ typedef Shape<4, 1, 2, 3> InQ8;                            // 128 lanes, 32 rows
 typedef Shape<8, 1, 4, 2> InDown;                          // 256 lanes, 64 rows
 typedef InDown InPair;
 #else
-typedef Shape<16, 1, 2, 1> InDown;                         // 512 lanes, 32 rows; 3 parts
+typedef Shape<16, 1, 2, 2> InDown;                         // 512 lanes, 32 rows; 3 parts
 typedef Shape<16, 1, 4, 1> InPair;                         // 512 lanes, 64 rows
 #endif
 typedef Shape<4, 2, 4, 1> InHead;                          // 256 lanes, 128 rows
