@@ -42,8 +42,8 @@ the ID prefixes in retrieval case R4.
 
 | file | Windows | Linux |
 | --- | --- | --- |
-| `build.rs` | `lib\llvm\bin\clang++.exe` under `..\rocm-10.2` | `llvm/bin/clang++` or `lib/llvm/bin/clang++` under `PYROCLAST_ROCM`, `../rocm`, or `/opt/rocm`; bitcode found in the SDK layout |
-| `src/hip.rs` | `LoadLibraryExW("amdhip64_7.dll")` | `dlopen("libamdhip64.so")` from `PYROCLAST_ROCM`, `../rocm`, or `/opt/rocm`; `PYROCLAST_HIP` points at the library file |
+| `build.rs` | `lib\llvm\bin\clang++.exe` under `..\rocm-10.2` | `llvm/bin/clang++` or `lib/llvm/bin/clang++` under `PYROCLAST_ROCM`, `../rocm`, what `ROCM_PATH` or `HIP_PATH` name, or `/opt/rocm`, or the compiler in `HIPCXX`; bitcode found in the SDK layout |
+| `src/hip.rs` | `LoadLibraryExW("amdhip64_7.dll")` | `dlopen` of `libamdhip64.so.7` from `PYROCLAST_ROCM`, `../rocm`, `/opt/rocm` or the system's own libraries; `PYROCLAST_HIP` points at the library file |
 | `src/cpu.rs` | cores from `GetLogicalProcessorInformationEx`, `SetThreadAffinityMask` / `SetThreadPriority` | cores from sysfs, `sched_setaffinity` and `setpriority` |
 | `src/gguf.rs` | `seek_read`, `FILE_FLAG_NO_BUFFERING` | `FileExt::read_at`, `O_DIRECT` (falls back to buffered open where the filesystem refuses it) |
 | `src/mem.rs` | `VirtualAlloc` / `VirtualFree` | `mmap(MAP_PRIVATE\|MAP_ANONYMOUS)` / `munmap` |
@@ -73,7 +73,7 @@ cargo build --release                      # or: PYROCLAST_CHIPS=gfx1100 cargo b
 [The page in the browser](USAGE.md#page-in-the-browser) is new in 0.6.1 and **has not been tried on Linux yet**, only compiled. If something looks wrong, please open an issue; `serve` does not need it.
 `./pyroclast.sh start qwen4-4bit` starts a model in the background and opens the page.
 
-`PYROCLAST_ROCM` may be omitted when a `rocm` folder sits beside the repository, the SDK is in `/opt/rocm`, or `HIP_PATH` or `ROCM_PATH` names its folder. Models are
+`PYROCLAST_ROCM` may be omitted when a `rocm` folder sits beside the repository, the SDK is in `/opt/rocm`, or `HIP_PATH` or `ROCM_PATH` names its folder. [More variables for the build](DEVELOPMENT.md). Models are
 found in `../models/` as on Windows (see the README), and the same command-line options apply.
 
 ## Installing from AUR (for Arch Linux)

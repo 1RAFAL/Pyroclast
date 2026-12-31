@@ -46,7 +46,7 @@ The server answers at `http://127.0.0.1:8083/v1`.
   ```
 - **Health:** Docker asks `/health` every 30 seconds. While the model loads, for up to 30 minutes, a failure does not count. After that, three failures in a row make the container `unhealthy`. Docker only shows this; it does not restart the container for it.
 - **Rights:** the container has no Linux capabilities, cannot get new rights, and can write only to `/tmp`, which is in RAM, and to its notes. The model folder is read-only.
-- **Tested** in version 0.6.5 on an RX 7900 XTX with Arch Linux as the host, with NemoChonk. The health check, pictures and the network of its own came later and **have not been tried in Docker yet**. Reports are welcome.
+- **Tested** in version 0.6.5 on an RX 7900 XTX with Arch Linux as the host, with NemoChonk. The health check, pictures and the network of its own came later; they work for [a user](https://github.com/AlienTekOrigin/Pyroclast/issues/143) with 0.7.1. Reports are welcome.
 - **Not covered:** the page in the browser, `pyroclast ui`, its saved chats and settings.
 
 ## Pictures

@@ -268,11 +268,15 @@ pub fn init(want: Option<usize>) -> Result<(), String> {
     };
     #[cfg(not(windows))]
     let m = {
-        let lib = if let Ok(p) = std::env::var("PYROCLAST_HIP") { PathBuf::from(p) }
-            else { match rocm_dir().and_then(|d| hip_library_in(&d)) { Some(p) => p, None => PathBuf::from("libamdhip64.so") } };
-        let c = CString::new(lib.to_string_lossy().into_owned()).unwrap();
-        // RTLD_NOW: everything resolved up front; $ORIGIN lets the runtime find the libraries beside it.
-        let m = unsafe { dlopen(c.as_ptr(), RTLD_NOW) };
+        let open = |lib: &Path| {
+            let c = CString::new(lib.to_string_lossy().into_owned()).unwrap();
+            // RTLD_NOW: everything resolved up front; $ORIGIN lets the runtime find the libraries beside it.
+            unsafe { dlopen(c.as_ptr(), RTLD_NOW) }
+        };
+        let mut lib = std::env::var_os("PYROCLAST_HIP").map(PathBuf::from).or_else(|| hip_library_in(&rocm_dir()?)).unwrap_or("libamdhip64.so.7".into());
+        let mut m = open(&lib);
+        // a distribution has it among its own libraries: the name without a number comes only with the files for developers
+        if m.is_null() && lib == Path::new("libamdhip64.so.7") { lib = "libamdhip64.so".into(); m = open(&lib); }
         if m.is_null() {
             let why = unsafe { dlerror() };
             let why = if why.is_null() { "unknown error".into() } else { unsafe { CStr::from_ptr(why) }.to_string_lossy().into_owned() };
