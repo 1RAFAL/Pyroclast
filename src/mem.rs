@@ -87,12 +87,13 @@ pub fn lock(p: *mut u8, parts: usize, each: usize, spare: usize) -> usize {
 }
 /// Windows counts page-locked RAM twice in what it can promise to all programs, and makes the page file larger for it. With little room on the
 /// drive nothing is left after a large model, and the driver gives up at its next request (error 719). So this waits until some is left again,
-/// and if that does not come, releases pieces from the end. `n` pieces are locked; returns how many stay.
+/// and if that does not come, releases pieces from the end, 4 GiB at most: that is enough where it helps, and everything unlocked is read more slowly.
+/// `n` pieces are locked; returns how many stay.
 fn settled(mut n: usize, each: usize, release: impl Fn(usize), left: impl Fn() -> Option<usize>, patience: std::time::Duration) -> usize {
-    const LEAST: usize = 3 << 30;
+    const LEAST: usize = 1 << 30; // the loader's threads take less; Windows makes the page file larger only when it must, so more hardly ever comes
     let before = n;
     let mut until = std::time::Instant::now() + patience;
-    while n > 0 && left().is_some_and(|l| l < LEAST) {
+    while n > 0 && (before - n) * each < 4 << 30 && left().is_some_and(|l| l < LEAST) {
         if std::time::Instant::now() < until { std::thread::sleep(patience / 80); continue; }
         for _ in 0..((1 << 30) / each).clamp(1, n) { n -= 1; release(n); }
         until = std::time::Instant::now() + patience / 20;
@@ -115,7 +116,8 @@ mod tests {
         };
         assert_eq!(run(100, 5 * G, 0), 100);      // enough from the start
         assert_eq!(run(100, 0, G / 4), 100);      // the page file grows meanwhile
-        assert_eq!(run(100, G, 0), 92);           // it does not: 2 GiB go
+        assert_eq!(run(100, G / 2, 0), 96);       // it does not: 1 GiB goes
+        assert_eq!(settled(100, G / 4, |_| {}, || Some(0), std::time::Duration::ZERO), 84); // nothing helps: 4 GiB, not all
         assert_eq!(run(2, 0, 0), 0);              // nothing more to give
         assert_eq!(settled(7, G, |_| unreachable!(), || None, std::time::Duration::ZERO), 7); // Linux
     }
