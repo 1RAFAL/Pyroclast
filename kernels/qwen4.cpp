@@ -1631,11 +1631,23 @@ KERNEL WG(256) void p_low(PMulArgs a) {
 // once per 64 rows; then the eighths are added. y: [token][eighth][row], FP32.
 #define LOW_SPLIT 8
 struct PLowArgs { const u8* w; const u8* s; const f16* x; f32* part; f16* y; i32 T; f32 scale; };
+// Half of the waves unpack while the others multiply (`gemm_roles`); on RDNA 2, where nobody has measured that, all do both: `squeeze` in graph.rs.
+#if RDNA2
 KERNEL WG(LOW) void p_low1(PLowArgs a) {
     LDS Tile<128, LOW, 64> m;
+#else
+KERNEL WG(LOW * 2) void p_low1(PLowArgs a) {
+    LDS Tile<128, LOW, 32> m[2];
+#endif
     const int t0 = gid() * 128, e = gidy(), k0 = e * (WIDE / LOW_SPLIT);
+    const auto x = [&](int t) { return a.x + (i64)(t0 + t) * WIDE + k0; };
     Acc<4, 4> c;
-    gemm<Q8, 2, LOW / 64, 4, 4, 64>(m, a.w + k0, a.s + k0 / 16, WIDE, 0, LOW, a.T - t0, [&](int t) { return a.x + (i64)(t0 + t) * WIDE + k0; }, c, WIDE / LOW_SPLIT);
+#if RDNA2
+    gemm<Q8, 2, LOW / 64, 4, 4, 64>(m, a.w + k0, a.s + k0 / 16, WIDE, 0, LOW, a.T - t0, x, c, WIDE / LOW_SPLIT);
+#else
+    gemm_roles<Q8, 2, LOW / 64, 4, 4, 32>(m, a.w + k0, a.s + k0 / 16, WIDE, 0, LOW, a.T - t0, x, c, {}, WIDE / LOW_SPLIT);
+    if (multiplies(LOW))
+#endif
     gemm_out(c, [&](int t, int r, f32 v) { if (t0 + t < a.T) a.part[((i64)(t0 + t) * LOW_SPLIT + e) * LOW + r] = v; });
 }
 // The same for a squeeze that the file has as bf16; its factor is a power of two, so it may go in before the eighths are added.

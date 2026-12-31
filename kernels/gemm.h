@@ -553,18 +553,19 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
 // one meanwhile, so that nobody waits for memory (the idea is leisenx111's, #198). Only the first half has results: see `multiplies`.
 DEV bool multiplies(int threads) { return __builtin_amdgcn_readfirstlane(tid()) < threads; }
 template <int FMT, int TW, int NW, int P, int Q, int KS, bool FEW = false, class XRow, class RowAt = SameRow>
-DEV void gemm_roles(Tile<TW * P * 16, NW * Q * 16, KS> (&m)[2], const u8* w, const u8* s, int K, int row0, int rows, int cnt, XRow xrow, Acc<P, Q>& acc, RowAt at_row = {}) {
+DEV void gemm_roles(Tile<TW * P * 16, NW * Q * 16, KS> (&m)[2], const u8* w, const u8* s, int K, int row0, int rows, int cnt, XRow xrow, Acc<P, Q>& acc, RowAt at_row = {}, int len = 0) {
     constexpr int NT = TW * NW * 32;
+    if (!len) len = K;
     const bool mul = multiplies(NT);
     const int l = tid() % NT, wave = l >> 5, t0 = wave_block<TW, NW>(wave) * P * 16, n0 = (wave / TW) * Q * 16;
     gemm_begin(acc, t0, n0);
     if (!mul) gemm_fill<FMT, NT>(m[0], l, w, s, K, row0, rows, cnt, 0, xrow, at_row);
     barrier();
 #pragma unroll 1
-    for (int k0 = 0; k0 < K; k0 += KS) {
+    for (int k0 = 0; k0 < len; k0 += KS) {
         const int at = (k0 / KS) & 1;
         if (mul) gemm_step<FMT, FEW>(m[at], l, t0, n0, cnt, acc);
-        else if (k0 + KS < K) gemm_fill<FMT, NT>(m[at ^ 1], l, w, s, K, row0, rows, cnt, k0 + KS, xrow, at_row);
+        else if (k0 + KS < len) gemm_fill<FMT, NT>(m[at ^ 1], l, w, s, K, row0, rows, cnt, k0 + KS, xrow, at_row);
         barrier();
     }
 }

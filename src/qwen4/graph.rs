@@ -19,6 +19,8 @@ const MAIL: usize = 16384; // bytes per mail
 /// Threads and groups of kernels whose shape follows from the model's sizes; kernels/qwen4.cpp has the same numbers.
 const GH: u32 = (H / 8) as u32; // threads of a group that goes over the whole width
 const G_LOW: u32 = LOW as u32;
+/// Threads of `p_low1`: it has a second half of waves that unpacks, except on RDNA 2.
+fn low1_threads() -> u32 { if hip::gpu().rdna2() { G_LOW } else { 2 * G_LOW } }
 const G_OUT: u32 = (AH * 8) as u32; // that multiplies a matrix with a column for every output of an attention
 const G_JOIN: u32 = (H / 16) as u32; // or two for every value of the width
 const G_X: u32 = (XM / 4) as u32; // or one for every value of an expert's middle
@@ -861,7 +863,7 @@ pub fn low_test(t: usize) -> Result<(), String> {
             let t0 = Instant::now();
             if new {
                 let a = Squeeze { w: dw, s: ds, x: dx, part, y, t: t as i32, scale: 1.0 };
-                s.launch(module.get("p_low1"), (groups(t, 128), LOW_SPLIT as u32), G_LOW, &a);
+                s.launch(module.get("p_low1"), (groups(t, 128), LOW_SPLIT as u32), low1_threads(), &a);
                 s.launch(module.get("p_low2"), (t as u32, 1), G_LOW, &a);
             } else { s.launch(module.get("p_low"), (groups(t, 128), groups(LOW, 64)), 256, &PMul { w: dw, s: ds, x: dx, y, t: t as i32, k: WIDE as i32, n: LOW as i32, stride: LOW as i32, scale: 0.25, rows: 0 }); }
             s.sync();
@@ -2044,7 +2046,8 @@ impl Engine {
     }
     fn squeeze(&self, m: &Mat, t: usize) {
         let a = Squeeze { w: m.w, s: m.s, x: self.sc.xn, part: self.sc.part, y: self.sc.lo, t: t as i32, scale: m.scale };
-        self.main.launch(if m.q8() { self.k.p_low1 } else { self.k.p_lowh1 }, (groups(t, 128), LOW_SPLIT as u32), G_LOW, &a);
+        let (k, th) = if !m.q8() { (self.k.p_lowh1, G_LOW) } else { (self.k.p_low1, low1_threads()) };
+        self.main.launch(k, (groups(t, 128), LOW_SPLIT as u32), th, &a);
         self.main.launch(self.k.p_low2, (t as u32, 1), G_LOW, &a);
     }
     /// Adds an update to the streams of the tokens from `o` on (if there is one: `e.u`), then normalizes them for `next`.
