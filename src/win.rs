@@ -90,7 +90,7 @@ mod imp {
     }
 }
 
-pub use imp::{free_ram, vram_in_use, today, uptime};
+pub use imp::{free_commit, free_ram, vram_in_use, today, uptime};
 
 /// The entry of one card. Windows names adapters like "luid_0x00000000_0x0000d2b1_phys_0". If none fits, the busiest one.
 /// Linux has no adapter LUIDs in sysfs; there the entries are named by PCI address.
