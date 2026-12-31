@@ -1142,9 +1142,11 @@ KERNEL WG(320) void p_attn_mm(AttnArgs a) {
 #pragma unroll
         for (int m = 0; m < 4; ++m) near[m] = a.win + (i64)((pos - (WIN - 1) + first + m * 16 + 8 * half + (r & 7)) & a.ring) * HD + (b3 ? 8 : 0);
 #endif
-#pragma unroll 1
-    for (int j = 0; j < SEGS; ++j) {
-        const int s = (j + 3 * w) & (SEGS - 1);                               // no two waves add to the same columns at once, and each time in the same order
+    // Three steps per barrier: with s = (j + 3 w) mod 32, 3 (w' - w) = 1 or 2 mod 32 needs |w' - w| >= 10,
+    // so the three steps write disjoint cells; no two waves touch the same cell and each cell sees its additions
+    // in the same order.
+    auto pv_step = [&](int j) {
+        const int s = (j + 3 * w) & (SEGS - 1);
         if (have > 0) {
             f32x8 o0 = (f32x8){0, 0, 0, 0, 0, 0, 0, 0}, o1 = o0;
             u32x2 v[4];
@@ -1246,6 +1248,12 @@ KERNEL WG(320) void p_attn_mm(AttnArgs a) {
             }
 #endif
         }
+    };
+#pragma unroll 1
+    for (int j = 0; j < SEGS; j += 3) {
+        pv_step(j);
+        if (j + 1 < SEGS) pv_step(j + 1);
+        if (j + 2 < SEGS) pv_step(j + 2);
         barrier();
     }
     if (w >= 8) return;

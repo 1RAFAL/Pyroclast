@@ -144,12 +144,10 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
             if constexpr (NN * (KS / 16) == NT) {          // 16 of the 32 weights a lane: the words 2P, 2P + 1, both halves of the block
 #pragma unroll
                 for (int q = l; q < NN * (KS / 16); q += NT) {
-                    const int r = q / (KS / 16), t = q % (KS / 16), bcol = t >> 1, hf = t & 1, row = row0 + at_row(r);
+                    const int r = q / (KS / 16), t = q % (KS / 16), bcol = t >> 1, hf = t & 1;
+                    const int rowr = row0 + at_row(r), row = FULL || rowr < rows ? rowr : rows > 0 ? rows - 1 : 0;
                     f16x8 e[2];
-                    if constexpr (!FULL) {
-                        e[0] = e[1] = (f16x8){0, 0, 0, 0, 0, 0, 0, 0};
-                    }
-                    if (FULL || row < rows) {
+                    {
                         const i64 b = ((i64)row * K + k0 + bcol * 32) >> 5;
                         const u32x2 v = ((const u32x2*)p.low)[b * 2 + hf];
                         const f16x2 sup = ((const f16x2*)p.sup)[b >> 3];
@@ -177,7 +175,8 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
             } else {
 #pragma unroll
             for (int q = l; q < NN * (KS / 32); q += NT) {
-                const int r = q / (KS / 32), off = (q % (KS / 32)) * 32, row = row0 + at_row(r);
+                const int r = q / (KS / 32), off = (q % (KS / 32)) * 32;
+                const int rowr = row0 + at_row(r), row = FULL || rowr < rows ? rowr : rows > 0 ? rows - 1 : 0;
                 f16x8 e[4];
                 const auto fill = [&] {
                     const i64 b = ((i64)row * K + k0 + off) >> 5;
@@ -201,12 +200,7 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
                             d[at] = (f16)((f32)x.x * a + o); d[at + 1] = (f16)((f32)x.y * a + o); d[at + 2] = (f16)((f32)y.x * a + o); d[at + 3] = (f16)((f32)y.y * a + o);
                         }
                 };
-                if constexpr (FULL) fill();
-                else {
-#pragma unroll
-                    for (int i = 0; i < 4; ++i) e[i] = (f16x8){0, 0, 0, 0, 0, 0, 0, 0};
-                    if (row < rows) fill();
-                }
+                fill();
 #pragma unroll
                 for (int i = 0; i < 4; ++i) m.w[off / 8 + i][r] = e[i];
             }
@@ -243,7 +237,8 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
             constexpr int FORM = FMT >= RAW3 ? FMT - RAW3 + 3 : FMT - RAW0;
 #pragma unroll
             for (int q = l; q < NN * (KS / 32); q += NT) {
-                const int r = q / (KS / 32), off = (q % (KS / 32)) * 32, row = row0 + at_row(r), c = (k0 + off) >> 5;
+                const int r = q / (KS / 32), off = (q % (KS / 32)) * 32, c = (k0 + off) >> 5;
+                const int rowr = row0 + at_row(r), row = FULL || rowr < rows ? rowr : rows > 0 ? rows - 1 : 0;
                 f16x8 e[4];
                 const auto fill = [&] {
                     const Raw g = raw_block<FORM, true>(w + ((i64)row * (K / 256) + (c >> 3)) * raw_bytes(FORM), c & 7);
@@ -262,12 +257,7 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
                         d[at] = (f16)((f32)x.x * a + o); d[at + 1] = (f16)((f32)x.y * a + o); d[at + 2] = (f16)((f32)y.x * a + o); d[at + 3] = (f16)((f32)y.y * a + o);
                     }
                 };
-                if constexpr (FULL) fill();
-                else {
-#pragma unroll
-                    for (int i = 0; i < 4; ++i) e[i] = (f16x8){0, 0, 0, 0, 0, 0, 0, 0};
-                    if (row < rows) fill();
-                }
+                fill();
 #pragma unroll
                 for (int i = 0; i < 4; ++i) m.w[off / 8 + i][r] = e[i];
             }
@@ -280,11 +270,7 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
                     for (int q = l; q < NN * (KS / 16); q += NT) {
                         const int r = q / (KS / 16), t = q % (KS / 16), bcol = t >> 1, hf = t & 1;
                         f16x8 e[2];
-                        if constexpr (FULL) at_row.template fill_half<decltype(F)::f, true>(r, k0 + bcol * 32, hf, e);
-                        else {
-                            e[0] = e[1] = (f16x8){0, 0, 0, 0, 0, 0, 0, 0};
-                            at_row.template fill_half<decltype(F)::f>(r, k0 + bcol * 32, hf, e);
-                        }
+                        at_row.template fill_half<decltype(F)::f, FULL>(r, k0 + bcol * 32, hf, e);
                         m.w[bcol * 4 + hf][r] = e[0];
                         m.w[bcol * 4 + 2 + hf][r] = e[1];
                     }
@@ -295,12 +281,7 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
                 for (int q = l; q < NN * (KS / 32); q += NT) {
                     const int r = q / (KS / 32), off = (q % (KS / 32)) * 32;
                     f16x8 e[4];
-                    if constexpr (FULL) at_row.template fill<decltype(F)::f, true>(r, k0 + off, e);
-                    else {
-#pragma unroll
-                        for (int i = 0; i < 4; ++i) e[i] = (f16x8){0, 0, 0, 0, 0, 0, 0, 0};
-                        at_row.template fill<decltype(F)::f>(r, k0 + off, e);
-                    }
+                    at_row.template fill<decltype(F)::f, FULL>(r, k0 + off, e);
 #pragma unroll
                     for (int i = 0; i < 4; ++i) m.w[off / 8 + i][r] = e[i];
                 }
@@ -373,9 +354,10 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
         } else if constexpr (FMT == BFW) {                 // bf16 weights, times 16: f16 then holds all but the tiniest exactly
 #pragma unroll
             for (int q = l; q < NN * (KS / 8); q += NT) {
-                const int r = q / (KS / 8), off = (q % (KS / 8)) * 8, row = row0 + at_row(r);
-                f16x8 v = {0, 0, 0, 0, 0, 0, 0, 0};
-                if (row < rows) {
+                const int r = q / (KS / 8), off = (q % (KS / 8)) * 8;
+                const int rowr = row0 + at_row(r), row = rowr < rows ? rowr : rows > 0 ? rows - 1 : 0;
+                f16x8 v;
+                {
                     const u32x4 b = *(const u32x4*)((const u16*)w + (i64)row * K + k0 + off);
 #pragma unroll
                     for (int i = 0; i < 4; ++i) { const u32 x = b[i]; v[i * 2] = (f16)(as_f32(x << 16) * 16.0f); v[i * 2 + 1] = (f16)(as_f32(x & 0xFFFF0000u) * 16.0f); }
@@ -453,9 +435,9 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
         } else {
 #pragma unroll
             for (int q = l; q < NN * (KS / 8); q += NT) {
-                const int r = q / (KS / 8), off = (q % (KS / 8)) * 8, row = row0 + r;
-                f16x8 v = {0, 0, 0, 0, 0, 0, 0, 0};
-                if (row < rows) v = *(const f16x8*)((const f16*)w + (i64)row * K + k0 + off);
+                const int r = q / (KS / 8), off = (q % (KS / 8)) * 8;
+                const int rowr = row0 + r, row = rowr < rows ? rowr : rows > 0 ? rows - 1 : 0;
+                const f16x8 v = *(const f16x8*)((const f16*)w + (i64)row * K + k0 + off);
                 m.w[off / 8][r] = v;
             }
         }

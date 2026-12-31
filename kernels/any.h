@@ -296,8 +296,10 @@ template <bool TWO, bool TILES> struct AnyRows {
     AnyM a, b; i64 rows; int K, r0;
     __attribute__((device, always_inline)) int f(int r) const { return TWO && (r >> 5 & 1) ? b.f : a.f; } // the same for all of a wave
     template <int F, bool FULL = false> __attribute__((device, always_inline)) void fill(int r, int c, f16x8 (&e)[4]) const {
-        const i64 row = r0 + (TWO ? (r >> 6) * 32 + (r & 31) : r), n = rows * K;
-        if constexpr (!FULL) if (!TILES && row >= rows) return;
+        i64 row = r0 + (TWO ? (r >> 6) * 32 + (r & 31) : r);
+        const i64 n = rows * K;
+        // rows past the end read the last row: their results are not stored, and a clamped order costs no branch a block
+        if constexpr (!FULL) if constexpr (!TILES) { if (row >= rows) row = rows > 0 ? rows - 1 : 0; }
         const u8* w = TWO && (r >> 5 & 1) ? b.w : a.w;
         const i64 at = (TILES ? (row >> 8) * 256 * K + (c >> 6) * any_tile(rows, row) * 64 + (row & 255) * 64 + (c & 63) : row * K + c) >> 5;
         if constexpr (any_wide(F)) {
@@ -321,8 +323,9 @@ template <bool TWO, bool TILES> struct AnyRows {
     }
     // The same for 16 of the 32 weights: `half` 0: the words 0, 1 (columns 8 half .. + 7 of each 16), 1: the words 2, 3.
     template <int F, bool FULL = false> __attribute__((device, always_inline)) void fill_half(int r, int c, int half, f16x8 (&e)[2]) const {
-        const i64 row = r0 + (TWO ? (r >> 6) * 32 + (r & 31) : r), n = rows * K;
-        if constexpr (!FULL) if (!TILES && row >= rows) return;
+        i64 row = r0 + (TWO ? (r >> 6) * 32 + (r & 31) : r);
+        const i64 n = rows * K;
+        if constexpr (!FULL) if constexpr (!TILES) { if (row >= rows) row = rows > 0 ? rows - 1 : 0; }
         const u8* w = TWO && (r >> 5 & 1) ? b.w : a.w;
         const i64 at = (TILES ? (row >> 8) * 256 * K + (c >> 6) * any_tile(rows, row) * 64 + (row & 255) * 64 + (c & 63) : row * K + c) >> 5;
         if constexpr (any_wide(F)) {
