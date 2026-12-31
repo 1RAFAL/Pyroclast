@@ -120,6 +120,24 @@ pyroclast serve --model qwen4-4bit --bind 192.168.1.5 --port 8080 --ui --api-key
 - **Without `--model`** it starts NemoChonk as `serve` always does; if that is not on the PC, nothing, and you choose a model on the page. `--models DIR` looks for models there too.
 - **The engine is a process of its own,** which listens on a port from 18083 on that only this PC reaches. It ends with the program you started. What it says appears in your terminal, and in the folder `logs`.
 
+### Several models on one address
+
+`pyroclast serve --ui --router` starts without a model. Every request names the one it wants in `model`, and Pyroclast loads it when it is needed:
+
+```
+pyroclast serve --ui --router --bind 192.168.1.5 --port 8080 --api-key KEY
+```
+
+- **There is no list to write:** `/v1/models` shows every model that the page finds and that can run, with its state (`unloaded`, `loading` or `loaded`). `--models DIR` looks in another folder too. The short names of `--model` also work.
+- **One model at a time.** Requests stand in one line, in the order they came. If the next one names another model, the answers that are being written are finished first, then the model is changed. So programs that take turns with
+  different models wait for a load each time, and a chat has to be read again after a change.
+- **The first answer takes as long as the model loads,** and until then nothing is sent. Give your program enough time.
+- **Each model has its own [settings](#settings)** from the page. `--model` and options about one model, such as `--ctx`, are refused here.
+- **A request without `model`, or with a name that is not there,** gets code 400. Only `/v1/chat/completions` and `/v1/responses` load a model; `/stats`, `/metrics` and the others are about the one that runs, and answer with 503 if there is none.
+  `/health` says 200 as soon as Pyroclast runs, with or without a model.
+- **Stop on the page** frees the card and sends away the requests that wait. The next request loads a model again. Start and Stop on the page do not wait for answers that are being written.
+- **A model that does not start** is not tried again for a minute; the answer (503) says why.
+
 ### A key for page and API
 
 With `--api-key KEY` only those who know the key get in. Without it nobody is asked for one.
@@ -269,6 +287,7 @@ For `pyroclast serve`, `chat` and the other commands. Most of them are also on t
 | `--lan-port` | first of `--port` | with `--lan on`: the port for other devices. For this PC those of `--port` stay |
 | `--progress` | 0 (off) | print a line in the terminal every so many seconds while a prompt is read and while an answer is written: the speed since the last line and the average. With `--slots`, the lines of an answer carry its slot, and reading is not shown |
 | `--ui` | off | `serve` only: also serves [the page](#page-and-api-on-one-address), on the same address and port |
+| `--router` | off | with `--ui`: no model at the start; [every request names one](#several-models-on-one-address), which is loaded when it is needed |
 | `--api-key` | none | `serve` only: the API answers only programs that send this key, and the page of `--ui` [asks for it](#a-key-for-page-and-api) first. Without it nobody is asked. The variable `PYROCLAST_API_KEY` does the same |
 | `--tailscale` | off | `on`: learn this PC's name from Tailscale at the start, so that `tailscale serve --bg 8083`, which you run yourself, can pass requests on. Everyone your tailnet lets in can then use the model |
 | `--hosts` | none | names under which a proxy on this PC, such as llama-swap, is reached, separated by commas. Also on the [Settings page](#settings). Not needed for `localhost` and plain addresses, except if a web page served by the proxy is to use Pyroclast |
