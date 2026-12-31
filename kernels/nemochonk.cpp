@@ -1664,97 +1664,9 @@ KERNEL WG(256) void m_norm_many(PNormArgs a) { norm_many<f32>(a); }
 KERNEL WG(256) void m_norm_half(PNormArgs a) { norm_many<f16>(a); }
 // The draft head's look at the first rows of the output head, in 4 bits (see `few` in model.rs): the model checks every guess anyway.
 KERNEL WG(32) void d_few(GemvArgs a) { gemv<MX4, 32, 3, 4, 1, false>(a.w, a.s, a.x, gid(), a.rows, [&](int r, f32 v) { a.y[r] = v; }); }
-// The same look through the signs of the weights alone (see `signs` in model.rs): 1 bit instead of 4, for all but the BIG columns that make
-// most of the differences, which are there in 8 bits. The best of every 256 words is then calculated in full.
-//   score of a row = f * (sum of +-u) + the BIG columns, where u is the state in steps of `step`: 3 bits, -3.5 to 3.5
+#define SIGN_K H
 #define BIG 64
-#define WORDS (H / 32)
-typedef f32 f32x2 __attribute__((ext_vector_type(2)));
-struct Look { u32 bits[3][WORDS]; f32 big[BIG]; f32 step, sum; };
-struct SignsArgs { const u32* signs; const i8* big; const f32x2* by; const u32* rest; const u32* which; const f32* unit; };   // `rest`: bit = not a BIG column
-struct PlanesArgs { SignsArgs s; const f32* x; Look* look; };
-KERNEL WG(96) void d_planes(PlanesArgs a) {
-    LDS f32 sq[3]; LDS f32 su[3];
-    const int l = tid(), lane = l & 31, wave = l >> 5;
-    f32 x[32], s = 0; u32 on[32];
-#pragma unroll
-    for (int i = 0; i < 32; ++i) x[i] = a.x[(wave * 32 + i) * 32 + lane];
-#pragma unroll
-    for (int i = 0; i < 32; ++i) on[i] = a.s.rest[wave * 32 + i];
-    const f32 big = l < BIG ? a.x[a.s.which[l]] * a.s.unit[l] : 0.0f;
-#pragma unroll
-    for (int i = 0; i < 32; ++i) { x[i] = on[i] >> lane & 1 ? x[i] : 0.0f; s += x[i] * x[i]; }
-    s = lane_sum<32>(s);
-    if (lane == 0) sq[wave] = s;
-    barrier();
-    const f32 step = 0.55f * __builtin_sqrtf((sq[0] + sq[1] + sq[2]) / (f32)(H - BIG)) + 1e-30f, inv = 1.0f / step;
-    u32 sum = 0;
-#pragma unroll
-    for (int i = 0; i < 32; ++i) {
-        const f32 q = __builtin_floorf(x[i] * inv);
-        const u32 u = on[i] >> lane & 1 ? (u32)(i32)((q < -4.0f ? -4.0f : q > 3.0f ? 3.0f : q) + 4.0f) : 0;
-#pragma unroll
-        for (int p = 0; p < 3; ++p) {
-            const u32 m = __builtin_amdgcn_ballot_w32((u >> p & 1) != 0);
-            sum += __builtin_popcount(m) << p;
-            if (lane == 0) a.look->bits[p][wave * 32 + i] = m;
-        }
-    }
-    if (lane == 0) su[wave] = (f32)sum;
-    barrier();
-    if (l < BIG) a.look->big[l] = big;
-    if (l == 0) { a.look->step = step; a.look->sum = su[0] + su[1] + su[2]; }
-}
-struct SiftSignsArgs { SignsArgs s; const Look* look; u32* best; };
-KERNEL WG(128) void d_signs(SiftSignsArgs a) {             // 256 rows per group, 4 at a time per wave, 8 lanes per row
-    LDS f32 tm[4]; LDS u32 ti[4];
-    const int l = tid(), lane = l & 31, sub = lane & 7;
-    const u32 r0 = gid() * 256 + (l >> 5) * 64 + (lane >> 3);
-    u32x4 b[3][3]; f32 big[8];
-#pragma unroll
-    for (int p = 0; p < 3; ++p)
-#pragma unroll
-        for (int i = 0; i < 3; ++i) b[p][i] = ((const u32x4*)a.look->bits[p])[sub * 3 + i];
-#pragma unroll
-    for (int i = 0; i < 8; ++i) big[i] = a.look->big[sub * 8 + i];
-    const f32 step = a.look->step, sum = a.look->sum;
-    f32 m = -3.4e38f; u32 mi = 0;
-#pragma unroll 1
-    for (int s0 = 0; s0 < 16; s0 += 4) {
-        u32x4 w[4][3]; u32x2 c[4]; f32x2 by[4];
-#pragma unroll
-        for (int s = 0; s < 4; ++s) {
-            const u32 r = r0 + (s0 + s) * 4;
-#pragma unroll
-            for (int i = 0; i < 3; ++i) w[s][i] = ((const u32x4*)(a.s.signs + (u64)r * WORDS))[sub * 3 + i];
-            c[s] = ((const u32x2*)(a.s.big + (u64)r * BIG))[sub];
-            by[s] = a.s.by[r];
-        }
-#pragma unroll
-        for (int s = 0; s < 4; ++s) {
-            u32 n[3] = {0, 0, 0};
-#pragma unroll
-            for (int p = 0; p < 3; ++p)
-#pragma unroll
-                for (int i = 0; i < 3; ++i)
-#pragma unroll
-                    for (int j = 0; j < 4; ++j) n[p] += __builtin_popcount(w[s][i][j] & b[p][i][j]);
-            f32 v = step * by[s].x * (f32)(2 * n[0] + 4 * n[1] + 8 * n[2]);
-#pragma unroll
-            for (int i = 0; i < 8; ++i) v += (f32)(i32)(i8)(c[s][i >> 2] >> (i & 3) * 8) * big[i];
-            v = lane_sum<8>(v) + step * (by[s].y - by[s].x * sum);
-            if (v > m) { m = v; mi = r0 + (s0 + s) * 4; }
-        }
-    }
-    auto merge = [&](u32 o, u32 oi) { const f32 f = as_f32(o); if (f > m || (f == m && oi < mi)) { m = f; mi = oi; } };
-    merge(xmask<8>(as_u32(m)), xmask<8>(mi)); merge(swap16(as_u32(m)), swap16(mi));
-    if (lane == 0) { tm[l >> 5] = m; ti[l >> 5] = mi; }
-    barrier();
-    if (l != 0) return;
-#pragma unroll
-    for (int i = 1; i < 4; ++i) if (tm[i] > m) { m = tm[i]; mi = ti[i]; }
-    a.best[gid()] = mi;
-}
+#include "signs.h"
 // The words that won their 256 (groups 0 to n - 1, scores to y[group]) in full, and rare words that the chats have shown, `ids` (scores to
 // y[4096 + i]). The host may exchange one of those at any time. Each entry always is a row of the head, so that costs a guess at worst.
 struct FinalistsArgs { const u32* best; const u32* ids; const f32* x; f32* y; const u8* head; const u8* scales; i32 n, all; };
@@ -1767,17 +1679,6 @@ KERNEL WG(32) void d_finalists(FinalistsArgs a) {
 #else
     gemv<Q8, 32, 3, 1, 1, false>(a.head, a.scales, a.x, id, a.all, store);
 #endif
-}
-// m_pick for those scores. An id is read once, so that GPU and host get the same one.
-struct PickFinalArgs { GuessArgs g; const u32* best; const u32* ids; };
-KERNEL WG(1) void m_pick_final(PickFinalArgs a) {
-    f32 m = -3.4e38f, z = 0; u32 tok = 0;
-    for (int i = 0; i < a.g.n; ++i) { z += a.g.red[i * 4 + 2]; if (a.g.red[i * 4] > m) { m = a.g.red[i * 4]; tok = ((const u32*)a.g.red)[i * 4 + 1]; } }
-    tok = tok < 4096 ? a.best[tok] : host_load(a.ids + (tok - 4096));
-    *a.g.token = tok;
-    a.g.host[1] = as_u32(1.0f / z);
-    __builtin_amdgcn_fence(__ATOMIC_SEQ_CST, "");
-    host_store(a.g.host, tok);
 }
 // Softmax sums of the n groups s_max looked at, for the probability of a guess.
 // For `pyroclast probe`: one MXFP4 expert layer per launch.

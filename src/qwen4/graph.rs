@@ -82,6 +82,7 @@ const TURNS: bool = false; // the threads calculate one expert after the other
 const FORESEEN: usize = if NEXT { MOE * EXPERTS * 4 + 2 * VT * EXPERTS * 4 } else { 0 };
 const HINT: usize = if NEXT { 12288 } else { 0 }; // where in a mail the guess at the next layer's experts is; 0: there is none
 const SSD_CHUNK: usize = 8192; // the longest chunk of a prompt if some experts stay on the SSD
+const LONG_CHUNK: usize = 32768; // of a long prompt, if there is room: reads faster
 const MAX_PARTS: usize = if NEXT { 20 } else { PARTS }; // of the staging ring while a prompt is read: few experts are missing per layer of the 35B, more parts only take slots away
 const ABATCH: usize = 128; // prompt tokens per attention batch
 const FA_SPLIT: u32 = 8; // parts of the keys of a prompt token, each its own workgroups; kernels know this number too
@@ -247,7 +248,7 @@ impl Engine {
     /// The newest state inside the chunk of `t` tokens that was just read, and how many tokens before the end it belongs.
     fn inside(&self, _: usize) -> Option<(usize, Ptr)> { None }
     fn tokens_after(&self, t: usize) -> usize { t }
-    fn near_next(&mut self, ids: &[u32], _: Option<usize>) { if self.near.on { self.near.next = ids[..ids.len().min(self.opt.chunk)].to_vec(); } }
+    fn near_next(&mut self, ids: &[u32], _: Option<usize>) { if self.near.on { self.near.next = ids[..ids.len().min(self.longest_chunk)].to_vec(); } }
     /// Begins to fetch the rows of the tokens `more`, `skip` of them left out. The other buffer keeps what the GPU reads now.
     fn near_ask(&mut self, more: &[u32], skip: usize) {
         self.near.turn ^= 1;
@@ -1945,7 +1946,7 @@ impl Scratch {
     fn fixed(v: &mut Vram) -> Scratch {
         Scratch {
             route: v.get(2048), sy: v.get(VT * XM * 4), ey: v.get(VT * KX * XM * 4), sg: v.get(256), hist: v.get(ABATCH * 2048 * 4), meta: v.get(ABATCH * 16), cnt: v.get(ABATCH * 1024),
-            red: v.get(VT * 2048), vocab: v.get(VT * LOGITS * 4), token: v.get(256), past: v.get((1 << 20) * 4 + 4096), place: v.get((16384 + 8) * 8),
+            red: v.get(VT * 2048), vocab: v.get(VT * LOGITS * 4), token: v.get(256), past: v.get((1 << 20) * 4 + 4096), place: v.get((LONG_CHUNK + 8) * 8),
             join: v.get(VT * 2 * WIDE * 4), dst: v.get(VT * WIDE * 4), dkv: v.get((KV_POS + SEEN) * 1024), ..Scratch::default()
         }
     }
