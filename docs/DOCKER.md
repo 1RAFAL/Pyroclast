@@ -13,7 +13,7 @@ The image that runs is Ubuntu 24.04 with the HIP runtime, Pyroclast, and Python 
    tools/docker_env.sh ~/models NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf
    ```
 
-   It fills in the groups that may use the card, your user, the chip, and how much RAM the model gets, and says so if the driver or a supported card is missing. Settings that `.env` already has stay as they are.
+   It fills in the card, the groups that may use it, your user, the chip, and how much RAM the model gets. It says so if the driver or a supported card is missing, if the card or the model may not be used by you, or if the model is a link out of its folder, which the container could not follow. Settings that `.env` already has stay as they are.
    Then look through `.env`, above all at `DRAFT` and `EYES`. Each setting is explained there. By hand it works too: `cp .env.example .env`, and change it.
 
 3. Build and start:
@@ -31,9 +31,11 @@ The server answers at `http://127.0.0.1:8083/v1`.
 
 - **Memory:** set `RAM` and `MEM_LIMIT` to what your PC can spare. If the container reaches its limit it is stopped, and the rest of the PC stays usable. Keep `MEM_LIMIT` well above `RAM`, because parked chats and other buffers come on top of it, as in the example above.
 - **Full image:** if the small image lacks something your card or your use needs, set `TARGET=full` in `.env` and build again. That keeps the whole ROCm image, about 23 GB.
-- **Build time:** without `CHIPS` the GPU code is built for all 13 supported chips, which takes longer.
+- **Build time:** without `CHIPS` the GPU code is built for all 13 supported chips, which takes longer. Docker keeps finished GPU code in its build cache, which makes the next builds faster. `docker builder prune` empties that cache.
 - **Network:** the container uses the host's network, which needs Linux. A `ports:` entry does not go together with that; change `PORT` instead. For a network of its own, see [below](#network).
-- **User:** the container runs as user 1000. Set `PUID` and `PGID` if yours differ, so that it can write the profile file beside the model.
+- **Card:** the container gets the one card that `RENDER_NODE` names, for example `/dev/dri/renderD128`. `/dev/dri` gives it all cards. If the start fails after you have changed a card, take the line out of `.env` and run the script again.
+- **User:** the container runs as user 1000. Set `PUID` and `PGID` if yours differ, so that it can read the model.
+- **Notes:** what Pyroclast notes for its next start lies in the volume `notes`: how much RAM the driver copes with, and with experts on the SSD, which of them your chats use. `docker compose down -v` deletes it.
 - **Other commands:** stop the server first (`docker compose down`), then for example:
 
   ```sh
@@ -43,7 +45,7 @@ The server answers at `http://127.0.0.1:8083/v1`.
   docker compose run --rm pyroclast bench --pp 8000 --tg 256 $M
   ```
 - **Health:** Docker asks `/health` every 30 seconds. While the model loads, for up to 30 minutes, a failure does not count. After that, three failures in a row make the container `unhealthy`. Docker only shows this; it does not restart the container for it.
-- **Rights:** the container has no Linux capabilities, cannot get new rights, and can write only to `/tmp`, which is in RAM, and to the model folder.
+- **Rights:** the container has no Linux capabilities, cannot get new rights, and can write only to `/tmp`, which is in RAM, and to its notes. The model folder is read-only.
 - **Tested** in version 0.6.5 on an RX 7900 XTX with Arch Linux as the host, with NemoChonk. The health check, pictures and the network of its own came later and **have not been tried in Docker yet**. Reports are welcome.
 - **Not covered:** the page in the browser, `pyroclast ui`, its saved chats and settings.
 

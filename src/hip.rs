@@ -108,6 +108,29 @@ fn less(had: f64, most: Option<f64>) -> String {
 /// For tests: as if HIP had returned this error.
 pub fn pretend(r: i32) { ck(r, "nothing, for a test") }
 
+/// ROCm only says that it finds no card. On Linux the reason is mostly one of the two files through which it talks to the card.
+#[cfg(windows)] fn no_card() -> String { String::new() }
+#[cfg(not(windows))]
+fn no_card() -> String {
+    let boxed = ["/.dockerenv", "/run/.containerenv"].iter().any(|p| Path::new(p).exists());
+    let cards: Vec<PathBuf> = std::fs::read_dir("/dev/dri").into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("renderD"))).collect();
+    // for each of them whether it may be used, may not, or is missing. /dev/kfd answers with EINVAL if there is no card behind it
+    use std::io::ErrorKind::{NotFound, PermissionDenied};
+    let ask = |p: &Path| match std::fs::OpenOptions::new().read(true).write(true).open(p) { Err(e) if e.kind() == NotFound => None, Err(e) if e.kind() == PermissionDenied => Some(false), _ => Some(true) };
+    let (file, there) = match ask(Path::new("/dev/kfd")) {
+        Some(true) if cards.iter().any(|c| ask(c) == Some(true)) => return String::new(),
+        Some(true) => cards.first().map_or(("/dev/dri/renderD*".into(), false), |c| (c.display().to_string(), true)),
+        x => ("/dev/kfd".to_string(), x.is_some()),
+    };
+    let group = std::fs::metadata(&file).map_or(0, |m| std::os::unix::fs::MetadataExt::gid(&m));
+    match (there, boxed) {
+        (true, true) => format!("\n{file} belongs to the group {group}, and the container is not in it. On the PC, tools/docker_env.sh writes the right groups to .env, or set RENDER_GID={group} there."),
+        (true, false) => format!("\nYour user may not use {file}. Usually this helps, followed by a new login: sudo usermod -aG render,video $USER"),
+        (false, true) => format!("\n{file} is not in the container. It has to be started with --device /dev/kfd --device /dev/dri, as compose.yaml does."),
+        (false, false) => format!("\n{file} is missing: the amdgpu driver does not run, or without its part for calculations. A newer kernel usually has it."),
+    }
+}
+
 /// Finds the ROCm folder: PYROCLAST_ROCM, or `rocm-10.2` (Windows) / `rocm` (Linux) beside any parent folder of the program; on Linux then
 /// /opt/rocm and what HIP_PATH or ROCM_PATH name. Not so on Windows: these often name an older ROCm, and the driver brings a library that fits.
 pub fn rocm_dir() -> Option<PathBuf> {
@@ -260,7 +283,7 @@ pub fn init(want: Option<usize>) -> Result<(), String> {
     unsafe {
         let a = Api::load(m)?;
         let _ = API.set(a);
-        try_ck((api().hipInit)(0), "hipInit")?;
+        try_ck((api().hipInit)(0), "hipInit").map_err(|e| e + &no_card())?;
         let _ = GPU.set(choose(want, Gpu::all(), |chip| CODES.iter().any(|c| c.0 == chip))?);
         #[cfg(not(windows))]
         if gpu().chip.starts_with("gfx103") && std::env::var_os("GPU_MAX_HW_QUEUES").is_none() { eprintln!("  RDNA 2 on Linux: if a prompt hangs, set the environment variable GPU_MAX_HW_QUEUES to 1 and start again"); }
