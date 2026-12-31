@@ -95,6 +95,7 @@ const STATE: usize = 32 * (CONV + SSM);
 #[repr(C)] #[derive(Clone, Copy)] struct Finalists { best: Ptr, ids: Ptr, x: Ptr, y: Ptr, head: Ptr, scales: Ptr, n: i32, all: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct DrawFinal { v: Ptr, best: Ptr, ids: Ptr, token: Ptr, host: Ptr, n: i32, own: i32, inv_temp: f32, top_p: f32, u: f32, top_k: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Wide { st: Ptr, u1: Ptr, u2: Ptr, n1: Ptr, o1: Ptr, n2: Ptr, o2: Ptr, wr: [f32; 3], rt: [f32; 3], r1: [f32; 3], r2: [f32; 3], eps: f32 }
+#[repr(C)] #[derive(Clone, Copy)] struct WideBoth { a: Wide, u: Ptr, wr: [f32; 3], rt: [f32; 3] }
 #[repr(C)] #[derive(Clone, Copy)] struct Embed { table: Ptr, ids: Ptr, st: Ptr }
 #[repr(C)] #[derive(Clone, Copy)] struct Router { gate: Ptr, dw: Ptr, ds: Ptr, x: Ptr, logits: Ptr, lat: Ptr }
 #[repr(C)] #[derive(Clone, Copy)] struct RouteA { logits: Ptr, bias: Ptr, lat: Ptr, table: Ptr, route: Ptr, mail: Ptr, seq: u32, batch: u32 }
@@ -205,7 +206,7 @@ impl SpillKernels {
 #[repr(C)] #[derive(Clone, Copy)] struct Norm { x: Ptr, u1: Ptr, u2: Ptr, n1: Ptr, o1: Ptr, n2: Ptr, o2: Ptr, xs: i32, os: i32, eps: f32 }
 
 kernels! {
-    d_few d_wide p_wide d_embed d_route d_table
+    d_few d_wide p_wide p_wide_peek p_wide_both d_embed d_route d_table
     d_merge d_merge_ahead d_gdp p_gemm p_gemm_act p_gate p_route p_expert1 p_expert2 p_expert1_wide p_expert2_wide p_merge p_conv p_gdp p_gdp_blocks p_gdp_scan p_gdp_exact p_attn_exact p_gdp_norm d_attn_prep p_attn_prep d_idx_norm
     p_idx_norm p_idx_score p_idx_tiles p_sift_few p_sift_floor p_sift p_sift_best p_dot_tiles t_row a_dot a_soft a_soft_short a_val d_attn_sum p_attn_sum t_hist t_pick t_count t_emit v_put s_adjust s_max s_gum s_sum s_pick d_token
     d_copy d_flag d_stamp m_norm m_norm_many m_norm_half m_sum m_pick d_planes d_signs d_finalists d_draw_final
@@ -1647,12 +1648,19 @@ impl Engine {
     }
     /// Update the streams (if u1), then up to two normalized reads.
     fn wide(&self, k: Kernel, t: usize, up: Option<(Ptr, Ptr, &WriteOp)>, o1: Option<(Ptr, &ReadOp)>, o2: Option<(Ptr, &ReadOp)>) {
+        self.main.launch(k, (t as u32, 1), 256, &self.wide_args(up, o1, o2));
+    }
+    fn wide_args(&self, up: Option<(Ptr, Ptr, &WriteOp)>, o1: Option<(Ptr, &ReadOp)>, o2: Option<(Ptr, &ReadOp)>) -> Wide {
         let w = up.map_or(WriteOp::default(), |u| *u.2);
         let (a, b) = (o1.map_or(ReadOp::default(), |x| *x.1), o2.map_or(ReadOp::default(), |x| *x.1));
-        self.main.launch(k, (t as u32, 1), 256, &Wide {
+        Wide {
             st: self.sc.st, u1: up.map_or(0, |u| u.0), u2: up.map_or(0, |u| u.1), n1: a.norm, o1: o1.map_or(0, |x| x.0), n2: b.norm, o2: o2.map_or(0, |x| x.0),
             wr: w.wr, rt: w.rt, r1: a.r, r2: b.r, eps: self.m.eps,
-        });
+        }
+    }
+    /// The end of a prompt's block after `p_wide_peek`: the update from the mixer, which that one did not store, and then `up`.
+    fn wide_both(&self, t: usize, was: &WriteOp, up: (Ptr, Ptr, &WriteOp), o1: Option<(Ptr, &ReadOp)>, o2: Option<(Ptr, &ReadOp)>) {
+        self.main.launch(self.k.p_wide_both, (t as u32, 1), 256, &WideBoth { a: self.wide_args(Some(up), o1, o2), u: self.sc.um, wr: was.wr, rt: was.rt });
     }
     /// The reads block `b` starts with: mixer input into xa and, for MoE blocks, router input into xr. Past the end: head input.
     fn next_reads<'a>(&self, m: &'a Model, b: usize) -> (Option<(Ptr, &'a ReadOp)>, Option<(Ptr, &'a ReadOp)>) {
@@ -2233,16 +2241,16 @@ impl Engine {
             match &blk.ffn {
                 Ffn::None => self.wide(k.p_wide, t, Some((sc.um, 0, &blk.awrite)), r1, r2),
                 Ffn::Dense(up, down) => {
-                    self.wide(k.p_wide, t, Some((sc.um, 0, &blk.awrite)), Some((xf, &blk.fread)), None);
+                    self.wide(k.p_wide_peek, t, Some((sc.um, 0, &blk.awrite)), Some((xf, &blk.fread)), None);
                     for o in (0..t).step_by(SUB) {
                         let n = SUB.min(t - o);
                         self.gemm(up, xf + (o * H * 2) as Ptr, sc.inter, n, true);
                         self.gemm(down, sc.inter, sc.us + (o * H * 2) as Ptr, n, false);
                     }
-                    self.wide(k.p_wide, t, Some((sc.us, 0, &blk.fwrite)), r1, r2);
+                    self.wide_both(t, &blk.awrite, (sc.us, 0, &blk.fwrite), r1, r2);
                 }
                 Ffn::Moe(q) => {
-                    self.wide(k.p_wide, t, Some((sc.um, 0, &blk.awrite)), Some((xf, &blk.fread)), None);
+                    self.wide(k.p_wide_peek, t, Some((sc.um, 0, &blk.awrite)), Some((xf, &blk.fread)), None);
                     self.stamp("wide");
                     for o in (0..t).step_by(TASKS) {
                         let n = TASKS.min(t - o);
@@ -2259,7 +2267,7 @@ impl Engine {
                     self.stamp("merge");
                     self.gemm(&q.up, sc.lat, sc.uu, t, false);
                     self.stamp("up from the experts");
-                    self.wide(k.p_wide, t, Some((sc.us, sc.uu, &blk.fwrite)), r1, r2);
+                    self.wide_both(t, &blk.awrite, (sc.us, sc.uu, &blk.fwrite), r1, r2);
                 }
             }
             self.stamp(if matches!(blk.ffn, Ffn::Dense(..)) { "dense" } else { "wide" });

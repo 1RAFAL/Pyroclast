@@ -79,7 +79,11 @@ template <class F> struct WideArgs {
     f32* st; const F* u1; const F* u2; const f32* n1; F* o1; const f32* n2; F* o2;
     f32 wr[3], rt[3], r1[3], r2[3]; f32 eps;
 };
-template <class F> DEV void wide(const WideArgs<F>& a) {
+// What a prompt's block does to the streams first can wait: PEEK reads what they would be then and leaves them as they are, and BOTH makes up for
+// it (`was`) together with the second update. The same numbers, with half the writing.
+enum { ALONE, PEEK, BOTH };
+struct Update { const f16* u; f32 wr[3], rt[3]; };
+template <int WHEN = ALONE, class F> DEV void wide(const WideArgs<F>& a, const Update* was = nullptr) {
     LDS f32 sums[8][2];
     const int l = tid(), t = gid(), wave = l >> 5;
     f32* st = a.st + (i64)t * STREAMS * H;
@@ -89,6 +93,10 @@ template <class F> DEV void wide(const WideArgs<F>& a) {
     f32 x[12], y[12], z[12], u[12], n1[12], n2[12];
 #pragma unroll
     for (int i = 0; i < 12; ++i) { const int h = l + i * 256; x[i] = st[h]; y[i] = st[H + h]; z[i] = st[2 * H + h]; }
+    f32 u0[12];
+    if constexpr (WHEN == BOTH)
+#pragma unroll
+        for (int i = 0; i < 12; ++i) u0[i] = (f32)was->u[(i64)t * H + l + i * 256];
     if (a.u1) {
 #pragma unroll
         for (int i = 0; i < 12; ++i) u[i] = (f32)a.u1[(i64)t * H + l + i * 256];
@@ -102,6 +110,13 @@ template <class F> DEV void wide(const WideArgs<F>& a) {
     if (a.o2)
 #pragma unroll
         for (int i = 0; i < 12; ++i) n2[i] = a.n2[l + i * 256];
+    if constexpr (WHEN == BOTH)
+#pragma unroll
+        for (int i = 0; i < 12; ++i) {
+            x[i] = x[i] * was->rt[0] + was->wr[0] * u0[i];
+            y[i] = y[i] * was->rt[1] + was->wr[1] * u0[i];
+            z[i] = z[i] * was->rt[2] + was->wr[2] * u0[i];
+        }
     if (a.u1) {
 #pragma unroll
         for (int i = 0; i < 12; ++i) {
@@ -109,8 +124,9 @@ template <class F> DEV void wide(const WideArgs<F>& a) {
             y[i] = y[i] * a.rt[1] + a.wr[1] * u[i];
             z[i] = z[i] * a.rt[2] + a.wr[2] * u[i];
         }
+        if constexpr (WHEN != PEEK)
 #pragma unroll
-        for (int i = 0; i < 12; ++i) { const int h = l + i * 256; st[h] = x[i]; st[H + h] = y[i]; st[2 * H + h] = z[i]; }
+            for (int i = 0; i < 12; ++i) { const int h = l + i * 256; st[h] = x[i]; st[H + h] = y[i]; st[2 * H + h] = z[i]; }
     }
 #pragma unroll
     for (int i = 0; i < 12; ++i) {
@@ -138,6 +154,9 @@ template <class F> DEV void wide(const WideArgs<F>& a) {
 }
 KERNEL WG(256) void d_wide(WideArgs<f32> a) { wide(a); }
 KERNEL WG(256) void p_wide(WideArgs<f16> a) { wide(a); }
+KERNEL WG(256) void p_wide_peek(WideArgs<f16> a) { wide<PEEK>(a); }
+struct WideBothArgs { WideArgs<f16> a; Update was; };
+KERNEL WG(256) void p_wide_both(WideBothArgs a) { wide<BOTH>(a.a, &a.was); }
 
 // Token embedding straight from the page-locked Q8_0 table in host memory (34-byte blocks: f16 scale, 32 x i8).
 // ids[t] is the token; decode passes the GPU-side token the sampler just wrote.
