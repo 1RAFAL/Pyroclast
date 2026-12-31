@@ -698,6 +698,7 @@ impl Engine {
         // only ever copied: ordinary RAM will do if Windows allows no more page-locked RAM
         e.spare = (0..e.opt.checkpoints).map(|_| hip::try_host_alloc(STATE, false).unwrap_or_else(|_| Box::leak(vec![0u8; STATE].into_boxed_slice()).as_mut_ptr())).collect();
         e.main.sync();
+        if e.sizes.classes() > 1 && !hip::card_copies() { eprintln!("  PYROCLAST_CARD_COPIES=off: reading a prompt makes no copies inside the card"); }
         e.pcie = e.time_pcie();
         if e.opt.cpu_pace.is_none() {
             if let (Some((one, many)), Some(usual)) = (e.time_cpu(), e.m.timed()) {
@@ -2931,7 +2932,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         let mut main_copied = 0u32;
         let n_last = parts.len().saturating_sub(ring);
         let cand: usize = parts[n_last..].iter().map(|x| x.1.len()).sum::<usize>() + coming.len();
-        if cand > 0 && (idle.len() > cand || classes) {
+        if cand > 0 && (idle.len() > cand || classes) && (!classes || hip::card_copies()) {
             if idle.len() > cand { idle.select_nth_unstable_by(cand, |a, b| a.0.total_cmp(&b.0)); idle.truncate(cand); }
             idle.sort_by(|a, b| a.0.total_cmp(&b.0));
             let mut cs: Vec<(f32, usize, usize, usize)> = vec![];
