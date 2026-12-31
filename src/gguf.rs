@@ -149,7 +149,14 @@ fn open_part_with(path: &Path, whole: Option<u64>, cached: bool) -> Result<(File
         let (ty, off) = (r.u32()?, r.u64()?);
         tensors.push(Tensor { name, ty, dims, file: 0, off });
     }
-    let base = r.position().next_multiple_of(32);
+    // GGUF writers may align the tensor data to 4096 bytes; 32 is only the default.
+    // The spec requires a positive multiple of 8; anything else is a writer error, not a reader's to guess.
+    let alignment = match meta.get("general.alignment") {
+        Some(Value::Int(n)) if *n > 0 && *n % 8 == 0 => *n as usize,
+        Some(_) => return Err(format!("{}: invalid general.alignment (must be a positive multiple of 8)", path.display())),
+        None => 32,
+    };
+    let base = r.position().next_multiple_of(alignment as u64);
     for t in &mut tensors {
         t.off += base;
         // a type that is not supported gets its message from whoever needs the tensor
@@ -438,7 +445,12 @@ mod tests {
             b.extend_from_slice(&off.to_le_bytes());
             data.extend_from_slice(t.data);
         }
-        let base = b.len().next_multiple_of(32);
+        let alignment = meta.iter().find_map(|(k, v)| {
+            if *k == "general.alignment" {
+                if let M::Int(n) = v { Some(*n as usize) } else { None }
+            } else { None }
+        }).unwrap_or(32);
+        let base = b.len().next_multiple_of(alignment);
         b.resize(base, 0);
         b.extend_from_slice(&data);
         std::fs::write(path, b).unwrap();
@@ -475,6 +487,36 @@ mod tests {
         for (name, dims) in [("a", &[2, 2][..]), ("b", &[4, 1]), ("c", &[1, 2, 2]), ("d", &[4, 1]), ("e", &[4]), ("f", &[2, 2])] {
             let t = g.tensor(name).unwrap();
             assert_eq!((t.dims.as_slice(), t.count()), (dims, 4), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn gguf_alignment_is_honoured() {
+        let d = temp_dir("alignment");
+        let p = d.join("aligned.gguf");
+        let data = [1, 2, 3, 4];
+        write_gguf(&p, &[("general.alignment", M::Int(4096))], &[T { name: "x", ty: F8, dims: &[4], data: &data }]);
+        let g = Gguf::open(&p).unwrap();
+        let t = g.tensor("x").unwrap();
+        assert_eq!(t.off % 4096, 0);
+        let mut buf = Aligned::new();
+        assert_eq!(g.read(t, 0, 4, &mut buf).unwrap(), &data[..]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn gguf_rejects_a_bad_alignment() {
+        let d = temp_dir("bad-alignment");
+        let mut n = 0;
+        for bad in [M::Int(1), M::Int(7), M::Str("4096")] {
+            n += 1;
+            let p = d.join(format!("bad-{n}.gguf"));
+            let data = [1, 2, 3, 4];
+            write_gguf(&p, &[("general.alignment", bad)], &[T { name: "x", ty: F8, dims: &[4], data: &data }]);
+            let r = Gguf::open(&p);
+            assert!(r.is_err(), "alignment case {n} opened without an error");
+            if let Err(e) = r { assert!(e.contains("invalid general.alignment"), "{e}"); }
         }
         let _ = std::fs::remove_dir_all(&d);
     }
