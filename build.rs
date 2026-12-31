@@ -67,13 +67,12 @@ fn main() {
         Ok(c) if c.trim().eq_ignore_ascii_case("all") => every(),
         Ok(c) => c.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(),
         Err(_) if as_rdna4 || as_rdna2 => CHIPS.iter().filter(|c| c.starts_with("gfx110")).map(|c| c.to_string()).collect(),
-        Err(_) if targets().is_some() => targets().unwrap(),
         // For the cards in this PC only: all 13 chips take many times as long. Without one, or for another system, for all.
-        Err(_) => {
+        Err(_) => targets().unwrap_or_else(|| {
             let here = if std::env::var("HOST") == std::env::var("TARGET") { cards(clang.parent().unwrap()) } else { vec![] };
             if here.is_empty() { println!("cargo:warning=no supported card found in this PC: building for all {} chips, which takes long. PYROCLAST_CHIPS=gfx1100 (for example) builds for one", CHIPS.len()); every() }
             else { println!("cargo:warning=building for the card in this PC only: {}. PYROCLAST_CHIPS=all builds for every card", here.join(", ")); here }
-        }
+        }),
     };
     println!("cargo:rustc-env=PYROCLAST_ALL_CHIPS={}", CHIPS.join(","));
     if let Some(c) = chips.iter().find(|c| !CHIPS.contains(&c.as_str())) { panic!("PYROCLAST_CHIPS: {c} is not one of {}", CHIPS.join(", ")); }
