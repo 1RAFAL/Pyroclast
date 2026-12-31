@@ -50,6 +50,7 @@ pub const IQ1_M: u32 = 29;
 pub const BF16: u32 = 30;
 pub const MXFP4: u32 = 39;
 pub const NVFP4: u32 = 40; // 64 weights: four scales, then 4 bits each
+pub const Q1_0: u32 = 41; // 128 weights: an f16 scale, then one sign bit each
 pub const Q2_0: u32 = 42; // 64 weights: an f16 scale, then 2 bits each
 pub const F8: u32 = 43; // FP8 (E4M3), a byte per number
 
@@ -58,7 +59,7 @@ impl Tensor {
     /// Bytes of `n` consecutive elements (a multiple of the block size).
     pub fn try_bytes_of(&self, n: usize) -> Option<usize> {
         Some(match self.ty { F32 => n * 4, F16 | BF16 => n * 2, Q8_0 => n / 32 * 34, Q4_1 => n / 32 * 20, Q5_0 => n / 32 * 22, Q5_1 => n / 32 * 24, MXFP4 => n / 32 * 17, NVFP4 => n / 64 * 36, F8 => n, Q4_K => n / 256 * 144, Q5_K => n / 256 * 176, Q6_K => n / 256 * 210, Q4_0 | IQ4_NL => n / 32 * 18,
-            Q2_K => n / 256 * 84, Q3_K => n / 256 * 110, Q2_0 => n / 64 * 18, IQ1_S => n / 256 * 50,
+            Q2_K => n / 256 * 84, Q3_K => n / 256 * 110, Q1_0 if n % 128 == 0 => n / 128 * 18, Q2_0 => n / 64 * 18, IQ1_S => n / 256 * 50,
             IQ1_M => n / 256 * 56, IQ2_XXS => n / 256 * 66, IQ2_XS => n / 256 * 74, IQ2_S => n / 256 * 82, IQ3_XXS => n / 256 * 98, IQ3_S => n / 256 * 110, IQ4_XS => n / 256 * 136, _ => return None })
     }
     pub fn bytes_of(&self, n: usize) -> usize {
@@ -158,9 +159,13 @@ fn open_part_with(path: &Path, whole: Option<u64>, cached: bool) -> Result<(File
     };
     let base = r.position().next_multiple_of(alignment as u64);
     for t in &mut tensors {
-        t.off += base;
+        if t.ty == Q1_0 && !t.dims.first().is_some_and(|&n| n > 0 && n % 128 == 0) {
+            return Err(format!("{}: Q1_0 needs whole blocks of 128 weights per row", t.name));
+        }
+        t.off = t.off.checked_add(base).ok_or_else(|| format!("{}: invalid tensor offset", t.name))?;
+        let count = t.dims.iter().try_fold(1usize, |n, &d| n.checked_mul(d)).ok_or_else(|| format!("{}: invalid tensor size", t.name))?;
         // a type that is not supported gets its message from whoever needs the tensor
-        if t.try_bytes_of(t.count()).is_some_and(|n| t.off + n as u64 > size) { return Err(format!("{}: {} is cut off (incomplete download?)", path.display(), t.name)); }
+        if t.try_bytes_of(count).is_some_and(|n| t.off > size || n as u64 > size - t.off) { return Err(format!("{}: {} is cut off (incomplete download?)", path.display(), t.name)); }
     }
     Ok((f, meta, tensors))
 }
@@ -477,6 +482,25 @@ mod tests {
         assert_eq!(folder_of_model(d.join("up")).unwrap(), d.join("up"));
         std::fs::remove_dir_all(&d).unwrap();
     }
+    #[test]
+    fn q1_rows_have_whole_blocks() {
+        let dir = temp_dir("q1");
+        let path = dir.join("model.gguf");
+        let write = |dims: &[usize], data: &[u8]| write_gguf(&path, &[], &[T { name: "weights", ty: Q1_0, dims, data }]);
+        write(&[64, 4], &[0; 36]);
+        assert!(Gguf::open(&path).err().unwrap().contains("128 weights"));
+        write(&[256, 1], &[0; 35]);
+        assert!(Gguf::open(&path).err().unwrap().contains("cut off"));
+        write(&[128, 2], &[0; 36]);
+        let g = Gguf::open(&path).unwrap();
+        let t = g.tensor("weights").unwrap();
+        assert_eq!(t.try_bytes_of(127), None);
+        assert_eq!(t.bytes_of(128), 18);
+        assert_eq!(t.bytes_of(t.count()), 36);
+        drop(g);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn ones_at_the_end_of_a_size_mean_nothing() {
         let d = temp_dir("ones");
