@@ -1275,7 +1275,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let (tx, rx) = channel();
-        let request = Request { method: "POST".into(), path: "/v1/chat/completions".into(), query: String::new(), origin: None, host: "localhost".into(), keep: false, body: vec![] };
+        let request = Request { method: "POST".into(), path: "/v1/chat/completions".into(), query: String::new(), origin: None, host: "localhost".into(), bearer: None, cookie: String::new(), keep: false, body: vec![] };
         let handle = thread::spawn(move || {
             let (mut server, _) = listener.accept().unwrap();
             if stream { streamed(&mut server, &request, &J::Obj(vec![]), &rx, "id", 1, "m").unwrap(); }
