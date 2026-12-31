@@ -25,11 +25,15 @@ DEV f16x2 i8_pair(u32 b, u32 which) { return __builtin_bit_cast(f16x2, __builtin
 // MX4C is unpacked by lanes that write rows 4 apart, in several slabs of 8 columns at once. In the same place of every slab those would all lie
 // in a few banks of the LDS and wait for each other; so each slab has its rows in another order.
 template <int FMT> DEV int row_at(int r, int slab) { return FMT == MX4C ? r ^ (slab & 3) : r; }
+// A format as a value, for functions that are called with one.
+template <int F> struct FormatOf { static constexpr int FMT = F; };
 // What a step of KS columns needs, from memory into the tile: the inputs, and the weights as f16. By NT lanes, this one is number l.
 // `at_row`: which row, counted from row0, is number r of the tile (formats that lie row by row).
 struct SameRow { __attribute__((device, always_inline)) int operator()(int r) const { return r; } };
 template <int FMT, int NT, int TT, int NN, int KS, class XRow, class RowAt>
 DEV void gemm_fill(Tile<TT, NN, KS>& m, const int l, const u8* w, const u8* s, int K, int row0, int rows, int cnt, int k0, XRow xrow, RowAt at_row) {
+    // Rows past the end read the last one instead: nobody stores their results, and without a branch the reads of a lane go out together (#198).
+    const auto there [[maybe_unused]] = [&](int row) { return row < rows ? row : rows - 1; };
     {
         // The inputs of the whole tile. If a lane's pieces lie in one token row (the usual case), the row is
         // addressed once and the pieces follow each other with constant offsets: one address, no spills.
@@ -81,21 +85,19 @@ DEV void gemm_fill(Tile<TT, NN, KS>& m, const int l, const u8* w, const u8* s, i
     if constexpr (FMT == Q8 || FMT == Q8T) {
 #pragma unroll
         for (int q = l; q < NN * (KS / 16); q += NT) {
-            const int r = q / (KS / 16), off = (q % (KS / 16)) * 16, row = row0 + r;
-            f16x8 lo = {0, 0, 0, 0, 0, 0, 0, 0}, hi = lo;
-            if (row < rows) {
-                // Q8T: all that one step needs lies in one piece. Fetched from many rows instead, it took twice as long.
-                const i64 at = FMT == Q8T ? (i64)row0 * K + (i64)k0 * NN + r * KS + off : (i64)row * K + k0 + off;
-                const u32x4 v = *(const u32x4*)(w + at);
-                const f16 sc = ((const f16*)s)[at >> 5];
+            const int r = q / (KS / 16), off = (q % (KS / 16)) * 16, row = there(row0 + r);
+            f16x8 lo, hi;
+            // Q8T: all that one step needs lies in one piece. Fetched from many rows instead, it took twice as long.
+            const i64 at = FMT == Q8T ? (i64)row0 * K + (i64)k0 * NN + r * KS + off : (i64)row * K + k0 + off;
+            const u32x4 v = *(const u32x4*)(w + at);
+            const f16 sc = ((const f16*)s)[at >> 5];
 #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    const u32 b = v[i] ^ 0x80808080u;  // weight + 128
-                    const f16x2 p = i8_pair(b, 0x04010400u) * sc, q = i8_pair(b, 0x04030402u) * sc;
-                    f16x8& d = i < 2 ? lo : hi;
-                    const int o = (i & 1) * 4;
-                    d[o] = p.x; d[o + 1] = p.y; d[o + 2] = q.x; d[o + 3] = q.y;
-                }
+            for (int i = 0; i < 4; ++i) {
+                const u32 b = v[i] ^ 0x80808080u;  // weight + 128
+                const f16x2 p = i8_pair(b, 0x04010400u) * sc, q = i8_pair(b, 0x04030402u) * sc;
+                f16x8& d = i < 2 ? lo : hi;
+                const int o = (i & 1) * 4;
+                d[o] = p.x; d[o + 1] = p.y; d[o + 2] = q.x; d[o + 3] = q.y;
             }
             m.w[off / 8][r] = lo;
             m.w[off / 8 + 1][r] = hi;
@@ -142,63 +144,56 @@ DEV void gemm_fill(Tile<TT, NN, KS>& m, const int l, const u8* w, const u8* s, i
         if constexpr (NN * (KS / 16) == NT) {          // 16 of the 32 weights a lane: the words 2P, 2P + 1, both halves of the block
 #pragma unroll
             for (int q = l; q < NN * (KS / 16); q += NT) {
-                const int r = q / (KS / 16), t = q % (KS / 16), bcol = t >> 1, hf = t & 1, row = row0 + at_row(r);
+                const int r = q / (KS / 16), t = q % (KS / 16), bcol = t >> 1, hf = t & 1, row = there(row0 + at_row(r));
                 f16x8 e[2];
-                e[0] = e[1] = (f16x8){0, 0, 0, 0, 0, 0, 0, 0};
-                if (row < rows) {
-                    const i64 b = ((i64)row * K + k0 + bcol * 32) >> 5;
-                    const u32x2 v = ((const u32x2*)p.low)[b * 2 + hf];
-                    const f16x2 sup = ((const f16x2*)p.sup)[b >> 3];
-                    const KScale k = kq_scale<BITS>(p.sc[b], sup);
-                    u32 e0 = 0, e1 = 0;
-                    if constexpr (BITS == 5) e0 = p.ext[b];
-                    if constexpr (BITS == 6) { const u32x2 x = ((const u32x2*)p.ext)[b]; e0 = x.x; e1 = x.y; }
-                    const f32 c0 = -(k.c0 + 1024.0f * k.a0), c1 = -(k.c1 + 1024.0f * k.a1);
+                const i64 b = ((i64)row * K + k0 + bcol * 32) >> 5;
+                const u32x2 v = ((const u32x2*)p.low)[b * 2 + hf];
+                const f16x2 sup = ((const f16x2*)p.sup)[b >> 3];
+                const KScale k = kq_scale<BITS>(p.sc[b], sup);
+                u32 e0 = 0, e1 = 0;
+                if constexpr (BITS == 5) e0 = p.ext[b];
+                if constexpr (BITS == 6) { const u32x2 x = ((const u32x2*)p.ext)[b]; e0 = x.x; e1 = x.y; }
+                const f32 c0 = -(k.c0 + 1024.0f * k.a0), c1 = -(k.c1 + 1024.0f * k.a1);
 #pragma unroll
-                    for (int h = 0; h < 2; ++h)
+                for (int h = 0; h < 2; ++h)
 #pragma unroll
-                        for (int wd = 0; wd < 2; ++wd) {
-                            const u32 vv = wd ? v.y : v.x;
-                            const u32 c = kq_codes<BITS>(vv, e0, e1, 2 * hf + wd, h);
-                            const f16x2 x = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0x64646464u, c, 0x04010400u)), y = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0x64646464u, c, 0x04030402u));
-                            const f32 a = h ? k.a1 : k.a0, o = h ? c1 : c0;
-                            f16x8& d = e[h];
-                            const int at = wd * 4;
-                            d[at] = (f16)((f32)x.x * a + o); d[at + 1] = (f16)((f32)x.y * a + o); d[at + 2] = (f16)((f32)y.x * a + o); d[at + 3] = (f16)((f32)y.y * a + o);
-                        }
-                }
+                    for (int wd = 0; wd < 2; ++wd) {
+                        const u32 vv = wd ? v.y : v.x;
+                        const u32 c = kq_codes<BITS>(vv, e0, e1, 2 * hf + wd, h);
+                        const f16x2 x = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0x64646464u, c, 0x04010400u)), y = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0x64646464u, c, 0x04030402u));
+                        const f32 a = h ? k.a1 : k.a0, o = h ? c1 : c0;
+                        f16x8& d = e[h];
+                        const int at = wd * 4;
+                        d[at] = (f16)((f32)x.x * a + o); d[at + 1] = (f16)((f32)x.y * a + o); d[at + 2] = (f16)((f32)y.x * a + o); d[at + 3] = (f16)((f32)y.y * a + o);
+                    }
                 m.w[bcol * 4 + hf][r] = e[0];
                 m.w[bcol * 4 + 2 + hf][r] = e[1];
             }
         } else {
 #pragma unroll
         for (int q = l; q < NN * (KS / 32); q += NT) {
-            const int r = q / (KS / 32), off = (q % (KS / 32)) * 32, row = row0 + at_row(r);
+            const int r = q / (KS / 32), off = (q % (KS / 32)) * 32, row = there(row0 + at_row(r));
             f16x8 e[4];
+            const i64 b = ((i64)row * K + k0 + off) >> 5;
+            const u32x4 v = ((const u32x4*)p.low)[b];
+            const f16x2 sup = ((const f16x2*)p.sup)[b >> 3];
+            const KScale k = kq_scale<BITS>(p.sc[b], sup);
+            u32 e0 = 0, e1 = 0;
+            if constexpr (BITS == 5) e0 = p.ext[b];
+            if constexpr (BITS == 6) { const u32x2 x = ((const u32x2*)p.ext)[b]; e0 = x.x; e1 = x.y; }
+            // the byte q below 0x64 is the f16 number 1024 + q; one multiply-add then gives the weight, rounded to f16 once
+            const f32 c0 = -(k.c0 + 1024.0f * k.a0), c1 = -(k.c1 + 1024.0f * k.a1);
 #pragma unroll
-            for (int i = 0; i < 4; ++i) e[i] = (f16x8){0, 0, 0, 0, 0, 0, 0, 0};
-            if (row < rows) {
-                const i64 b = ((i64)row * K + k0 + off) >> 5;
-                const u32x4 v = ((const u32x4*)p.low)[b];
-                const f16x2 sup = ((const f16x2*)p.sup)[b >> 3];
-                const KScale k = kq_scale<BITS>(p.sc[b], sup);
-                u32 e0 = 0, e1 = 0;
-                if constexpr (BITS == 5) e0 = p.ext[b];
-                if constexpr (BITS == 6) { const u32x2 x = ((const u32x2*)p.ext)[b]; e0 = x.x; e1 = x.y; }
-                // the byte q below 0x64 is the f16 number 1024 + q; one multiply-add then gives the weight, rounded to f16 once
-                const f32 c0 = -(k.c0 + 1024.0f * k.a0), c1 = -(k.c1 + 1024.0f * k.a1);
+            for (int i = 0; i < 4; ++i)
 #pragma unroll
-                for (int i = 0; i < 4; ++i)
-#pragma unroll
-                    for (int h = 0; h < 2; ++h) {
-                        const u32 c = kq_codes<BITS>(v[i], e0, e1, i, h);
-                        const f16x2 x = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0x64646464u, c, 0x04010400u)), y = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0x64646464u, c, 0x04030402u));
-                        const f32 a = h ? k.a1 : k.a0, o = h ? c1 : c0;
-                        f16x8& d = e[h * 2 + (i >> 1)];
-                        const int at = (i & 1) * 4;
-                        d[at] = (f16)((f32)x.x * a + o); d[at + 1] = (f16)((f32)x.y * a + o); d[at + 2] = (f16)((f32)y.x * a + o); d[at + 3] = (f16)((f32)y.y * a + o);
-                    }
-            }
+                for (int h = 0; h < 2; ++h) {
+                    const u32 c = kq_codes<BITS>(v[i], e0, e1, i, h);
+                    const f16x2 x = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0x64646464u, c, 0x04010400u)), y = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0x64646464u, c, 0x04030402u));
+                    const f32 a = h ? k.a1 : k.a0, o = h ? c1 : c0;
+                    f16x8& d = e[h * 2 + (i >> 1)];
+                    const int at = (i & 1) * 4;
+                    d[at] = (f16)((f32)x.x * a + o); d[at + 1] = (f16)((f32)x.y * a + o); d[at + 2] = (f16)((f32)y.x * a + o); d[at + 3] = (f16)((f32)y.y * a + o);
+                }
 #pragma unroll
             for (int i = 0; i < 4; ++i) m.w[off / 8 + i][r] = e[i];
         }
@@ -235,26 +230,22 @@ DEV void gemm_fill(Tile<TT, NN, KS>& m, const int l, const u8* w, const u8* s, i
         constexpr int FORM = FMT >= RAW3 ? FMT - RAW3 + 3 : FMT - RAW0;
 #pragma unroll
         for (int q = l; q < NN * (KS / 32); q += NT) {
-            const int r = q / (KS / 32), off = (q % (KS / 32)) * 32, row = row0 + at_row(r), c = (k0 + off) >> 5;
+            const int r = q / (KS / 32), off = (q % (KS / 32)) * 32, row = there(row0 + at_row(r)), c = (k0 + off) >> 5;
             f16x8 e[4];
+            const Raw g = raw_block<FORM, true>(w + ((i64)row * (K / 256) + (c >> 3)) * raw_bytes(FORM), c & 7);
 #pragma unroll
-            for (int i = 0; i < 4; ++i) e[i] = (f16x8){0, 0, 0, 0, 0, 0, 0, 0};
-            if (row < rows) {
-                const Raw g = raw_block<FORM, true>(w + ((i64)row * (K / 256) + (c >> 3)) * raw_bytes(FORM), c & 7);
-#pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    // the byte weight + 128 below 0x64 is the f16 number 1152 + weight; one multiply-add then gives the weight, rounded to f16 once
-                    const u32 b = FORM < 7 ? g.g.w[j] : g.g.w[j] ^ 0x80808080u;
-                    const f16x2 x = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0x64646464u, b, 0x04010400u)), y = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0x64646464u, b, 0x04030402u));
+            for (int j = 0; j < 8; ++j) {
+                // the byte weight + 128 below 0x64 is the f16 number 1152 + weight; one multiply-add then gives the weight, rounded to f16 once
+                const u32 b = FORM < 7 ? g.g.w[j] : g.g.w[j] ^ 0x80808080u;
+                const f16x2 x = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0x64646464u, b, 0x04010400u)), y = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0x64646464u, b, 0x04030402u));
 #ifdef MORE
-                    const f32 a = g.s[j >> 2], o = -1152.0f * a - g.o[j >> 2];
+                const f32 a = g.s[j >> 2], o = -1152.0f * a - g.o[j >> 2];
 #else
-                    const f32 a = g.s[j >> 2], o = -1152.0f * a;
+                const f32 a = g.s[j >> 2], o = -1152.0f * a;
 #endif
-                    f16x8& d = e[j >> 1];
-                    const int at = (j & 1) * 4;
-                    d[at] = (f16)((f32)x.x * a + o); d[at + 1] = (f16)((f32)x.y * a + o); d[at + 2] = (f16)((f32)y.x * a + o); d[at + 3] = (f16)((f32)y.y * a + o);
-                }
+                f16x8& d = e[j >> 1];
+                const int at = (j & 1) * 4;
+                d[at] = (f16)((f32)x.x * a + o); d[at + 1] = (f16)((f32)x.y * a + o); d[at + 2] = (f16)((f32)y.x * a + o); d[at + 3] = (f16)((f32)y.y * a + o);
             }
 #pragma unroll
             for (int i = 0; i < 4; ++i) m.w[off / 8 + i][r] = e[i];
@@ -298,7 +289,7 @@ DEV void gemm_fill(Tile<TT, NN, KS>& m, const int l, const u8* w, const u8* s, i
             any_pick<true>(part.f, [&](auto F) {
 #pragma unroll
                 for (int q = l; q < NN * (KS / 32); q += NT) {
-                    const int r = q / (KS / 32), off = (q % (KS / 32)) * 32, row = row0 + r;
+                    const int r = q / (KS / 32), off = (q % (KS / 32)) * 32, row = there(row0 + r);
                     if (row < part.from || row >= part.from + part.rows) continue;
                     f16x8 e[4];
                     if constexpr (decltype(F)::f == A_Q80) { // as for Q8
@@ -330,23 +321,19 @@ DEV void gemm_fill(Tile<TT, NN, KS>& m, const int l, const u8* w, const u8* s, i
         constexpr int F = FMT - MIXED;
 #pragma unroll
         for (int q = l; q < NN * (KS / 32); q += NT) {
-            const int r = q / (KS / 32), off = (q % (KS / 32)) * 32, row = row0 + at_row(r);
+            const int r = q / (KS / 32), off = (q % (KS / 32)) * 32, row = there(row0 + at_row(r));
             f16x8 e[4];
+            const i64 b = ((i64)row * K + k0 + off) >> 5;
+            MixRaw x;
+            mix_load<F, false>(x, w, (i64)rows * K, b, b >> 3, 0, 0);
+            const MixScale c = mix_scale<F>(x);
 #pragma unroll
-            for (int i = 0; i < 4; ++i) e[i] = (f16x8){0, 0, 0, 0, 0, 0, 0, 0};
-            if (row < rows) {
-                const i64 b = ((i64)row * K + k0 + off) >> 5;
-                MixRaw x;
-                mix_load<F, false>(x, w, (i64)rows * K, b, b >> 3, 0, 0);
-                const MixScale c = mix_scale<F>(x);
+            for (int j = 0; j < 4; ++j) {          // one multiply-add gives the weight, rounded to f16 once
+                f16x2 v[4];
+                mix_eight<F, false>(x, c.signs, j >> 1, j & 1, v, FarBook<F>());
+                const f32 a = c.a[j >> 1], o = -c.c[j >> 1];
 #pragma unroll
-                for (int j = 0; j < 4; ++j) {          // one multiply-add gives the weight, rounded to f16 once
-                    f16x2 v[4];
-                    mix_eight<F, false>(x, c.signs, j >> 1, j & 1, v, FarBook<F>());
-                    const f32 a = c.a[j >> 1], o = -c.c[j >> 1];
-#pragma unroll
-                    for (int i = 0; i < 4; ++i) { e[j][i * 2] = (f16)((f32)v[i].x * a + o); e[j][i * 2 + 1] = (f16)((f32)v[i].y * a + o); }
-                }
+                for (int i = 0; i < 4; ++i) { e[j][i * 2] = (f16)((f32)v[i].x * a + o); e[j][i * 2 + 1] = (f16)((f32)v[i].y * a + o); }
             }
 #pragma unroll
             for (int i = 0; i < 4; ++i) m.w[off / 8 + i][r] = e[i];
@@ -355,19 +342,17 @@ DEV void gemm_fill(Tile<TT, NN, KS>& m, const int l, const u8* w, const u8* s, i
     } else if constexpr (FMT == BFW) {                 // bf16 weights, times 16: f16 then holds all but the tiniest exactly
 #pragma unroll
         for (int q = l; q < NN * (KS / 8); q += NT) {
-            const int r = q / (KS / 8), off = (q % (KS / 8)) * 8, row = row0 + at_row(r);
-            f16x8 v = {0, 0, 0, 0, 0, 0, 0, 0};
-            if (row < rows) {
-                const u32x4 b = *(const u32x4*)((const u16*)w + (i64)row * K + k0 + off);
+            const int r = q / (KS / 8), off = (q % (KS / 8)) * 8, row = there(row0 + at_row(r));
+            f16x8 v;
+            const u32x4 b = *(const u32x4*)((const u16*)w + (i64)row * K + k0 + off);
 #pragma unroll
-                for (int i = 0; i < 4; ++i) { const u32 x = b[i]; v[i * 2] = (f16)(as_f32(x << 16) * 16.0f); v[i * 2 + 1] = (f16)(as_f32(x & 0xFFFF0000u) * 16.0f); }
-            }
+            for (int i = 0; i < 4; ++i) { const u32 x = b[i]; v[i * 2] = (f16)(as_f32(x << 16) * 16.0f); v[i * 2 + 1] = (f16)(as_f32(x & 0xFFFF0000u) * 16.0f); }
             m.w[off / 8][r] = v;
         }
     } else if constexpr (FMT == MX4) {
 #pragma unroll
         for (int q = l; q < NN * (KS / 32); q += NT) {
-            const int r = q / (KS / 32), off = (q % (KS / 32)) * 32, row = row0 + r;
+            const int r = q / (KS / 32), off = (q % (KS / 32)) * 32, row = there(row0 + r);
             const i64 b = ((i64)row * K + k0 + off) >> 5;
             const u32x4 v = ((const u32x4*)w)[b];
             const f16 sc = (f16)(0.5f * e8m0(s[b]));
@@ -435,9 +420,8 @@ DEV void gemm_fill(Tile<TT, NN, KS>& m, const int l, const u8* w, const u8* s, i
     } else {
 #pragma unroll
         for (int q = l; q < NN * (KS / 8); q += NT) {
-            const int r = q / (KS / 8), off = (q % (KS / 8)) * 8, row = row0 + r;
-            f16x8 v = {0, 0, 0, 0, 0, 0, 0, 0};
-            if (row < rows) v = *(const f16x8*)((const f16*)w + (i64)row * K + k0 + off);
+            const int r = q / (KS / 8), off = (q % (KS / 8)) * 8, row = there(row0 + r);
+            const f16x8 v = *(const f16x8*)((const f16*)w + (i64)row * K + k0 + off);
             m.w[off / 8][r] = v;
         }
     }
