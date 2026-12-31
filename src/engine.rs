@@ -2343,6 +2343,8 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
             let i = (0..self.parked.len()).min_by_key(|&i| self.parked[i].used).unwrap();
             self.parked.remove(i);
         }
+        // the checkpoints are in RAM already: other cores copy them while the context comes from the card
+        let marks: Vec<_> = keep.iter().map(|m| (m.pos, m.base, m.buf as usize)).map(|(pos, base, at)| std::thread::spawn(move || (pos, base, unsafe { std::slice::from_raw_parts(at as *const u8, STATE) }.to_vec()))).collect();
         let kv = if self.win > 0 {
             let (idx, full) = (blocks * self.kv_idxb, blocks * self.kvkvb);
             let mut v = vec![0u8; idx + full];
@@ -2361,8 +2363,8 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
             }
             v
         } else { grab(self.main, self.kv_end - n as Ptr, n) };
-        let marks = keep.iter().map(|m| (m.pos, m.base, unsafe { std::slice::from_raw_parts(m.buf, STATE) }.to_vec())).collect();
         let state = grab(self.main, self.state[self.ring], STATE);
+        let marks = marks.into_iter().map(|m| m.join().expect("a copy in RAM")).collect();
         self.clock += 1;
         self.parked.push(Parked { tokens: self.tokens.clone(), kv, state, marks, used: self.clock, streaming: self.win > 0, kvb: self.kvb, kvkvb: self.kvkvb, idxb: self.kv_idxb });
         true
@@ -2587,6 +2589,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         self.stage_bufs = [0, 0];
         let next = (self.tokens.len() + 1).min(self.limit());
         self.fit_kv(next);
+        if self.ending { self.mark(false); } // now, not behind the experts that are about to come in
         self.rebalance((ids.len() / 16).min(1200));
         self.times[5] += t0.elapsed().as_secs_f64();
     }
