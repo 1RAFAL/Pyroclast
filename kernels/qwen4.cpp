@@ -502,13 +502,13 @@ PER_T(MIX)
 
 // ================================================================ the four residual streams
 // Adds an update (times one factor per stream) to the streams, then normalizes each for the next mixer and works out the
-// factors of the update after that. One group per token.
+// factors of the update after that. One group per token. MIXES: false if no mixer ever follows; the registers for that are free then.
 struct EnterArgs {
     f32* st; const void* u; const f32* inj; const f32* norm; const f32* winj; void* xn; f32* inj2; f32 eps; i32 pad;
     const struct Route* route; const f32* part; const volatile u32* flag; const f32* cpu; u32 seq;  // decode's experts
     const f32* wts; const u8* on_gpu; const f32* x; const f32* gate;                                // a prompt's experts
 };
-template <class F, class U> DEV void enter(const EnterArgs& a, U u) {
+template <class F, bool MIXES = true, class U> DEV void enter(const EnterArgs& a, U u) {
     LDS f32 sums[GW][4];
     const int l = tid(), wave = l >> 5;
     const i64 t = gid();
@@ -517,9 +517,9 @@ template <class F, class U> DEV void enter(const EnterArgs& a, U u) {
 #pragma unroll
     for (int s = 0; s < STREAMS; ++s)
 #pragma unroll
-        for (int i = 0; i < 8; ++i) { x[s][i] = st[s * H + i * GH + l]; n[s][i] = a.norm ? a.norm[s * H + i * GH + l] : 0.0f; }
+        for (int i = 0; i < 8; ++i) { x[s][i] = st[s * H + i * GH + l]; n[s][i] = MIXES && a.norm ? a.norm[s * H + i * GH + l] : 0.0f; }
     f32 w[4][STREAMS][8];                                  // read here, not where they are used: that would be one more wait for VRAM
-    if (a.winj)
+    if (MIXES && a.winj)
 #pragma unroll
         for (int j = 0; j < 4; ++j)
 #pragma unroll
@@ -540,7 +540,7 @@ template <class F, class U> DEV void enter(const EnterArgs& a, U u) {
 #pragma unroll
             for (int i = 0; i < 8; ++i) st[s * H + i * GH + l] = x[s][i];
     }
-    if (!a.norm) return;
+    if (!MIXES || !a.norm) return;
 #pragma unroll
     for (int s = 0; s < STREAMS; ++s) {
         f32 q = 0;
@@ -632,7 +632,7 @@ KERNEL WG(GH) void d_enter_moe(EnterArgs a) {
         }
     });
 }
-// x = the experts' input (f16), gate = the shared expert's own gate row.
+// x = the experts' input (f16), gate = the shared expert's own gate row. In prompts the next mixer's part is a launch of its own.
 KERNEL WG(GH) void p_enter_moe(EnterArgs a) {
     LDS f32 sums[GW];
     const int l = tid();
@@ -647,24 +647,30 @@ KERNEL WG(GH) void p_enter_moe(EnterArgs a) {
 #pragma unroll
     for (int i = 0; i < GW; ++i) g += sums[i];
     g = sigmoid(g);
-    enter<f16>(a, [&](f32* v) {
+    enter<f16, false>(a, [&](f32* v) {
 #pragma unroll
         for (int i = 0; i < 8; ++i) v[i] = 0.0f;
-        // Only a token that the CPU did something for has a row to fetch over PCIe; that of any other would be zeros.
-        bool all = true;
+        // Everything is loaded and then added only where it counts, as in d_enter_moe: no load waits for the one before.
+        bool on[KX], all = true; f32 w[KX], q[KX][8], u[8];
 #pragma unroll
-        for (int k = 0; k < KX; ++k) all &= a.on_gpu[t * KX + k] != 0;
+        for (int k = 0; k < KX; ++k) { on[k] = a.on_gpu[t * KX + k] != 0; w[k] = a.wts[t * KX + k]; all &= on[k]; }
+#pragma unroll
+        for (int k = 0; k < KX; ++k)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) q[k][i] = a.part[(t * KX + k) * H + i * GH + l];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) u[i] = (f32)((const f16*)a.u)[t * H + i * GH + l];
+        // Only a token that the CPU did something for has a row to fetch over PCIe; that of any other would be zeros.
         if (a.cpu && !all) {
 #pragma unroll
             for (int i = 0; i < 8; ++i) v[i] = a.cpu[t * H + i * GH + l];
         }
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            const int h = i * GH + l;
             f32 x = v[i];
 #pragma unroll
-            for (int k = 0; k < KX; ++k) if (a.on_gpu[t * KX + k]) x += a.wts[t * KX + k] * a.part[(t * KX + k) * H + h];
-            v[i] = x + g * (f32)((const f16*)a.u)[t * H + h];
+            for (int k = 0; k < KX; ++k) { const f32 y = x + w[k] * q[k][i]; x = on[k] ? y : x; }
+            v[i] = x + g * u[i];
         }
     });
 }
