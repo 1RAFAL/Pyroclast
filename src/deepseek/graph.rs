@@ -535,7 +535,7 @@ impl Engine {
             let seq = self.signal();
             self.flush();
             let (sc, u) = (&self.sc, self.sc.u + (full * H * 4) as Ptr);
-            s.launch(k.p_shared1, ((XM / 64) as u32, groups(n, 128)), 256, &PSharedArgs { w: blk.shared[0].w, x: sc.lat, y: sc.mid, t: n as i32, pad: 0 });
+            s.launch(k.p_shared1, ((XM / 64) as u32, groups(n, Model::shared_tokens(self.m.more))), 256, &PSharedArgs { w: blk.shared[0].w, x: sc.lat, y: sc.mid, t: n as i32, pad: 0 });
             self.gemm(k.p_mul_k, blk.shared[1].w, (XM, H), sc.mid, u, n, H);
             self.stamp("shared expert");
             self.flush();

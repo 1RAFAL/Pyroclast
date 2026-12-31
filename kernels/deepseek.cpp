@@ -521,15 +521,21 @@ template <int T> DEV void gates(const GateArgs& a) {
 PER_T(MULS)
 // The same for prompts: x is f16, results lie `stride` numbers apart per token. `rows`: see GemmArgs.
 struct PMulArgs { const u8* w; const f16* x; f32* y; i32 T, K, N, stride, rows, pad; };
+// Columns that the waves with two roles take at a time. With all formats in one kernel 64 would not leave enough registers.
+#ifdef MORE
+static constexpr int ROLE_COLUMNS = 32;
+#else
+static constexpr int ROLE_COLUMNS = 64;
+#endif
 // TW x 64 tokens and NW x 64 rows a group. ROLES: half of the waves unpack while the others multiply: `gemm_roles`.
 template <int FMT, int TW, int NW, bool ROLES, class XRow, class Store> DEV void pmul_tile(const PMulArgs& a, const u8* s, int K, int r0, int cnt, XRow x, Store store) {
     Acc<4, 4> c;
     if constexpr (ROLES) {
-        LDS Tile<TW * 64, NW * 64, 64> m[2];
+        LDS Tile<TW * 64, NW * 64, ROLE_COLUMNS> m[2];
 #ifdef MORE
         if (is_tagged(a.w)) gemm_any<false, TW, NW>(m, a.w, K, r0, a.N, cnt, x, c, SameRow{}); else
 #endif
-        gemm_roles<FMT, TW, NW, 4, 4, 64>(m, a.w, s, K, r0, a.N, cnt, x, c);
+        gemm_roles<FMT, TW, NW, 4, 4, ROLE_COLUMNS>(m, a.w, s, K, r0, a.N, cnt, x, c);
         if (multiplies(TW * NW * 32)) gemm_out(c, store);
     } else {
         LDS Tile<TW * 64, NW * 64, 64> m;
@@ -1575,18 +1581,28 @@ template <class Store> DEV void meet_out(const Acc<4, 4>& c, Store store) {
 #pragma unroll
             for (int q = 0; q < 8; ++q) store(mm_token(c.t0 + j * 16, n, q), c.n0 / 2 + i * 16 + (n & 15), meet(c.c[j][i][q], c.c[j][i + 2][q]));
 }
-// The expert that every token uses, first half: y [T][XM].
+// The expert that every token uses, first half: y [T][XM]. `shared_tokens` in model.rs knows the tokens of a group. With all formats in
+// one kernel there are not enough registers for two roles.
 struct PSharedArgs { const u8* w; const f16* x; f16* y; i32 T, pad; };
 KERNEL WG(256) void p_shared1(PSharedArgs a) {
-    LDS Tile<128, 128, 64> m[2];
-    const int g = gid(), t0 = gidy() * 128;
+#ifdef MORE
+    constexpr int TOKENS = 256;
+    LDS Tile<TOKENS, 128, 32> m;
+#else
+    constexpr int TOKENS = 128;
+    LDS Tile<TOKENS, 128, ROLE_COLUMNS> m[2];
+#endif
+    const int g = gid(), t0 = gidy() * TOKENS;
     Acc<4, 4> c;
     const auto x = [&](int t) { return a.x + (i64)(t0 + t) * H; };
 #ifdef MORE
-    if (is_tagged(a.w)) gemm_any<true, 2, 2>(m, a.w, H, g * 64, XM, a.T - t0, x, c, GateUp{}); else
+    if (is_tagged(a.w)) gemm_any<true, 4, 2>(m, a.w, H, g * 64, XM, a.T - t0, x, c, GateUp{});
+    else gemm<KR5, 4, 2, 4, 4, 32>(m, a.w, 0, H, g * 64, 2 * XM, a.T - t0, x, c, 0, GateUp{});
+#else
+    gemm_roles<KR5, 2, 2, 4, 4, ROLE_COLUMNS>(m, a.w, 0, H, g * 64, 2 * XM, a.T - t0, x, c, GateUp{});
+    if (multiplies(128))
 #endif
-    gemm_roles<KR5, 2, 2, 4, 4, 64>(m, a.w, 0, H, g * 64, 2 * XM, a.T - t0, x, c, GateUp{});
-    if (multiplies(128)) meet_out(c, [&](int t, int r, f32 v) { if (t0 + t < a.T) a.y[(i64)(t0 + t) * XM + g * 64 + r] = (f16)v; });
+    meet_out(c, [&](int t, int r, f32 v) { if (t0 + t < a.T) a.y[(i64)(t0 + t) * XM + g * 64 + r] = (f16)v; });
 }
 // Routed experts: up to 128 tokens of one expert per group. task = token * 6 + rank.
 struct Group { const u8* expert; u32 off; u32 cnt; };

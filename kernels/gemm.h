@@ -32,6 +32,7 @@ template <int F> struct FormatOf { static constexpr int FMT = F; };
 struct SameRow { __attribute__((device, always_inline)) int operator()(int r) const { return r; } };
 template <int FMT, int NT, int TT, int NN, int KS, class XRow, class RowAt>
 DEV void gemm_fill(Tile<TT, NN, KS>& m, const int l, const u8* w, const u8* s, int K, int row0, int rows, int cnt, int k0, XRow xrow, RowAt at_row) {
+    static_assert(KS % 32 == 0); // the formats are unpacked 32 columns at a time
     // Rows past the end read the last one instead: nobody stores their results, and without a branch the reads of a lane go out together (#198).
     const auto there [[maybe_unused]] = [&](int row) { return row < rows ? row : rows - 1; };
     {
