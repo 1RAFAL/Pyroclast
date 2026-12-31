@@ -17,25 +17,34 @@ On this page you get models, start and stop them, change their settings, chat, a
 
 | | |
 | --- | --- |
-| **Status** | reading and writing speed, how far a long prompt is, graphs of the last minute, every agent, what limits the speed right now, how busy the PC is, what fills the graphics memory, [where the weights are and where the time goes](#weights-and-time). If a model does not start, it says why |
+| **Status** | reading and writing speed, how far a long prompt is, graphs of the last minute, every agent, how busy the PC is, what fills the graphics memory, [where the weights are, and what limits the speed](#what-limits-the-speed). If a model does not start, it says why |
 | **Chat** | a chat with a model, which can [look things up on the internet](#looking-things-up-on-the-internet) if you let it. If none runs, the first message starts the one that is chosen below it |
 | **Models** | the GGUF files in the folder `models` and in one more that you can name. Each says whether Pyroclast can run it, and if not, why. They can be [deleted](#delete-a-model) here too |
 | **Get models** | a search on Hugging Face for the models and their finetunes, and a list of those that were tested. It says whether a file can run and fits your PC |
 | **Settings** | how a model starts: longest chat, graphics memory left for other programs, agents at once and 16 more (fewer for Muse Glimmer), each one explained. [More](#settings) |
 | **Setup** | three steps for a first start (your PC, a model, start it), and a check of the graphics card, driver, HIP library, processor, RAM and room for models. It opens by itself as long as there is no model. [opencode](#opencode) is connected here too, and other programs find their address here |
 
-### Weights and time
+### What limits the speed
 
-Two bars on the Status page, from `/stats`:
+This section of the Status page adds up everything a model has done on this PC, over all its runs, and moves on while it works:
 
-- **Model weights** (`storage`: bytes in graphics memory, RAM and on the SSD). Every weight counts once, where it is used: an expert on the card that also has a copy in RAM counts for the card.
-- **Time per generated token** (`token_time`, in ms: all of it, then the four parts). The whole is the time of the last answer without its prompt, divided by its tokens. The parts are measured, on one clock, by what Pyroclast waits for:
-  - **GPU:** only the card works.
-  - **Experts in RAM (CPU):** the processor reads and calculates those that are not on the card. The card works on its own meanwhile.
-  - **Waiting for SSD:** experts that are neither on the card nor in RAM.
-  - **Sampling, guessing:** from the last layer with experts of one pass to the first of the next.
+- **The bar** says where the time of writing goes, on average for every token:
+  - **graphics card:** only the card works.
+  - **experts from RAM:** the processor reads and calculates those that are not on the card. The card works on its own meanwhile.
+  - **waiting for the SSD:** experts that are neither on the card nor in RAM.
+  - **choosing and guessing words:** from the last layer with experts of one pass to the first of the next.
 
-  What is missing to the whole is the start and the end of the answer. Models without experts (Muse Glimmer, Gemma 4 31B) show the whole only. With several agents it is the time per token of all of them together.
+  The parts are measured, on one clock, by what Pyroclast waits for. Models without experts (Muse Glimmer, Gemma 4 31B) have no such parts.
+- **The table** has what the PC does now, its averages while writing and while reading, and what is possible: 100% for the card, its memory and the processor, and for the speeds the fastest that was measured with this model.
+  How busy the card's memory is comes from AMD's driver; not every card says it.
+
+The sums lie in `logs/history.json`. Delete that file, or the model's entry in it, to begin anew, for example after a new graphics card.
+What is wrong right now, such as a card that is too hot or graphics memory that is full, appears above it.
+
+**Where the model is** shows how much of the weights lies in graphics memory, in RAM and on the SSD. Every weight counts once, where it is used: an expert on the card that also has a copy in RAM counts for the card.
+
+Programs get the same from `/stats`: `storage` (bytes in graphics memory, RAM and on the SSD), `token_time` (of the last answer, in ms for one token: all of it, then the four parts) and `work` (of all answers since the start: tokens, ms, the four
+parts in ms, passes, experts looked up, and those not on the card).
 
 ### Chat
 

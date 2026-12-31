@@ -408,7 +408,15 @@ body.chatting #main { display: flex; flex-direction: column; overflow: hidden; }
   letter-spacing: -0.01em;
   font-weight: 600;
 }
-#model-about { font-size: 13.5px; color: var(--text); }
+/* the model with its icon; while it does not run, both are dimmed */
+#model-head { display: flex; align-items: center; gap: 14px; min-width: 0; margin-bottom: 12px; }
+#model-head > div { min-width: 0; }
+#model-icon .offer-icon { width: 48px; height: 48px; border-radius: 11px; font-size: 19px; box-shadow: 0 0 0 1px var(--hairline-strong); }
+#model-file { margin-top: 3px; font: 12.5px/1.4 var(--mono); overflow-wrap: anywhere; }
+#model-panel.resting #model-icon { opacity: 0.6; }
+#model-panel.resting .name { color: var(--muted-foreground); }
+#model-about { list-style: none; display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+#model-about li { padding: 3px 9px; border-radius: 999px; background-color: var(--surface-2); color: var(--text); font-size: 12.5px; line-height: 1.4; white-space: nowrap; }
 #model-note { font-size: 13px; }
 .crash-box {
   margin-top: 10px;
@@ -665,20 +673,23 @@ button.danger {
 #pasts .note:empty { display: block; visibility: hidden; }
 .past-minute { display: block; width: 100%; height: 102px; }
 
-#verdict {
-  padding: 14px 20px;
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  gap: 4px 16px;
-  align-items: baseline;
-}
-#verdict > h2 { grid-column: 1 / -1; margin-bottom: 4px; }
-#verdict > p:first-of-type { white-space: nowrap; }
-#verdict > p:last-of-type { margin-top: 0; color: var(--muted-foreground); font-size: 13.5px; }
-#verdict strong { color: var(--title); font-weight: 600; font-size: 14px; }
-#verdict.good strong { color: var(--flame); }
-#verdict.warn strong { color: var(--warn); }
-#verdict.bad strong { color: var(--bad); }
+#limit { margin-bottom: 14px; }
+#limit p + p, #alarm p + p { margin-top: 3px; color: var(--muted-foreground); font-size: 13.5px; }
+#limit strong { color: var(--title); font-weight: 600; font-size: 15px; }
+#alarm { border-color: var(--bad); }
+#alarm strong { color: var(--bad); font-weight: 600; font-size: 14px; }
+.scroll { overflow-x: auto; }
+#work { width: 100%; margin-top: 16px; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+#work :is(th, td) { border: 0; }
+#work th { color: var(--muted-foreground); font: 400 13px/1.35 var(--sans); }
+#work thead th { padding: 0 0 8px 18px; font-size: 12px; text-align: end; }
+#work tbody tr { border-top: 1px solid var(--hairline-subtle); }
+#work tbody th { padding: 8px 12px 8px 0; white-space: nowrap; }
+#work td { padding: 8px 0 8px 18px; color: var(--name); font: 12.5px/1.35 var(--mono); text-align: end; vertical-align: top; white-space: nowrap; }
+#work tbody th { vertical-align: top; }
+#work td:last-child { color: var(--muted-foreground); }
+#work .bar.full i { background-color: var(--flame); }
+#work td .bar { width: 100%; max-width: 110px; margin: 5px 0 0 auto; }
 
 .division { display: flex; gap: 2px; height: 12px; border-radius: 3px; overflow: hidden; background-color: var(--muted); }
 .division i { display: block; min-width: 0; flex: 0 1 0; transition: flex-grow 550ms linear; }
@@ -2085,7 +2096,7 @@ dialog#delete-dialog::backdrop { background: rgb(10 7 6 / 0.72); }
   .big { font-size: 12px; gap: 8px; }
   .far { height: auto; min-height: 22px; flex-wrap: wrap; white-space: normal; }
   .far .rest { display: none; }
-  #verdict { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+  #work { min-width: 560px; }
 
   input, select, textarea { font-size: 16px; }
   button, .button { min-height: 38px; }

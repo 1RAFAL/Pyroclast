@@ -410,6 +410,8 @@ pub struct Engine {
     cpu_lat: Vec<f32>,
     opt: Options,
     pcie: f64, // microseconds to bring one expert into VRAM
+    ram: f64,  // microseconds the processor takes for one expert with one token, mostly to read it from RAM; 0: not measured
+    sent: AtomicU64, // bytes of experts sent to the card so far
     times: [f64; 6], // prefill: wait for routing, plan, launch, cpu, sync, total
     #[allow(dead_code)] near: Near, // Qwen4: rows of its table; NemoChonk: rare words that its draft head may guess
 }
@@ -693,7 +695,7 @@ impl Engine {
             h_ids: co(c.max(64) * 4) as _, h_route: co(c * KX * 4) as _, h_wts: co(c * KX * 4) as _, h_lat: co(c * XI * 2) as _, h_on: co(c * KX) as _, h_cpu: co(c * XO * 4) as _,
             h_groups: co(1 << 20) as _, h_tasks: co(c * KX * 4 + 4096) as _, h_table: co(ALL * 4) as _, flag: co(4096) as _, flag_seq: 0,
             h_adjust: std::ptr::null_mut(), adjust: [0; VT], usual: 0..VOCAB as u32, pictures: vec![], eyes: None, placed: (0, 0, 0),
-            cpu_part: vec![0.0; CPU_TASKS * XO], cpu_lat: vec![0.0; c * XI], longest_chunk: c, opt, pcie: 0.0, times: [0.0; 6], near: Near::new(&m, c), m: Arc::new(m),
+            cpu_part: vec![0.0; CPU_TASKS * XO], cpu_lat: vec![0.0; c * XI], longest_chunk: c, opt, pcie: 0.0, ram: 0.0, sent: AtomicU64::new(0), times: [0.0; 6], near: Near::new(&m, c), m: Arc::new(m),
         };
         if e.m.store.on_ssd {
             let (m, s) = (e.m.clone(), e.copy);
@@ -716,6 +718,7 @@ impl Engine {
         e.pcie = e.time_pcie();
         if e.opt.cpu_pace.is_none() {
             if let (Some((one, many)), Some(usual)) = (e.time_cpu(), e.m.timed()) {
+                e.ram = one;
                 let pace = |us: f64, usual: f64| if (usual * 0.7..usual * 1.4).contains(&us) { 1.0 } else { us / usual };
                 let pace = (pace(one, usual.0), pace(many, usual.1));
                 // a processor like the one `COST` was found on keeps `COST`, which comes from real prompts: 1% faster there
@@ -806,7 +809,7 @@ impl Engine {
     pub fn trust(&self) -> String { self.trust.iter().map(|r| r.iter().map(|x| format!("{x:.2}")).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join(" | ") }
     /// Of the model's own experts: the draft head's are not counted, as they are not in `all_experts` either.
     pub fn vram_experts(&self) -> usize { self.svc.cache.lock().unwrap().0.table[..MOE * EXPERTS].iter().filter(|&&s| s >= 0).count() }
-    pub fn stats(&self) -> Stats { self.svc.cache.lock().unwrap().1 }
+    pub fn stats(&self) -> Stats { let s = self.svc.cache.lock().unwrap().1; Stats { bytes: [s.bytes[0], self.sent.load(Relaxed)], ..s } }
 
     // ------------------------------------------------------------ expert cache
     /// Puts the best missing experts into empty slots and rewrites the GPU's table. Only with both streams idle.
@@ -941,6 +944,7 @@ impl Engine {
     fn place(&self, e: usize) -> usize { self.sizes.of_class(self.m.class(e)) }
     /// Queues the copy of an expert from RAM into VRAM.
     fn bring(&self, e: usize, to: Ptr) {
+        self.sent.fetch_add(self.m.size(e) as u64, Relaxed);
         if self.m.store.is_locked(e) { self.copy.copy_h2d(to, self.m.expert(e), self.m.size(e)); } else { self.ferry.copy_h2d(&self.copy, to, self.m.expert(e), self.m.size(e)); }
     }
 
@@ -1759,6 +1763,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
                         o.2 += 1;
                     }
                     st.reads += nu as u64;
+                    st.bytes[0] += (nu * m.store.sizes.mean()) as u64;
                     // those the SSD has to deliver come last: the others are calculated meanwhile
                     let mut late = 0;
                     if m.store.on_ssd {
@@ -1861,6 +1866,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
                     if let Some(h) = &mut c.counted { h.tokens += batch as f32; for &e in &used { h.uses[e as usize] += 1.0; } }
                     if m.store.on_ssd { order(c, &m.store); }
                     s.lookups += st.lookups; s.cold += st.cold; s.reads += st.reads; s.cpu_us += st.cpu_us; s.ssd += st.ssd; s.ssd_us += st.ssd_us;
+                    s.bytes[0] += st.bytes[0];
                     for (a, b) in s.time.iter_mut().zip(st.time) { *a += b; }
                     st = Stats::default();
                     used.clear();
@@ -3047,6 +3053,7 @@ impl crate::run::Engine for Engine {
     fn stats(&self) -> Stats { Engine::stats(self) }
     fn trust(&self) -> String { Engine::trust(self) }
     fn pcie(&self) -> f64 { self.pcie }
+    fn paths(&self) -> [f64; 2] { [self.ram, self.pcie].map(|us| if us > 0.0 { self.m.store.sizes.mean() as f64 / us / 1e3 } else { 0.0 }) }
     fn max_ctx(&self) -> usize { Engine::max_ctx(self) }
     fn vram_bytes(&self) -> usize { self.own }
     fn model_storage(&self) -> [usize; 3] {

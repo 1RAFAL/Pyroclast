@@ -1,6 +1,7 @@
 // Watches the engine on our port, whoever started it: /health and /stats a few times per second while a
-// page is open, now and then otherwise. The last speeds of every model are kept in logs/speeds.json.
+// page is open, now and then otherwise. The last speeds of every model are kept in logs/speeds.json, what it has done so far in logs/history.json.
 use super::keeper::{self, Phase};
+use super::history::{Counted, History};
 use super::insight::{self, Facts, Log};
 use super::sensors::{self, Now, Sensors};
 use super::Ui;
@@ -69,20 +70,23 @@ impl Speeds {
         if wrote >= 20.0 { self.write = Some((wrote, n("predicted_per_second"))); }
     }
 }
-/// The kept speeds of all models, or None if the file cannot be read just now.
-fn all_speeds(ui: &Ui) -> Option<Vec<(String, J)>> {
-    match std::fs::read_to_string(ui.root.join("logs").join("speeds.json")) {
+const SPEEDS: &str = "speeds.json";
+const HISTORY: &str = "history.json";
+/// What is kept of all models in one of these files, or None if it cannot be read just now.
+fn kept(ui: &Ui, file: &str) -> Option<Vec<(String, J)>> {
+    match std::fs::read_to_string(ui.root.join("logs").join(file)) {
         Ok(t) => match J::parse(&t) { Ok(J::Obj(o)) => Some(o), _ => None },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(vec![]),
         Err(_) => None,
     }
 }
-pub fn speeds(ui: &Ui) -> HashMap<String, Speeds> { all_speeds(ui).unwrap_or_default().iter().map(|(k, v)| (k.clone(), Speeds::from(v))).collect() }
-fn keep(ui: &Ui, name: &str, s: &Speeds) {
-    let (Some(mut all), Ok(new)) = (all_speeds(ui), J::parse(&s.json())) else { return };
+pub fn speeds(ui: &Ui) -> HashMap<String, Speeds> { kept(ui, SPEEDS).unwrap_or_default().iter().map(|(k, v)| (k.clone(), Speeds::from(v))).collect() }
+fn history(ui: &Ui, name: &str) -> History { kept(ui, HISTORY).unwrap_or_default().iter().find(|x| x.0 == name).map_or(History::default(), |x| History::from(&x.1)) }
+fn keep(ui: &Ui, file: &str, name: &str, json: &str) {
+    let (Some(mut all), Ok(new)) = (kept(ui, file), J::parse(json)) else { return };
     if let Some(x) = all.iter_mut().find(|x| x.0 == name) { x.1 = new; } else { all.push((name.into(), new)); }
     let _ = std::fs::create_dir_all(ui.root.join("logs"));
-    let _ = super::settings::replace(&ui.root.join("logs").join("speeds.json"), &J::Obj(all).python());
+    let _ = super::settings::replace(&ui.root.join("logs").join(file), &J::Obj(all).python());
 }
 
 #[derive(Clone, Default)]
@@ -121,7 +125,7 @@ pub struct Seen {
     quick: Option<f64>, // a prompt that was read between two looks
     past: VecDeque<Past>, // the last minute
     learnt: Option<Learnt>,
-    storage: Option<[f64; 3]>, token_time: Option<[f64; 5]>,
+    storage: Option<[f64; 3]>, token_time: Option<[f64; 5]>, history: History,
 }
 /// Which experts the chats use, if the engine counts that: see src/habit.rs. `fire`: four numbers for every layer, none above `experts`.
 #[derive(Clone, PartialEq, Debug)]
@@ -200,6 +204,7 @@ impl Seen {
             self.same = pid.is_some_and(super::pc::is_us);
             self.past.clear();
             (self.count, self.quick) = (None, None);
+            self.history.pause();
             self.knows.clear();
         }
         self.from = from;
@@ -235,9 +240,9 @@ impl Seen {
         any
     }
     /// The numbers for insight.rs.
-    fn facts<'a>(&'a self, loading: bool, stage: &'a str, doing: &'a str) -> Facts<'a> {
+    fn facts(&self) -> Facts {
         let left = self.pc.now.own.map_or(0.0, |(card, ram)| (self.most - card).min(ram - self.least.min(ram)) / GIB);
-        Facts { loading, stage, doing, since: self.began.map_or(0.0, |t| t.elapsed().as_secs_f64()), left, hot: self.pc.now.hot, load: self.pc.now.load, ram_free: self.pc.ram.map(|r| r.0 as f64 / GIB), fit: self.fit, experts: self.experts, hit: self.log.hit, step: self.log.step,
+        Facts { left, hot: self.pc.now.hot, ram_free: self.pc.ram.map(|r| r.0 as f64 / GIB), fit: self.fit, experts: self.experts, step: self.log.step,
             wrote: self.total, read: self.prompts.0, kept: self.prompts.1, energy: self.pc.energy, peak: self.log.peak, card_free: self.pc.vram.map(|v| (v.1 - v.0).max(0.0)), wrote_last: self.last.write.is_some(), pictures: self.sees }
     }
     /// The process that is not our child but that we may stop.
@@ -245,10 +250,11 @@ impl Seen {
     /// Another model: nothing of the one before holds any more.
     fn become_(&mut self, ui: &Ui, name: &str) {
         if self.name == name { return; }
-        *self = Seen { name: name.into(), last: speeds(ui).remove(name).unwrap_or_default(), pc: std::mem::take(&mut self.pc), ..Seen::default() };
+        *self = Seen { name: name.into(), last: speeds(ui).remove(name).unwrap_or_default(), history: history(ui, name), pc: std::mem::take(&mut self.pc), ..Seen::default() };
     }
 }
 
+fn unix() -> f64 { SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64()) }
 /// Seconds since this program started: the page's clock for the last minute.
 fn since(t: Instant) -> f64 {
     static BEGAN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
@@ -272,14 +278,18 @@ pub fn run(ui: &Ui) {
         let pid = own_pid.or_else(|| if !up && !matches!(&health, Some(Some(_))) { None } else if known.is_some() && n % 8 != 0 { known } else { sensors::listener(port) });
         let from = pid.and_then(sensors::started);
         let memory = ((watched || up) && sensed.is_none_or(|t| t.elapsed() > Duration::from_secs(1))).then(|| {
-            let hours = sensed.replace(Instant::now()).map_or(0.0, |t| t.elapsed().as_secs_f64().min(5.0) / 3600.0);
+            let seconds = sensed.replace(Instant::now()).map_or(0.0, |t| t.elapsed().as_secs_f64().min(5.0));
             let now = sensors.read(pid);
-            let wh = now.power.unwrap_or(0) as f64 * hours;
-            Pc { now, vram: vram(ui), ram: crate::win::free_ram().zip(super::pc::total_ram()), energy: wh }
+            let wh = now.power.unwrap_or(0) as f64 * seconds / 3600.0;
+            (Pc { now, vram: vram(ui), ram: crate::win::free_ram().zip(super::pc::total_ram()), energy: wh }, seconds)
         });
         let mut own = ui.own.lock().unwrap();
         let mut seen = ui.seen.lock().unwrap();
-        if let Some(new) = memory { seen.pc = Pc { energy: seen.pc.energy + if up { new.energy } else { 0.0 }, ..new }; }
+        if let Some((new, seconds)) = memory {
+            // with several agents both may happen at once: then it counts as writing
+            if up && matches!(seen.doing, "reading" | "writing") { let writing = seen.doing == "writing"; seen.history.sense(&new.now, writing, seconds); }
+            seen.pc = Pc { energy: seen.pc.energy + if up { new.energy } else { 0.0 }, ..new };
+        }
         // what was asked before a new start says nothing about the new engine
         if own.serial == serial {
             match &health {
@@ -293,14 +303,18 @@ pub fn run(ui: &Ui) {
             // ours has ended and a script has started another one: what ours said last is of no interest any more
             if own.phase == Phase::Crashed && seen.up && pid.is_some_and(|p| p != own.pid) { own.phase = Phase::None; }
             if let Some(m) = metrics { let get = |k: &str| m.lines().find_map(|l| l.strip_prefix(k)?.trim().parse().ok()).unwrap_or(0.0); seen.prompts = (get("llamacpp:prompt_tokens_total "), get("llamacpp:prompt_tokens_cached_total ")); }
+            let worked = stats.as_ref().and_then(Counted::of).is_some_and(|c| seen.history.count(c, unix()));
             let fresh = stats.is_some_and(|s| seen.stats(&s));
             seen.remember();
-            let (name, last) = (seen.name.clone(), seen.last.clone());
+            let (name, last, done) = (seen.name.clone(), seen.last.clone(), worked.then(|| seen.history.json()));
             let foreign = seen.up && own.phase == Phase::None;
             let room = if seen.up && seen.ready { seen.ctx } else { 0 };
             drop((own, seen));
             super::connect::learned(ui, &name, room);
-            if fresh && !name.is_empty() { keep(ui, &name, &last); }
+            if !name.is_empty() {
+                if fresh { keep(ui, SPEEDS, &name, &last.json()); }
+                if let Some(h) = done { keep(ui, HISTORY, &name, &h); }
+            }
             if foreign { ui.remember(|k| if k.last.1 != name { k.last = (String::new(), name.clone()); }); }
         } else { drop((own, seen)); }
         n += 1;
@@ -353,7 +367,7 @@ pub fn state(ui: &Ui) -> String {
     let n = &s.pc.now;
     let whole = |x: Option<u32>| x.map_or("null".into(), |x| x.to_string());
     let part = |x: Option<f64>| x.map_or("null".into(), |x| format!("{x:.3}"));
-    o += &format!("\"pc\":{{\"load\":{},\"clock\":{},\"power\":{},\"hot\":{},\"cpu\":{},\"own_cpu\":{}}},", whole(n.load), whole(n.clock), whole(n.power), whole(n.hot), part(n.cpu), part(n.own_cpu));
+    o += &format!("\"pc\":{{\"load\":{},\"memory\":{},\"most\":{},\"clock\":{},\"power\":{},\"hot\":{},\"cpu\":{},\"own_cpu\":{}}},", whole(n.load), whole(n.memory), whole(n.most), whole(n.clock), whole(n.power), whole(n.hot), part(n.cpu), part(n.own_cpu));
     let up = (live || engine == "loading") && s.up;
     let seconds = s.from.filter(|_| up).and_then(|t| t.elapsed().ok()).map(|t| t.as_secs_f64());
     let prompts = s.prompts.0 + s.prompts.1;
@@ -366,9 +380,10 @@ pub fn state(ui: &Ui) -> String {
     }));
     let one = |x: Option<f64>| x.map_or("null".into(), |v| format!("{v:.1}"));
     let past: Vec<String> = s.past.iter().map(|p| format!("[{:.2},{},{},{}]", since(p.at), p.reads, one(p.read), one(p.write))).collect();
-    let f = s.facts(engine == "loading", stage, doing);
-    let v = insight::verdict(&f);
-    o + &format!("\"clock\":{:.2},\"past\":[{}],\"verdict\":{},\"facts\":[{}]}}", since(Instant::now()), if live { past.join(",") } else { String::new() }, if up { format!("[\"{}\",{},{}]", v.0, q(&v.1), q(&v.2)) } else { "null".into() }, if live { lines(insight::facts(&f)) } else { String::new() })
+    let f = s.facts();
+    let two = |v: Option<(String, String)>| v.map_or("null".into(), |v| format!("[{},{}]", q(&v.0), q(&v.1)));
+    o += &format!("\"history\":{},\"limit\":{},", s.history.page(), two(s.history.limit()));
+    o + &format!("\"clock\":{:.2},\"past\":[{}],\"alarm\":{},\"facts\":[{}]}}", since(Instant::now()), if live { past.join(",") } else { String::new() }, two(insight::alarm(&f).filter(|_| up)), if live { lines(insight::facts(&f)) } else { String::new() })
 }
 
 #[cfg(test)]

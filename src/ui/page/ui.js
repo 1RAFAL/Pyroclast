@@ -121,8 +121,10 @@ const running = () => state && (state.engine === "ready" || state.engine === "lo
 const foreign = () => running() && !state.own;
 const modelOf = s => models.find(m => s.id ? m.id === s.id : m.name === s.name);
 const plain = m => m.quant ? `${m.title}, ${m.quant}` : m.title;
-/// With its folder if there are two of that name.
-const title = m => models.some(x => x !== m && plain(x) === plain(m)) ? `${plain(m)} (${m.where.split(/[\\/]/).pop()})` : plain(m);
+/// Its folder, if there are two of that name.
+const folderOf = m => models.some(x => x !== m && plain(x) === plain(m)) ? m.where.split(/[\\/]/).pop() : "";
+const title = m => folderOf(m) ? `${plain(m)} (${folderOf(m)})` : plain(m);
+const modelIcon = m => familyIcon(offerFamily({ id: m.known || m.name, title: m.title, project: m.where }), m.title);
 const nameNow = () => { const m = modelOf(state); return m ? (state.id ? title(m) : plain(m)) : state.name; };
 const isIt = m => running() && (state.id ? m.id === state.id : m.name === state.name);
 
@@ -318,9 +320,36 @@ function drawAgents(s) {
 /// A bar in parts, and below it what they are: [name, words, how much]. What is less than `least` is not shown.
 function division(id, parts, least, say) {
   const there = parts.filter(x => x[2] >= least);
-  show($(id), there.length > 0);
+  show($(id), there.length > 0); show($(id + "-parts"), there.length > 0);
   keep($(id), parts, x => el("i", "part-" + x[0]), (e, x) => { e.style.flexGrow = x[2]; show(e, x[2] >= least); });
   keep($(id + "-parts"), there, x => el("li", "", el("i", "part-" + x[0]), el("span"), el("span", "dim")), (e, x) => { put(e.children[1], x[1]); put(e.children[2], say(x[2])); });
+}
+/// What limits the speed: averages over all that was ever done with this model, beside what the hardware can do. What it does right now stands
+/// in the panels above.
+function drawLimit(s) {
+  const h = s.history, most = h.most, dash = "–";
+  show($("limit-panel"), s.engine === "ready" || h.write + h.read > 0);
+  put($("limit-note"), h.since ? `${count(h.write)} tokens written, ${count(h.read)} read since ${new Date(h.since * 1000).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" })}` : "nothing measured yet");
+  const [head, why] = $("limit").children, [title, text] = s.limit || ["Not known yet", "After the first answer this shows the averages of all your chats with this model."];
+  put(head.firstChild, title); put(why, text);
+  const all = h.parts.reduce((a, b) => a + b, 0);
+  division("token-time", [["gpu", "graphics card", h.parts[0]], ["ram", "experts from RAM, by the processor", h.parts[1]], ["ssd", "waiting for the SSD", h.parts[2]], ["between", "choosing and guessing words", h.parts[3]]].filter(x => x[2]), all / 200, x => `${Math.round(100 * x / all)}%, ${x.toFixed(1)} ms per token`);
+  // name, while writing, while reading, what is possible, and how each of them is written
+  const row = (name, wrote, read, can, say, possible) => wrote == null && read == null ? null : [name, ...[wrote, read].map(x => x == null ? null : [can ? x / can : 0, say(x)]), possible || (can ? say(can) : dash)];
+  const percent = x => `${Math.round(x)}%`, rate = x => `${x.toFixed(1)} GB/s`;
+  const rows = [
+    row("Graphics card is busy", h.card[0], h.card[1], 100, percent),
+    row("Its memory is busy", h.memory[0], h.memory[1], 100, percent, s.pc.most ? `100% (${num(s.pc.most)} GB/s)` : ""),
+    row("Its clock", h.clock[0], h.clock[1], most.clock, x => `${num(x)} MHz`),
+    row("From RAM to the processor", h.ram, null, most.ram && Math.max(most.ram, h.ram), rate),
+    row("From RAM to the card (PCIe)", h.bus[0], h.bus[1], most.bus, rate),
+    row("Experts found on the card", h.hit == null ? null : 100 * h.hit, null, 100, percent),
+    h.step == null ? null : ["Tokens per step", [0, h.step.toFixed(1)], null, dash]].filter(x => x);
+  show($("work"), rows.length > 0);
+  keep($("work").tBodies[0], rows, x => { const name = el("th", "", x[0]); name.scope = "row"; return el("tr", "", name, ...[1, 2].map(() => el("td", "", el("span"), bar())), el("td")); }, (e, x) => {
+    [1, 2].forEach(i => { const [text, line] = e.children[i].children, v = x[i]; put(text, v ? v[1] : dash); show(line, !!v && v[0] > 0); if (v) fillBar(line, v[0], v[0] >= .9 ? "full" : ""); });
+    put(e.children[3], x[3]);
+  });
 }
 function drawDetails(s) {
   const live = s.engine === "ready", p = s.pc, busy = s.doing !== "idle";
@@ -328,18 +357,12 @@ function drawDetails(s) {
   if (live && s.slots > 1) drawAgents(s);
   show($("pasts"), live);
   drawLearnt(s);
-  // while it loads, the panel at the top says all there is
-  show($("verdict"), live && !!s.verdict);
-  if (live && s.verdict && settled("verdict", s.verdict[1], { else: 1500 })) {
-    const [how, title, why] = s.verdict, [head, first, second] = $("verdict").children;
-    if ($("verdict").dataset.key !== title) { $("verdict").dataset.key = title; if (!still.matches) for (const x of [first, second]) x.animate([{ opacity: 0 }, { opacity: 1 }], 400); }
-    $("verdict").className = "panel " + how;
-    put(head, live && busy ? "What limits the speed right now" : "Status");
-    put(first.firstChild, `${{ good: "✓", bad: "!", warn: "▲" }[how] || "→"} ${title}`);
-    put(second, why);
-  }
+  show($("alarm"), !!s.alarm);
+  if (s.alarm) { const [head, help] = $("alarm").children; put(head.firstChild, s.alarm[0]); put(help, s.alarm[1]); }
+  drawLimit(s);
   meters($("pc"), [
     ["Graphics card", p.load == null ? null : p.load / 100, `${p.load}%${p.clock ? `  ${num(p.clock)} MHz` : ""}`],
+    ["Its memory", p.memory == null ? null : p.memory / 100, `${p.memory}%`],
     ["Power", p.power == null ? null : p.power / Math.max(400, p.power * 1.1), `${p.power} W`],
     ["Hottest spot", p.hot == null ? null : p.hot / 110, `${p.hot} °C of 110`, p.hot >= 105 ? "bad" : p.hot >= 95 ? "hot" : ""],
     ["Processor", p.cpu == null ? null : p.cpu / 100, `${Math.round(p.cpu)}%${p.own_cpu == null ? "" : `, engine ${Math.round(p.own_cpu)}%`}`],
@@ -359,15 +382,27 @@ function drawDetails(s) {
     division("vram", [["model", "model", v.model], ["experts", s.experts ? "experts and chat" : v.model ? "chat" : "Pyroclast", v.own - v.model], ["other", v.own > 0 ? "other programs" : "in use", v.other], ["free", "free", v.free]], .05, x => `${x.toFixed(1)} GiB`);
     put($("vram-note"), `${Math.round(v.all)} GiB`);
   }
-  const kept = live && s.storage || [], [whole, ...parts] = live && s.token_time || [0];
+  const kept = live && s.storage || [];
   show($("storage-panel"), kept.some(x => x > 0));
   division("storage", [["model", "graphics memory", kept[0]], ["ram", "RAM", kept[1]], ["ssd", "SSD", kept[2]]].filter(x => x[2]), 1, size);
   put($("storage-note"), size(kept.reduce((a, b) => a + b, 0)));
-  show($("token-time-panel"), whole > 0);
-  division("token-time", [["gpu", "graphics card", parts[0]], ["ram", "experts in RAM (processor)", parts[1]], ["ssd", "waiting for the SSD", parts[2]], ["between", "choosing and guessing", parts[3]]].filter(x => x[2]), .005, x => `${x.toFixed(2)} ms`);
-  put($("token-time-note"), `${whole.toFixed(2)} ms`);
   show($("facts-panel"), s.facts.length > 0);
   if ($("facts").dataset.key !== s.facts.join()) { $("facts").dataset.key = s.facts.join(); $("facts").replaceChildren(...s.facts.map(f => el("li", "", f))); }
+}
+/// The model that runs, or ran last: its icon, name and file, and what it can do.
+function drawModel(s) {
+  const m = modelOf(s), live = s.engine === "ready", there = s.engine !== "none" || !!s.name;
+  $("model-panel").classList.toggle("resting", !running());
+  show($("model-head"), there);
+  if (there) {
+    const look = m || { name: s.name, title: s.name }, icon = $("model-icon");
+    if (icon.dataset.key !== look.name) { icon.dataset.key = look.name; icon.replaceChildren(modelIcon(look)); }
+    put($("model-name"), look.title);
+    put($("model-file"), m ? [m.quant, size(m.bytes), folderOf(m)].filter(x => x).join(", ") : "");
+  }
+  const about = !live ? [] : [m && m.bits && `${m.bits}-bit`, s.ctx && `${Math.round(s.ctx / 1024)}K tokens of chat`, s.pictures && "Reads pictures", s.slots > 1 && `${s.slots} chats at once`, s.slots < 2 && s.active > 1 && `${s.active - 1} more waiting`].filter(x => x);
+  keep($("model-about"), about.map(x => [x]), () => el("li"), (e, x) => put(e, x[0]));
+  show($("model-about"), about.length > 0);
 }
 function draw() {
   if (!state) return;
@@ -417,11 +452,8 @@ function draw() {
     put($("state-word"), s.engine === "ready" && s.doing !== "idle" ? (writing ? "Writing" : "Reading") : WORDS[s.engine]);
     put($("state-time"), s.engine === "loading" && s.since != null ? `${s.stage || "Starting"}, ${time(s.since)}` : s.engine === "ready" && s.doing === "writing" ? `${num(s.tokens)} tokens in ${time(s.busy || 0)}` : s.engine === "ready" && s.doing === "reading" ? `the prompt, for ${time(s.busy || 0)}` : s.engine === "ready" && s.up != null ? `running for ${span(s.up)}${s.answers == null ? "" : `, ${num(s.answers)} answer${s.answers === 1 ? "" : "s"}`}` : "");
   }
-  const mine = modelOf(s), about = s.engine === "ready" ? [mine && mine.bits ? `${mine.bits}-bit` : null, s.ctx ? `${Math.round(s.ctx / 1024)}K tokens of chat` : null, s.pictures ? "reads pictures" : null, s.slots < 2 && s.active > 1 ? `${s.active - 1} more waiting` : null].filter(x => x) : [];
-  put($("model-about"), about.join(", ")); show($("model-about"), about.length > 0);
-  put($("model-name"), s.engine === "none" ? (s.name ? "" : "Choose a model to start.") : nameNow());
-  put($("model-note"), foreign() ? "It was started in another way, so it cannot be stopped here." : s.engine === "none" && s.name ? `Last time: ${nameNow()}` : s.note || "");
-  show($("model-name"), !!$("model-name").textContent);
+  drawModel(s);
+  put($("model-note"), foreign() ? "It was started in another way, so it cannot be stopped here." : s.engine !== "none" ? s.note || "" : s.name ? "This model ran last." : "Choose a model to start.");
   show($("model-note"), !!$("model-note").textContent);
   show($("loading"), s.engine === "loading");
   show($("crash-box"), crashed);
@@ -717,7 +749,7 @@ function drawList() {
       : el("p", "model-row-note dim", shortFolder(m.where));
     if (m.where) note.title = m.where;
     const identity = el("div", "model-cell-id",
-      familyIcon(offerFamily({ id: m.known || m.name, title: m.title, project: m.where }), m.title),
+      modelIcon(m),
       el("div", "model-cell-text",
         el("strong", "", m.title),
         note

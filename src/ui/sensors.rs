@@ -2,10 +2,10 @@
 use super::pc::Card;
 use std::time::{Duration, SystemTime};
 
-/// Clock in MHz, power in W, `hot` in degrees; `load`, `cpu` and `own_cpu` in percent. `own`: bytes that the engine has on the card and
+/// Clock in MHz, power in W, `hot` in degrees; `load`, `memory` (how busy the card's memory is), `cpu` and `own_cpu` in percent; `most`: GB/s that memory can do. `own`: bytes that the engine has on the card and
 /// in RAM as graphics memory.
 #[derive(Clone, Default, Debug)]
-pub struct Now { pub load: Option<u32>, pub clock: Option<u32>, pub power: Option<u32>, pub hot: Option<u32>, pub cpu: Option<f64>, pub own_cpu: Option<f64>, pub own: Option<(f64, f64)> }
+pub struct Now { pub load: Option<u32>, pub memory: Option<u32>, pub most: Option<u32>, pub clock: Option<u32>, pub power: Option<u32>, pub hot: Option<u32>, pub cpu: Option<f64>, pub own_cpu: Option<f64>, pub own: Option<(f64, f64)> }
 
 /// Processor times so far: busy and all, of the whole PC; and of one process.
 #[derive(Clone, Copy, Default)]
@@ -62,10 +62,10 @@ mod imp {
     struct Item { name: *mut u16, status: u32, value: i64 }
     type Query = unsafe extern "system" fn(H, i32, *mut [i32; 513]) -> i32;
     type Count = unsafe extern "system" fn(H, *mut i32) -> i32;
-    type Memory = unsafe extern "system" fn(H, i32, *mut [u64; 37]) -> i32; // ADLMemoryInfo2: the size in bytes, then 288 bytes more
+    type Memory = unsafe extern "system" fn(H, i32, *mut [u64; 37]) -> i32; // ADLMemoryInfo2: the size in bytes, 256 bytes for its kind, MB/s, and 24 bytes more
 
-    /// AMD's driver library (ADL): its context, how to ask it, and the number it has for the card.
-    pub struct Gpu(Option<(H, Query, i32)>);
+    /// AMD's driver library (ADL): its context, how to ask it, the number it has for the card, and the GB/s of the card's memory.
+    pub struct Gpu(Option<(H, Query, i32, Option<u32>)>);
     /// The first of those with the most memory, as pc::card chooses too. Graphics inside a processor are often listed first.
     pub(super) fn largest(sizes: impl Iterator<Item = Option<u64>>) -> i32 { sizes.enumerate().filter_map(|(i, n)| Some((n?, i))).fold((0, 0), |a, x| if x.0 > a.0 { x } else { a }).1 as i32 }
     /// ADL asks for memory once and never gives it back.
@@ -84,18 +84,20 @@ mod imp {
                 let (count, memory) = (GetProcAddress(m, c"ADL2_Adapter_NumberOfAdapters_Get".as_ptr()), GetProcAddress(m, c"ADL2_Adapter_MemoryInfo2_Get".as_ptr()));
                 let mut n = 0;
                 let known = !count.is_null() && !memory.is_null() && std::mem::transmute::<H, Count>(count)(ctx, &mut n) == 0;
-                let at = largest((0..if known { n } else { 0 }).map(|i| { let mut b = [0u64; 37]; (std::mem::transmute::<H, Memory>(memory)(ctx, i, &mut b) == 0).then_some(b[0]) }));
-                Gpu(Some((ctx, std::mem::transmute::<H, Query>(query), at)))
+                let of = |i: i32| { let mut b = [0u64; 37]; (known && std::mem::transmute::<H, Memory>(memory)(ctx, i, &mut b) == 0).then_some(b) };
+                let at = largest((0..if known { n } else { 0 }).map(|i| of(i).map(|b| b[0])));
+                let most = of(at).map(|b| (b[33] / 1000) as u32).filter(|m| (10..100_000).contains(m));
+                Gpu(Some((ctx, std::mem::transmute::<H, Query>(query), at, most)))
             }
         }
         pub fn read(&self, pid: Option<u32>) -> Now {
             let mut n = Now { own: pid.and_then(memory), ..Now::default() };
-            let Some((ctx, query, at)) = self.0 else { return n };
+            let Some((ctx, query, at, most)) = self.0 else { return n };
             let mut log = [0i32; 513]; // ADLPMLogDataOutput: its size, then for each of 256 sensors whether there is one and what it says
             log[0] = 4 * 513;
             if unsafe { query(ctx, at, &mut log) } != 0 { return n; }
             let get = |i: usize| (log[1 + 2 * i] != 0).then_some(log[2 + 2 * i].max(0) as u32);
-            (n.clock, n.load, n.hot, n.power) = (get(1), get(19), get(27), get(73).or(get(23)));
+            (n.clock, n.load, n.memory, n.most, n.hot, n.power) = (get(1), get(19), get(20), most, get(27), get(73).or(get(23)));
             n
         }
     }
@@ -179,7 +181,7 @@ mod imp {
                 ),
                 None => (None, None, None),
             };
-            Now { load: small(number(d.join("gpu_busy_percent")), 1), clock, power, hot, own, ..Now::default() }
+            Now { load: small(number(d.join("gpu_busy_percent")), 1), memory: small(number(d.join("mem_busy_percent")), 1), clock, power, hot, own, ..Now::default() }
         }
     }
     /// Replaces a trailing `_label` suffix on the file name without touching parent directory names.

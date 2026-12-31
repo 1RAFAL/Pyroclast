@@ -11,6 +11,7 @@
 mod chats;
 mod connect;
 mod fetch;
+mod history;
 mod hub;
 mod insight;
 mod jobs;

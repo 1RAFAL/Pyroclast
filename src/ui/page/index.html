@@ -53,9 +53,9 @@
         <div class="status-grid">
           <div class="status-hero">
             <div class="panel" id="model-panel"><h2>Model</h2>
+              <div id="model-head" hidden><span id="model-icon"></span><div><p id="model-name" class="name"></p><p id="model-file" class="dim"></p></div></div>
+              <ul id="model-about" hidden></ul>
               <p class="state"><strong id="state-word"></strong><span id="state-time" class="dim"></span></p>
-              <p id="model-name" class="name"></p>
-              <p id="model-about"></p>
               <p id="model-note" class="dim"></p>
               <div id="loading" class="bar busy" hidden><i></i></div>
               <div id="crash-box" class="crash-box" role="alert" hidden>
@@ -94,12 +94,16 @@
             <div class="panel" id="use-panel" hidden><h2>The model</h2><dl class="meters" id="use"></dl></div>
           </div>
 
-          <div class="panel" id="verdict" hidden><h2></h2><p><strong></strong></p><p></p></div>
+          <div class="panel" id="alarm" role="alert" hidden><p><strong></strong></p><p></p></div>
+          <div class="panel" id="limit-panel" hidden><h2>What limits the speed</h2><p id="limit-note" class="note"></p>
+            <div id="limit"><p><strong></strong></p><p></p></div>
+            <div id="token-time" class="division"></div><ul id="token-time-parts" class="division-parts"></ul>
+            <div class="scroll"><table id="work"><thead><tr><td></td><th scope="col">Writing, average</th><th scope="col">Reading, average</th><th scope="col">Possible</th></tr></thead><tbody></tbody></table></div>
+          </div>
 
           <div class="status-last">
             <div class="panel" id="vram-panel" hidden><h2>Graphics memory</h2><p id="vram-note" class="note"></p><div id="vram" class="division"></div><ul id="vram-parts" class="division-parts"></ul></div>
             <div class="panel" id="storage-panel" hidden><h2>Where the model is</h2><p id="storage-note" class="note"></p><div id="storage" class="division"></div><ul id="storage-parts" class="division-parts"></ul></div>
-            <div class="panel" id="token-time-panel" hidden><h2>Time for one token</h2><p id="token-time-note" class="note"></p><div id="token-time" class="division"></div><ul id="token-time-parts" class="division-parts"></ul></div>
             <div class="panel" id="facts-panel" hidden><h2>Good to know</h2><ul id="facts"></ul></div>
           </div>
         </div>

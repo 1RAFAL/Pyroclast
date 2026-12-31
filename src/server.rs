@@ -70,7 +70,11 @@ pub struct Shared {
     serial: AtomicU64,
     memory: Mutex<prompt::Memory>,
     storage: Mutex<[usize; 3]>,
-    time_per_token: Mutex<Option<[f64; 5]>>, // ms: all of it, then `Stats::time`
+    time_per_token: Mutex<Option<[f64; 5]>>, // of the last answer, in ms: all of it, then `Stats::time`
+    /// Of all answers since the start: tokens, milliseconds, `Stats::time` in milliseconds, passes, experts looked up, those not on the card, and
+    /// bytes: read from RAM by the processor, sent to the card, and sent to the card for prompts. Then how many had been sent at the last look.
+    work: Mutex<([f64; 12], u64)>,
+    paths: Mutex<[f64; 2]>, // `Engine::paths`
     sees: AtomicBool, // there is a picture reader
     kind: AtomicUsize, // which of KINDS
     /// the model's name, with its quantization
@@ -88,13 +92,19 @@ pub struct Shared {
 }
 impl Shared {
     fn new(name: String, kind: usize, hosts: Vec<String>, https_host: Option<String>, ports: Vec<u16>, open: bool, drawn: Drawn) -> Shared {
-        Shared { drawn, ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), reading: AtomicUsize::new(0), slots: AtomicUsize::new(1), lanes: Default::default(), front: AtomicUsize::new(0), tokens: AtomicU64::new(0), read_tokens: AtomicU64::new(0), read_us: AtomicU64::new(0), wrote_tokens: AtomicU64::new(0), wrote_us: AtomicU64::new(0), cached: AtomicU64::new(0), just_read: AtomicU64::new(0), just_wrote: AtomicU64::new(0), last: Mutex::new("null".into()), read: Mutex::default(), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind), name, album: Album::default(), words: OnceLock::new(), asks: Mutex::default(), files: AtomicBool::new(false), hosts, https_host, ports, open: AtomicBool::new(open), lan: (!open).then(Mutex::default), key: None, storage: Mutex::default(), time_per_token: Mutex::default() }
+        Shared { drawn, ready: OnceLock::new(), vram_experts: AtomicUsize::new(0), all_experts: AtomicUsize::new(0), active: AtomicUsize::new(0), decoding: AtomicUsize::new(0), reading: AtomicUsize::new(0), slots: AtomicUsize::new(1), lanes: Default::default(), front: AtomicUsize::new(0), tokens: AtomicU64::new(0), read_tokens: AtomicU64::new(0), read_us: AtomicU64::new(0), wrote_tokens: AtomicU64::new(0), wrote_us: AtomicU64::new(0), cached: AtomicU64::new(0), just_read: AtomicU64::new(0), just_wrote: AtomicU64::new(0), last: Mutex::new("null".into()), read: Mutex::default(), connections: AtomicUsize::new(0), serial: AtomicU64::new(1), memory: Mutex::default(), sees: AtomicBool::new(false), kind: AtomicUsize::new(kind), name, album: Album::default(), words: OnceLock::new(), asks: Mutex::default(), files: AtomicBool::new(false), hosts, https_host, ports, open: AtomicBool::new(open), lan: (!open).then(Mutex::default), key: None, storage: Mutex::default(), time_per_token: Mutex::default(), work: Mutex::default(), paths: Mutex::default() }
     }
     fn timing(&self, elapsed: f64, before: crate::run::Stats, after: crate::run::Stats, tokens: u64) {
         if tokens == 0 { return; }
         // The parts are measured, not what is left of the whole: what they lack is the start and the end of the answer.
-        let part = |i: usize| after.time[i].saturating_sub(before.time[i]) as f64 / 1e6 / tokens as f64;
-        *self.time_per_token.lock().unwrap() = Some([elapsed * 1000.0 / tokens as f64, part(0), part(1), part(2), part(3)]);
+        let more = |a: u64, b: u64| a.saturating_sub(b) as f64;
+        let part = |i: usize| more(after.time[i], before.time[i]) / 1e6;
+        let new = [tokens as f64, elapsed * 1000.0, part(0), part(1), part(2), part(3), more(after.passes, before.passes), more(after.lookups, before.lookups), more(after.cold, before.cold), more(after.bytes[0], before.bytes[0]), more(after.bytes[1], before.bytes[1])];
+        *self.time_per_token.lock().unwrap() = Some(std::array::from_fn(|i| new[1 + i] / tokens as f64));
+        let mut work = self.work.lock().unwrap();
+        for (sum, x) in work.0.iter_mut().zip(new) { *sum += x; }
+        work.0[11] += more(before.bytes[1], work.1);
+        work.1 = after.bytes[1];
     }
     /// The slots as JSON; none with one slot, where the other numbers say it all.
     fn agents(&self) -> String {
@@ -221,6 +231,8 @@ impl Server {
         self.shared.all_experts.store(e.all_experts(), SeqCst);
         self.shared.slots.store(e.slots(), SeqCst);
         *self.shared.storage.lock().unwrap() = e.model_storage();
+        *self.shared.paths.lock().unwrap() = e.paths();
+        self.shared.work.lock().unwrap().1 = e.stats().bytes[1]; // what came to the card before the first prompt
         let _ = self.shared.ready.set((tk.clone(), e.max_ctx()));
         if e.slots() > 1 { return self.run_many(e, tk, eyes, x); }
         let mut sources = crate::source::Sources::default();
@@ -765,7 +777,7 @@ fn serve(mut s: TcpStream, sh: &Arc<Shared>, jobs: &Sender<Job>) -> std::io::Res
                 let r = *sh.read.lock().unwrap();
                 let storage = *sh.storage.lock().unwrap();
                 let timing = *sh.time_per_token.lock().unwrap();
-                let b = format!("{{\"active\":{},\"decoding\":{},\"slots\":{},\"queued\":{},\"agents\":[{}],\"prompt\":{},\"tokens_total\":{},\"read\":[{},{:.1}],\"last\":{},\"learnt\":{},\"storage\":[{},{},{}],\"token_time\":{},\"now\":{:.3}}}", sh.active.load(SeqCst), sh.decoding.load(SeqCst), sh.slots.load(SeqCst), sh.queued(), sh.agents(), sh.prompt(), sh.tokens.load(SeqCst), r.0, r.1, sh.last.lock().unwrap(), Some(crate::habit::SHOWN.lock().unwrap().as_str()).filter(|x| !x.is_empty()).unwrap_or("null"), storage[0], storage[1], storage[2], timing.map_or("null".into(), |t| format!("[{}]", t.map(|x| format!("{x:.4}")).join(","))), now());
+                let b = format!("{{\"active\":{},\"decoding\":{},\"slots\":{},\"queued\":{},\"agents\":[{}],\"prompt\":{},\"tokens_total\":{},\"read\":[{},{:.1}],\"last\":{},\"learnt\":{},\"storage\":[{},{},{}],\"token_time\":{},\"work\":[{}],\"paths\":[{}],\"now\":{:.3}}}", sh.active.load(SeqCst), sh.decoding.load(SeqCst), sh.slots.load(SeqCst), sh.queued(), sh.agents(), sh.prompt(), sh.tokens.load(SeqCst), r.0, r.1, sh.last.lock().unwrap(), Some(crate::habit::SHOWN.lock().unwrap().as_str()).filter(|x| !x.is_empty()).unwrap_or("null"), storage[0], storage[1], storage[2], timing.map_or("null".into(), |t| format!("[{}]", t.map(|x| format!("{x:.4}")).join(","))), sh.work.lock().unwrap().0.map(|x| format!("{x:.3}")).join(","), sh.paths.lock().unwrap().map(|x| format!("{x:.2}")).join(","), now());
                 reply(&mut s, Some(&rq), 200, &b)?
             }
             ("GET", "/status") => reply(&mut s, Some(&rq), 200, &status(sh))?,
