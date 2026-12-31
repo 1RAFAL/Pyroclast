@@ -229,7 +229,8 @@ impl Engine {
         // groups of 256 rows fetch the inputs half as often: faster for these two, on the chip it was measured on
         let tall = if t >= TALL && hip::gpu().chip == "gfx1100" && !hip::gpu().rdna4() && !hip::gpu().rdna2() { if kernel == self.k.p_mul_k && k == QR { Some(self.k.p_mul_k_tall) } else if kernel == self.k.p_outa { Some(self.k.p_outa_tall) } else { None } } else { None };
         // `tall` handles 128 tokens a group in 256 rows, the others 256 tokens in 128 rows: the weights are unpacked once for 256.
-        let (tok, rn) = if tall.is_some() { (128usize, n.div_ceil(2)) } else { (256usize, n) };
+        // p_mul_k keeps groups of 256 tokens (the plain gemm); the warp-specialized ones take 128
+        let (tok, rn) = if kernel == self.k.p_mul_k { (256usize, n) } else { (128usize, n) };
         let (rb, tb) = (rn.div_ceil(128) as u32, t.div_ceil(tok) as u32);
         let (g, rows) = if rb <= 2 * tb { ((rb, tb), true) } else { ((tb, rb), false) };
         self.main.launch(tall.map_or(kernel, |k| k), g, 256, &PMulArgs { w, x, y, t: t as i32, k: k as i32, n: n as i32, stride: stride as i32, rows: rows as i32, pad: 0 });
@@ -540,7 +541,7 @@ impl Engine {
             let seq = self.signal();
             self.flush();
             let (sc, u) = (&self.sc, self.sc.u + (full * H * 4) as Ptr);
-            s.launch(k.p_shared1, ((XM / 64) as u32, groups(n, 256)), 256, &PSharedArgs { w: blk.shared[0].w, x: sc.lat, y: sc.mid, t: n as i32, pad: 0 });
+            s.launch(k.p_shared1, ((XM / 64) as u32, groups(n, 128)), 256, &PSharedArgs { w: blk.shared[0].w, x: sc.lat, y: sc.mid, t: n as i32, pad: 0 });
             self.gemm(k.p_mul_k, blk.shared[1].w, (XM, H), sc.mid, u, n, H);
             self.stamp("shared expert");
             self.flush();

@@ -685,7 +685,7 @@ template <int FMT, class XRow, class RowAt = SameRow>
 DEV void gemm_expert(Tile<128, 128, 64> (&m)[2], const u8* w, const u8* s, int K, int row0, i64 rows, int cnt, XRow xrow, Acc<4, 4>& acc, RowAt at_row = {}) {
     constexpr int TW = 2, NW = 2, P = 4, Q = 4, KS = 64, NT = 128, TT = 128, NN = 128;
     constexpr int FORM = FMT >= RAW3 ? FMT - RAW3 + 3 : FMT - RAW0;
-    const int l = tid(), prod = l >> 7;
+    const int l = tid(), prod = __builtin_amdgcn_readfirstlane(l >> 7);   // the whole wave has one role
     const int pl = l & 127, wave = pl >> 5, n = pl & 15, lead [[maybe_unused]] = mm_lead(pl, n);
     const int t0 = (wave % TW) * P * 16, n0 = (wave / TW) * Q * 16;
     if (prod == 0) {
@@ -785,7 +785,169 @@ DEV void gemm_expert(Tile<128, 128, 64> (&m)[2], const u8* w, const u8* s, int K
         barrier();
     }
 }
+// The same roles as `gemm_expert`, for the formats of `pmul` and `pouta`: Q8, a K format or IQ4_XS, bf16, or any of the
+// common ones (`at_row` an AnyRows). TW=2, NW=2, P=Q=4, KS=64: a group does 128 tokens x 128 rows.
+template <int FMT, class XRow, class RowAt = SameRow>
+DEV void gemm_spec(Tile<128, 128, 64> (&m)[2], const u8* w, const u8* s, int K, int row0, i64 rows, int cnt, XRow xrow, Acc<4, 4>& acc, RowAt at_row = {}) {
+    constexpr int TW = 2, NW = 2, P = 4, Q = 4, KS = 64, NT = 128, TT = 128, NN = 128;
+    const int l = tid(), prod = __builtin_amdgcn_readfirstlane(l >> 7);   // the whole wave has one role
+    const int pl = l & 127, wave = pl >> 5, n = pl & 15, lead [[maybe_unused]] = mm_lead(pl, n);
+    const int t0 = (wave % TW) * P * 16, n0 = (wave / TW) * Q * 16;
+    if (prod == 0) {
+#pragma unroll
+        for (int j = 0; j < P; ++j)
+#pragma unroll
+            for (int i = 0; i < Q; ++i) acc.c[j][i] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
+    }
+    auto fill = [&](Tile<128, 128, 64>& tile, int k0) {
+        {
+            const int t = pl;
+            f16x8 vs[8];
+            if (cnt >= TT) {
+                const f16* xr = xrow(t);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) vs[i] = *(const f16x8*)(xr + k0 + i * 8);
+            } else {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) vs[i] = (f16x8){0, 0, 0, 0, 0, 0, 0, 0};
+                if (t < cnt) {
+                    const f16* xr = xrow(t);
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) vs[i] = *(const f16x8*)(xr + k0 + i * 8);
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) tile.x[i][t] = vs[i];
+        }
+        if constexpr (FMT == Q8) {
+#pragma unroll
+            for (int q = pl; q < NN * (KS / 16); q += NT) {
+                const int r = q / (KS / 16), off = (q % (KS / 16)) * 16, rowr = row0 + r, row = rowr < rows ? rowr : rows > 0 ? rows - 1 : 0;
+                f16x8 lo, hi;
+                {
+                    const i64 at = (i64)row * K + k0 + off;
+                    const u32x4 v = *(const u32x4*)(w + at);
+                    const f16 sc = ((const f16*)s)[at >> 5];
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const u32 b = v[i] ^ 0x80808080u;  // weight + 128
+                        const f16x2 p = i8_pair(b, 0x04010400u) * sc, q2 = i8_pair(b, 0x04030402u) * sc;
+                        f16x8& d = i < 2 ? lo : hi;
+                        const int o = (i & 1) * 4;
+                        d[o] = p.x; d[o + 1] = p.y; d[o + 2] = q2.x; d[o + 3] = q2.y;
+                    }
+                }
+                tile.w[off / 8][r] = lo;
+                tile.w[off / 8 + 1][r] = hi;
+            }
+        } else if constexpr (FMT == KR4 || FMT == KR5 || FMT == K6 || FMT == XR4) {
+            constexpr int BITS = FMT == KR5 ? 5 : FMT == K6 ? 6 : FMT == XR4 ? 14 : 4;
+            const KParts p = kq_parts(w, (i64)rows * K);
+#pragma unroll
+            for (int q = pl; q < NN * (KS / 32); q += NT) {
+                const int r = q / (KS / 32), off = (q % (KS / 32)) * 32;
+                const int rowr = row0 + at_row(r), row = rowr < rows ? rowr : rows > 0 ? rows - 1 : 0;
+                f16x8 e[4];
+                {
+                    const i64 b = ((i64)row * K + k0 + off) >> 5;
+                    const u32x4 v = ((const u32x4*)p.low)[b];
+                    const f16x2 sup = ((const f16x2*)p.sup)[b >> 3];
+                    const KScale k = kq_scale<BITS>(p.sc[b], sup);
+                    u32 e0 = 0, e1 = 0;
+                    if constexpr (BITS == 5) e0 = p.ext[b];
+                    if constexpr (BITS == 6) { const u32x2 x2 = ((const u32x2*)p.ext)[b]; e0 = x2.x; e1 = x2.y; }
+                    const f32 c0 = -(k.c0 + 1024.0f * k.a0), c1 = -(k.c1 + 1024.0f * k.a1);
+#pragma unroll
+                    for (int i = 0; i < 4; ++i)
+#pragma unroll
+                        for (int h = 0; h < 2; ++h) {
+                            const u32 c2 = kq_codes<BITS>(v[i], e0, e1, i, h);
+                            const f16x2 x2 = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0x64646464u, c2, 0x04010400u)), y = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0x64646464u, c2, 0x04030402u));
+                            const f32 a = h ? k.a1 : k.a0, o = h ? c1 : c0;
+                            f16x8& d = e[h * 2 + (i >> 1)];
+                            const int at = (i & 1) * 4;
+                            d[at] = (f16)((f32)x2.x * a + o); d[at + 1] = (f16)((f32)x2.y * a + o); d[at + 2] = (f16)((f32)y.x * a + o); d[at + 3] = (f16)((f32)y.y * a + o);
+                        }
+                }
+#pragma unroll
+                for (int i = 0; i < 4; ++i) tile.w[off / 8 + i][r] = e[i];
+            }
+        } else if constexpr (FMT == BFW) {
+#pragma unroll
+            for (int q = pl; q < NN * (KS / 8); q += NT) {
+                const int r = q / (KS / 8), off = (q % (KS / 8)) * 8;
+                const int rowr = row0 + at_row(r), row = rowr < rows ? rowr : rows > 0 ? rows - 1 : 0;
+                f16x8 v;
+                {
+                    const u32x4 b = *(const u32x4*)((const u16*)w + (i64)row * K + k0 + off);
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) { const u32 x2 = b[i]; v[i * 2] = (f16)(as_f32(x2 << 16) * 16.0f); v[i * 2 + 1] = (f16)(as_f32(x2 & 0xFFFF0000u) * 16.0f); }
+                }
+                tile.w[off / 8][r] = v;
+            }
+#ifdef ANY
+        } else if constexpr (FMT == ANYT) {
+            any_pick<RowAt::wide>(__builtin_amdgcn_readfirstlane(at_row.f(pl / (KS / 32))), [&](auto F) {
+#pragma unroll
+                for (int q = pl; q < NN * (KS / 32); q += NT) {
+                    const int r = q / (KS / 32), off = (q % (KS / 32)) * 32;
+                    f16x8 e[4];
+                    at_row.template fill<decltype(F)::f>(r, k0 + off, e);
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) tile.w[off / 8 + i][r] = e[i];
+                }
+            });
 #endif
+        } else {
+#pragma unroll
+            for (int q = pl; q < NN * (KS / 8); q += NT) {
+                const int r = q / (KS / 8), off = (q % (KS / 8)) * 8;
+                const int rowr = row0 + r, row = rowr < rows ? rowr : rows > 0 ? rows - 1 : 0;
+                tile.w[off / 8][r] = *(const f16x8*)((const f16*)w + (i64)row * K + k0 + off);
+            }
+        }
+    };
+    if (prod) fill(m[0], 0);
+    barrier();
+#pragma unroll 1
+    for (int k0 = 0; k0 < K; k0 += KS) {
+        Tile<128, 128, 64>& tile = m[(k0 / KS) & 1];
+        if (prod == 0) {
+            if (t0 < cnt)
+#pragma unroll
+            for (int st = 0; st < KS / 16; ++st) {
+                Operand fb[Q];
+#if RDNA4
+                const int half = (pl >> 4) & 1;
+#pragma unroll
+                for (int i = 0; i < Q; ++i) fb[i] = tile.w[st * 2 + half][n0 + i * 16 + n];
+#else
+#pragma unroll
+                for (int i = 0; i < Q; ++i) {
+                    fb[i].lo = tile.w[st * 2][n0 + i * 16 + n];
+                    fb[i].hi = tile.w[st * 2 + 1][n0 + i * 16 + n];
+                }
+#endif
+#pragma unroll
+                for (int j = 0; j < P; ++j) {
+                    Operand fa;
+#if RDNA4
+                    fa = tile.x[st * 2 + half][t0 + j * 16 + n];
+#else
+                    const int at = t0 + j * 16 + lead;
+                    fa.lo = tile.x[st * 2][at];
+                    fa.hi = tile.x[st * 2 + 1][at];
+#endif
+#if RDNA2
+                    mmuls_led<Q>(__builtin_bit_cast(Row16, fa), (const Row16 (&)[Q])fb, acc.c[j]);
+#else
+#pragma unroll
+                    for (int i = 0; i < Q; ++i) acc.c[j][i] = mmul_led(fa, fb[i], acc.c[j][i]);
+#endif
+                }
+            }
+        } else if (k0 + KS < K) {
+            fill(m[(k0 / KS + 1) & 1], k0 + KS);
         }
         barrier();
     }

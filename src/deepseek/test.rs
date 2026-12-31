@@ -166,8 +166,9 @@ fn any_format(l: &mut Lab) {
             let want: Vec<f64> = (0..T).flat_map(|t| { let x = &xw[t * width..(t + 1) * width]; if width > k { (0..8).flat_map(|g| times(&v[g * 1024 * k..(g + 1) * 1024 * k], &x[g * k..(g + 1) * k])).collect() } else { times(&v, x) } }).collect();
             for rows in [0, 1] {
                 let (a, b, a1) = (T.div_ceil(256), n.div_ceil(128), T.div_ceil(128));
+                let tg = if name == "p_mul_k" { a } else { a1 };
                 let args = PMulArgs { w: mark(pw, ty), x: px, y, t: T as i32, k: k as i32, n: n as i32, stride: n as i32, rows, pad: 0 };
-                l.run(name, if rows == 1 { (b, a) } else { (a, b) }, 256, &args);
+                l.run(name, if rows == 1 { (b, tg) } else { (tg, b) }, 256, &args);
                 let read = |l: &Lab, y: Ptr| if width > k { from_half(&l.get::<u16>(y, T * n)) } else { l.get::<f32>(y, T * n) };
                 let got = read(l, y);
                 check(name, off(&got, &want), 6e-4);
@@ -182,7 +183,7 @@ fn any_format(l: &mut Lab) {
         }
         let (x, xw) = halves(&l.nums(T * H, 1.0));
         let (px, mid) = (l.up(&x), l.room(T * M * 2));
-        l.run("p_shared1", (M / 64, T.div_ceil(256)), 256, &PSharedArgs { w: mark(pw, ty), x: px, y: mid, t: T as i32, pad: 0 });
+        l.run("p_shared1", (M / 64, T.div_ceil(128)), 256, &PSharedArgs { w: mark(pw, ty), x: px, y: mid, t: T as i32, pad: 0 });
         let want: Vec<f64> = (0..T).flat_map(|t| { let x = &xw[t * H..(t + 1) * H]; act(&times(&ww[..M * H], x), &times(&ww[M * H..], x)) }).collect();
         check("p_shared1", off(&from_half(&l.get::<u16>(mid, T * M)), &want), 6e-4);
         for p in [pw, px, mid] { hip::free(p); }
@@ -669,7 +670,8 @@ fn prompts(l: &mut Lab) {
         let mut worst = 0f64;
         for rows in [0, 1] {
             let (a, b, a1) = (T.div_ceil(256), n.div_ceil(128), T.div_ceil(128));
-            l.run(name, if rows == 1 { (b, a) } else { (a, b) }, 256, &PMulArgs { w: pw, x: px, y, t: T as i32, k: k as i32, n: n as i32, stride: n as i32, rows, pad: 0 });
+            let tg = if name == "p_mul_k" { a } else { a1 };
+            l.run(name, if rows == 1 { (b, tg) } else { (tg, b) }, 256, &PMulArgs { w: pw, x: px, y, t: T as i32, k: k as i32, n: n as i32, stride: n as i32, rows, pad: 0 });
             let got = if width > k { from_half(&l.get::<u16>(y, T * n)) } else { l.get::<f32>(y, T * n) };
             let e = off(&got, &want);
             worst = if e < worst { worst } else { e };
@@ -718,8 +720,8 @@ fn prompts(l: &mut Lab) {
         // the shared expert, then the sum
         let ((w1, v1), (w2, v2)) = (five(l, 2 * M, H), five(l, H, M));
         let (p1, p2, mid, u) = (l.up(&w1), l.up(&w2), l.room(T * M * 2), l.room(T * H * 4));
-        l.run("p_shared1", (M / 64, T.div_ceil(256)), 256, &PSharedArgs { w: p1, x: px, y: mid, t: T as i32, pad: 0 });
-        l.run("p_mul_k", (T.div_ceil(256), H / 128), 256, &PMulArgs { w: p2, x: mid, y: u, t: T as i32, k: M as i32, n: H as i32, stride: H as i32, rows: 0, pad: 0 });
+        l.run("p_shared1", (M / 64, T.div_ceil(128)), 256, &PSharedArgs { w: p1, x: px, y: mid, t: T as i32, pad: 0 });
+        l.run("p_mul_k", (T.div_ceil(128), H / 128), 256, &PMulArgs { w: p2, x: mid, y: u, t: T as i32, k: M as i32, n: H as i32, stride: H as i32, rows: 0, pad: 0 });
         let (wts, cpu) = (l.nums(T * KX, 0.5), l.nums(T * H, 1.0));
         let mut on = vec![0u8; T * KX];
         for o in &of { on[o.1 as usize] = 1; }
