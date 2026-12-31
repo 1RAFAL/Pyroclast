@@ -2,6 +2,26 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
+## 0.7.6 - 2026-12-31
+
+**New**
+- **The Status page shows what limits the speed**, as a picture of the PC: SSD, processor and RAM, graphics card, and choosing the words. The part that holds up the writing glows, a light runs around those that work right now, and dots show which way data flows and how fast. The numbers are averages over all chats with a model, beside what the hardware can do.
+- **The model has its icon on the Status page**, with its file, its size and what it can do.
+- **The page for other devices, with a login:** `pyroclast serve --ui` serves page and API on one address, and `--api-key` lets in only who knows the key, by [D4rkTT](https://github.com/D4rkTT) (#134).
+- **Address and port for other devices** can be chosen on the Setup page or with `--lan-bind` and `--lan-port`, and the Status page shows where the model's weights are, by [CodeXTF2](https://github.com/CodeXTF2) (#169).
+- **The menu folds to its icons**, by [sonjek](https://github.com/sonjek) (#207).
+- **Packages for Linux distributions:** the build takes the usual variables `ROCM_PATH`, `HIP_PATH`, `HIPCXX`, `HIP_DEVICE_LIB_PATH` and `GPU_TARGETS`, and Pyroclast finds a HIP runtime among the system's own libraries, asked for by [dmach](https://github.com/dmach) (#210). Tried on Windows only so far.
+
+**Faster**
+- **Gemma 4 31B reads about 3% faster**: 1,205 -> 1,237 tok/s with a prompt of 8K tokens.
+- **NemoChonk reads very long prompts about 1% faster** (96K tokens), by [NickyADuck](https://github.com/NickyADuck) (#205).
+- **Muse Glimmer writes faster on RDNA 3**, by [fritanga](https://github.com/fritanga) (#211). It depends on the power limit: 1% on our card with the INT4 file, 3 to 8% on the author's RX 7900 XTX at 300 and 400 W. RDNA 2 and 4 calculate as before until somebody has tried it there.
+
+**Fixed**
+- **Docker:** one card out of several can be chosen, Pyroclast's notes outlive the container, and errors are clearer, by [ramontriton](https://github.com/ramontriton) (#209).
+- **Every page fits narrow windows.** At about 900 pixels the Models page lost the names of the models, and the chat its send button.
+- **A page that was left open over an update loads itself anew.**
+
 ## 0.7.5 - 2026-12-31
 
 **Faster**
