@@ -5,7 +5,7 @@ use super::model::H;
 use crate::gguf::{self, Aligned, Gguf};
 use crate::hip::{self, Event, Ferry, Kernel, Module, Ptr, Stream};
 use crate::mem;
-use crate::picture::{each_chunk, Kind, Picture, Reader, HY_PATCH};
+use crate::picture::{each_chunk, EyesMemory, Kind, Picture, Reader, HY_PATCH};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering::*};
 use std::sync::Mutex;
@@ -129,7 +129,7 @@ impl Eyes {
 struct MatJob { name: String, dest: usize, row_bytes: usize, rows: usize, stride: usize }
 
 impl Reader for Eyes {
-    fn load(file: &Path) -> Result<Eyes, String> {
+    fn load(file: &Path, _: EyesMemory) -> Result<Eyes, String> {
         let g = Gguf::open(file)?;
         let int = |k: &str| g.int(&format!("clip.vision.{k}")).unwrap_or(-1) as usize;
         if (int("block_count"), int("embedding_length"), int("feed_forward_length"), int("attention.head_count"), int("patch_size"), int("spatial_merge_size"), int("projection_dim")) != (LAYERS, D, F, HEADS, HY_PATCH, 2, H)
@@ -218,8 +218,8 @@ impl Reader for Eyes {
 
     fn room(p: &Picture) -> usize { Self::lay(0, p.fine.0 * p.fine.1).1 as usize }
 
-    fn read(&self, pic: &Picture, at: Ptr, main: Stream, copy: Stream, ferry: &Ferry) {
-        if pic.seen().is_some() { return; }
+    fn read(&mut self, pic: &Picture, at: Ptr, main: Stream, copy: Stream, ferry: &Ferry) -> Result<(), String> {
+        if pic.seen().is_some() { return Ok(()); }
         let (ow, oh) = (pic.gw, pic.gh);
         let (pw, ph) = pic.fine;
         assert_eq!((pw, ph), (ow * 2, oh * 2), "Hy4 picture grid is not the expected 2x2 merge");
@@ -305,6 +305,7 @@ impl Reader for Eyes {
         }
         for e in ready.into_iter().chain(done) { e.free(); }
         pic.set_seen(seen);
+        Ok(())
     }
 }
 
