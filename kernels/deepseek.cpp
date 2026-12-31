@@ -549,7 +549,7 @@ template <int FMT, int ROWS = 128, int TW = 4, int KS = 64> DEV void pmul(const 
         if (is_tagged(a.w)) { gemm_any_spec<false>(m, a.w, a.K, r0, a.N, a.T - t0, x, c); scale = 1.0f; } else
 #endif
         gemm_spec<FMT>(m, a.w, s, a.K, r0, a.N, a.T - t0, x, c);
-        if (tid() < 128) gemm_out<2, 4, 4>(c, [&](int t, int r, f32 v) { if (t0 + t < a.T && r0 + r < a.N) a.y[(i64)(t0 + t) * a.stride + r0 + r] = v * scale; });
+        if (!__builtin_amdgcn_readfirstlane(tid() >> 7)) gemm_out<2, 4, 4>(c, [&](int t, int r, f32 v) { if (t0 + t < a.T && r0 + r < a.N) a.y[(i64)(t0 + t) * a.stride + r0 + r] = v * scale; });
     }
 }
 KERNEL WG(256) void p_mul_q8(PMulArgs a) { pmul<Q8>(a, a.w + (i64)a.N * a.K, 1.0f); }
@@ -577,7 +577,7 @@ template <int ROWS, int TW, int KS = 64> DEV void pouta(const PMulArgs& a) {    
         if (is_tagged(a.w)) gemm_any_spec<false>(m, a.w, 4096, r0, a.N, a.T - t0, x, c); else
 #endif
         gemm_spec<KR5>(m, a.w, 0, 4096, r0, a.N, a.T - t0, x, c);
-        if (tid() < 128) gemm_out<2, 4, 4>(c, [&](int t, int r, f32 v) { if (t0 + t < a.T) ((f16*)a.y)[(i64)(t0 + t) * a.stride + r0 + r] = (f16)v; });
+        if (!__builtin_amdgcn_readfirstlane(tid() >> 7)) gemm_out<2, 4, 4>(c, [&](int t, int r, f32 v) { if (t0 + t < a.T) ((f16*)a.y)[(i64)(t0 + t) * a.stride + r0 + r] = (f16)v; });
     }
 }
 KERNEL WG(256) void p_outa(PMulArgs a) { pouta<128, 4>(a); }
@@ -1612,7 +1612,7 @@ KERNEL WG(256) void p_shared1(PSharedArgs a) {
     if (is_tagged(a.w)) gemm_any_spec<true>(m, a.w, H, g * 64, XM, a.T - t0, x, c, GateUp{}); else
 #endif
     gemm_spec<KR5>(m, a.w, 0, H, g * 64, 2 * XM, a.T - t0, x, c, GateUp{});
-    if (tid() < 128) meet_out<2>(c, [&](int t, int r, f32 v) { if (t0 + t < a.T) a.y[(i64)(t0 + t) * XM + g * 64 + r] = (f16)v; });
+    if (!__builtin_amdgcn_readfirstlane(tid() >> 7)) meet_out<2>(c, [&](int t, int r, f32 v) { if (t0 + t < a.T) a.y[(i64)(t0 + t) * XM + g * 64 + r] = (f16)v; });
 }
 // Routed experts: up to 128 tokens of one expert per group. task = token * 6 + rank.
 struct Group { const u8* expert; u32 off; u32 cnt; };

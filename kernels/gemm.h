@@ -843,7 +843,7 @@ DEV void gemm_spec(Tile<128, 128, 64> (&m)[2], const u8* w, const u8* s, int K, 
         } else if constexpr (FMT == KR4 || FMT == KR5 || FMT == K6 || FMT == XR4) {
             constexpr int BITS = FMT == KR5 ? 5 : FMT == K6 ? 6 : FMT == XR4 ? 14 : 4;
             const KParts p = kq_parts(w, (i64)rows * K);
-#pragma unroll
+#pragma unroll 1              // one block a step: the two unrolled ones push the pointers into scratch
             for (int q = pl; q < NN * (KS / 32); q += NT) {
                 const int r = q / (KS / 32), off = (q % (KS / 32)) * 32;
                 const int rowr = row0 + at_row(r), row = rowr < rows ? rowr : rows > 0 ? rows - 1 : 0;
