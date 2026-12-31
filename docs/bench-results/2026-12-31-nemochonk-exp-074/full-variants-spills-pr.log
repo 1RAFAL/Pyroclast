@@ -1,0 +1,103 @@
+Full gfx1100 variant build register notes (/usr/bin/llvm-readelf --notes on all 21 .co modules)
+Build log: build-full-variants-pr.log; binary: /tmp/target-074-full/release/pyroclast
+Kernels changed by this branch: a_val, c_val, p_expert2_wide_ahead, p_gate_ahead, p_gemm_act_ahead, p_gemm_ahead, p_idx_tiles, p_idx_tiles_l, t_row, t_row_many, t_row_more
+Unchanged ANY-format p_expert1_wide / p_expert2_wide keep their pre-existing 14 / 15 spills and are not listed here.
+
+files scanned: 21; changed-kernel occurrences: 92
+
+module                                     kernel                      VGPR spills
+deepseek-gfx1100.co                        t_row                         76      0
+deepseek-gfx1100.co                        t_row_many                    76      0
+deepseek-gfx1100.co                        t_row_more                    77      0
+deepseekm-gfx1100.co                       t_row                         76      0
+deepseekm-gfx1100.co                       t_row_many                    76      0
+deepseekm-gfx1100.co                       t_row_more                    77      0
+gemma-gfx1100.co                           t_row                         76      0
+gemma-gfx1100.co                           t_row_many                    76      0
+gemma-gfx1100.co                           t_row_more                    77      0
+gemmax-gfx1100.co                          t_row                         76      0
+gemmax-gfx1100.co                          t_row_many                    76      0
+gemmax-gfx1100.co                          t_row_more                    77      0
+muse-gfx1100.co                            t_row                         76      0
+muse-gfx1100.co                            t_row_many                    76      0
+muse-gfx1100.co                            t_row_more                    77      0
+nemochonk-gfx1100.co                       t_row                         76      0
+nemochonk-gfx1100.co                       t_row_many                    76      0
+nemochonk-gfx1100.co                       t_row_more                    77      0
+nemochonk-gfx1100.co                       p_gemm_ahead                 250      0
+nemochonk-gfx1100.co                       p_gemm_act_ahead             250      0
+nemochonk-gfx1100.co                       p_gate_ahead                 233      0
+nemochonk-gfx1100.co                       p_expert2_wide_ahead         255      0
+nemochonk-gfx1100.co                       p_idx_tiles                  230      0
+nemochonk-gfx1100.co                       a_val                        139      0
+nemochonk-gfx1100.co                       c_val                        139      0
+nemochonk-gfx1100.co                       p_idx_tiles_l                230      0
+nemochonka-gfx1100.co                      t_row                         76      0
+nemochonka-gfx1100.co                      t_row_many                    76      0
+nemochonka-gfx1100.co                      t_row_more                    77      0
+nemochonka-gfx1100.co                      p_idx_tiles                  230      0
+nemochonka-gfx1100.co                      a_val                        139      0
+nemochonka-gfx1100.co                      c_val                        139      0
+nemochonka-gfx1100.co                      p_idx_tiles_l                230      0
+nemochonki-gfx1100.co                      t_row                         76      0
+nemochonki-gfx1100.co                      t_row_many                    76      0
+nemochonki-gfx1100.co                      t_row_more                    77      0
+nemochonki-gfx1100.co                      p_idx_tiles                  230      0
+nemochonki-gfx1100.co                      a_val                        139      0
+nemochonki-gfx1100.co                      c_val                        139      0
+nemochonki-gfx1100.co                      p_idx_tiles_l                230      0
+nemochonkm-gfx1100.co                      t_row                         76      0
+nemochonkm-gfx1100.co                      t_row_many                    76      0
+nemochonkm-gfx1100.co                      t_row_more                    77      0
+nemochonkm-gfx1100.co                      p_idx_tiles                  230      0
+nemochonkm-gfx1100.co                      a_val                        139      0
+nemochonkm-gfx1100.co                      c_val                        139      0
+nemochonkm-gfx1100.co                      p_idx_tiles_l                230      0
+qwen4-gfx1100.co                           t_row                         76      0
+qwen4-gfx1100.co                           t_row_many                    76      0
+qwen4-gfx1100.co                           t_row_more                    77      0
+qwen4-gfx1100.co                           a_val                        162      0
+qwen4-gfx1100.co                           c_val                        162      0
+qwen4a-gfx1100.co                          t_row                         76      0
+qwen4a-gfx1100.co                          t_row_many                    76      0
+qwen4a-gfx1100.co                          t_row_more                    77      0
+qwen4a-gfx1100.co                          a_val                        162      0
+qwen4a-gfx1100.co                          c_val                        162      0
+qwen4f-gfx1100.co                          t_row                         76      0
+qwen4f-gfx1100.co                          t_row_many                    76      0
+qwen4f-gfx1100.co                          t_row_more                    77      0
+qwen4f-gfx1100.co                          a_val                        226      0
+qwen4f-gfx1100.co                          c_val                        226      0
+qwen4g-gfx1100.co                          t_row                         76      0
+qwen4g-gfx1100.co                          t_row_many                    76      0
+qwen4g-gfx1100.co                          t_row_more                    77      0
+qwen4g-gfx1100.co                          a_val                        226      0
+qwen4g-gfx1100.co                          c_val                        226      0
+qwen4i-gfx1100.co                          t_row                         76      0
+qwen4i-gfx1100.co                          t_row_many                    76      0
+qwen4i-gfx1100.co                          t_row_more                    77      0
+qwen4i-gfx1100.co                          a_val                        162      0
+qwen4i-gfx1100.co                          c_val                        162      0
+qwen4k-gfx1100.co                          t_row                         76      0
+qwen4k-gfx1100.co                          t_row_many                    76      0
+qwen4k-gfx1100.co                          t_row_more                    77      0
+qwen4k-gfx1100.co                          a_val                        162      0
+qwen4k-gfx1100.co                          c_val                        162      0
+qwen4k3-gfx1100.co                         t_row                         76      0
+qwen4k3-gfx1100.co                         t_row_many                    76      0
+qwen4k3-gfx1100.co                         t_row_more                    77      0
+qwen4k3-gfx1100.co                         a_val                        162      0
+qwen4k3-gfx1100.co                         c_val                        162      0
+qwen4km-gfx1100.co                         t_row                         76      0
+qwen4km-gfx1100.co                         t_row_many                    76      0
+qwen4km-gfx1100.co                         t_row_more                    77      0
+qwen4km-gfx1100.co                         a_val                        162      0
+qwen4km-gfx1100.co                         c_val                        162      0
+qwen4n-gfx1100.co                          t_row                         76      0
+qwen4n-gfx1100.co                          t_row_many                    76      0
+qwen4n-gfx1100.co                          t_row_more                    77      0
+qwen4n-gfx1100.co                          a_val                        162      0
+qwen4n-gfx1100.co                          c_val                        162      0
+
+nonzero-spill occurrences: none
+RESULT: PASS

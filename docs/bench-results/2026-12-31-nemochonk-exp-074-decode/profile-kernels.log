@@ -1,0 +1,63 @@
+CMD: PYROCLAST_ROCM=/tmp/rocm-compat /home/nicky/Desktop/LocalAI/target-074-exp/release/pyroclast profile --model /home/nicky/Desktop/LocalAI/models/NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE/NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE-00001-of-00002.gguf --draft /home/nicky/Desktop/LocalAI/models/NemoChonk-MTP/mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf --ctx 524288 --reserve 4
+Pyroclast 0.7.4 on AMD Radeon RX 7900 XTX (gfx1100, RDNA 3, 24 GiB), processor with 8 cores, AVX2 | other programs hold 1.0 GiB of VRAM, reserving 4.00
+  page-locked 0.8 GiB of RAM in 0.3 s
+  weights loaded after 11.6 s (4.50 GiB in VRAM)
+  page-locked 46.2 GiB of RAM in 16.1 s
+  ready after 117.5 s: 4309 of 14336 experts in VRAM, context up to 524288, prompts in chunks of 16384, 128 us per expert over PCIe
+  reading prompts: this processor takes 2.0 times as long as a Ryzen 9 9950X3D to fetch an expert from RAM, 7.7 times to calculate, and gets less to do
+pass over 1 token(s), every expert in VRAM, without the output head: 7.44 ms = 7.44 ms per token (0 cold)
+pass over 2 token(s), every expert in VRAM, without the output head: 8.51 ms = 4.26 ms per token (0 cold)
+pass over 3 token(s), every expert in VRAM, without the output head: 9.92 ms = 3.31 ms per token (0 cold)
+pass over 4 token(s), every expert in VRAM, without the output head: 10.96 ms = 2.74 ms per token (0 cold)
+pass over 5 token(s), every expert in VRAM, without the output head: 12.45 ms = 2.49 ms per token (0 cold)
+pass over 6 token(s), every expert in VRAM, without the output head: 14.16 ms = 2.36 ms per token (0 cold)
+pass over 7 token(s), every expert in VRAM, without the output head: 16.08 ms = 2.30 ms per token (0 cold)
+pass over 8 token(s), every expert in VRAM, without the output head: 17.00 ms = 2.12 ms per token (0 cold)
+wide                              4.4 us x  69 =     301 us      0 GB/s
+router (gate + down)              6.8 us x  28 =     190 us   1296 GB/s
+route + mail                      6.8 us x  28 =     190 us      0 GB/s
+GDP projection                   65.8 us x  32 =    2104 us    920 GB/s
+GDP recurrence                    6.6 us x  32 =     212 us      0 GB/s
+GDP output                        4.9 us x  32 =     156 us   1031 GB/s
+experts + shared, layer 1        24.8 us x  28 =     694 us   1213 GB/s
+experts + shared, layer 2        24.3 us x  28 =     680 us   1239 GB/s
+merge                             3.6 us x  28 =     100 us      0 GB/s
+latent up                         4.0 us x  28 =     111 us    631 GB/s
+attention projection             17.4 us x   8 =     139 us    891 GB/s
+attention output                 12.0 us x   8 =      96 us   1111 GB/s
+indexer score + top 2048         43.5 us x   8 =     348 us      0 GB/s
+dot + softmax + values           24.7 us x   8 =     198 us      0 GB/s
+dense up                         18.3 us x   4 =      73 us   2193 GB/s
+dense down                       18.6 us x   4 =      75 us   2152 GB/s
+output head                     878.9 us x   1 =     879 us    974 GB/s
+draft head, one guess           387.3 us x   0 =       0 us      0 GB/s
+sum 6.55 ms per token
+all GDP projections, one after another         1935 MB    808 GB/s
+output head                                     856 MB    962 GB/s
+output head memory, as 14 matrices              842 MB    905 GB/s
+expert arena at 0.0 GiB, as 14 matrices         842 MB    905 GB/s
+expert arena at 3.8 GiB, as 14 matrices         842 MB    904 GB/s
+expert arena at 7.6 GiB, as 14 matrices         842 MB    904 GB/s
+wide                              276 us x 138 =    38.1 ms    0.0 T mult-adds/s
+gate                              282 us x  56 =    15.8 ms   22.8 T mult-adds/s
+latent down                       171 us x  56 =     9.6 ms   28.3 T mult-adds/s
+route                              29 us x  56 =     1.6 ms    0.0 T mult-adds/s
+GDP projection                   2656 us x  64 =   170.0 ms   43.9 T mult-adds/s
+GDP convolution                   179 us x  64 =    11.4 ms    0.0 T mult-adds/s
+GDP recurrence                    638 us x  64 =    40.8 ms    0.0 T mult-adds/s
+GDP norm                           22 us x  64 =     1.4 ms    0.0 T mult-adds/s
+GDP output                        242 us x  64 =    15.5 ms   40.0 T mult-adds/s
+attention, all of it             6328 us x  16 =   101.2 ms    0.0 T mult-adds/s
+shared expert 1                   751 us x  56 =    42.1 ms   34.3 T mult-adds/s
+shared expert 2                   611 us x  56 =    34.2 ms   42.2 T mult-adds/s
+latent up                         124 us x  56 =     6.9 ms   39.1 T mult-adds/s
+dense up                         1825 us x   8 =    14.6 ms   42.4 T mult-adds/s
+dense down                       1952 us x   8 =    15.6 ms   39.6 T mult-adds/s
+routed experts, 128 each         3938 us x  56 =   220.5 ms   32.7 T mult-adds/s
+  128 tokens per group           3522 us x   0 =     0.0 ms   36.6 T mult-adds/s
+routed experts, 40 each          2135 us x   0 =     0.0 ms   18.9 T mult-adds/s
+  128 tokens per group           2419 us x   0 =     0.0 ms   16.6 T mult-adds/s
+merge                              35 us x  56 =     1.9 ms    0.0 T mult-adds/s
+sum 0.74 s for 4096 tokens = 5525 tok/s
+Warning: Resource leak detected by SharedSignalPool, 18864 Signals leaked.
+EXIT: 0

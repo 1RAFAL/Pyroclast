@@ -536,7 +536,7 @@ DEV void gemm_ahead(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8
     static_assert(!SWIZZLE || KS == 32);
     constexpr bool BYTES = FMT == Q8 || FMT == Q8T, COLS = FMT == MX4C, PLAIN = FMT == F16P;
     constexpr int NT = TW * NW * 32, TT = TW * P * 16, NN = NW * Q * 16;
-    constexpr int XN = TT * (KS / 8), WN = COLS ? NN / 16 * (KS / 8) : NN * (KS / (PLAIN ? 8 : 32)); // pieces of a step
+    constexpr int XN = TT * (KS / 8), WN = COLS ? NN / 4 * (KS / 8) : NN * (KS / (PLAIN ? 8 : 32)); // pieces of a step
     constexpr int NX = (XN + NT - 1) / NT, NB = (WN + NT - 1) / NT;                      // and of a lane
     auto xr = [](int t, int slab) { return SWIZZLE ? t ^ (slab * 2) : t; };
     const int l = tid(), wave = l >> 5, n = l & 15;
@@ -546,7 +546,9 @@ DEV void gemm_ahead(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8
 #pragma unroll
         for (int i = 0; i < Q; ++i) acc.c[j][i] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
     f16x8 xs[NX];
-    u32x4 ws[NB][COLS ? 4 : BYTES ? 2 : 1], sv[COLS ? NB : 1];
+    u32x4 ws[NB][BYTES ? 2 : 1];
+    u32x2 sv[COLS ? NB : 1];
+    u32 wsc[NB][COLS ? 8 : 1];
     f16 sc[NB];
     auto read = [&](int k0) {
 #pragma unroll
@@ -560,13 +562,12 @@ DEV void gemm_ahead(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8
             const int q = l + i * NT;
             if constexpr (COLS) {
                 if (q >= WN) continue;
-                const int cg = q % (KS / 8), bg = q / (KS / 8), piece = row0 / 128 + (bg >> 3), at = (bg & 7) * 8, c0 = k0 + cg * 8;
-                sv[i] = *(const u32x4*)(s + (i64)piece * (K / 32 * 128) + (c0 >> 5) * 128 + at * 2);
+                const int part = q / (WN / 4), qq = q % (WN / 4);
+                const int cg = qq % (KS / 8), bg = qq / (KS / 8), h = part & 1;
+                const int piece = row0 / 128 + (bg >> 3), at = (bg & 7) * 8, c0 = k0 + cg * 8;
+                sv[i] = *(const u32x2*)(s + (i64)piece * (K / 32 * 128) + (c0 >> 5) * 128 + at * 2 + h * 8);
 #pragma unroll
-                for (int c = 0; c < 8; ++c) {
-                    const u32x2 v = *(const u32x2*)(w + (i64)piece * (K * 64) + (c0 + c) * 64 + at);
-                    ws[i][c >> 1][(c & 1) * 2] = v.x; ws[i][c >> 1][(c & 1) * 2 + 1] = v.y;
-                }
+                for (int c = 0; c < 8; ++c) wsc[i][c] = *(const u32*)(w + (i64)piece * (K * 64) + (c0 + c) * 64 + at + h * 4);
             } else if constexpr (PLAIN) {
                 const int r = q / (KS / 8), off = (q % (KS / 8)) * 8;
                 ws[i][0] = (u32x4){0, 0, 0, 0};
@@ -604,25 +605,38 @@ DEV void gemm_ahead(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8
             const int q = l + i * NT;
             if constexpr (COLS) {
                 if (q >= WN) continue;
-                const int cg = q % (KS / 8), bg = q / (KS / 8), at = (bg & 7) * 8;
-                f16x8 e[16];
+                const int part = q / (WN / 4), qq = q % (WN / 4);
+                const int cg = qq % (KS / 8), bg = qq / (KS / 8), h = part & 1, hi = part >> 1;
+                const int at = (bg & 7) * 8, row = (bg >> 3) * 128 + at + h * 4 + hi * 64;
+                f16x8 e[4];
+                if (hi == 0) {
 #pragma unroll
-                for (int c = 0; c < 8; ++c)
-#pragma unroll
-                    for (int h = 0; h < 2; ++h) {
-                        const u32 v = ws[i][c >> 1][(c & 1) * 2 + h], lo = mx_hi(v, v << 4), hi = mx_hi(v >> 4, v);
-                        const f16x2 p0 = pair_lo(lo), p1 = pair_hi(lo), p2 = pair_lo(hi), p3 = pair_hi(hi);
-                        e[h * 4][c] = p0.x; e[h * 4 + 1][c] = p0.y; e[h * 4 + 2][c] = p1.x; e[h * 4 + 3][c] = p1.y;
-                        e[8 + h * 4][c] = p2.x; e[9 + h * 4][c] = p2.y; e[10 + h * 4][c] = p3.x; e[11 + h * 4][c] = p3.y;
+                    for (int c = 0; c < 8; ++c) {
+                        const u32 lo = mx_hi(wsc[i][c], wsc[i][c] << 4);
+                        const f16x2 p0 = pair_lo(lo), p1 = pair_hi(lo);
+                        e[0][c] = p0.x; e[1][c] = p0.y; e[2][c] = p1.x; e[3][c] = p1.y;
                     }
+                } else {
 #pragma unroll
-                for (int j = 0; j < 16; ++j) {
-                    const f16 u = (f16)(0.5f * e8m0((u8)(sv[i][(j & 7) >> 1] >> ((j & 1) * 8 + (j >> 3) * 16))));
-                    m.w[cg][(bg >> 3) * 128 + at + (j & 7) + (j >> 3) * 64] = e[j] * u;
+                    for (int c = 0; c < 8; ++c) {
+                        const u32 up = mx_hi(wsc[i][c] >> 4, wsc[i][c]);
+                        const f16x2 p2 = pair_lo(up), p3 = pair_hi(up);
+                        e[0][c] = p2.x; e[1][c] = p2.y; e[2][c] = p3.x; e[3][c] = p3.y;
+                    }
                 }
+                const f16 sc0 = (f16)(0.5f * e8m0((u8)(sv[i].x >> (hi * 16))));
+                const f16 sc1 = (f16)(0.5f * e8m0((u8)(sv[i].x >> (hi * 16 + 8))));
+                const f16 sc2 = (f16)(0.5f * e8m0((u8)(sv[i].y >> (hi * 16))));
+                const f16 sc3 = (f16)(0.5f * e8m0((u8)(sv[i].y >> (hi * 16 + 8))));
+                const int sw = bg & 7;
+                m.w[cg][(row + 0) ^ sw] = e[0] * sc0;
+                m.w[cg][(row + 1) ^ sw] = e[1] * sc1;
+                m.w[cg][(row + 2) ^ sw] = e[2] * sc2;
+                m.w[cg][(row + 3) ^ sw] = e[3] * sc3;
             } else if constexpr (PLAIN) {
                 if (q < WN) m.w[q % (KS / 8)][q / (KS / 8)] = __builtin_bit_cast(f16x8, ws[i][0]);
             } else {
+                if (q >= WN) continue;
                 const int r = q / (KS / 32), off = (q % (KS / 32)) * 32;
                 f16x8 e[4];
                 if constexpr (BYTES) {
@@ -656,17 +670,25 @@ DEV void gemm_ahead(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8
         if (t0 < cnt)
 #pragma unroll
         for (int st = 0; st < KS / 16; ++st) {
-            Operand fa[P], fb[Q];
+            Operand fb[Q];
+#pragma unroll
+            for (int i = 0; i < Q; ++i) {
+                if constexpr (COLS) {
+                    const int r = n0 + i * 16 + n;
+                    const int w = r ^ ((r >> 3) & 7);
+                    fb[i].lo = m.w[st * 2][w];
+                    fb[i].hi = m.w[st * 2 + 1][w];
+                } else {
+                    fb[i].lo = m.w[st * 2][n0 + i * 16 + n];
+                    fb[i].hi = m.w[st * 2 + 1][n0 + i * 16 + n];
+                }
+            }
+            Operand fa[P];
 #pragma unroll
             for (int j = 0; j < P; ++j) {
                 if (SKIP && j >= full) continue;
                 fa[j].lo = m.x[st * 2][xr(t0 + j * 16 + n, st * 2)];
                 fa[j].hi = m.x[st * 2 + 1][xr(t0 + j * 16 + n, st * 2 + 1)];
-            }
-#pragma unroll
-            for (int i = 0; i < Q; ++i) {
-                fb[i].lo = m.w[st * 2][n0 + i * 16 + n];
-                fb[i].hi = m.w[st * 2 + 1][n0 + i * 16 + n];
             }
 #pragma unroll
             for (int j = 0; j < P; ++j)

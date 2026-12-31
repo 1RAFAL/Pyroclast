@@ -78,14 +78,14 @@ ATTN_KERNEL(32, soft_short)
 #pragma unroll
     for (int i = 0; i < 8; ++i) { const int j = l + i * 32; if (j < n) p[j] = v[i] * s; }
 }
-// Weighted sum of `chunk` values into part[t][chunk][head][256]. Four groups share a chunk: each takes 4 of the 16 heads,
-// which lowers register use; each head still adds its keys in the same order.
+// Weighted sum of `chunk` values into part[t][chunk][head][256]. One wave takes all 16 heads of a chunk, so the values are read
+// once rather than four times; each head still adds its keys in the same order.
 ATTN_KERNEL(32, val)
-    const int t = gidy(), lane = tid(), n = keys_of(a, t), g = gid() >> 2, heads = (gid() & 3) * 4, i0 = g * a.chunk;
+    const int t = gidy(), lane = tid(), n = keys_of(a, t), g = gid(), i0 = g * a.chunk;
     const int chunks = (TOPN + a.chunk - 1) / a.chunk;
-    f32x4 acc[4][2];
+    f32x4 acc[AH][2];
 #pragma unroll
-    for (int h = 0; h < 4; ++h) acc[h][0] = acc[h][1] = (f32x4){0, 0, 0, 0};
+    for (int h = 0; h < AH; ++h) acc[h][0] = acc[h][1] = (f32x4){0, 0, 0, 0};
     const int i1 = i0 + a.chunk < n ? i0 + a.chunk : n;
     const f32* dots = a.dots + (i64)t * AH * TOPN;
 #pragma unroll 2
@@ -94,9 +94,9 @@ ATTN_KERNEL(32, val)
         const f16x8 v = *(const f16x8*)(kv_v(a.kv, a.layer, p) + lane * 8);
         const f32x4 v0 = {(f32)v[0], (f32)v[1], (f32)v[2], (f32)v[3]}, v1 = {(f32)v[4], (f32)v[5], (f32)v[6], (f32)v[7]};
 #pragma unroll
-        for (int h = 0; h < 4; ++h) { const f32 w = dots[(heads + h) * TOPN + i]; acc[h][0] += v0 * w; acc[h][1] += v1 * w; }
+        for (int h = 0; h < AH; ++h) { const f32 w = dots[h * TOPN + i]; acc[h][0] += v0 * w; acc[h][1] += v1 * w; }
     }
     f32* out = a.part + ((i64)t * chunks + g) * AH * AD;
 #pragma unroll
-    for (int h = 0; h < 4; ++h) { f32x4* o = (f32x4*)(out + (heads + h) * AD + lane * 8); o[0] = acc[h][0]; o[1] = acc[h][1]; }
+    for (int h = 0; h < AH; ++h) { f32x4* o = (f32x4*)(out + h * AD + lane * 8); o[0] = acc[h][0]; o[1] = acc[h][1]; }
 }

@@ -55,7 +55,16 @@ const KV_KV_LAYER: usize = KV_POS * (2 * 256) * 2;
 const KV_KV_BLOCK: usize = KV_LAYERS * KV_KV_LAYER;
 const TOPN: usize = 2048;
 /// Keys per group of d_idx_score, whose waves read them one after another: few keys fill the GPU only in short rows.
-fn search_keys(n: usize) -> usize { (n / 512).next_power_of_two().clamp(16, 128) }
+/// Long rows use fewer keys per group to keep more waves on the card; each score depends only on its own key.
+/// More tokens in a pass reuse each loaded key, so they can keep more keys per group and fewer query loads.
+const SEARCH_KEYS_T1: usize = 32; // one token: fill the wave slots at long rows
+const SEARCH_KEYS_MULTI: usize = 64; // up to four tokens: balance occupancy and query loads
+const SEARCH_KEYS_MANY: usize = 128; // five or more tokens: query reuse is large enough for the largest group
+fn search_keys(n: usize, t: usize) -> usize {
+    let cap = if t <= 1 { SEARCH_KEYS_T1 } else if t <= 4 { SEARCH_KEYS_MULTI } else { SEARCH_KEYS_MANY };
+    (n / 512).next_power_of_two().clamp(16, cap)
+}
+const T_ROW_MANY_FROM: usize = 36000; // longest row that uses 1024 threads; longer rows use 512
 const DOTS: usize = 8; // keys per group of a_dot while writing: a wave reads its keys one after another, so short rows of them wait less
 const SHARES: bool = false; // no kernels for it
 /// A draft expert in VRAM makes guesses better, a main one saves the CPU its work. With 16 GB (simulated) 0.5 left 16% of the draft head's experts there
@@ -205,7 +214,7 @@ impl SpillKernels {
 kernels! {
     d_few d_wide p_wide d_embed d_route d_table
     d_merge d_merge_ahead d_gdp p_gemm p_gemm_act p_gate p_route p_expert1 p_expert2 p_expert1_wide p_expert2_wide p_merge p_conv p_gdp p_gdp_blocks p_gdp_scan p_gdp_exact p_attn_exact p_gdp_norm d_attn_prep p_attn_prep d_idx_norm
-    p_idx_norm p_idx_score p_idx_tiles p_sift_few p_sift_floor p_sift p_sift_best p_dot_tiles t_row a_dot a_soft a_soft_short a_val d_attn_sum p_attn_sum t_hist t_pick t_count t_emit v_put s_adjust s_max s_gum s_sum s_pick d_token
+    p_idx_norm p_idx_score p_idx_tiles p_sift_few p_sift_floor p_sift p_sift_best p_dot_tiles t_row t_row_many t_row_more a_dot a_soft a_soft_short a_val d_attn_sum p_attn_sum t_hist t_pick t_count t_emit v_put s_adjust s_max s_gum s_sum s_pick d_token
     d_copy d_flag d_stamp m_norm m_norm_many m_norm_half m_sum m_pick d_planes d_signs d_finalists m_pick_final
     c_gdp c_attn_prep c_dot c_soft c_soft_short c_val c_attn_sum
     d_attn_prep_i8 p_attn_prep_i8 a_dot_i8 a_val_i8 p_dot_tiles_i8 p_attn_exact_i8
@@ -889,7 +898,7 @@ pub fn chats_test() -> Result<(), String> {
                 let end = chats.iter().map(|c| c.0 + c.1).max().unwrap();
                 let e = keys_seen(end);
                 let (soft, soft_threads) = if end <= 256 { ("c_soft_short", 32) } else { ("c_soft", 256) };
-                for (name, g, th) in [("c_dot", e, 32), (soft, 16, soft_threads), ("c_val", e * 4, 32), ("c_attn_sum", 16, 256)] { s.launch(k(name), (g, n as u32), th, &c); }
+                for (name, g, th) in [("c_dot", e, 32), (soft, 16, soft_threads), ("c_val", e, 32), ("c_attn_sum", 16, 256)] { s.launch(k(name), (g, n as u32), th, &c); }
             } else {
                 for (i, &(t, pos)) in chats.iter().enumerate() {
                     let r = first[i];
@@ -899,7 +908,7 @@ pub fn chats_test() -> Result<(), String> {
                     s.launch(k("d_attn_prep"), (t as u32, 1), 256, &a);
                     if pos >= TOPN { a.list = at(dl, TOPN * 4); }
                     let e = keys_seen(pos + t);
-                    for (name, g, th) in [("a_dot", e, 32), ("a_soft", 16, 256), ("a_val", e, 32), ("d_attn_sum", 16, 256)] { let g = if name == "a_val" { g * 4 } else { g }; s.launch(k(name), (g, t as u32), th, &a); }
+                    for (name, g, th) in [("a_dot", e, 32), ("a_soft", 16, 256), ("a_val", e, 32), ("d_attn_sum", 16, 256)] { s.launch(k(name), (g, t as u32), th, &a); }
                 }
             }
             s.sync();
@@ -1207,7 +1216,7 @@ pub fn tiles_test() -> Result<(), String> {
     let (k0, k1) = (k("p_idx_score"), k("p_idx_tiles"));
     let m0 = best(&|| s.launch(k0, (groups(n, 128), t as u32), 32, &base));
     let v0 = fetch(score, t * n);
-    let m1 = best(&|| s.launch(k1, (groups(n, 16), 1), 32, &base));
+    let m1 = best(&|| s.launch(k1, (groups(t, 32), groups(n, 256)), 256, &base));
     let v1 = fetch(score, t * n);
     let mut want = vec![0f64; t * n];
     std::thread::scope(|sc| for (tt, w) in want.chunks_mut(n).enumerate() {
@@ -1257,9 +1266,10 @@ pub fn tiles_test() -> Result<(), String> {
             (131072, t, 16, false), (131072, t, 8, false), (70001, t, 8, false), (70001, 1, 4, false)] {
             let x = AttnA { x: diq, kv: kv + (BLOCKS * KV_BLOCK) as Ptr, iw: diw, score, pos: (n - t) as i32, t: t as i32, stride: n as i32, list: l1, ..base };
             let top = Top { v: score, hist: 0, meta: 0, cnt: 0, out: l0, stride: n as i32, n0: (n - t + 1) as i32, inc: 1, level: 0 };
-            let (ka, kb) = (k("p_idx_tiles"), k("t_row"));
-            let m0 = best(&|| s.launch(ka, (groups(n, 16), 1), 32, &x));
-            let m1 = best(&|| s.launch(kb, (t as u32, 1), 256, &top));
+            let ka = k("p_idx_tiles");
+            let (kb, kw) = if t < 16 { (k("t_row"), 256) } else if n > T_ROW_MANY_FROM { (k("t_row_many"), 512) } else { (k("t_row_more"), 1024) };
+            let m0 = best(&|| s.launch(ka, (groups(t, 32), groups(n, 256)), 256, &x));
+            let m1 = best(&|| s.launch(kb, (t as u32, 1), kw, &top));
             let few = Sift::sample(&x, t, step, room);
             // split as in `attention`: the scores somewhere else, the rest over the sample
             let sift = if split { Sift::rows(&x, room, room + (t * (n.next_multiple_of(Sift::SEG) * 2 + Sift::SEGS * 2 + 4)) as Ptr, room + (t * 4) as Ptr) }
@@ -1280,8 +1290,8 @@ pub fn tiles_test() -> Result<(), String> {
     for p in [kv, diq, diw, dq, dl, score, dots] { hip::free(p); }
     // the best 2048, with many equal values
     let old = ["t_hist", "t_pick", "t_count", "t_emit"].map(k);
-    let new = k("t_row");
     for (n, t) in [(2049usize, 128usize), (4096, 128), (32768, 128), (32768, 1), (131072, 64), (131072, 1), (262144, 32)] {
+        let (new, nw) = if t < 16 { (k("t_row"), 256) } else if n > T_ROW_MANY_FROM { (k("t_row_many"), 512) } else { (k("t_row_more"), 1024) };
         let v: Vec<f32> = (0..n * t).map(|i| { let r = rnd(); if i / n % 2 == 1 { (r * 40.0).round() * 0.25 } else { r * r * r * 7.0 } }).collect();
         let dv = up(v.as_ptr() as _, v.len() * 4);
         let (hist, meta, cnt, out) = (up(vec![0u8; t * 8192].as_ptr(), t * 8192), hip::malloc(t * 16), hip::malloc(t * 1024), hip::malloc(t * TOPN * 4));
@@ -1290,12 +1300,57 @@ pub fn tiles_test() -> Result<(), String> {
         let m0 = best(&|| { for level in 0..3 { let a = Top { level, ..a }; s.launch(old[0], g, 256, &a); s.launch(old[1], (1, t as u32), 32, &a); } s.launch(old[2], g, 256, &a); s.launch(old[3], g, 256, &a); });
         let v0 = fetch(out, t * TOPN);
         s.copy_h2d(out, vec![0u8; t * TOPN * 4].as_ptr(), t * TOPN * 4);
-        let m1 = best(&|| s.launch(new, (t as u32, 1), 256, &a));
+        let m1 = best(&|| s.launch(new, (t as u32, 1), nw, &a));
         let v1 = fetch(out, t * TOPN);
         let same = (0..t).all(|r| { let u = (n + 1 - t + r).min(TOPN); (0..u).all(|i| v0[r * TOPN + i].to_bits() == v1[r * TOPN + i].to_bits()) });
         println!("best 2048 of {n}, {t} rows: eight launches {m0:.3} ms | one {m1:.3} ms, {}", if same { "the same lists" } else { "DIFFERENT LISTS" });
         if !same { bad.push("best 2048"); }
         for p in [dv, hist, meta, cnt, out] { hip::free(p); }
+    }
+    // MX4C expert second matrix: the reading-ahead kernel against the plain one, including groups that are not full.
+    if let Some(ahead) = module.find("p_expert2_wide_ahead") {
+        let plain = module.find("p_expert2_wide").unwrap();
+        let (nib, scl) = (4096 * 768 / 2, 4096 * 768 / 32);
+        let slot = 2 * (nib + scl);
+        const N: usize = 256;
+        let mut seed = 0x8E37_79B9_7F4A_7C15u64;
+        let mut next = || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+        let mut arena = vec![0u8; 4 * slot];
+        for (i, x) in arena.iter_mut().enumerate() {
+            let v = next();
+            let at = i % (nib + scl);
+            *x = if at < nib { (v >> 40) as u8 } else { 118 + ((v >> 40) as u8) % 6 };
+        }
+        let inter: Vec<u16> = (0..N * I).map(|_| f32_to_f16((next() >> 40) as f32 / 8388608.0 - 1.0)).collect();
+        let (darena, dinter) = (up(arena.as_ptr(), arena.len()), up(inter.as_ptr() as _, inter.len() * 2));
+        let cases: &[&[(usize, usize)]] = &[
+            &[(0, 128)], &[(1, 1)], &[(2, 16)], &[(3, 17)], &[(0, 63)], &[(1, 127)],
+            &[(0, 128), (1, 17), (2, 5), (3, 1)],
+        ];
+        let mut same = true;
+        for case in cases {
+            let total: usize = case.iter().map(|c| c.1).sum();
+            let (mut groups, off) = (vec![], &mut 0u32);
+            for &(e, cnt) in *case {
+                groups.push((darena + (e * slot) as Ptr, *off, cnt as u32));
+                *off += cnt as u32;
+            }
+            let tasks: Vec<u32> = (0..total as u32).collect();
+            let (dg, dt) = (up(groups.as_ptr() as _, groups.len() * 16), up(tasks.as_ptr() as _, tasks.len() * 4));
+            let (out0, out1) = (hip::malloc(N * L * 4), hip::malloc(N * L * 4));
+            s.zero(out0, N * L * 4); s.zero(out1, N * L * 4);
+            let x0 = ExpertA { groups: dg, tasks: dt, lat: dinter, inter: dinter, part: out0, kind: 0 };
+            let x1 = ExpertA { part: out1, ..x0 };
+            s.launch(plain, (XG.1, groups.len() as u32), XT_WIDE.1, &x0);
+            s.launch(ahead, (XG.1, groups.len() as u32), XT_WIDE.1, &x1);
+            s.sync();
+            let (mut a, mut b) = (vec![0u8; N * L * 4], vec![0u8; N * L * 4]);
+            s.copy_d2h(a.as_mut_ptr() as _, out0, a.len()); s.copy_d2h(b.as_mut_ptr() as _, out1, b.len()); s.sync();
+            if a != b { same = false; bad.push("MX4C ahead"); }
+            for p in [dg, dt, out0, out1] { hip::free(p); }
+        }
+        println!("MX4C reading ahead, {} group layouts: {}", cases.len(), if same { "the same bits" } else { "DIFFERENT BITS" });
+        for p in [darena, dinter] { hip::free(p); }
     }
     if !bad.is_empty() { return Err(format!("tiles-test: FAIL ({})", bad.join(", "))); }
     println!("tiles-test: PASS");
@@ -1421,21 +1476,66 @@ pub fn spill_test() -> Result<(), String> {
     s.launch(k("p_idx_score_s"), (groups(n, 128), t as u32), 32, &base_s);
     s.sync();
     check("p_idx_score", score0, score1, t * n * 4)?;
-    let tt = 4usize;
-    let iq_tiles: Vec<u16> = (0..tt * IH * ID).map(|_| f32_to_f16(rnd())).collect();
-    let diq_tiles = up(iq_tiles.as_ptr() as _, iq_tiles.len() * 2);
-    let iw_tiles: Vec<f32> = (0..tt * IH).map(|_| 0.05 + 0.01 * rnd()).collect();
-    let diw_tiles = up(iw_tiles.as_ptr() as _, iw_tiles.len() * 4);
-    let (tpos, tn) = (n - 8, n);
-    let (tscore0, tscore1) = (hip::malloc(tt * tn * 4), hip::malloc(tt * tn * 4));
-    let tn_ = AttnA { x: diq_tiles, kv: norm_end, q: 0, iw: diw_tiles, nw: 0, nb: 0, y: 0, score: tscore0, list: 0, dots: 0, part: 0, layer: 2, pos: tpos as i32, t: tt as i32, chunk: 64, stride: tn as i32, eps: 1e-6 };
-    let ts_ = AttnAS { x: diq_tiles, kv: norm_end, q: 0, iw: diw_tiles, nw: 0, nb: 0, y: 0, score: tscore1, list: 0, dots: 0, part: 0, layer: 2, pos: tpos as i32, t: tt as i32, chunk: 64, stride: tn as i32, eps: 1e-6, win_base, spill, win_mask: mask, first: first as u32, stage: 0 };
-    s.zero(tscore0, tt * tn * 4);
-    s.zero(tscore1, tt * tn * 4);
-    s.launch(k("p_idx_tiles"), (groups(n, 16), 1), 32, &tn_);
-    s.launch(k("p_idx_tiles_s"), (groups(n, 16), 1), 32, &ts_);
-    s.sync();
-    check("p_idx_tiles", tscore0, tscore1, tt * tn * 4)?;
+    // Whole-VRAM layout for p_idx_tiles_l (less_whole with the production Kv::Int8 block geometry):
+    // each physical block holds per-layer K/V (wlayer bytes) followed by the layer's indexer keys (KV_IDX_LAYER).
+    let wblock = kv_block(Kv::Int8)?;
+    let wlayer = kv_kv_layer(Kv::Int8);
+    let wof = wblock / KV_LAYERS;
+    let mut whole_host = vec![0u8; total_blocks * wblock];
+    for b in 0..total_blocks { for l in 0..KV_LAYERS {
+        let src = (total_blocks - 1 - b) * KV_IDX_BLOCK + l * KV_IDX_LAYER;
+        let dst = (total_blocks - 1 - b) * wblock + l * wof + wlayer;
+        whole_host[dst..dst + KV_IDX_LAYER].copy_from_slice(&idx_host[src..src + KV_IDX_LAYER]);
+    } }
+    let whole = up(whole_host.as_ptr(), whole_host.len());
+    let whole_end = whole + whole_host.len() as Ptr;
+    let mut idx_case = |name: &str, pos: usize, t: usize, stride: usize| -> Result<(), String> {
+        let last = pos + t;
+        let iq_tiles: Vec<u16> = (0..t * IH * ID).map(|_| f32_to_f16(rnd())).collect();
+        let diq_tiles = up(iq_tiles.as_ptr() as _, iq_tiles.len() * 2);
+        let iw_tiles: Vec<f32> = (0..t * IH).map(|_| 0.05 + 0.01 * rnd()).collect();
+        let diw_tiles = up(iw_tiles.as_ptr() as _, iw_tiles.len() * 4);
+        let grid = (groups(t, 32), groups(last, 256));
+        let bytes = t * stride * 4;
+        let (sn, sn2, so, sl, sl2, sw, sw2) = (hip::malloc(bytes), hip::malloc(bytes), hip::malloc(bytes), hip::malloc(bytes), hip::malloc(bytes), hip::malloc(bytes), hip::malloc(bytes));
+        for p in [sn, sn2, so, sl, sl2, sw, sw2] { s.zero(p, bytes); }
+        let tn_ = AttnA { x: diq_tiles, kv: norm_end, q: 0, iw: diw_tiles, nw: 0, nb: 0, y: 0, score: sn, list: 0, dots: 0, part: 0, layer: 2, pos: pos as i32, t: t as i32, chunk: 64, stride: stride as i32, eps: 1e-6 };
+        let tn2_ = AttnA { score: sn2, ..tn_ };
+        let ts_ = AttnAS { x: diq_tiles, kv: norm_end, q: 0, iw: diw_tiles, nw: 0, nb: 0, y: 0, score: so, list: 0, dots: 0, part: 0, layer: 2, pos: pos as i32, t: t as i32, chunk: 64, stride: stride as i32, eps: 1e-6, win_base, spill, win_mask: mask, first: first as u32, stage: 0 };
+        let tl_ = AttnAL { a: AttnA { score: sl, ..tn_ }, win: win_base, spill, stage: 0, idx: win_base, win_step: KV_KV_BLOCK as i64, win_mask: mask, first: first as u32, block: KV_KV_BLOCK as u32, of_layer: KV_KV_LAYER as u32, idx_step: KV_IDX_BLOCK as u32, idx_layer: KV_IDX_LAYER as u32 };
+        let tl2_ = AttnAL { a: AttnA { score: sl2, ..tn_ }, ..tl_ };
+        let tw_ = AttnAL { a: AttnA { kv: whole_end, score: sw, ..tn_ }, win: whole_end - wblock as Ptr, spill: 0, stage: 0, idx: whole_end + wlayer as Ptr, win_step: -(wblock as i64), win_mask: !0, first: 0, block: wblock as u32, of_layer: wof as u32, idx_step: wblock as u32, idx_layer: wof as u32 };
+        let tw2_ = AttnAL { a: AttnA { score: sw2, ..tw_.a }, ..tw_ };
+        s.launch(k("p_idx_tiles"), grid, 256, &tn_);
+        s.launch(k("p_idx_tiles"), grid, 256, &tn2_);
+        s.launch(k("p_idx_tiles_s"), (groups(last, 16), 1), 32, &ts_);
+        s.launch(k("p_idx_tiles_l"), grid, 256, &tl_);
+        s.launch(k("p_idx_tiles_l"), grid, 256, &tl2_);
+        s.launch(k("p_idx_tiles_l"), grid, 256, &tw_);
+        s.launch(k("p_idx_tiles_l"), grid, 256, &tw2_);
+        s.sync();
+        check(&format!("{name}_tiles_vs_old"), sn, so, bytes)?;
+        check(&format!("{name}_tiles_repeat"), sn, sn2, bytes)?;
+        check(&format!("{name}_tiles_l_stream_vs_old"), sl, so, bytes)?;
+        check(&format!("{name}_tiles_l_stream_repeat"), sl, sl2, bytes)?;
+        check(&format!("{name}_tiles_l_whole_vs_old"), sw, so, bytes)?;
+        check(&format!("{name}_tiles_l_whole_repeat"), sw, sw2, bytes)?;
+        println!("indexer exact bytes: {name}, T={t}, pos={pos}, last={last}, stride={stride}, grid=({},{}), p_idx_tiles new=old repeat=same, p_idx_tiles_l stream new=old repeat=same whole new=old repeat=same", grid.0, grid.1);
+        for p in [diq_tiles, diw_tiles, sn, sn2, so, sl, sl2, sw, sw2] { hip::free(p); }
+        Ok(())
+    };
+    for tt in [1usize, 4, 9, 33, 64, 128, 256] { idx_case(&format!("T{tt}"), n - tt, tt, n)?; }
+    // Shifted production prefill batches: o > 0, batches of ABATCH=128 and a tail, stride = end > last for early batches,
+    // and last % 256 != 0 at every batch.
+    let (pos0, total_t) = (6000usize, 300usize);
+    let stride = pos0 + total_t;
+    let mut o = 0;
+    while o < total_t {
+        let c = ABATCH.min(total_t - o);
+        idx_case(&format!("batch_o{o}"), pos0 + o, c, stride)?;
+        o += c;
+    }
+    hip::free(whole);
     for batch in 1..=VT {
         let (p, stride) = (n - batch, n);
         let xh: Vec<f32> = (0..batch * IH * ID).map(|_| rnd()).collect();
@@ -1494,7 +1594,7 @@ pub fn spill_test() -> Result<(), String> {
     let a_sw = AttnAS { dots: dw_a, ..a_s };
     s.zero(part_n, at * chunks * AH * AD * 4);
     s.zero(part_s, at * chunks * AH * AD * 4);
-    s.launch(k("a_val"), (g.0 * 4, g.1), 32, &a_nw);
+    s.launch(k("a_val"), g, 32, &a_nw);
     s.launch(k("a_val_s"), g, 32, &a_sw);
     s.sync();
     check("a_val", part_n, part_s, at * chunks * AH * AD * 4)?;
@@ -1675,7 +1775,8 @@ impl Engine {
     /// The best positions of the `t` tokens of a pass. Up to so many positions, one group per token is quicker than eight launches.
     fn best(&self, v: Ptr, out: Ptr, stride: usize, n0: usize, t: usize) {
         if n0 + t > 32768 { return self.top(v, out, stride, n0, 1, t); }
-        self.main.launch(self.k.t_row, (t as u32, 1), 256, &Top { v, hist: 0, meta: 0, cnt: 0, out, stride: stride as i32, n0: n0 as i32, inc: 1, level: 0 });
+        let (k, th) = if t < 16 { (self.k.t_row, 256) } else { (self.k.t_row_more, 1024) };
+        self.main.launch(k, (t as u32, 1), th, &Top { v, hist: 0, meta: 0, cnt: 0, out, stride: stride as i32, n0: n0 as i32, inc: 1, level: 0 });
     }
     /// Where a pass leaves what the draft head wants to see of the model.
     fn for_draft(&self) -> Ptr { self.sc.xa }
@@ -1743,7 +1844,7 @@ impl Engine {
                         let it = AttnA { x: sc.iq, ..t };
                         if less.is_some() { s.launch(kt.d_idx_score_l[i], (groups(end, 128), 1), 32, &self.less_args(it)); }
                         else if let Some(sk) = self.sk { s.launch(sk.d_idx_score_s[i], (groups(end, 128), 1), 32, &self.spill_args(it)); }
-                        else { let keys = search_keys(end); s.launch(kt.d_idx_score[i], (groups(end, keys), 1), 32, &AttnA { chunk: keys as i32, ..it }); }
+                        else { let keys = search_keys(end, n); s.launch(kt.d_idx_score[i], (groups(end, keys), 1), 32, &AttnA { chunk: keys as i32, ..it }); }
                         self.best(sc.score, sc.list, end, pos + 1, n);
                         t.list = sc.list;
                     }
@@ -1765,7 +1866,7 @@ impl Engine {
                     } else {
                         s.launch(k.a_dot, (gd, tn), 32, &dot);
                         s.launch(soft, (16, tn), soft_threads, &t);
-                        s.launch(k.a_val, (g * 4, tn), 32, &t);
+                        s.launch(k.a_val, (g, tn), 32, &t);
                         s.launch(k.d_attn_sum, (16, tn), 256, &t);
                     }
                     self.gemv(&a.out, sc.o, sc.um, n);
@@ -1828,7 +1929,7 @@ impl Engine {
                 let last = r.pos[o] + n;
                 if last <= TOPN { continue; }
                 let score = sc.score + (o * end * 4) as Ptr;
-                let keys = search_keys(last);
+                let keys = search_keys(last, n);
                 s.launch(kt.d_idx_score[n - 1], (groups(last, keys), 1), 32, &AttnA { chunk: keys as i32, x: sc.iq + (o * 512 * 4) as Ptr, kv: r.kv[o], iw: sc.aiw + (o * 16) as Ptr, score, pos: r.pos[o] as i32, t: n as i32, ..t });
                 self.best(score, sc.list + (o * TOPN * 4) as Ptr, end, r.pos[o] + 1, n);
             }
@@ -1838,7 +1939,7 @@ impl Engine {
         let (soft, soft_threads) = chats_soft_launch(&k, end);
         s.launch(k.c_dot, (g, tn), 32, &c);
         s.launch(soft, (16, tn), soft_threads, &c);
-        s.launch(k.c_val, (g * 4, tn), 32, &c);
+        s.launch(k.c_val, (g, tn), 32, &c);
         s.launch(k.c_attn_sum, (16, tn), 256, &c);
     }
     /// Shows the draft head `n` new pairs: the tokens at `ids` and the hidden states (at `hs`) of the tokens before them.
@@ -1882,7 +1983,7 @@ impl Engine {
         let (soft, soft_threads) = soft_launch(&k, keys);
         s.launch(k.a_dot, (groups(keys, DOTS), 1), 32, &AttnA { chunk: DOTS as i32, ..a });
         s.launch(soft, (16, 1), soft_threads, &a);
-        s.launch(k.a_val, (g * 4, 1), 32, &a);
+        s.launch(k.a_val, (g, 1), 32, &a);
         s.launch(k.d_attn_sum, (16, 1), 256, &a);
         self.gemv(&d.attn.out, sc.o, sc.um, 1);
         let q = &d.moe;
@@ -1993,7 +2094,7 @@ impl Engine {
         t("attention projection", 8, a.proj.bytes(), &|| self.gemv(&a.proj, sc.xa, sc.proj, 1));
         t("attention output", 8, a.out.bytes(), &|| self.gemv(&a.out, sc.o, sc.um, 1));
         t("indexer score + top 2048", 8, 0, &|| { s.launch(self.kt.d_idx_score[0], (32, 1), 32, &AttnA { x: sc.iq, ..at }); self.top(sc.score, sc.list, 4096, 4096, 1, 1); });
-        t("dot + softmax + values", 8, 0, &|| { s.launch(k.a_dot, (64, 1), 32, &AttnA { list: sc.list, ..at }); s.launch(k.a_soft, (16, 1), 256, &at); s.launch(k.a_val, (64 * 4, 1), 32, &AttnA { list: sc.list, ..at }); s.launch(k.d_attn_sum, (16, 1), 256, &at); });
+        t("dot + softmax + values", 8, 0, &|| { s.launch(k.a_dot, (64, 1), 32, &AttnA { list: sc.list, ..at }); s.launch(k.a_soft, (16, 1), 256, &at); s.launch(k.a_val, (64, 1), 32, &AttnA { list: sc.list, ..at }); s.launch(k.d_attn_sum, (16, 1), 256, &at); });
         t("dense up", 4, du.bytes(), &|| s.launch(self.kt.d_gemv_3072_act[0], (groups(du.n, 4), 1), 96, &Gemv { w: du.w, s: du.s, x: sc.xr, y: sc.hid, rows: du.n as i32 }));
         t("dense down", 4, dd.bytes(), &|| self.gemv(&dd, sc.hid, sc.us, 1));
         t("output head", 1, m.head.bytes(), &|| self.gemv(&m.head, sc.xa, sc.vocab, 1));
@@ -2323,10 +2424,11 @@ impl Engine {
                 let x = AttnA { x: off(sc.iq, 1024), ..t };
                 if deep {
                 } else if tiles {
-                    if less.is_some() { s.launch(k.p_idx_tiles_l, (groups(last, 16), 1), 32, &self.less_args(x)); }
+                    if less.is_some() { s.launch(k.p_idx_tiles_l, (groups(c, 32), groups(last, 256)), 256, &self.less_args(x)); }
                     else if let Some(sk) = self.sk { s.launch(sk.p_idx_tiles_s, (groups(last, 16), 1), 32, &self.spill_args(x)); }
-                    else { s.launch(k.p_idx_tiles, (groups(last, 16), 1), 32, &x); }
-                    s.launch(k.t_row, (c as u32, 1), 256, &Top { v: sc.score, hist: 0, meta: 0, cnt: 0, out: sc.list, stride: end as i32, n0: (pos + o + 1) as i32, inc: 1, level: 0 });
+                    else { s.launch(k.p_idx_tiles, (groups(c, 32), groups(last, 256)), 256, &x); }
+                    let (rowk, rowth) = if last > T_ROW_MANY_FROM { (k.t_row_many, 512) } else { (k.t_row_more, 1024) };
+                    s.launch(rowk, (c as u32, 1), rowth, &Top { v: sc.score, hist: 0, meta: 0, cnt: 0, out: sc.list, stride: end as i32, n0: (pos + o + 1) as i32, inc: 1, level: 0 });
                 } else {
                     if less.is_some() { s.launch(k.p_idx_score_l, (groups(last, 128), c as u32), 32, &self.less_args(x)); }
                     else if let Some(sk) = self.sk { s.launch(sk.p_idx_score_s, (groups(last, 128), c as u32), 32, &self.spill_args(x)); }
@@ -2363,7 +2465,7 @@ impl Engine {
                 s.launch(if tiles { k.p_dot_tiles } else { k.a_dot }, g, 32, &t);
                 self.stamp("attention, keys");
                 s.launch(soft, (16, c as u32), soft_threads, &t);
-                s.launch(k.a_val, (g.0 * 4, g.1), 32, &t);
+                s.launch(k.a_val, (g.0, g.1), 32, &t);
                 s.launch(k.p_attn_sum, (16, c as u32), 256, &t);
                 self.stamp("attention, softmax and values");
             }
@@ -2613,9 +2715,9 @@ pub fn kv_test() -> Result<(), String> {
             let ix = AttnA { x: diq, iw: dw, ..a };
             let of_idx = |p: usize| { let o = at(p) + of + p % KV_POS * ID * 2; host[o..o + ID * 2].chunks_exact(2).map(|b| f16_to_f32(u16::from_le_bytes([b[0], b[1]])) as f64).collect::<Vec<f64>>() };
             let some: Vec<usize> = (0..pos).step_by(97).chain([KV_POS - 1, KV_POS, 2 * KV_POS - 1, 2 * KV_POS, pos]).collect();
-            for (name, kernel, g, x) in [("d_idx_score_l", kt.d_idx_score_l[t - 1], (groups(total, 128), 1), diq), ("p_idx_score_l", k.p_idx_score_l, (groups(total, 128), t as u32), diq16), ("p_idx_tiles_l", k.p_idx_tiles_l, (groups(total, 16), 1), diq16)] {
+            for (name, kernel, g, th, x) in [("d_idx_score_l", kt.d_idx_score_l[t - 1], (groups(total, 128), 1), 32, diq), ("p_idx_score_l", k.p_idx_score_l, (groups(total, 128), t as u32), 32, diq16), ("p_idx_tiles_l", k.p_idx_tiles_l, (groups(t, 32), groups(total, 256)), 256, diq16)] {
                 s.zero(score, t * total * 4);
-                s.launch(kernel, g, 32, &place(AttnA { x, ..ix }));
+                s.launch(kernel, g, th, &place(AttnA { x, ..ix }));
                 s.sync();
                 let got = floats(score, t * total);
                 for &p in &some { let key = of_idx(p); for r in 0..t {

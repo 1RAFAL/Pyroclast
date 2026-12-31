@@ -1,0 +1,13 @@
+CMD: PYROCLAST_ROCM=/tmp/rocm-compat /home/nicky/Desktop/LocalAI/bench-074/base/pyroclast bench --model /home/nicky/Desktop/LocalAI/models/NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE/NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE-00001-of-00002.gguf --draft /home/nicky/Desktop/LocalAI/models/NemoChonk-MTP/mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf --ctx 524288 --reserve 4 --chunk 32768 --text docs/bench-results/2026-12-31-nemochonk-exp-074/long-text.txt --pp 131072 --tg 256 --rounds 2 --temp 0 --seed 1
+Pyroclast 0.7.4 on AMD Radeon RX 7900 XTX (gfx1100, RDNA 3, 24 GiB), processor with 8 cores, AVX2 | other programs hold 0.9 GiB of VRAM, reserving 4.00
+  page-locked 0.8 GiB of RAM in 0.3 s
+  weights loaded after 11.5 s (4.50 GiB in VRAM)
+  page-locked 46.2 GiB of RAM in 15.7 s
+  ready after 117.0 s: 4309 of 14336 experts in VRAM, context up to 524288, prompts in chunks of 32768, 128 us per expert over PCIe
+  reading prompts: this processor takes 2.0 times as long as a Ryzen 9 9950X3D to fetch an expert from RAM, 7.5 times to calculate, and gets less to do
+round 1: read 131072 tokens in 27.464 s = 4773 tok/s  (waiting 20.79, planning 0.24, CPU 4.59, end 1.60 s)
+         wrote 256 tokens: 186.7 tok/s, 87.2% of experts in VRAM, 35.8 cold per token, CPU 2.08 ms per token, 752 swaps, 2.68 tokens per pass (161 of 237 guesses right)
+round 2: read 131072 tokens in 27.581 s = 4752 tok/s  (waiting 21.02, planning 0.23, CPU 4.48, end 1.61 s)
+         wrote 256 tokens: 187.1 tok/s, 88.6% of experts in VRAM, 31.8 cold per token, CPU 1.85 ms per token, 774 swaps, 2.60 tokens per pass (158 of 227 guesses right)
+Warning: Resource leak detected by SharedSignalPool, 93325 Signals leaked.
+EXIT: 0

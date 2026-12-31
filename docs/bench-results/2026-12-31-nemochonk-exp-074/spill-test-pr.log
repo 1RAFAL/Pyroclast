@@ -1,0 +1,17 @@
+indexer exact bytes: T1, T=1, pos=12287, last=12288, stride=12288, grid=(1,48), p_idx_tiles new=old repeat=same, p_idx_tiles_l stream new=old repeat=same whole new=old repeat=same
+indexer exact bytes: T4, T=4, pos=12284, last=12288, stride=12288, grid=(1,48), p_idx_tiles new=old repeat=same, p_idx_tiles_l stream new=old repeat=same whole new=old repeat=same
+indexer exact bytes: T9, T=9, pos=12279, last=12288, stride=12288, grid=(1,48), p_idx_tiles new=old repeat=same, p_idx_tiles_l stream new=old repeat=same whole new=old repeat=same
+indexer exact bytes: T33, T=33, pos=12255, last=12288, stride=12288, grid=(2,48), p_idx_tiles new=old repeat=same, p_idx_tiles_l stream new=old repeat=same whole new=old repeat=same
+indexer exact bytes: T64, T=64, pos=12224, last=12288, stride=12288, grid=(2,48), p_idx_tiles new=old repeat=same, p_idx_tiles_l stream new=old repeat=same whole new=old repeat=same
+indexer exact bytes: T128, T=128, pos=12160, last=12288, stride=12288, grid=(4,48), p_idx_tiles new=old repeat=same, p_idx_tiles_l stream new=old repeat=same whole new=old repeat=same
+indexer exact bytes: T256, T=256, pos=12032, last=12288, stride=12288, grid=(8,48), p_idx_tiles new=old repeat=same, p_idx_tiles_l stream new=old repeat=same whole new=old repeat=same
+indexer exact bytes: batch_o0, T=128, pos=6000, last=6128, stride=6300, grid=(4,24), p_idx_tiles new=old repeat=same, p_idx_tiles_l stream new=old repeat=same whole new=old repeat=same
+indexer exact bytes: batch_o128, T=128, pos=6128, last=6256, stride=6300, grid=(4,25), p_idx_tiles new=old repeat=same, p_idx_tiles_l stream new=old repeat=same whole new=old repeat=same
+indexer exact bytes: batch_o256, T=44, pos=6256, last=6300, stride=6300, grid=(2,25), p_idx_tiles new=old repeat=same, p_idx_tiles_l stream new=old repeat=same whole new=old repeat=same
+spill-test (NemoChonk): PASS
+spill-test (Qwen4 f16): PASS
+spill-test (Qwen4 nvfp4): PASS
+spill-test (Qwen4 q4_0): PASS
+spill-test (Qwen4 int8): PASS
+spill-test (Muse): PASS
+Warning: Resource leak detected by SharedSignalPool, 1078 Signals leaked.

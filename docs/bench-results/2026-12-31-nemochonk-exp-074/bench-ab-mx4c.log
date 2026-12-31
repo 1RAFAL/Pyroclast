@@ -1,0 +1,49 @@
+=== base 03:14:10
+Pyroclast 0.7.4 on AMD Radeon RX 7900 XTX (gfx1100, RDNA 3, 24 GiB), processor with 8 cores, AVX2 | other programs hold 0.9 GiB of VRAM, reserving 4.00
+  page-locked 0.8 GiB of RAM in 0.3 s
+  weights loaded after 11.5 s (4.50 GiB in VRAM)
+  page-locked 46.2 GiB of RAM in 15.7 s
+  ready after 117.0 s: 4309 of 14336 experts in VRAM, context up to 524288, prompts in chunks of 32768, 128 us per expert over PCIe
+  reading prompts: this processor takes 1.8 times as long as a Ryzen 9 9950X3D to fetch an expert from RAM, 6.7 times to calculate, and gets less to do
+round 1: read 131072 tokens in 27.464 s = 4772 tok/s  (waiting 20.43, planning 0.24, CPU 4.97, end 1.58 s)
+         wrote 256 tokens: 186.8 tok/s, 87.2% of experts in VRAM, 35.8 cold per token, CPU 2.09 ms per token, 752 swaps, 2.68 tokens per pass (161 of 236 guesses right)
+round 2: read 131072 tokens in 27.577 s = 4753 tok/s  (waiting 20.72, planning 0.23, CPU 4.80, end 1.59 s)
+         wrote 256 tokens: 186.6 tok/s, 88.4% of experts in VRAM, 32.6 cold per token, CPU 1.92 ms per token, 773 swaps, 2.60 tokens per pass (158 of 223 guesses right)
+Warning: Resource leak detected by SharedSignalPool, 92235 Signals leaked.
+=== exp2 03:17:09
+Pyroclast 0.7.4 on AMD Radeon RX 7900 XTX (gfx1100, RDNA 3, 24 GiB), processor with 8 cores, AVX2 | other programs hold 0.9 GiB of VRAM, reserving 4.00
+  page-locked 0.8 GiB of RAM in 0.3 s
+  weights loaded after 11.5 s (4.50 GiB in VRAM)
+  page-locked 46.2 GiB of RAM in 16.0 s
+  ready after 117.3 s: 4309 of 14336 experts in VRAM, context up to 524288, prompts in chunks of 32768, 128 us per expert over PCIe
+  reading prompts: this processor takes 2.0 times as long as a Ryzen 9 9950X3D to fetch an expert from RAM, 7.6 times to calculate, and gets less to do
+round 1: read 131072 tokens in 26.908 s = 4871 tok/s  (waiting 20.25, planning 0.24, CPU 4.59, end 1.59 s)
+         wrote 256 tokens: 184.9 tok/s, 87.1% of experts in VRAM, 36.0 cold per token, CPU 2.13 ms per token, 752 swaps, 2.68 tokens per pass (161 of 235 guesses right)
+round 2: read 131072 tokens in 27.005 s = 4854 tok/s  (waiting 20.54, planning 0.23, CPU 4.39, end 1.60 s)
+         wrote 256 tokens: 195.2 tok/s, 89.2% of experts in VRAM, 30.3 cold per token, CPU 1.75 ms per token, 741 swaps, 2.71 tokens per pass (162 of 229 guesses right)
+Warning: Resource leak detected by SharedSignalPool, 93337 Signals leaked.
+=== base 03:20:08
+Pyroclast 0.7.4 on AMD Radeon RX 7900 XTX (gfx1100, RDNA 3, 24 GiB), processor with 8 cores, AVX2 | other programs hold 0.9 GiB of VRAM, reserving 4.00
+  page-locked 0.8 GiB of RAM in 0.3 s
+  weights loaded after 11.5 s (4.50 GiB in VRAM)
+  page-locked 46.2 GiB of RAM in 16.0 s
+  ready after 117.2 s: 4309 of 14336 experts in VRAM, context up to 524288, prompts in chunks of 32768, 128 us per expert over PCIe
+  reading prompts: this processor takes 1.8 times as long as a Ryzen 9 9950X3D to fetch an expert from RAM, 6.7 times to calculate, and gets less to do
+round 1: read 131072 tokens in 27.570 s = 4754 tok/s  (waiting 20.51, planning 0.24, CPU 4.98, end 1.59 s)
+         wrote 256 tokens: 185.6 tok/s, 87.2% of experts in VRAM, 35.8 cold per token, CPU 2.10 ms per token, 752 swaps, 2.68 tokens per pass (161 of 238 guesses right)
+round 2: read 131072 tokens in 27.667 s = 4738 tok/s  (waiting 20.84, planning 0.23, CPU 4.75, end 1.61 s)
+         wrote 256 tokens: 194.1 tok/s, 89.3% of experts in VRAM, 30.0 cold per token, CPU 1.73 ms per token, 742 swaps, 2.68 tokens per pass (161 of 229 guesses right)
+Warning: Resource leak detected by SharedSignalPool, 92238 Signals leaked.
+=== exp2 03:23:08
+Pyroclast 0.7.4 on AMD Radeon RX 7900 XTX (gfx1100, RDNA 3, 24 GiB), processor with 8 cores, AVX2 | other programs hold 0.9 GiB of VRAM, reserving 4.00
+  page-locked 0.8 GiB of RAM in 0.3 s
+  weights loaded after 11.5 s (4.50 GiB in VRAM)
+  page-locked 46.2 GiB of RAM in 16.5 s
+  ready after 117.8 s: 4309 of 14336 experts in VRAM, context up to 524288, prompts in chunks of 32768, 128 us per expert over PCIe
+  reading prompts: this processor takes 2.3 times as long as a Ryzen 9 9950X3D to fetch an expert from RAM, 6.9 times to calculate, and gets less to do
+round 1: read 131072 tokens in 26.892 s = 4874 tok/s  (waiting 19.97, planning 0.25, CPU 4.86, end 1.58 s)
+         wrote 256 tokens: 187.8 tok/s, 87.3% of experts in VRAM, 35.5 cold per token, CPU 2.07 ms per token, 752 swaps, 2.71 tokens per pass (162 of 237 guesses right)
+round 2: read 131072 tokens in 26.993 s = 4856 tok/s  (waiting 20.27, planning 0.24, CPU 4.65, end 1.59 s)
+         wrote 256 tokens: 189.9 tok/s, 88.4% of experts in VRAM, 32.6 cold per token, CPU 1.90 ms per token, 758 swaps, 2.66 tokens per pass (160 of 221 guesses right)
+Warning: Resource leak detected by SharedSignalPool, 92561 Signals leaked.
+DONE
