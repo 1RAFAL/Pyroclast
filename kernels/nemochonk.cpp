@@ -619,7 +619,7 @@ template <bool AHEAD> DEV void gate_rows(const GateArgs& a) {
     for (int j = 0; j < 4; ++j)
 #pragma unroll
         for (int i = 0; i < 2; ++i) hi.c[j][i] += lo.c[j][i] * (1.0f / 4096.0f);
-    gemm_out<2>(hi, [&](int t, int r, f32 v) { if (t0 + t < a.T) a.y[(i64)(t0 + t) * EXPERTS + r0 + r] = v; });
+    gemm_out(hi, [&](int t, int r, f32 v) { if (t0 + t < a.T) a.y[(i64)(t0 + t) * EXPERTS + r0 + r] = v; });
 }
 KERNEL WG(256) void p_gate(GateArgs a) { gate_rows<false>(a); }
 #if READS_AHEAD
@@ -655,7 +655,7 @@ KERNEL WG(128) void p_expert1(ExpertArgs a) {
 #else
     gemm<MX4, 1, 4, 4, 4, 32, FEW_ROWS>(m, g.expert, g.expert + W_NIB, L, r0, I, g.cnt, [&](int t) { return a.lat + (i64)(a.tasks[g.off + t] / KX) * L; }, c);
 #endif
-    gemm_out<1>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.inter[(i64)(g.off + t) * I + r0 + r] = (f16)act(v); });
+    gemm_out(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.inter[(i64)(g.off + t) * I + r0 + r] = (f16)act(v); });
 }
 KERNEL WG(128) void p_expert2(ExpertArgs a) {
     LDS Tile<64, 256, 64> m;
@@ -673,7 +673,7 @@ KERNEL WG(128) void p_expert2(ExpertArgs a) {
     const u8* w = g.expert + W_NIB + W_SCL;
     gemm<MX4C, 1, 4, 4, 4, 64, FEW_ROWS>(m, w, w + W_NIB, I, r0, L, g.cnt, [&](int t) { return a.inter + (i64)(g.off + t) * I; }, c);
 #endif
-    gemm_out<1>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * L + r0 + r] = v; });
+    gemm_out(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * L + r0 + r] = v; });
 }
 
 // The same for up to 128 tokens: twice as many share each read and unpacking of the weights. The numbers come out the same.
@@ -687,7 +687,7 @@ KERNEL WG(256) RDNA3_W8 void p_expert1_wide(ExpertArgs a) {
 #else
     gemm<MX4, 2, 4, 4, 4, 32, FEW_ROWS>(m, g.expert, g.expert + W_NIB, L, r0, I, g.cnt, [&](int t) { return a.lat + (i64)(a.tasks[g.off + t] / KX) * L; }, c);
 #endif
-    gemm_out<2>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.inter[(i64)(g.off + t) * I + r0 + r] = (f16)act(v); });
+    gemm_out(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.inter[(i64)(g.off + t) * I + r0 + r] = (f16)act(v); });
 }
 KERNEL WG(256) void p_expert2_wide(ExpertArgs a) {
     LDS Tile<128, 256, 64> m;
@@ -705,19 +705,8 @@ KERNEL WG(256) void p_expert2_wide(ExpertArgs a) {
     const u8* w = g.expert + W_NIB + W_SCL;
     gemm<MX4C, 2, 4, 4, 4, 64, FEW_ROWS>(m, w, w + W_NIB, I, r0, L, g.cnt, [&](int t) { return a.inter + (i64)(g.off + t) * I; }, c);
 #endif
-    gemm_out<2>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * L + r0 + r] = v; });
+    gemm_out(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * L + r0 + r] = v; });
 }
-#if READS_AHEAD
-KERNEL WG(256) void p_expert2_wide_ahead(ExpertArgs a) {
-    LDS Tile<128, 256, 32> m;
-    const Group g = a.groups[gidy()];
-    const int r0 = gid() * 256;
-    Acc<4, 4> c;
-    const u8* w = g.expert + W_NIB + W_SCL;
-    gemm_ahead<MX4C, 2, 4, 4, 4, 32, true, FEW_ROWS>(m, w, w + W_NIB, I, r0, L, g.cnt, [&](int t) { return a.inter + (i64)(g.off + t) * I; }, c);
-    gemm_out<2>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * L + r0 + r] = v; });
-}
-#endif
 
 // on_gpu[task] = 1 where `part` holds a GPU result; the CPU's experts are already summed per token in `cpu`.
 struct PMergeArgs { const f32* wts; const u8* on_gpu; const f32* part; const f32* cpu; const f32* norm; f16* out; f32 eps; };
@@ -1757,7 +1746,7 @@ KERNEL WG(256) void v_gemm_q8(VGemmQ8Args a) {
     LDS f32 sc[128];
     typedef u16 u16x8 __attribute__((ext_vector_type(8)));
     const int t0 = gid() * 128, r0 = gidy() * 128, l = tid(), wave = l >> 5, n = l & 15, tw = (wave & 1) * 64, rw = (wave >> 1) * 32;
-    Acc<4, 2> c, b;
+    Acc<4, 2> c, b; c.t0 = tw; c.n0 = rw;
 #pragma unroll
     for (int j = 0; j < 4; ++j)
 #pragma unroll
@@ -1827,7 +1816,7 @@ KERNEL WG(256) void v_gemm_q8(VGemmQ8Args a) {
         }
         barrier();
     }
-    gemm_out<2>(c, [&](int t, int r, f32 v) {
+    gemm_out(c, [&](int t, int r, f32 v) {
         if (t0 + t >= a.T || r0 + r >= a.N) return;
         const i64 i = (i64)(t0 + t) * a.N + r0 + r;
         if (a.gelu) v *= 0.5f * __ocml_erfc_f32(v * -0.70710678118654752f);

@@ -519,7 +519,7 @@ template <int FMT, int ROWS = 128, int TW = 4> DEV void pmul(const PMulArgs& a, 
     if (is_tagged(a.w)) { gemm_any<false, TW, ROWS / 64, 32>(m, a.w, a.K, r0, a.N, a.T - t0, [&](int t) { return a.x + (i64)(t0 + t) * a.K; }, c, SameRow{}); scale = 1.0f; } else
 #endif
     gemm<FMT, TW, ROWS / 64, 4, 4, 32>(m, a.w, s, a.K, r0, a.N, a.T - t0, [&](int t) { return a.x + (i64)(t0 + t) * a.K; }, c);
-    gemm_out<TW, 4, 4>(c, [&](int t, int r, f32 v) { if (t0 + t < a.T && r0 + r < a.N) a.y[(i64)(t0 + t) * a.stride + r0 + r] = v * scale; });
+    gemm_out(c, [&](int t, int r, f32 v) { if (t0 + t < a.T && r0 + r < a.N) a.y[(i64)(t0 + t) * a.stride + r0 + r] = v * scale; });
 }
 KERNEL WG(256) void p_mul_q8(PMulArgs a) { pmul<Q8>(a, a.w + (i64)a.N * a.K, 1.0f); }
 KERNEL WG(256) void p_mul_b(PMulArgs a) { pmul<BFW>(a, 0, 0.0625f); }
@@ -534,7 +534,7 @@ template <int ROWS, int TW> DEV void pouta(const PMulArgs& a) {      // y is f16
     if (is_tagged(a.w)) gemm_any<false, TW, ROWS / 64, 32>(m, a.w, 4096, r0, a.N, a.T - t0, [&](int t) { return xb + (i64)(t0 + t) * (HEADS * HD); }, c, SameRow{}); else
 #endif
     gemm<KR5, TW, ROWS / 64, 4, 4, 32>(m, a.w, 0, 4096, r0, a.N, a.T - t0, [&](int t) { return xb + (i64)(t0 + t) * (HEADS * HD); }, c);
-    gemm_out<TW, 4, 4>(c, [&](int t, int r, f32 v) { if (t0 + t < a.T) ((f16*)a.y)[(i64)(t0 + t) * a.stride + r0 + r] = (f16)v; });
+    gemm_out(c, [&](int t, int r, f32 v) { if (t0 + t < a.T) ((f16*)a.y)[(i64)(t0 + t) * a.stride + r0 + r] = (f16)v; });
 }
 KERNEL WG(256) void p_outa(PMulArgs a) { pouta<128, 4>(a); }
 KERNEL WG(256) void p_outa_tall(PMulArgs a) { pouta<256, 2>(a); }
@@ -1514,14 +1514,14 @@ KERNEL WG(32) void p_route(PRouteArgs a) {
 }
 // A wave's four blocks of 16 rows are two of gate and the same two of up. Row r of the tile, for groups of 128 (two waves) or 256 rows:
 struct GateUp { __attribute__((device, always_inline)) int operator()(int r) const { return (r >> 6) * 32 + (r & 31) + (r >> 5 & 1) * XM; } };
-template <int TW, class Store> DEV void meet_out(const Acc<4, 4>& c, Store store) {
-    const int l = tid(), wave = l >> 5, n = l & 31;
+template <class Store> DEV void meet_out(const Acc<4, 4>& c, Store store) {
+    const int n = tid() & 31;
 #pragma unroll
     for (int j = 0; j < 4; ++j)
 #pragma unroll
         for (int i = 0; i < 2; ++i)
 #pragma unroll
-            for (int q = 0; q < 8; ++q) store(mm_token((wave % TW) * 64 + j * 16, n, q), (wave / TW) * 32 + i * 16 + (n & 15), meet(c.c[j][i][q], c.c[j][i + 2][q]));
+            for (int q = 0; q < 8; ++q) store(mm_token(c.t0 + j * 16, n, q), c.n0 / 2 + i * 16 + (n & 15), meet(c.c[j][i][q], c.c[j][i + 2][q]));
 }
 // The expert that every token uses, first half: y [T][XM]. 256 tokens a group, as the other GEMMs of prompts.
 struct PSharedArgs { const u8* w; const f16* x; f16* y; i32 T, pad; };
@@ -1533,7 +1533,7 @@ KERNEL WG(256) void p_shared1(PSharedArgs a) {
     if (is_tagged(a.w)) gemm_any<true, 4, 2, 32>(m, a.w, H, g * 64, XM, a.T - t0, [&](int t) { return a.x + (i64)(t0 + t) * H; }, c, GateUp{}); else
 #endif
     gemm<KR5, 4, 2, 4, 4, 32>(m, a.w, 0, H, g * 64, 2 * XM, a.T - t0, [&](int t) { return a.x + (i64)(t0 + t) * H; }, c, 0, GateUp{});
-    meet_out<4>(c, [&](int t, int r, f32 v) { if (t0 + t < a.T) a.y[(i64)(t0 + t) * XM + g * 64 + r] = (f16)v; });
+    meet_out(c, [&](int t, int r, f32 v) { if (t0 + t < a.T) a.y[(i64)(t0 + t) * XM + g * 64 + r] = (f16)v; });
 }
 // Routed experts: up to 128 tokens of one expert per group. task = token * 6 + rank.
 struct Group { const u8* expert; u32 off; u32 cnt; };
@@ -1558,7 +1558,7 @@ KERNEL WG(256) void p_expert1(ExpertArgs a) {
         default: gemm<RAW2, 2, 4, 4, 4, 64>(m, g.expert, 0, H, y * 128, 2 * XM, g.cnt, x, c, 0, GateUp{});
     }
 #endif
-    meet_out<2>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.inter[(i64)(g.off + t) * XM + y * 128 + r] = (f16)v; });
+    meet_out(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.inter[(i64)(g.off + t) * XM + y * 128 + r] = (f16)v; });
 }
 KERNEL WG(256) void p_expert2(ExpertArgs a) {
     LDS Tile<128, 256, 64> m;
@@ -1578,7 +1578,7 @@ KERNEL WG(256) void p_expert2(ExpertArgs a) {
         default: gemm<RAW2, 2, 4, 4, 4, 64>(m, w, 0, XM, r0, H, g.cnt, x, c);
     }
 #endif
-    gemm_out<2, 4, 4>(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * H + r0 + r] = (f16)v; });
+    gemm_out(c, [&](int t, int r, f32 v) { if (t < (int)g.cnt) a.part[(i64)a.tasks[g.off + t] * H + r0 + r] = (f16)v; });
 }
 // Adds a token's experts to u, which has the one that all use: those of the GPU by their weights, then the CPU's sum of its own.
 struct PMergeArgs { const f32* wts; const u8* on; const f16* part; const f32* cpu; f32* u; };

@@ -14,10 +14,17 @@
 // How operands and results lie in the lanes differs between RDNA 3 and RDNA 4: see `mmul` in prelude.h, also for RDNA 2.
 // Indexed [8 columns][row], so that the lanes of a wave read adjacent 16-byte pieces: no LDS bank conflicts.
 template <int T, int N, int KS> struct Tile { f16x8 x[KS / 8][T]; f16x8 w[KS / 8][N]; };
-template <int P, int Q> struct Acc { f32x8 c[P][Q]; };
+// The sums of a wave, and the first token and row in the tile that they belong to.
+template <int P, int Q> struct Acc { f32x8 c[P][Q]; int t0, n0; };
+// Which of a tile's TW blocks of tokens a wave takes. The waves of a group go to four SIMDs in turn. With eight waves and two blocks each
+// SIMD gets one wave of either block: where the second one is empty, which is common with experts, all four work and not two of them.
+template <int TW, int NW> DEV int wave_block(int wave) { return TW == 2 && NW == 4 ? (wave ^ (wave >> 2)) & 1 : wave % TW; }
 
 // Two of four bytes as f16: a byte b below the high byte 0x64 is the number 1024 + b. Exact, two weights at a time.
 DEV f16x2 i8_pair(u32 b, u32 which) { return __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0x64646464u, b, which)) - (f16)1152; }
+// MX4C is unpacked by lanes that write rows 4 apart, in several slabs of 8 columns at once. In the same place of every slab those would all lie
+// in a few banks of the LDS and wait for each other; so each slab has its rows in another order.
+template <int FMT> DEV int row_at(int r, int slab) { return FMT == MX4C ? r ^ (slab & 3) : r; }
 // `len`: columns to multiply, if not all K. `at_row`: which row, counted from row0, is number r of the tile (formats that lie row by row).
 struct SameRow { __attribute__((device, always_inline)) int operator()(int r) const { return r; } };
 // `FEW`: tiles are often far from full, so a wave leaves out every 16 tokens that are not there. The numbers are the same.
@@ -25,7 +32,8 @@ template <int FMT, int TW, int NW, int P, int Q, int KS, bool FEW = false, class
 DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, int K, int row0, int rows, int cnt, XRow xrow, Acc<P, Q>& acc, int len = 0, RowAt at_row = {}) {
     constexpr int NT = TW * NW * 32, TT = TW * P * 16, NN = NW * Q * 16;
     const int l = tid(), wave = l >> 5, n = l & 15, lead [[maybe_unused]] = mm_lead(l, n);
-    const int t0 = (wave % TW) * P * 16, n0 = (wave / TW) * Q * 16;
+    const int t0 = wave_block<TW, NW>(wave) * P * 16, n0 = (wave / TW) * Q * 16;
+    acc.t0 = t0; acc.n0 = n0;
 #pragma unroll
     for (int j = 0; j < P; ++j)
 #pragma unroll
@@ -430,8 +438,8 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
                     const u32 byte = sv[hw * 2 + (j >> 1)] >> ((j & 1) * 8);
                     const f16 sc0 = (f16)(0.5f * e8m0((u8)byte));
                     const f16 sc1 = (f16)(0.5f * e8m0((u8)(byte >> 16)));
-                    m.w[cg][(bg >> 3) * 128 + at + hw * 4 + j] = e[j] * sc0;
-                    m.w[cg][(bg >> 3) * 128 + at + hw * 4 + j + 64] = e[j + 4] * sc1;
+                    m.w[cg][row_at<FMT>((bg >> 3) * 128 + at + hw * 4 + j, cg)] = e[j] * sc0;
+                    m.w[cg][row_at<FMT>((bg >> 3) * 128 + at + hw * 4 + j + 64, cg)] = e[j + 4] * sc1;
                 }
             }
         } else {
@@ -458,10 +466,10 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
 #pragma unroll
                 for (int i = 0; i < Q; ++i) {
 #if RDNA4
-                    fb[i] = m.w[st * 2 + half][n0 + i * 16 + n];
+                    fb[i] = m.w[st * 2 + half][row_at<FMT>(n0 + i * 16 + n, st * 2 + half)];
 #else
-                    fb[i].lo = m.w[st * 2][n0 + i * 16 + n];
-                    fb[i].hi = m.w[st * 2 + 1][n0 + i * 16 + n];
+                    fb[i].lo = m.w[st * 2][row_at<FMT>(n0 + i * 16 + n, st * 2)];
+                    fb[i].hi = m.w[st * 2 + 1][row_at<FMT>(n0 + i * 16 + n, st * 2 + 1)];
 #endif
                 }
 #pragma unroll
@@ -488,19 +496,36 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
 #pragma unroll
         for (int st = 0; st < KS / 16; ++st) {
             // The weights stay in registers for all P token blocks; the tokens are fetched one block at a time,
-            // so that not P + Q operands are live at once (fewer registers, no spills).
+            // so that not P + Q operands are live at once (fewer registers, no spills). Not on RDNA 2: there a product is many ordinary
+            // instructions, which every fetch in between may hold up, and nothing spills either way (#200).
+#if RDNA2
+            Operand fa[P];
+#pragma unroll
+            for (int j = 0; j < P; ++j) {
+                const int at = t0 + j * 16 + (FMT == BF16P ? n : lead);
+                fa[j].lo = m.x[st * 2][at];
+                fa[j].hi = m.x[st * 2 + 1][at];
+            }
+#endif
             Operand fb[Q];
 #if RDNA4
             const int half = (l >> 4) & 1;                 // a lane needs only its 8 of the 16 columns
 #pragma unroll
-            for (int i = 0; i < Q; ++i) fb[i] = m.w[st * 2 + half][n0 + i * 16 + n];
+            for (int i = 0; i < Q; ++i) fb[i] = m.w[st * 2 + half][row_at<FMT>(n0 + i * 16 + n, st * 2 + half)];
 #else
 #pragma unroll
             for (int i = 0; i < Q; ++i) {
-                fb[i].lo = m.w[st * 2][n0 + i * 16 + n];
-                fb[i].hi = m.w[st * 2 + 1][n0 + i * 16 + n];
+                fb[i].lo = m.w[st * 2][row_at<FMT>(n0 + i * 16 + n, st * 2)];
+                fb[i].hi = m.w[st * 2 + 1][row_at<FMT>(n0 + i * 16 + n, st * 2 + 1)];
             }
 #endif
+#if RDNA2
+#pragma unroll
+            for (int j = 0; j < P; ++j) {
+                if constexpr (FMT == BF16P) mmuls<true, Q>(__builtin_bit_cast(Row16, fa[j]), (const Row16 (&)[Q])fb, acc.c[j]);
+                else mmuls_led<Q>(__builtin_bit_cast(Row16, fa[j]), (const Row16 (&)[Q])fb, acc.c[j]);
+            }
+#else
 #pragma unroll
             for (int j = 0; j < P; ++j) {
                 Operand fa;
@@ -511,42 +536,39 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
                 fa.lo = m.x[st * 2][at];
                 fa.hi = m.x[st * 2 + 1][at];
 #endif
-#if RDNA2
-                if constexpr (FMT == BF16P) mmuls<true, Q>(__builtin_bit_cast(Row16, fa), (const Row16 (&)[Q])fb, acc.c[j]);
-                else mmuls_led<Q>(__builtin_bit_cast(Row16, fa), (const Row16 (&)[Q])fb, acc.c[j]);
-#else
 #pragma unroll
                 for (int i = 0; i < Q; ++i) {
                     if constexpr (FMT == BF16P) acc.c[j][i] = mmul_b(__builtin_bit_cast(OperandB, fa), __builtin_bit_cast(OperandB, fb[i]), acc.c[j][i]);
                     else acc.c[j][i] = mmul_led(fa, fb[i], acc.c[j][i]);
                 }
-#endif
             }
+#endif
         }
         barrier();
     }
 }
 #if defined(__GFX11__) && !RDNA4 && !RDNA2
 // RDNA 3: as `gemm`, with the same numbers, but the next K step is on its way from memory into registers while this one is multiplied,
-// so the waves do not stand still for it. That takes 25 to 40 more registers: too many make them spill. Q8, Q8T, MX4, MX4C and F16P only.
+// so the waves do not stand still for it. That takes 25 to 40 more registers: too many make them spill. Q8, Q8T, MX4 and F16P only.
 // SKIP: a wave leaves out its rows of 16 tokens that are past `cnt`; their results are then zeros. For tiles that are often not full.
 template <int FMT, int TW, int NW, int P, int Q, int KS, bool SWIZZLE = false, bool SKIP = false, class XRow = void>
 DEV void gemm_ahead(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, int K, int row0, int rows, int cnt, XRow xrow, Acc<P, Q>& acc) {
-    static_assert(FMT == Q8 || FMT == Q8T || FMT == MX4 || FMT == MX4C || FMT == F16P);
+    static_assert(FMT == Q8 || FMT == Q8T || FMT == MX4 || FMT == F16P);
     static_assert(!SWIZZLE || KS == 32);
-    constexpr bool BYTES = FMT == Q8 || FMT == Q8T, COLS = FMT == MX4C, PLAIN = FMT == F16P;
+    constexpr bool BYTES = FMT == Q8 || FMT == Q8T, PLAIN = FMT == F16P;
     constexpr int NT = TW * NW * 32, TT = TW * P * 16, NN = NW * Q * 16;
-    constexpr int XN = TT * (KS / 8), WN = COLS ? NN / 16 * (KS / 8) : NN * (KS / (PLAIN ? 8 : 32)); // pieces of a step
+    constexpr int XN = TT * (KS / 8), WN = NN * (KS / (PLAIN ? 8 : 32)); // pieces of a step
     constexpr int NX = (XN + NT - 1) / NT, NB = (WN + NT - 1) / NT;                      // and of a lane
     auto xr = [](int t, int slab) { return SWIZZLE ? t ^ (slab * 2) : t; };
     const int l = tid(), wave = l >> 5, n = l & 15;
-    const int t0 = (wave % TW) * P * 16, n0 = (wave / TW) * Q * 16;
+    const int t0 = wave_block<TW, NW>(wave) * P * 16, n0 = (wave / TW) * Q * 16;
+    acc.t0 = t0; acc.n0 = n0;
 #pragma unroll
     for (int j = 0; j < P; ++j)
 #pragma unroll
         for (int i = 0; i < Q; ++i) acc.c[j][i] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
     f16x8 xs[NX];
-    u32x4 ws[NB][COLS ? 4 : BYTES ? 2 : 1], sv[COLS ? NB : 1];
+    u32x4 ws[NB][BYTES ? 2 : 1];
     f16 sc[NB];
     auto read = [&](int k0) {
 #pragma unroll
@@ -558,16 +580,7 @@ DEV void gemm_ahead(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8
 #pragma unroll
         for (int i = 0; i < NB; ++i) {
             const int q = l + i * NT;
-            if constexpr (COLS) {
-                if (q >= WN) continue;
-                const int cg = q % (KS / 8), bg = q / (KS / 8), piece = row0 / 128 + (bg >> 3), at = (bg & 7) * 8, c0 = k0 + cg * 8;
-                sv[i] = *(const u32x4*)(s + (i64)piece * (K / 32 * 128) + (c0 >> 5) * 128 + at * 2);
-#pragma unroll
-                for (int c = 0; c < 8; ++c) {
-                    const u32x2 v = *(const u32x2*)(w + (i64)piece * (K * 64) + (c0 + c) * 64 + at);
-                    ws[i][c >> 1][(c & 1) * 2] = v.x; ws[i][c >> 1][(c & 1) * 2 + 1] = v.y;
-                }
-            } else if constexpr (PLAIN) {
+            if constexpr (PLAIN) {
                 const int r = q / (KS / 8), off = (q % (KS / 8)) * 8;
                 ws[i][0] = (u32x4){0, 0, 0, 0};
                 if (q < WN && row0 + r < rows) ws[i][0] = *(const u32x4*)((const f16*)w + (i64)(row0 + r) * K + k0 + off);
@@ -602,25 +615,7 @@ DEV void gemm_ahead(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8
 #pragma unroll
         for (int i = 0; i < NB; ++i) {
             const int q = l + i * NT;
-            if constexpr (COLS) {
-                if (q >= WN) continue;
-                const int cg = q % (KS / 8), bg = q / (KS / 8), at = (bg & 7) * 8;
-                f16x8 e[16];
-#pragma unroll
-                for (int c = 0; c < 8; ++c)
-#pragma unroll
-                    for (int h = 0; h < 2; ++h) {
-                        const u32 v = ws[i][c >> 1][(c & 1) * 2 + h], lo = mx_hi(v, v << 4), hi = mx_hi(v >> 4, v);
-                        const f16x2 p0 = pair_lo(lo), p1 = pair_hi(lo), p2 = pair_lo(hi), p3 = pair_hi(hi);
-                        e[h * 4][c] = p0.x; e[h * 4 + 1][c] = p0.y; e[h * 4 + 2][c] = p1.x; e[h * 4 + 3][c] = p1.y;
-                        e[8 + h * 4][c] = p2.x; e[9 + h * 4][c] = p2.y; e[10 + h * 4][c] = p3.x; e[11 + h * 4][c] = p3.y;
-                    }
-#pragma unroll
-                for (int j = 0; j < 16; ++j) {
-                    const f16 u = (f16)(0.5f * e8m0((u8)(sv[i][(j & 7) >> 1] >> ((j & 1) * 8 + (j >> 3) * 16))));
-                    m.w[cg][(bg >> 3) * 128 + at + (j & 7) + (j >> 3) * 64] = e[j] * u;
-                }
-            } else if constexpr (PLAIN) {
+            if constexpr (PLAIN) {
                 if (q < WN) m.w[q % (KS / 8)][q / (KS / 8)] = __builtin_bit_cast(f16x8, ws[i][0]);
             } else {
                 const int r = q / (KS / 32), off = (q % (KS / 32)) * 32;
@@ -679,15 +674,14 @@ DEV void gemm_ahead(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8
 }
 #endif
 // Calls store(token in tile, weight row in tile, value) for every result of this lane.
-template <int TW, int P, int Q, class Store> DEV void gemm_out(const Acc<P, Q>& acc, Store store) {
-    const int l = tid(), wave = l >> 5, n = l & 31;
-    const int t0 = (wave % TW) * P * 16, n0 = (wave / TW) * Q * 16;
+template <int P, int Q, class Store> DEV void gemm_out(const Acc<P, Q>& acc, Store store) {
+    const int n = tid() & 31;
 #pragma unroll
     for (int j = 0; j < P; ++j)
 #pragma unroll
         for (int i = 0; i < Q; ++i)
 #pragma unroll
-            for (int q = 0; q < 8; ++q) store(mm_token(t0 + j * 16, n, q), n0 + i * 16 + (n & 15), acc.c[j][i][q]);
+            for (int q = 0; q < 8; ++q) store(mm_token(acc.t0 + j * 16, n, q), acc.n0 + i * 16 + (n & 15), acc.c[j][i][q]);
 }
 
 // The groups that run side by side should share what they read: neighbours go along the tokens, or with `rows` along the weight rows
@@ -703,7 +697,7 @@ template <int FMT, bool ACT, int TW, int NW, int P, int Q, int KS, bool AHEAD = 
     else
 #endif
     gemm<FMT, TW, NW, P, Q, KS>(m, a.w, a.s, a.K, r0, a.N, a.T - t0, xrow, c);
-    gemm_out<TW, P, Q>(c, [&](int t, int r, f32 v) {
+    gemm_out(c, [&](int t, int r, f32 v) {
         if (t0 + t < a.T && r0 + r < a.N) a.y[(i64)(t0 + t) * a.N + r0 + r] = (f16)(ACT ? act(v) : v);
     });
 }
