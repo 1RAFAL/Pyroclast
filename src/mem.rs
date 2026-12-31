@@ -80,7 +80,7 @@ pub fn lock(p: *mut u8, parts: usize, each: usize, spare: usize) -> usize {
     let n = if held { (0..parts).take_while(|i| hip::host_register(unsafe { p.add(i * each) }, each).is_ok()).count() } else { 0 };
     if held { hip::host_unregister(hold); }
     free_host(hold, spare);
-    let n = settled(n, each, |i| hip::host_unregister(unsafe { p.add(i * each) }), win::free_commit, std::time::Duration::from_secs(4));
+    let n = settled(n, each, |i| hip::host_unregister(unsafe { p.add(i * each) }), crate::win::free_commit, std::time::Duration::from_secs(4));
     pins::LOCKED.fetch_add(n * each, Relaxed);
     pins::pretend();
     n
