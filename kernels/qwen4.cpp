@@ -2288,6 +2288,10 @@ template <int KV> DEV f16* key_f16(const AttnArgs& a, Kvs<KV>, u32 p) { return k
 template <int KV> DEV f16* values_f16(const AttnArgs& a, Kvs<KV>, u32 p) { return kv_v4(a.kv, a.layer, p); }
 template <int KV> DEV u8* key_few(const AttnArgs& a, Kvs<KV>, u32 p) { return kq_k<KV>(a.kv, a.layer, p); }
 template <int KV> DEV u8* values_few(const AttnArgs& a, Kvs<KV>, u32 p) { return kq_v4<KV>(a.kv, a.layer, p); }
+// The larger of two numbers by comparison. Loops of __builtin_fmaxf that were unrolled gave too small maxima with some builds of AMD's clang 24
+// (ROCm 10.2.0a20261022 and 10.4.0a20261229, #192), and with them NaN in the long attention.
+DEV f32 larger(f32 a, f32 b) { return a > b ? a : b; }
+DEV f32 largest8(const f32 (&s)[8]) { return larger(larger(larger(s[0], s[1]), larger(s[2], s[3])), larger(larger(s[4], s[5]), larger(s[6], s[7]))); }
 // W waves; a wave with more than one of the FA_W quarters of the elements keeps their shares apart, so that W changes no bit.
 template <bool LIST, int KV, int W, class Args> DEV void flash(const Args& a) {
     constexpr int QS = AD / FA_W / 16, NQ = FA_W / W, NS = QS * NQ;    // steps of a quarter, quarters and steps of a wave
@@ -2304,9 +2308,10 @@ template <bool LIST, int KV, int W, class Args> DEV void flash(const Args& a) {
 #pragma unroll
     for (int p = 0; p < NQ; ++p) {
         f32 big = 0;
-        // Volatile scalar loop, not an unrolled __builtin_fmaxf reduction: AMD clang 24 miscompiles these
-        // (see the step maximum below). A too small `big` overflows the f16 operand (inf scores -> NaN).
-        { const volatile f32* vq = q; f32 vb = 0; for (int dd = p * QS * 16; dd < (p + 1) * QS * 16; ++dd) { f32 av = vq[dd]; av = av < 0 ? -av : av; if (av > vb) vb = av; } big = vb; }
+#pragma unroll
+        for (int s = p * QS; s < (p + 1) * QS; ++s)
+#pragma unroll
+            for (int j = 0; j < FA_OP; ++j) big = larger(big, __builtin_fabsf(q[s * 16 + fa_col(n, j)]));
 #if RDNA4
         big = __builtin_fmaxf(big, as_f32(swap16(as_u32(big))));                 // the other half of the columns
 #endif
@@ -2403,16 +2408,9 @@ template <bool LIST, int KV, int W, class Args> DEV void flash(const Args& a) {
         if (tail)
 #pragma unroll
             for (int i = 0; i < 8; ++i) if (i0 + fa_row(n, i) >= nk) s[i] = -3.4e38f;
-        // Compare tree, not a loop: "for (i < 8) mx = __builtin_fmaxf(mx, s[i])" was miscompiled by
-        // AMD clang 24.0.0git (TheRock 10.2.0a20261022 and 10.4.0a20261229): a step's max sometimes came
-        // out too small, inflating its softmax weights (occasional NaN in p_flash; attn-test fails before).
-        const f32 m01 = s[0] > s[1] ? s[0] : s[1], m23 = s[2] > s[3] ? s[2] : s[3];
-        const f32 m45 = s[4] > s[5] ? s[4] : s[5], m67 = s[6] > s[7] ? s[6] : s[7];
-        const f32 ma = m01 > m23 ? m01 : m23, mb = m45 > m67 ? m45 : m67;
-        const f32 mo = ma > mb ? ma : mb;
-        const f32 mo2 = as_f32(swap16(as_u32(mo)));
-        mx = mo > mo2 ? mo : mo2;                                            // the other 8 keys
-        const f32 mn = m > mx ? m : mx;
+        mx = largest8(s);
+        mx = larger(mx, as_f32(swap16(as_u32(mx))));                         // the other 8 keys
+        const f32 mn = larger(m, mx);
                 const f32 alpha = exp_below(m - mn);
         f32 ps = 0;
         f16 pv[8];
@@ -2994,8 +2992,10 @@ template <bool LIST> DEV void flash8(const AttnArgs& a) {
     // Queries: this lane's row r is head g * 8 + r % 8, its f16 part (r < 8) or the rest.
     const f32* q = a.q + ((i64)t * AH + FA_FIRST + (r & (FA_OWN - 1))) * AD + d0;
     f32 big = 0;
-    // Volatile scalar loop as in `flash`: the unrolled __builtin_fmaxf reduction was miscompiled.
-    { const volatile f32* vq = q; for (int s = 0; s < FA_S; ++s) for (int j = 0; j < FA_OP; ++j) { f32 av = vq[s * 16 + fa_col(n, j)]; av = av < 0 ? -av : av; if (av > big) big = av; } }
+#pragma unroll
+    for (int s = 0; s < FA_S; ++s)
+#pragma unroll
+        for (int j = 0; j < FA_OP; ++j) big = larger(big, __builtin_fabsf(q[s * 16 + fa_col(n, j)]));
 #if RDNA4
     big = __builtin_fmaxf(big, as_f32(swap16(as_u32(big))));                 // the other half of the columns
 #endif
@@ -3084,13 +3084,8 @@ template <bool LIST> DEV void flash8(const AttnArgs& a) {
             s[i] = h + as_f32(xmask<8>(as_u32(h)));                // f16 part + rest (rows r and r ^ 8), still times the head's scale
         }
         const bool tail = i0 + 16 > nk;                            // the same in all lanes: only a part's last step
-        // Compare tree as in `flash`: no __builtin_fmaxf reduction loop (miscompiled, see there).
-        const f32 m01 = s[0] > s[1] ? s[0] : s[1], m23 = s[2] > s[3] ? s[2] : s[3];
-        const f32 m45 = s[4] > s[5] ? s[4] : s[5], m67 = s[6] > s[7] ? s[6] : s[7];
-        const f32 ma = m01 > m23 ? m01 : m23, mb = m45 > m67 ? m45 : m67;
-        const f32 mo = ma > mb ? ma : mb;
-        const f32 mo2 = as_f32(swap16(as_u32(mo)));
-        mx = (mo > mo2 ? mo : mo2) * down;         // the other 8 keys; the head's scale undone
+        mx = largest8(s);
+        mx = larger(mx, as_f32(swap16(as_u32(mx)))) * down;                  // the other 8 keys; the head's scale undone
         const f32 mn = __builtin_fmaxf(m, mx);
         const f32 alpha = two_to(m - mn);
         // the scales of the values of this lane's eight keys; keys past the end (also those past the token in its open group)
@@ -3112,12 +3107,8 @@ template <bool LIST> DEV void flash8(const AttnArgs& a) {
 #pragma unroll
             for (int i = 0; i < 8; ++i) if (i0 + fa_row(n, i) >= nk) vs[i] = 0.0f;
         }
-        const f32 v01 = vs[0] > vs[1] ? vs[0] : vs[1], v23 = vs[2] > vs[3] ? vs[2] : vs[3];
-        const f32 v45 = vs[4] > vs[5] ? vs[4] : vs[5], v67 = vs[6] > vs[7] ? vs[6] : vs[7];
-        const f32 vma = v01 > v23 ? v01 : v23, vmb = v45 > v67 ? v45 : v67;
-        const f32 vo = vma > vmb ? vma : vmb;
-        const f32 vo2 = as_f32(swap16(as_u32(vo)));
-        vm = vo > vo2 ? vo : vo2;                // all 16 keys: the same in every lane
+        vm = largest8(vs);
+        vm = larger(vm, as_f32(swap16(as_u32(vm))));                         // all 16 keys: the same in every lane
         int e2 = ev;
         if (vm > top) { top = vm; e2 = 140 - (int)(as_u32(vm) >> 23); }      // top * 2^e2 in [2^13, 2^14)
         const f32 pw = two_pow(e2);
@@ -3828,8 +3819,10 @@ template <bool LIST> DEV void flash8_s(const AttnArgsS& a) {
     const i32* list = a.list + (i64)t * KEYS;
     const f32* q = a.q + ((i64)t * AH + FA_FIRST + (r & (FA_OWN - 1))) * AD + d0;
     f32 big = 0;
-    // Volatile scalar loop as in `flash`: the unrolled __builtin_fmaxf reduction was miscompiled.
-    { const volatile f32* vq = q; for (int s = 0; s < FA_S; ++s) for (int j = 0; j < FA_OP; ++j) { f32 av = vq[s * 16 + fa_col(n, j)]; av = av < 0 ? -av : av; if (av > big) big = av; } }
+#pragma unroll
+    for (int s = 0; s < FA_S; ++s)
+#pragma unroll
+        for (int j = 0; j < FA_OP; ++j) big = larger(big, __builtin_fabsf(q[s * 16 + fa_col(n, j)]));
 #if RDNA4
     big = __builtin_fmaxf(big, as_f32(swap16(as_u32(big))));
 #endif
@@ -3906,13 +3899,8 @@ template <bool LIST> DEV void flash8_s(const AttnArgsS& a) {
             s[i] = h + as_f32(xmask<8>(as_u32(h)));
         }
         const bool tail = i0 + 16 > nk;
-        // Compare tree as in `flash`: no __builtin_fmaxf reduction loop (miscompiled, see there).
-        const f32 m01 = s[0] > s[1] ? s[0] : s[1], m23 = s[2] > s[3] ? s[2] : s[3];
-        const f32 m45 = s[4] > s[5] ? s[4] : s[5], m67 = s[6] > s[7] ? s[6] : s[7];
-        const f32 ma = m01 > m23 ? m01 : m23, mb = m45 > m67 ? m45 : m67;
-        const f32 mo = ma > mb ? ma : mb;
-        const f32 mo2 = as_f32(swap16(as_u32(mo)));
-        mx = (mo > mo2 ? mo : mo2) * down;
+        mx = largest8(s);
+        mx = larger(mx, as_f32(swap16(as_u32(mx)))) * down;
         const f32 mn = __builtin_fmaxf(m, mx);
         const f32 alpha = two_to(m - mn);
         f32 vs[8], vm = 0;
@@ -3932,12 +3920,8 @@ template <bool LIST> DEV void flash8_s(const AttnArgsS& a) {
 #pragma unroll
             for (int i = 0; i < 8; ++i) if (i0 + fa_row(n, i) >= nk) vs[i] = 0.0f;
         }
-        const f32 v01 = vs[0] > vs[1] ? vs[0] : vs[1], v23 = vs[2] > vs[3] ? vs[2] : vs[3];
-        const f32 v45 = vs[4] > vs[5] ? vs[4] : vs[5], v67 = vs[6] > vs[7] ? vs[6] : vs[7];
-        const f32 vma = v01 > v23 ? v01 : v23, vmb = v45 > v67 ? v45 : v67;
-        const f32 vo = vma > vmb ? vma : vmb;
-        const f32 vo2 = as_f32(swap16(as_u32(vo)));
-        vm = vo > vo2 ? vo : vo2;
+        vm = largest8(vs);
+        vm = larger(vm, as_f32(swap16(as_u32(vm))));
         int e2 = ev;
         if (vm > top) { top = vm; e2 = 140 - (int)(as_u32(vm) >> 23); }
         const f32 pw = two_pow(e2);

@@ -2,6 +2,11 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
+## 0.7.4 - 2026-12-31
+
+**Fixed**
+- **Qwen4 and Qwen3.8-Flash-Next could give broken answers to long prompts**, such as one number over and over, if Pyroclast was built with certain versions of ROCm (10.2.0a20261022 and 10.4.0a20261229). Their compiler gets a maximum wrong; Pyroclast now calculates it in another way. Found and fixed by [abddba1313-art](https://github.com/abddba1313-art) (#192). `pyroclast attn-test 2600 64 1 --model qwen4-4bit` shows whether your build is affected. Speed and results are the same as before.
+
 ## 0.7.3 - 2026-12-31
 
 **New**
