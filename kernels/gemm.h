@@ -32,15 +32,53 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
         for (int i = 0; i < Q; ++i) acc.c[j][i] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll 1
     for (int k0 = 0; k0 < (len ? len : K); k0 += KS) {
+        {
+            // The inputs of the whole tile. If a lane's pieces lie in one token row (the usual case), the row is
+            // addressed once and the pieces follow each other with constant offsets: one address, no spills.
+            constexpr int KQ = KS / 8, XIT = TT * KQ / NT;
+            if constexpr (TT * KQ % NT == 0 && XIT <= KQ && KQ % XIT == 0) {
+                const int q0 = l * XIT, t = q0 / KQ, off0 = (q0 % KQ) * 8;
+                if (cnt >= TT) {
+                    f16x8 vs[XIT];
+                    if constexpr (FMT == BF16P) {
 #pragma unroll
-        for (int q = l; q < TT * (KS / 8); q += NT) {
-            const int t = q / (KS / 8), off = (q % (KS / 8)) * 8;
-            f16x8 v = {0, 0, 0, 0, 0, 0, 0, 0};
-            if (t < cnt) {
-                if constexpr (FMT == BF16P) v = xrow(t, k0 + off);
-                else v = *(const f16x8*)(xrow(t) + k0 + off);
+                        for (int i = 0; i < XIT; ++i) vs[i] = xrow(t, k0 + off0 + i * 8);
+                    } else {
+                        const f16* xr = xrow(t);
+#pragma unroll
+                        for (int i = 0; i < XIT; ++i) vs[i] = *(const f16x8*)(xr + k0 + off0 + i * 8);
+                    }
+#pragma unroll
+                    for (int i = 0; i < XIT; ++i) m.x[off0 / 8 + i][t] = vs[i];
+                } else {
+                    f16x8 vs[XIT];
+#pragma unroll
+                    for (int i = 0; i < XIT; ++i) vs[i] = (f16x8){0, 0, 0, 0, 0, 0, 0, 0};
+                    if (t < cnt) {
+                        if constexpr (FMT == BF16P) {
+#pragma unroll
+                            for (int i = 0; i < XIT; ++i) vs[i] = xrow(t, k0 + off0 + i * 8);
+                        } else {
+                            const f16* xr = xrow(t);
+#pragma unroll
+                            for (int i = 0; i < XIT; ++i) vs[i] = *(const f16x8*)(xr + k0 + off0 + i * 8);
+                        }
+                    }
+#pragma unroll
+                    for (int i = 0; i < XIT; ++i) m.x[off0 / 8 + i][t] = vs[i];
+                }
+            } else {
+#pragma unroll
+                for (int q = l; q < TT * KQ; q += NT) {
+                    const int t = q / KQ, off = (q % KQ) * 8;
+                    f16x8 v = {0, 0, 0, 0, 0, 0, 0, 0};
+                    if (t < cnt) {
+                        if constexpr (FMT == BF16P) v = xrow(t, k0 + off);
+                        else v = *(const f16x8*)(xrow(t) + k0 + off);
+                    }
+                    m.x[off / 8][t] = v;
+                }
             }
-            m.x[off / 8][t] = v;
         }
         if constexpr (FMT == Q8 || FMT == Q8T) {
 #pragma unroll
@@ -103,6 +141,38 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
         } else if constexpr (FMT == KR4 || FMT == KR5 || FMT == K6 || FMT == XR4) { // rows one after the other, in a K format or IQ4_XS
             constexpr int BITS = FMT == KR5 ? 5 : FMT == K6 ? 6 : FMT == XR4 ? 14 : 4;
             const KParts p = kq_parts(w, (i64)rows * K);
+            if constexpr (NN * (KS / 16) == NT) {          // 16 of the 32 weights a lane: the words 2P, 2P + 1, both halves of the block
+#pragma unroll
+                for (int q = l; q < NN * (KS / 16); q += NT) {
+                    const int r = q / (KS / 16), t = q % (KS / 16), bcol = t >> 1, hf = t & 1, row = row0 + at_row(r);
+                    f16x8 e[2];
+                    e[0] = e[1] = (f16x8){0, 0, 0, 0, 0, 0, 0, 0};
+                    if (row < rows) {
+                        const i64 b = ((i64)row * K + k0 + bcol * 32) >> 5;
+                        const u32x2 v = ((const u32x2*)p.low)[b * 2 + hf];
+                        const f16x2 sup = ((const f16x2*)p.sup)[b >> 3];
+                        const KScale k = kq_scale<BITS>(p.sc[b], sup);
+                        u32 e0 = 0, e1 = 0;
+                        if constexpr (BITS == 5) e0 = p.ext[b];
+                        if constexpr (BITS == 6) { const u32x2 x = ((const u32x2*)p.ext)[b]; e0 = x.x; e1 = x.y; }
+                        const f32 c0 = -(k.c0 + 1024.0f * k.a0), c1 = -(k.c1 + 1024.0f * k.a1);
+#pragma unroll
+                        for (int h = 0; h < 2; ++h)
+#pragma unroll
+                            for (int wd = 0; wd < 2; ++wd) {
+                                const u32 vv = wd ? v.y : v.x;
+                                const u32 c = kq_codes<BITS>(vv, e0, e1, 2 * hf + wd, h);
+                                const f16x2 x = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0x64646464u, c, 0x04010400u)), y = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0x64646464u, c, 0x04030402u));
+                                const f32 a = h ? k.a1 : k.a0, o = h ? c1 : c0;
+                                f16x8& d = e[h];
+                                const int at = wd * 4;
+                                d[at] = (f16)((f32)x.x * a + o); d[at + 1] = (f16)((f32)x.y * a + o); d[at + 2] = (f16)((f32)y.x * a + o); d[at + 3] = (f16)((f32)y.y * a + o);
+                            }
+                    }
+                    m.w[bcol * 4 + hf][r] = e[0];
+                    m.w[bcol * 4 + 2 + hf][r] = e[1];
+                }
+            } else {
 #pragma unroll
             for (int q = l; q < NN * (KS / 32); q += NT) {
                 const int r = q / (KS / 32), off = (q % (KS / 32)) * 32, row = row0 + at_row(r);
@@ -133,6 +203,7 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
                 }
 #pragma unroll
                 for (int i = 0; i < 4; ++i) m.w[off / 8 + i][r] = e[i];
+            }
             }
 #ifdef IQ
         } else if constexpr (FMT == IQ8T || FMT == IQ4T || FMT == IQ4XT) { // whole tiles, laid out as for Q8T: see iq_bytes
@@ -171,11 +242,11 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
 #pragma unroll
                 for (int i = 0; i < 4; ++i) e[i] = (f16x8){0, 0, 0, 0, 0, 0, 0, 0};
                 if (row < rows) {
-                    const Raw g = raw_block<FORM>(w + ((i64)row * (K / 256) + (c >> 3)) * raw_bytes(FORM), c & 7);
+                    const Raw g = raw_block<FORM, true>(w + ((i64)row * (K / 256) + (c >> 3)) * raw_bytes(FORM), c & 7);
 #pragma unroll
                     for (int j = 0; j < 8; ++j) {
                         // the byte weight + 128 below 0x64 is the f16 number 1152 + weight; one multiply-add then gives the weight, rounded to f16 once
-                        const u32 b = g.g.w[j] ^ 0x80808080u;
+                        const u32 b = FORM < 7 ? g.g.w[j] : g.g.w[j] ^ 0x80808080u;
                         const f16x2 x = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0x64646464u, b, 0x04010400u)), y = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0x64646464u, b, 0x04030402u));
 #ifdef MORE
                         const f32 a = g.s[j >> 2], o = -1152.0f * a - g.o[j >> 2];
@@ -193,6 +264,19 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
 #endif
 #ifdef ANY
         } else if constexpr (FMT == ANYT) {                // `at_row`: an AnyRows of any.h. A wave's rows are all of one matrix
+            if constexpr (NN * (KS / 16) == NT) {           // half a 32-weight block a lane, all lanes busy
+                any_pick<RowAt::wide>(__builtin_amdgcn_readfirstlane(at_row.f(l / (KS / 16))), [&](auto F) {
+#pragma unroll
+                    for (int q = l; q < NN * (KS / 16); q += NT) {
+                        const int r = q / (KS / 16), t = q % (KS / 16), bcol = t >> 1, hf = t & 1;
+                        f16x8 e[2];
+                        e[0] = e[1] = (f16x8){0, 0, 0, 0, 0, 0, 0, 0};
+                        at_row.template fill_half<decltype(F)::f>(r, k0 + bcol * 32, hf, e);
+                        m.w[bcol * 4 + hf][r] = e[0];
+                        m.w[bcol * 4 + 2 + hf][r] = e[1];
+                    }
+                });
+            } else {
             any_pick<RowAt::wide>(__builtin_amdgcn_readfirstlane(at_row.f(l / (KS / 32))), [&](auto F) {
 #pragma unroll
                 for (int q = l; q < NN * (KS / 32); q += NT) {
@@ -205,6 +289,7 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
                     for (int i = 0; i < 4; ++i) m.w[off / 8 + i][r] = e[i];
                 }
             });
+            }
         } else if constexpr (FMT == ANYC) {                // `at_row`: an XCols of anyx.h, for matrices that lie column by column
             at_row.template fill<NT, NN, KS>(m, w, k0, row0);
         } else if constexpr (FMT == ANYP) {                // `at_row`: an AnyTile of anyn.h, whose rows may be of several matrices
@@ -402,38 +487,41 @@ DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, i
         if (t0 < cnt)
 #pragma unroll
         for (int st = 0; st < KS / 16; ++st) {
-            Operand fa[P], fb[Q];
+            // The weights stay in registers for all P token blocks; the tokens are fetched one block at a time,
+            // so that not P + Q operands are live at once (fewer registers, no spills).
+            Operand fb[Q];
 #if RDNA4
             const int half = (l >> 4) & 1;                 // a lane needs only its 8 of the 16 columns
 #pragma unroll
-            for (int j = 0; j < P; ++j) fa[j] = m.x[st * 2 + half][t0 + j * 16 + n];
-#pragma unroll
             for (int i = 0; i < Q; ++i) fb[i] = m.w[st * 2 + half][n0 + i * 16 + n];
 #else
-#pragma unroll
-            for (int j = 0; j < P; ++j) {
-                const int at = t0 + j * 16 + (FMT == BF16P ? n : lead);
-                fa[j].lo = m.x[st * 2][at];
-                fa[j].hi = m.x[st * 2 + 1][at];
-            }
 #pragma unroll
             for (int i = 0; i < Q; ++i) {
                 fb[i].lo = m.w[st * 2][n0 + i * 16 + n];
                 fb[i].hi = m.w[st * 2 + 1][n0 + i * 16 + n];
             }
 #endif
-#if RDNA2
 #pragma unroll
-            for (int j = 0; j < P; ++j) if constexpr (FMT == BF16P) mmuls<true, Q>(__builtin_bit_cast(Row16, fa[j]), (const Row16 (&)[Q])fb, acc.c[j]); else mmuls_led<Q>(__builtin_bit_cast(Row16, fa[j]), (const Row16 (&)[Q])fb, acc.c[j]);
+            for (int j = 0; j < P; ++j) {
+                Operand fa;
+#if RDNA4
+                fa = m.x[st * 2 + half][t0 + j * 16 + n];
+#else
+                const int at = t0 + j * 16 + (FMT == BF16P ? n : lead);
+                fa.lo = m.x[st * 2][at];
+                fa.hi = m.x[st * 2 + 1][at];
+#endif
+#if RDNA2
+                if constexpr (FMT == BF16P) mmuls<true, Q>(__builtin_bit_cast(Row16, fa), (const Row16 (&)[Q])fb, acc.c[j]);
+                else mmuls_led<Q>(__builtin_bit_cast(Row16, fa), (const Row16 (&)[Q])fb, acc.c[j]);
 #else
 #pragma unroll
-            for (int j = 0; j < P; ++j)
-#pragma unroll
                 for (int i = 0; i < Q; ++i) {
-                    if constexpr (FMT == BF16P) acc.c[j][i] = mmul_b(__builtin_bit_cast(OperandB, fa[j]), __builtin_bit_cast(OperandB, fb[i]), acc.c[j][i]);
-                    else acc.c[j][i] = mmul_led(fa[j], fb[i], acc.c[j][i]);
+                    if constexpr (FMT == BF16P) acc.c[j][i] = mmul_b(__builtin_bit_cast(OperandB, fa), __builtin_bit_cast(OperandB, fb[i]), acc.c[j][i]);
+                    else acc.c[j][i] = mmul_led(fa, fb[i], acc.c[j][i]);
                 }
 #endif
+            }
         }
         barrier();
     }

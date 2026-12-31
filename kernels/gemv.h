@@ -79,34 +79,29 @@ DEV u32 iq_two(u32 e) { return (e | e << 6 | e << 12 | e << 18) & 0x03030303u; }
 DEV u32 iq_three(u32 e) { return (e | e << 5) & 0x0707u; }
 // The 32 weights of a block as bytes with their signs: word j has weights 4j .. 4j + 3.
 struct IqBlock { u32 w[8]; };
-template <int FORM> DEV IqBlock iq_bytes(u32x2 idx, u32 sgn, u32 meta) {
+template <int FORM, bool BIAS = false> DEV IqBlock iq_bytes(u32x2 idx, u32 sgn, u32 meta) {
     IqBlock r;
     if constexpr (FORM == 0) {
 #pragma unroll
         for (int g = 0; g < 4; ++g) {
-            u32 i = idx[g >> 1] >> (g & 1) * 16 & 0xFFFFu;
-            // IQ1_M's codebook follows the others: three sizes, -1, 0 and 1, plus an eighth or (the indices after it) minus an eighth
-            const bool one = i >= GRID2_ONE, minus = i >= GRID2_ONE + 2048u;
-            if (minus) i -= 2048u;
-            const u32 e = GRID2[i];
-            const u32 sizes = minus ? 0x0007FFF7u : one ? 0x000901F9u : 0x3C2B1908u;
-            r.w[g * 2] = __builtin_amdgcn_perm(0u, sizes, iq_two(e & 255u));
-            r.w[g * 2 + 1] = __builtin_amdgcn_perm(0u, sizes, iq_two(e >> 8));
+            const u32 i = idx[g >> 1] >> (g & 1) * 16 & 0xFFFFu;
+            // eight's bytes: IQ2_XXS, IQ2_XS, IQ2_S, then IQ1's entries plus and minus an eighth, the index with GRID2_ONE added
+            const u64 v = GRID2X[i];
+            r.w[g * 2] = (u32)v; r.w[g * 2 + 1] = (u32)(v >> 32);
         }
     } else {
         constexpr u32 base = FORM == 2 ? GRID3_X : 0u;
-        constexpr u32 hi = FORM == 2 ? 0x3E342C24u : 0x0F0D0B09u, lo = FORM == 2 ? 0x1C140C04u : 0x07050301u;
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const u32 e = GRID3[base + (idx[j >> 2] >> (j & 3) * 8 & 255u) + (meta >> (8 + j) & 1u) * 256u];
-            r.w[j] = __builtin_amdgcn_perm(hi, lo, iq_three(e & 63u) | iq_three(e >> 6) << 16);
-        }
+        for (int j = 0; j < 8; ++j)
+            r.w[j] = GRID3X[base + (idx[j >> 2] >> (j & 3) * 8 & 255u) + (meta >> (8 + j) & 1u) * 256u];
     }
-    // minus where the bit of the sign is set. No size is 0, so nothing is carried from byte to byte
+    // minus where the bit of the sign is set. No size is 0, so nothing is carried from byte to byte.
+    // BIAS: weight + 128 at once: the byte 128 + s is (m ^ (128 - t)) + t, with t = 1 where the sign bit is set.
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         const u32 one = ((sgn >> j * 4 & 15u) * 0x00204081u) & 0x01010101u;
-        r.w[j] = (r.w[j] ^ one * 255u) + one;
+        if constexpr (BIAS) r.w[j] = (r.w[j] ^ (0x80808080u - one)) + one;
+        else r.w[j] = (r.w[j] ^ one * 255u) + one;
     }
     return r;
 }

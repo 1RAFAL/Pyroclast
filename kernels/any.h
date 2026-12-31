@@ -255,6 +255,29 @@ template <int F> DEV void any_fill(const u32x4& low, const u32x4& up, u32 sc, f1
         d[i] = (f16)((f32)x.x * a + o); d[i + 1] = (f16)((f32)x.y * a + o); d[i + 2] = (f16)((f32)y.x * a + o); d[i + 3] = (f16)((f32)y.y * a + o);
     }
 }
+// Half a block: the words 2 half and 2 half + 1 of `low` (and of `up`), both halves of the 32 weights. e[0]: the first 16 weights'
+// 8 half .. 8 half + 7, e[1]: the same of the second 16. The numbers are the same as any_fill's.
+template <int F> DEV u32 any_q2(const u32x2& low, const u32x2& up, int q, int h, int half) {
+    const u32 lw = low[q];
+    if constexpr (any_looks(F)) return any_look(F, (h ? lw >> 4 : lw) & 0x0F0F0F0Fu);
+    else return kq_codes<any_bits(F)>(lw, F == A_Q80 ? up[q] : up.x, up.y, 2 * half + q, h);
+}
+template <int F> DEV void any_fill_half(const u32x2& low, const u32x2& up, u32 sc, f16x2 sup, int half, f16x8 (&e)[2]) {
+    const KScale k = any_ks<F>(sc, sup);
+    const f32 c0 = -(k.c0 + 1024.0f * k.a0), c1 = -(k.c1 + 1024.0f * k.a1);
+#pragma unroll
+    for (int h = 0; h < 2; ++h)
+#pragma unroll
+        for (int q = 0; q < 2; ++q) {
+            u32 c = any_q2<F>(low, up, q, h, half);
+            if constexpr (F == A_Q80) c ^= 0x80808080u;        // weight + 128
+            const f16x2 x = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0x64646464u, c, 0x04010400u)), y = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0x64646464u, c, 0x04030402u));
+            const f32 a = h ? k.a1 : k.a0, o = h ? c1 : c0;
+            f16x8& d = e[h];
+            const int at = q * 4;
+            d[at] = (f16)((f32)x.x * a + o); d[at + 1] = (f16)((f32)x.y * a + o); d[at + 2] = (f16)((f32)y.x * a + o); d[at + 3] = (f16)((f32)y.y * a + o);
+        }
+}
 struct AnyM { const u8* w; int f; };
 // Rows of the tile with row r, in a matrix of `rows`: the last one may have fewer than 256.
 #ifndef MORE
@@ -294,6 +317,34 @@ template <bool TWO, bool TILES> struct AnyRows {
         const u32 s = any_sc<F>(sc, sup, at);
         const f16x2 d = any_two<F>(sup, row * (K / 256) + (c >> 8));
         any_fill<F>(low, any_ext<F>(ext + at * any_extra(F)), s, d, e);
+        }
+    }
+    // The same for 16 of the 32 weights: `half` 0: the words 0, 1 (columns 8 half .. + 7 of each 16), 1: the words 2, 3.
+    template <int F> __attribute__((device, always_inline)) void fill_half(int r, int c, int half, f16x8 (&e)[2]) const {
+        const i64 row = r0 + (TWO ? (r >> 6) * 32 + (r & 31) : r), n = rows * K;
+        if (!TILES && row >= rows) return;
+        const u8* w = TWO && (r >> 5 & 1) ? b.w : a.w;
+        const i64 at = (TILES ? (row >> 8) * 256 * K + (c >> 6) * any_tile(rows, row) * 64 + (row & 255) * 64 + (c & 63) : row * K + c) >> 5;
+        if constexpr (any_wide(F)) {
+            const u32x4* p = (const u32x4*)w + at * 4;
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const u32x4 v = p[half + i * 2];
+                if constexpr (F == A_F16) e[i] = __builtin_bit_cast(f16x8, v);
+                else
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) { e[i][j * 2] = (f16)as_f32(v[j] << 16); e[i][j * 2 + 1] = (f16)as_f32(v[j] & 0xFFFF0000u); }
+            }
+            return;
+        } else {
+        const u8* sc = w + n / 2; const u8* sup = sc + n / 16; const u8* ext = sup + any_third(F, n);
+        const u32x2 lv = ((const u32x2*)w)[at * 2 + half];
+        u32x2 uv;
+        if constexpr (any_extra(F) == 16) uv = ((const u32x2*)(ext + at * 16))[half];
+        else { const u32x4 u = any_ext<F>(ext + at * any_extra(F)); uv = {u.x, u.y}; }
+        const u32 s = any_sc<F>(sc, sup, at);
+        const f16x2 d = ((const f16x2*)sup)[row * (K / 256) + (c >> 8)];
+        any_fill_half<F>(lv, uv, s, d, half, e);
         }
     }
 };
