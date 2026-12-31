@@ -97,7 +97,9 @@
           <div class="panel" id="verdict" hidden><h2></h2><p><strong></strong></p><p></p></div>
 
           <div class="status-last">
-            <div class="panel" id="vram-panel" hidden><h2>Graphics memory</h2><p id="vram-note" class="note"></p><div id="vram"></div><ul id="vram-parts"></ul></div>
+            <div class="panel" id="vram-panel" hidden><h2>Graphics memory</h2><p id="vram-note" class="note"></p><div id="vram" class="division"></div><ul id="vram-parts" class="division-parts"></ul></div>
+            <div class="panel" id="storage-panel" hidden><h2>Where the model is</h2><p id="storage-note" class="note"></p><div id="storage" class="division"></div><ul id="storage-parts" class="division-parts"></ul></div>
+            <div class="panel" id="token-time-panel" hidden><h2>Time for one token</h2><p id="token-time-note" class="note"></p><div id="token-time" class="division"></div><ul id="token-time-parts" class="division-parts"></ul></div>
             <div class="panel" id="facts-panel" hidden><h2>Good to know</h2><ul id="facts"></ul></div>
           </div>
         </div>
@@ -247,6 +249,7 @@
             <div class="lan-body">
               <p class="lan-label">API address</p>
               <ul id="lan-address-list"></ul>
+              <div class="row lan-way"><label>Address <select id="lan-bind"></select></label><label>Port <input id="lan-port" type="number" min="1" max="65535" step="1"></label><button type="button" id="lan-apply" class="small" hidden>Apply</button></div>
               <div class="row lan-actions"><button type="button" id="lan-toggle" class="main small">Enable LAN access</button><span id="lan-note" class="dim" role="status"></span></div>
               <p class="dim lan-warn" id="lan-about">With LAN access, every device in your network can use the model without a password or encryption. Your firewall may ask once whether to allow it.</p>
             </div>

@@ -1705,12 +1705,13 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
             let mut st = Stats::default();
             let mut guessed = 0u64;
             let mut last = Instant::now();
+            let mut mark = last; // up to here the time is in `st.time`
             let mut all_helped = 0u64;
             // how many experts of the next layer the processor's caches are filled with while the GPU calculates attention: two thirds of them at most
             let warm = if HINT > 0 { WARM.min(cpu::cache_bytes(pool.two).map_or(4, |c| c * 2 / 3 / m.store.sizes.mean().max(1))) } else { 0 };
             let (mut gap, mut reply, mut colds) = ([0f64; MOE], [0f64; MOE], [0u32; MOE]);
             loop {
-                if !svc.on.load(Acquire) { std::thread::sleep(std::time::Duration::from_micros(200)); continue; }
+                if !svc.on.load(Acquire) { std::thread::sleep(std::time::Duration::from_micros(200)); mark = Instant::now(); continue; }
                 if let Some(s) = svc.reset.lock().unwrap().take() { step = s as u64 - 1; svc.done.store(s, Release); }
                 let want = step as u32 + 1;
                 if want == svc.target.load(Acquire) {
@@ -1740,8 +1741,10 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
                     }
                     if nc > before { lat[t] = mail(t).lat; } // out of uncached-for-the-GPU memory into L1
                 }
+                let (mut asked, mut drive) = (None, std::time::Duration::ZERO); // when the CPU began, and how long it waited for the SSD
                 if nc > 0 {
                     let t0 = Instant::now();
+                    asked = Some(t0);
                     let (ip, pp) = (inter.as_mut_ptr() as usize, part.as_mut_ptr() as usize);
                     let (per, pieces) = (maths::PARTS, m.pieces(mi));
                     // Tokens that share an expert share one read of it from RAM: `of[u]` lists the entries of expert u.
@@ -1772,6 +1775,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
                                 if svc.lost.load(Relaxed) || t.elapsed() > crate::fetch::PATIENCE { svc.lost.store(true, Release); break; }
                                 std::thread::yield_now();
                             }
+                            drive += t.elapsed();
                         }
                     }
                     let (cold, lat, of) = (&cold, &lat, &of);
@@ -1787,7 +1791,9 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
                         let t = Instant::now();
                         while of.iter().any(|o| !m.store.has(o.0)) { if svc.lost.load(Relaxed) || t.elapsed() > crate::fetch::PATIENCE { svc.lost.store(true, Release); break; } std::hint::spin_loop(); }
                         st.ssd += nu as u64;
-                        st.ssd_us += t.elapsed().as_micros() as u64;
+                        let t = t.elapsed();
+                        st.ssd_us += t.as_micros() as u64;
+                        drive += t;
                         if svc.lost.load(Acquire) { break; }
                     }
                     // One job for both layers: where an expert's first is done its second can begin, while others are still at their first.
@@ -1832,7 +1838,13 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
                     st.cpu_us += t0.elapsed().as_micros() as u64;
                 }
                 else if HINT > 0 && m.store.on_ssd && mi + 1 < MOE { look_ahead(&svc, &m.store, mails, mi, want, batch, &|_| false); }
-                reply[mi] = now.elapsed().as_secs_f64();
+                let end = Instant::now();
+                reply[mi] = (end - now).as_secs_f64();
+                let asked = asked.unwrap_or(end);
+                st.time[if mi == 0 { 3 } else { 0 }] += (asked - mark).as_nanos() as u64;
+                st.time[1] += (end - asked).saturating_sub(drive).as_nanos() as u64;
+                st.time[2] += drive.as_nanos() as u64;
+                mark = end;
                 colds[mi] = nc as u32;
                 st.lookups += (KX * batch) as u64;
                 st.cold += nc as u64 + helped;
@@ -1849,6 +1861,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
                     if let Some(h) = &mut c.counted { h.tokens += batch as f32; for &e in &used { h.uses[e as usize] += 1.0; } }
                     if m.store.on_ssd { order(c, &m.store); }
                     s.lookups += st.lookups; s.cold += st.cold; s.reads += st.reads; s.cpu_us += st.cpu_us; s.ssd += st.ssd; s.ssd_us += st.ssd_us;
+                    for (a, b) in s.time.iter_mut().zip(st.time) { *a += b; }
                     st = Stats::default();
                     used.clear();
                     let mut l = svc.line.lock().unwrap();
@@ -3036,6 +3049,15 @@ impl crate::run::Engine for Engine {
     fn pcie(&self) -> f64 { self.pcie }
     fn max_ctx(&self) -> usize { Engine::max_ctx(self) }
     fn vram_bytes(&self) -> usize { self.own }
+    fn model_storage(&self) -> [usize; 3] {
+        let cache = self.svc.cache.lock().unwrap();
+        let mut out = [self.m.vram, self.m.host, self.m.ssd_bytes()];
+        for e in 0..self.m.all() {
+            let at = if cache.0.table[e] >= 0 { 0 } else if self.m.store.has(e) { 1 } else { 2 };
+            out[at] += self.m.size(e);
+        }
+        out
+    }
     fn vram_experts(&self) -> usize { Engine::vram_experts(self) }
     fn all_experts(&self) -> usize { MOE * EXPERTS }
     fn lookups(&self) -> usize { MOE * KX }

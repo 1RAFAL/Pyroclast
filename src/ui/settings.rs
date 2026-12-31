@@ -116,11 +116,14 @@ pub fn save(root: &Path, key: &str, chosen: &Chosen) -> Result<(), String> {
     if chosen.is_empty() { all.retain(|x| x.0 != key); } else if let Some(x) = all.iter_mut().find(|x| x.0 == key) { x.1 = new; } else { all.push((key.into(), new)); }
     replace(&file, &pretty(&J::Obj(all), 0))
 }
-/// Whether the model may be used from the network. Not among the options on the settings page: the switch on the Setup page explains it.
-pub fn set_lan(root: &Path, key: &str, on: bool) -> Result<(), String> {
+/// Whether the model may be used from the network, and where. Not among the options on the settings page: the switch on the Setup page explains it.
+pub const LAN: [&str; 3] = ["lan", "lan-bind", "lan-port"];
+pub fn set_lan(root: &Path, key: &str, on: bool, way: crate::server::Way) -> Result<(), String> {
     let mut chosen = load(root, key);
-    chosen.retain(|c| c.0 != "lan");
+    chosen.retain(|c| !LAN.contains(&c.0.as_str()));
     if on { chosen.push(("lan".into(), "on".into())); }
+    if !way.ip.is_unspecified() { chosen.push(("lan-bind".into(), way.ip.to_string())); }
+    if let Some(p) = way.port { chosen.push(("lan-port".into(), p.to_string())); }
     save(root, key, &chosen)
 }
 /// Writes a file in one go: whoever reads it meanwhile sees the old or the new one.
@@ -151,7 +154,7 @@ fn names(v: &str) -> Result<String, String> {
 /// As options for the start. Only known names and plain values get through, as in pyroclast.ps1.
 pub fn args(chosen: &Chosen) -> Vec<String> {
     let spill = chosen.iter().any(|c| c.0 == "kv-spill"); // without it the window says nothing
-    chosen.iter().filter(|(k, v)| (k == "lan" || OPTIONS.iter().any(|o| o.name == k)) && plain(k, v) && (k != "kv-window" || spill)).flat_map(|(k, v)| [format!("--{k}"), v.clone()]).collect()
+    chosen.iter().filter(|(k, v)| (LAN.contains(&k.as_str()) || OPTIONS.iter().any(|o| o.name == k)) && plain(k, v) && (k != "kv-window" || spill)).flat_map(|(k, v)| [format!("--{k}"), v.clone()]).collect()
 }
 
 /// Settings from the page: only options for this model, with values that are offered or that were there before.
@@ -181,7 +184,7 @@ mod tests {
 
     #[test] fn the_start_scripts_pass_them_on() {
         let (windows, linux) = (include_str!("../../pyroclast.ps1"), include_str!("../../tools/start.py"));
-        for o in &OPTIONS { assert!(windows.contains(&format!("'{}'", o.name)) && linux.contains(&format!("\"{}\"", o.name)), "{}", o.name); }
+        for o in OPTIONS.iter().map(|o| o.name).chain(LAN) { assert!(windows.contains(&format!("'{o}'")) && linux.contains(&format!("\"{o}\"")), "{o}"); }
     }
     #[test] fn only_known_and_plain_options_start() {
         let c = |x: &[(&str, &str)]| -> Chosen { x.iter().map(|x| (x.0.into(), x.1.into())).collect() };
@@ -203,11 +206,17 @@ mod tests {
     }
     #[test] fn lan_is_kept_for_one_model() {
         let d = folder("lan");
+        let (all, one) = (crate::server::Way::default(), crate::server::Way::new("192.168.1.5", Some(8099.0), 8083).unwrap());
         save(&d, "a", &vec![("ctx".into(), "65536".into())]).unwrap();
-        set_lan(&d, "a", true).unwrap();
-        set_lan(&d, "a", true).unwrap();
-        assert_eq!((args(&load(&d, "a")), args(&load(&d, "b"))), (vec!["--ctx".to_string(), "65536".into(), "--lan".into(), "on".into()], vec![]));
-        set_lan(&d, "a", false).unwrap();
+        set_lan(&d, "a", true, all).unwrap();
+        set_lan(&d, "a", true, all).unwrap();
+        assert_eq!((args(&load(&d, "a")), args(&load(&d, "b"))), (["--ctx", "65536", "--lan", "on"].map(String::from).to_vec(), vec![]));
+        set_lan(&d, "a", true, one).unwrap();
+        assert_eq!(args(&load(&d, "a")), ["--ctx", "65536", "--lan", "on", "--lan-bind", "192.168.1.5", "--lan-port", "8099"]);
+        // switched off, the address is still there for the next time
+        set_lan(&d, "a", false, one).unwrap();
+        assert_eq!(args(&load(&d, "a")), ["--ctx", "65536", "--lan-bind", "192.168.1.5", "--lan-port", "8099"]);
+        set_lan(&d, "a", false, all).unwrap();
         assert_eq!(load(&d, "a"), [("ctx".into(), "65536".into())]);
         let _ = std::fs::remove_dir_all(&d);
     }

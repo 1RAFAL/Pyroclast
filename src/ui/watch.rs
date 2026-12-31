@@ -5,6 +5,7 @@ use super::insight::{self, Facts, Log};
 use super::sensors::{self, Now, Sensors};
 use super::Ui;
 use crate::json::{q, J};
+use crate::server::Way;
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -30,19 +31,19 @@ pub fn ours(health: &str) -> Option<J> { J::parse(health).ok().filter(|h| h.get(
 pub fn connect(port: u16) -> Option<TcpStream> { TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_millis(300)).ok() }
 
 /// Asks the running engine to open or close LAN access. Only the UI process on this PC can call this.
-pub fn set_lan(ui: &Ui, on: bool) -> Result<(), String> {
+pub fn set_lan(ui: &Ui, way: Option<Way>) -> Result<(), String> {
     let port = ui.engine[0];
     let mut s = connect(port).ok_or("No model is running.")?;
     s.set_read_timeout(Some(Duration::from_secs(3))).ok();
     s.set_write_timeout(Some(Duration::from_secs(3))).ok();
-    let body = format!("{{\"on\":{on}}}");
+    let body = way.map_or("{\"on\":false}".into(), |w| format!("{{\"on\":true,\"bind\":\"{}\",\"port\":{}}}", w.ip, w.port.map_or("null".into(), |p| p.to_string())));
     s.write_all(format!("POST /_pyroclast/lan HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", ui.pass(), body.len()).as_bytes()).map_err(|e| e.to_string())?;
     let mut b = vec![];
     let _ = s.take(1 << 20).read_to_end(&mut b);
     let text = String::from_utf8_lossy(&b);
     let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
     let code = head.lines().next().and_then(|l| l.split_whitespace().nth(1)).and_then(|x| x.parse::<u16>().ok()).unwrap_or(0);
-    if code == 200 { let mut s = ui.seen.lock().unwrap(); (s.lan, s.switched) = (on, s.switched + 1); return Ok(()); }
+    if code == 200 { let mut s = ui.seen.lock().unwrap(); (s.lan, s.way, s.switched) = (way.is_some(), way.unwrap_or(s.way), s.switched + 1); return Ok(()); }
     let why = J::parse(body).ok().and_then(|j| j.get("error").and_then(|e| e.get("message")).and_then(J::str).map(|x| x.to_string())).unwrap_or_else(|| format!("LAN access could not be switched ({code})."));
     Err(why)
 }
@@ -111,7 +112,7 @@ pub struct Seen {
     pid: Option<u32>, mine: bool,
     /// a script or a terminal started it, but from this very program: then the page may stop it too
     same: bool, from: Option<SystemTime>, log: Log,
-    lan: bool, lan_control: bool,
+    lan: bool, lan_control: bool, way: Way,
     /// How often this page has switched `lan`: a status asked for before that is out of date.
     switched: u32,
     prompts: (f64, f64), // tokens read, and tokens that were still there
@@ -120,6 +121,7 @@ pub struct Seen {
     quick: Option<f64>, // a prompt that was read between two looks
     past: VecDeque<Past>, // the last minute
     learnt: Option<Learnt>,
+    storage: Option<[f64; 3]>, token_time: Option<[f64; 5]>,
 }
 /// Which experts the chats use, if the engine counts that: see src/habit.rs. `fire`: four numbers for every layer, none above `experts`.
 #[derive(Clone, PartialEq, Debug)]
@@ -150,6 +152,7 @@ impl Seen {
         self.ready = s("status") == "ok";
         (self.version, self.sees, self.ctx, self.fit, self.experts) = (s("version"), h.get("vision").is_some_and(J::is_true), n("max_ctx"), n("vram_experts"), n("total_experts"));
         (self.lan, self.lan_control) = (h.get("lan").is_some_and(J::is_true), h.get("lan_control").is_some_and(J::is_true));
+        self.way = Way::new(&s("lan_bind"), h.get("lan_port").and_then(J::num), 0).unwrap_or_default();
     }
     /// Takes /stats. Whether there are new last speeds.
     fn stats(&mut self, s: &J) -> bool {
@@ -166,6 +169,8 @@ impl Seen {
         }
         self.total = total;
         self.learnt = s.get("learnt").and_then(Learnt::of);
+        fn numbers<const N: usize>(s: &J, key: &str) -> Option<[f64; N]> { s.get(key).and_then(|v| v.arr().iter().filter_map(J::num).collect::<Vec<_>>().try_into().ok()) }
+        (self.storage, self.token_time) = (numbers(s, "storage"), numbers(s, "token_time"));
         let before = std::mem::replace(&mut self.prompt, s.get("prompt").and_then(|p| <[f64; 4]>::try_from(p.arr().iter().filter_map(J::num).collect::<Vec<_>>()).ok()));
         self.follow(before);
         // reading is counted after every portion of a prompt, with one chat that is the whole prompt
@@ -278,7 +283,7 @@ pub fn run(ui: &Ui) {
         // what was asked before a new start says nothing about the new engine
         if own.serial == serial {
             match &health {
-                Some(Some(h)) => { let name = h.get("model").and_then(J::str).unwrap_or("").to_string(); let lan = (seen.switched != switched).then_some(seen.lan); seen.become_(ui, &name); seen.health(h); if let Some(on) = lan { seen.lan = on; } }
+                Some(Some(h)) => { let name = h.get("model").and_then(J::str).unwrap_or("").to_string(); let lan = (seen.switched != switched).then_some((seen.lan, seen.way)); seen.become_(ui, &name); seen.health(h); if let Some(l) = lan { (seen.lan, seen.way) = l; } }
                 Some(None) => gone(&mut seen),
                 None if stats.is_none() => gone(&mut seen), // it answered before: ask for its health next time
                 None => {}
@@ -333,13 +338,16 @@ pub fn state(ui: &Ui) -> String {
     let secs = |t: Option<Instant>| t.map_or("null".into(), |t| format!("{:.1}", t.elapsed().as_secs_f64()));
     let stage = s.log.stage.unwrap_or("Starting");
     // with `serve --ui` it is about our own address, whatever the engine does
-    let (port, lan, control) = match ui.front() { Some(f) => (f.ports[0], f.open.load(SeqCst), f.lan.is_some()), None => (ui.engine[0], live && s.lan, live && s.lan_control) };
-    let mut o = format!("{{\"ui\":\"pyroclast\",\"version\":{},\"port\":{port},\"served\":{},\"login\":{},\"lan\":{lan},\"lan_control\":{control},\"engine\":\"{engine}\",\"own\":{},\"id\":{},\"name\":{},", q(crate::VERSION), ui.served(), ui.front().is_some_and(|f| f.login.is_some()), ours || s.theirs().is_some(), q(&id), q(&name));
+    let (port, lan, control, way) = match ui.front() { Some(f) => (f.ports[0], f.open.load(SeqCst), f.lan.is_some(), f.lan.as_ref().map_or(Default::default(), |l| l.lock().unwrap().way)), None => (ui.engine[0], live && s.lan, live && s.lan_control, s.way) };
+    let way = way.json(port);
+    let mut o = format!("{{\"ui\":\"pyroclast\",\"version\":{},\"port\":{port},\"served\":{},\"login\":{},\"lan\":{lan},\"lan_control\":{control},{way},\"engine\":\"{engine}\",\"own\":{},\"id\":{},\"name\":{},", q(crate::VERSION), ui.served(), ui.front().is_some_and(|f| f.login.is_some()), ours || s.theirs().is_some(), q(&id), q(&name));
     o += &format!("\"since\":{},\"stage\":{},\"why\":{},\"note\":{},\"log\":[{}],", if ours { secs(Some(own.since)) } else { "null".into() }, if engine == "loading" { q(stage) } else { "null".into() },
         q(if crashed { &own.why } else { "" }), q(if ours || crashed { &own.note } else { "" }), if crashed { lines(keeper::last_words(&ui.root)) } else { String::new() });
     o += &format!("\"engine_version\":{},\"pictures\":{},\"ctx\":{},\"fit\":{},\"experts\":{},", q(if live { &s.version } else { "" }), live && s.sees, if live { some(s.ctx) } else { "null".into() }, s.fit, s.experts);
     o += &format!("\"doing\":\"{doing}\",\"busy\":{},\"speed\":{:.1},\"tokens\":{},\"active\":{},\"queued\":{},\"slots\":{},\"agents\":[{}],\"prompt\":{},\"chat\":{},", if doing == "idle" { "null".into() } else { secs(s.began) }, if doing == "writing" { steady(&s.marks).unwrap_or(0.0) } else { 0.0 }, (s.total - s.first).max(0.0), s.active, s.queued, s.slots.max(1), if live { agents.join(",") } else { String::new() }, s.prompt.filter(|_| live).map_or("null".into(), |p| format!("[{},{},{},{:.2}]", p[0], p[1], p[2], p[3] / 1000.0)), if live { some(s.chat) } else { "null".into() });
     o += &format!("\"learnt\":{},", s.learnt.as_ref().filter(|_| live).map_or("null".into(), Learnt::json));
+    let numbers = |t: Option<&[f64]>| t.filter(|_| live).map_or("null".into(), |t| format!("[{}]", t.iter().map(|x| format!("{x:.4}")).collect::<Vec<_>>().join(",")));
+    o += &format!("\"storage\":{},\"token_time\":{},", numbers(s.storage.as_ref().map(|t| &t[..])), numbers(s.token_time.as_ref().map(|t| &t[..])));
     o += &format!("\"last\":{},\"ram\":{},", s.last.json(), s.pc.ram.map_or("null".into(), |r| format!("[{},{}]", r.1.saturating_sub(r.0), r.1)));
     // ---- the card, the processor, what the model does with them
     let n = &s.pc.now;
@@ -440,6 +448,10 @@ mod tests {
         assert!(s.prompt.is_none());
         s.stats(&J::parse(r#"{"active":1,"decoding":0,"slots":1,"agents":[],"prompt":[72500,74000,2000,35000],"tokens_total":360,"read":[2000,500],"last":null,"now":110.4}"#).unwrap());
         assert_eq!(s.prompt, Some([72500.0, 74000.0, 2000.0, 35000.0]));
+        // where the weights are and where the time went, from engines that say it
+        assert!(s.storage.is_none() && s.token_time.is_none());
+        s.stats(&J::parse(r#"{"active":0,"agents":[],"tokens_total":360,"last":null,"storage":[5,3,0],"token_time":[6.4,1.1,3.9,0,1.4],"now":110.5}"#).unwrap());
+        assert_eq!((s.storage, s.token_time), (Some([5.0, 3.0, 0.0]), Some([6.4, 1.1, 3.9, 0.0, 1.4])));
         // two agents: between the portions of that prompt the other one wrote, so its time says nothing about the speed; one agent: it does
         assert_eq!(s.last, Speeds { read: Some((2000.0, 2100.0, 0.5)), write: Some((300.0, 150.5)), long: 0.0 });
         let two = |tokens: u32, ms: u32| J::parse(&format!(r#"{{"active":1,"decoding":1,"slots":2,"queued":0,"agents":[],"tokens_total":400,"read":[{tokens},{ms}],"last":null,"now":110.6}}"#)).unwrap();

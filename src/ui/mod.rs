@@ -55,7 +55,7 @@ struct Scan { busy: bool, folders: Vec<PathBuf>, list: Vec<models::Found> }
 enum Door { Here(u16), Served(Served) }
 /// The page on the server's address: under an address, a name that the user trusts (--hosts) or the one from Tailscale. `lan`, `open`: as in the server
 /// itself, whose own doors stay shut here, or there would be a way past this program. `login`: only with --api-key.
-struct Served { hosts: Vec<String>, https: Option<String>, ports: Vec<u16>, open: AtomicBool, lan: Option<Mutex<Vec<server::Door>>>, login: Option<login::Login> }
+struct Served { hosts: Vec<String>, https: Option<String>, ports: Vec<u16>, open: AtomicBool, lan: Option<Mutex<server::Lan>>, login: Option<login::Login> }
 impl Served {
     fn new(hosts: Vec<String>, https: Option<String>, ports: &[u16], open: bool, key: bool) -> Served {
         Served { hosts, https, ports: ports.to_vec(), open: AtomicBool::new(open), lan: (!open).then(Mutex::default), login: key.then(|| login::Login::new(ports[0])) }
@@ -126,7 +126,7 @@ pub fn run(a: &crate::Args) -> Result<(), String> {
 }
 
 /// `pyroclast serve --ui`: the page and the engine's API on the same address and ports.
-pub fn front(a: &crate::Args, ports: &[u16], hosts: Vec<String>, lan: bool, key: Option<Key>) -> Result<(), String> {
+pub fn front(a: &crate::Args, ports: &[u16], hosts: Vec<String>, lan: bool, way: server::Way, key: Option<Key>) -> Result<(), String> {
     let ip = server::address(a.str("bind").unwrap_or("127.0.0.1"), CAN, key.is_some())?;
     let (extra, https) = (extra(a)?, crate::tailscale_host(a.str("tailscale"))?);
     // without --model it is the one that `serve` takes, if that is there; if not, one is chosen on the page
@@ -138,7 +138,7 @@ pub fn front(a: &crate::Args, ports: &[u16], hosts: Vec<String>, lan: bool, key:
     };
     let mut open = ports.iter().map(|&p| TcpListener::bind((ip, p)).map_err(|e| format!("port {p}: {e}"))).collect::<Result<Vec<_>, _>>()?;
     let inner = (INNER..INNER + 100).find(|p| !ports.contains(p) && TcpListener::bind((Ipv4Addr::LOCALHOST, *p)).is_ok()).ok_or("no free port was found for the engine")?;
-    let mut options: Vec<(String, String)> = a.opt.iter().filter(|o| !["ui", "port", "bind", "lan", "api-key", "models", "model"].contains(&o.0.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
+    let mut options: Vec<(String, String)> = a.opt.iter().filter(|o| !["ui", "port", "bind", "lan", "lan-bind", "lan-port", "api-key", "models", "model"].contains(&o.0.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
     options.sort();
     let (mut typed, mut first, mut beside) = (Typed { id: String::new(), options }, None, None);
     if let Some(m) = model {
@@ -150,11 +150,13 @@ pub fn front(a: &crate::Args, ports: &[u16], hosts: Vec<String>, lan: bool, key:
     }
     // 0.0.0.0 is every address of this PC, and no address to go to
     let api = SocketAddr::new(if ip.is_unspecified() { IpAddr::V4(Ipv4Addr::LOCALHOST) } else { ip }, ports[0]).to_string();
-    let door = Door::Served(Served::new(hosts, https, ports, !ip.is_loopback(), key.is_some()));
+    let mut served = Served::new(hosts, https, ports, !ip.is_loopback(), key.is_some());
+    if let Some(l) = &mut served.lan { l.get_mut().unwrap().way = way; }
+    let door = Door::Served(served);
     let ui = begin(door, vec![inner], api, key, typed, extra, beside)?;
     println!("Pyroclast {}: the page http://{}, for other programs http://{1}/v1{}", crate::VERSION, ui.api, if ui.key.is_some() { ", both with your key" } else { "" });
     match first { Some(s) => ui.tell(|t| Do::Start(Box::new(s), t))?, None => println!("No model was named with --model: choose one on the page.") }
-    if lan { if let Err(why) = switch_lan(&ui, true) { eprintln!("  no LAN access: {why}"); } }
+    if lan { if let Err(why) = switch_lan(&ui, Some(way)) { eprintln!("  no LAN access: {why}"); } }
     let main = open.remove(0);
     for l in open { let u = ui.clone(); go("http accept", move || accept(&u, l))?; }
     accept(&ui, main);
@@ -194,9 +196,9 @@ fn meet(ui: &Arc<Ui>, s: TcpStream) {
     if go("http", move || { let _ = serve(s, &u); u.connections.fetch_sub(1, SeqCst); }).is_err() { ui.connections.fetch_sub(1, SeqCst); }
 }
 /// Opens the page and the API to this PC's network, or closes them again: --lan, and the switch on the page.
-fn switch_lan(ui: &Arc<Ui>, on: bool) -> Result<(), String> {
+fn switch_lan(ui: &Arc<Ui>, way: Option<server::Way>) -> Result<(), String> {
     let (Some(f), u) = (ui.front(), ui.clone()) else { return Err("this is not the server".into()) };
-    server::switch_ports(&f.lan, &f.open, &f.ports, on, lan_ips, &server::others(CAN, ui.key.is_some()), move |s| meet(&u, s))
+    server::switch_ports(&f.lan, &f.open, &f.ports, way, lan_ips, &server::others(CAN, ui.key.is_some()), move |s| meet(&u, s))
 }
 
 /// What our page on a port says, also one from before it knew /api/open.
@@ -463,19 +465,21 @@ fn answer(ui: &Arc<Ui>, method: &str, path: &str, body: &[u8]) -> Option<Result<
         })),
         ("POST", "/api/lan") => done(sent().and_then(|b| {
             let on = b.get("on").is_some_and(J::is_true);
+            let way = server::Way::asked(&b, ui.front().map_or(ui.engine[0], |f| f.ports[0]))?;
             // here it is about this program, not about a model, and like all that was typed after `serve` it is not kept
-            if ui.served() { return switch_lan(ui, on); }
+            if ui.served() { return switch_lan(ui, on.then_some(way)); }
             let f = ui.found(&b)?;
+            if on { way.addresses(lan_ips())?; }
             let s = J::parse(&watch::state(ui)).unwrap_or(J::Null);
             // a running model is switched at once; what is saved counts for the next start. It is always asked, whatever this page
             // last heard from it: a port must never stay open behind a page that says "Off".
             match s.get("engine").and_then(J::str) {
                 Some("loading") => return Err("Wait for the model to finish loading.".into()),
                 Some("ready") if !s.get("own").is_some_and(J::is_true) => return Err("This model was started by another program.".into()),
-                Some("ready") => watch::set_lan(ui, on)?,
+                Some("ready") => watch::set_lan(ui, on.then_some(way))?,
                 _ => {}
             }
-            settings::set_lan(&ui.root, f.key(), on)
+            settings::set_lan(&ui.root, f.key(), on, way)
         })),
         _ => return None,
     })

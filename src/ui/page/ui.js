@@ -315,6 +315,13 @@ function drawAgents(s) {
   put($("queue"), `${busy} of ${s.slots} at work${s.speed > 0 ? `, ${speed(s.speed)} tokens/s in all` : ""}${s.queued ? `, ${s.queued} in line` : ""}`);
 }
 /// Everything below the speeds: agents, graphs, what limits, the PC, the model and the graphics memory.
+/// A bar in parts, and below it what they are: [name, words, how much]. What is less than `least` is not shown.
+function division(id, parts, least, say) {
+  const there = parts.filter(x => x[2] >= least);
+  show($(id), there.length > 0);
+  keep($(id), parts, x => el("i", "part-" + x[0]), (e, x) => { e.style.flexGrow = x[2]; show(e, x[2] >= least); });
+  keep($(id + "-parts"), there, x => el("li", "", el("i", "part-" + x[0]), el("span"), el("span", "dim")), (e, x) => { put(e.children[1], x[1]); put(e.children[2], say(x[2])); });
+}
 function drawDetails(s) {
   const live = s.engine === "ready", p = s.pc, busy = s.doing !== "idle";
   show($("agents-panel"), live && s.slots > 1);
@@ -349,11 +356,16 @@ function drawDetails(s) {
   const v = s.vram;
   show($("vram-panel"), !!v);
   if (v) {
-    const parts = [["model", "model", v.model], ["experts", s.experts ? "experts and chat" : v.model ? "chat" : "Pyroclast", v.own - v.model], ["other", v.own > 0 ? "other programs" : "in use", v.other], ["free", "free", v.free]];
-    keep($("vram"), parts, x => el("i", "part-" + x[0]), (e, x) => { e.style.flexGrow = x[2]; show(e, x[2] >= .05); });
-    keep($("vram-parts"), parts.filter(x => x[2] >= .05), x => el("li", "", el("i", "part-" + x[0]), el("span"), el("span", "dim")), (e, x) => { put(e.children[1], x[1]); put(e.children[2], `${x[2].toFixed(1)} GiB`); });
+    division("vram", [["model", "model", v.model], ["experts", s.experts ? "experts and chat" : v.model ? "chat" : "Pyroclast", v.own - v.model], ["other", v.own > 0 ? "other programs" : "in use", v.other], ["free", "free", v.free]], .05, x => `${x.toFixed(1)} GiB`);
     put($("vram-note"), `${Math.round(v.all)} GiB`);
   }
+  const kept = live && s.storage || [], [whole, ...parts] = live && s.token_time || [0];
+  show($("storage-panel"), kept.some(x => x > 0));
+  division("storage", [["model", "graphics memory", kept[0]], ["ram", "RAM", kept[1]], ["ssd", "SSD", kept[2]]].filter(x => x[2]), 1, size);
+  put($("storage-note"), size(kept.reduce((a, b) => a + b, 0)));
+  show($("token-time-panel"), whole > 0);
+  division("token-time", [["gpu", "graphics card", parts[0]], ["ram", "experts in RAM (processor)", parts[1]], ["ssd", "waiting for the SSD", parts[2]], ["between", "choosing and guessing", parts[3]]].filter(x => x[2]), .005, x => `${x.toFixed(2)} ms`);
+  put($("token-time-note"), `${whole.toFixed(2)} ms`);
   show($("facts-panel"), s.facts.length > 0);
   if ($("facts").dataset.key !== s.facts.join()) { $("facts").dataset.key = s.facts.join(); $("facts").replaceChildren(...s.facts.map(f => el("li", "", f))); }
 }
@@ -431,42 +443,45 @@ function draw() {
 
   drawDetails(s);
 }
-/// Where other programs reach the model, and the switch for other devices.
+/// Where other programs reach the model, and the switch for other devices. With `serve --ui` the page and the API have one address, and the
+/// switch is about both, whether a model runs or not.
 function drawConnect(s) {
-  const m = modelOf(s), can = m && m.ok && !foreign();
+  const m = modelOf(s), can = s.served || m && m.ok && !foreign(), live = s.engine === "ready", loading = s.engine === "loading";
   const ips = network && Array.isArray(network.ips) ? network.ips : [];
-  const live = s.engine === "ready";
-  const loading = s.engine === "loading";
-  const on = live || s.served ? !!s.lan : !!(m && m.chosen.lan === "on");
+  const told = live || s.served; // the server says how it is; else what is saved for the model counts
+  const chosen = m ? m.chosen : {}, on = told ? !!s.lan : chosen.lan === "on";
+  const bind = told ? s.lan_bind : chosen["lan-bind"] || "0.0.0.0", port = told ? s.lan_port : +chosen["lan-port"] || s.port;
+  const canSwitch = !!can && (told ? !!s.lan_control && (!s.served || atHome) : !loading);
   $("lan-panel").classList.toggle("live", on);
   put($("lan-state"), on ? "On" : "Off");
+  drawWay(m, ips, bind, port, canSwitch, on);
   put($("api-about"), s.login ? "OpenAI-compatible API. Programs need the key that you logged in with." : "OpenAI-compatible API. No API key needed.");
-  if (s.served) return drawServed(s, ips);
-  showAddresses(on ? ips.map(ip => `http://${ip}:${s.port}/v1`) : [`http://127.0.0.1:${s.port}/v1`]);
-  if (!can) {
-    $("lan-toggle").disabled = true;
-    $("lan-toggle").className = "main small";
-    put($("lan-toggle"), "Enable LAN access");
-    put($("lan-note"), foreign() ? "This model was started in another way." : "Choose a model first.");
-    return;
-  }
-  const canSwitch = live ? !!s.lan_control : !loading && !!can;
+  showAddresses(s.served && !s.lan_control ? [`${location.origin}/v1`] : on ? (bind === "0.0.0.0" ? ips : [bind]).map(ip => `http://${ip}:${port}/v1`) : [`http://127.0.0.1:${s.port}/v1`]);
+  const off = on && can;
   $("lan-toggle").disabled = !canSwitch;
-  $("lan-toggle").className = on ? "small" : "main small";
-  put($("lan-toggle"), on ? "Disable LAN access" : "Enable LAN access");
-  put($("lan-note"), loading ? "Wait for the model to finish loading." : live && !s.lan_control ? "Started with --bind, which decides this." : on && live && !ips.length ? "This PC has no network address." : on ? "Other devices on your network can use the model." : live ? "Only this PC can use the model." : "Applied the next time the model starts.");
-}
-/// With `serve --ui` the page and the API have one address, and the switch is about both, whether a model runs or not.
-function drawServed(s, ips) {
-  const on = s.lan;
-  showAddresses(!s.lan_control ? [`${location.origin}/v1`] : on && ips.length ? ips.map(ip => `http://${ip}:${s.port}/v1`) : [`http://127.0.0.1:${s.port}/v1`]);
-  $("lan-toggle").disabled = !s.lan_control || !atHome;
-  $("lan-toggle").className = on ? "small" : "main small";
-  put($("lan-toggle"), on ? "Disable LAN access" : "Enable LAN access");
-  put($("lan-note"), !s.lan_control ? "Started with --bind, which decides this." : !atHome ? "Only the PC that Pyroclast runs on can switch this." : on ? "Until Pyroclast ends. To have it on from the start: --lan on" : "Only this PC can use the model and this page.");
-  put($("lan-about"), s.login ? "With LAN access, every device in your network can use the model and this page if it knows the key. Nothing is encrypted. Your firewall may ask once whether to allow it."
+  $("lan-toggle").className = off ? "small" : "main small";
+  put($("lan-toggle"), off ? "Disable LAN access" : "Enable LAN access");
+  put($("lan-note"), !can ? (foreign() ? "This model was started in another way." : "Choose a model first.") : told && !s.lan_control ? "Started with --bind, which decides this."
+    : s.served ? (!atHome ? "Only the PC that Pyroclast runs on can switch this." : on ? "Until Pyroclast ends. To have it on from the start: --lan on" : "Only this PC can use the model and this page.")
+    : loading ? "Wait for the model to finish loading." : on && live && !ips.length ? "This PC has no network address." : on ? "Other devices on your network can use the model." : live ? "Only this PC can use the model." : "Applied the next time the model starts.");
+  if (s.served) put($("lan-about"), s.login ? "With LAN access, every device in your network can use the model and this page if it knows the key. Nothing is encrypted. Your firewall may ask once whether to allow it."
     : "With LAN access, every device in your network can use the model and this page, without password or encryption: it can also delete models and read your chats. To ask for a key first, start Pyroclast with --api-key. Your firewall may ask once whether to allow it.");
 }
+/// The address and the port for other devices. What is being chosen stays there until it is applied, or until another model is shown.
+let choosing = null;
+function drawWay(m, ips, bind, port, can, on) {
+  const at = $("lan-bind"), list = ["0.0.0.0", ...ips], mine = choosing === (m ? m.id : "");
+  if (at.dataset.key !== list.join("|")) {
+    const had = at.value;
+    at.dataset.key = list.join("|");
+    at.replaceChildren(...list.map(ip => { const o = el("option", "", ip === "0.0.0.0" ? "all of this PC's" : ip); o.value = ip; return o; }));
+    if (mine && list.includes(had)) at.value = had;
+  }
+  if (!mine) { choosing = null; at.value = list.includes(bind) ? bind : "0.0.0.0"; $("lan-port").value = port; }
+  at.disabled = $("lan-port").disabled = !can;
+  show($("lan-apply"), mine && can && on);
+}
+$("lan-bind").onchange = $("lan-port").oninput = () => { const m = modelOf(state); choosing = m ? m.id : ""; drawConnect(state); };
 function showAddresses(urls) {
   const at = $("lan-address-list"), key = urls.join("|");
   if (at.dataset.key === key) return;
@@ -488,16 +503,21 @@ function showAddresses(urls) {
     return el("li", "", el("code", "", url), copy);
   }));
 }
-$("lan-toggle").onclick = () => act($("lan-toggle"), async () => {
+async function switchLan(on) {
   const m = modelOf(state);
   if (!m && !state.served) return;
-  const on = $("lan-panel").classList.contains("live");
-  await post("/api/lan", { id: m && m.id, on: !on });
+  await post("/api/lan", { id: m && m.id, on, bind: $("lan-bind").value, port: Number($("lan-port").value) });
+  choosing = null;
   await loadNetwork();
   await loadModels();
   await look();
-  toast(!on ? "LAN access enabled" : "LAN access disabled");
+}
+$("lan-toggle").onclick = () => act($("lan-toggle"), async () => {
+  const on = !$("lan-panel").classList.contains("live");
+  await switchLan(on);
+  toast(on ? "LAN access enabled" : "LAN access disabled");
 });
+$("lan-apply").onclick = () => act($("lan-apply"), async () => { await switchLan(true); toast("Address and port changed"); });
 $("logout").onclick = () => act($("logout"), async () => { await post("/api/logout"); location.reload(); });
 $("stop").onclick = () => act($("stop"), () => post("/api/stop"));
 $("away").onclick = () => act($("away"), () => post("/api/stop"));

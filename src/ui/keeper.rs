@@ -109,7 +109,7 @@ fn start(ui: &Ui, what: Start, note: String, child: &mut Option<Child>, told: &m
     let other = std::env::var("PYROCLAST_UI_ENGINE").unwrap_or_default();
     let mut c = if other.is_empty() { Command::new(std::env::current_exe().map_err(|e| e.to_string())?) } else { let mut w = other.split('|'); let mut c = Command::new(w.next().unwrap_or_default()); c.args(w); c };
     let mut chosen = settings::load(&ui.root, &what.key);
-    if ui.served() { chosen.retain(|c| c.0 != "lan"); c.env(crate::server::BEHIND, "1"); } // the network is our business then
+    if ui.served() { chosen.retain(|c| !settings::LAN.contains(&c.0.as_str())); c.env(crate::server::BEHIND, "1"); } // the network is our business then
     if let Some(k) = &ui.key { c.env("PYROCLAST_API_KEY", k.text()); } // not among the options, which every user of this PC can see
     let args = arguments(&ui.typed, &what, &chosen);
     // the other parts of a split model may lie in any folder of the page, unless it was said where

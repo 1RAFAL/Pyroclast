@@ -17,12 +17,25 @@ On this page you get models, start and stop them, change their settings, chat, a
 
 | | |
 | --- | --- |
-| **Status** | reading and writing speed, how far a long prompt is, graphs of the last minute, every agent, what limits the speed right now, how busy the PC is and what fills the graphics memory. If a model does not start, it says why |
+| **Status** | reading and writing speed, how far a long prompt is, graphs of the last minute, every agent, what limits the speed right now, how busy the PC is, what fills the graphics memory, [where the weights are and where the time goes](#weights-and-time). If a model does not start, it says why |
 | **Chat** | a chat with a model, which can [look things up on the internet](#looking-things-up-on-the-internet) if you let it. If none runs, the first message starts the one that is chosen below it |
 | **Models** | the GGUF files in the folder `models` and in one more that you can name. Each says whether Pyroclast can run it, and if not, why. They can be [deleted](#delete-a-model) here too |
 | **Get models** | a search on Hugging Face for the models and their finetunes, and a list of those that were tested. It says whether a file can run and fits your PC |
 | **Settings** | how a model starts: longest chat, graphics memory left for other programs, agents at once and 16 more (fewer for Muse Glimmer), each one explained. [More](#settings) |
 | **Setup** | three steps for a first start (your PC, a model, start it), and a check of the graphics card, driver, HIP library, processor, RAM and room for models. It opens by itself as long as there is no model. [opencode](#opencode) is connected here too, and other programs find their address here |
+
+### Weights and time
+
+Two bars on the Status page, from `/stats`:
+
+- **Model weights** (`storage`: bytes in graphics memory, RAM and on the SSD). Every weight counts once, where it is used: an expert on the card that also has a copy in RAM counts for the card.
+- **Time per generated token** (`token_time`, in ms: all of it, then the four parts). The whole is the time of the last answer without its prompt, divided by its tokens. The parts are measured, on one clock, by what Pyroclast waits for:
+  - **GPU:** only the card works.
+  - **Experts in RAM (CPU):** the processor reads and calculates those that are not on the card. The card works on its own meanwhile.
+  - **Waiting for SSD:** experts that are neither on the card nor in RAM.
+  - **Sampling, guessing:** from the last layer with experts of one pass to the first of the next.
+
+  What is missing to the whole is the start and the end of the answer. Models without experts (Muse Glimmer, Gemma 4 31B) show the whole only. With several agents it is the time per token of all of them together.
 
 ### Chat
 
@@ -90,7 +103,7 @@ pyroclast serve --model qwen4-4bit --bind 192.168.1.5 --port 8080 --ui --api-key
 
 - **With `--bind` or `--lan on`, everybody who reaches the address can do all that the page can:** start and stop models, delete them, download others, change settings and read the chats that are kept on this PC. So give it
   [a key](#a-key-for-page-and-api), or do that only in a network where you trust everybody. Web pages from elsewhere are still refused. Without both only this PC gets in.
-- **The switch LAN access** on the Status page opens and closes the page and the API together, until Pyroclast ends; to have it on from the start, add `--lan on`. Only the PC that Pyroclast runs on can switch it.
+- **The switch LAN access** on the Setup page opens and closes the page and the API together, until Pyroclast ends; to have it on from the start, add `--lan on`. Only the PC that Pyroclast runs on can switch it.
 - **The page stays** when you change the model, stop it, or when it ends with an error, and so does the address for your programs. Requests that come while a model loads wait for it. Without a model the API answers with code 503.
   A model that has ended with an error is not started again by itself: the page says why and has a button for it.
 - **What you type counts for the model you name:** it starts with exactly these options. If you start it again on the page, the [settings](#settings) you have chosen there come on top, and count more where both say something.
@@ -244,6 +257,8 @@ For `pyroclast serve`, `chat` and the other commands. Most of them are also on t
 | `--temp`, `--top-p` | what suits the model | temperature and top-p for requests that name none. [More](#how-words-are-chosen) |
 | `--parts` | none | another folder in which parts of a split model may lie, for example on another drive; several as in `PATH`. The page looks in all its folders by itself |
 | `--lan` | off | `on`: other devices in this PC's network can use the model too, **without encryption, and without password unless you set `--api-key`**. The Setup page switches it while the model runs. While it is off, Pyroclast does not listen on the network at all |
+| `--lan-bind` | 0.0.0.0 | with `--lan on`: the address of this PC through which other devices reach it. `0.0.0.0`: all of them. The Setup page has a list |
+| `--lan-port` | first of `--port` | with `--lan on`: the port for other devices. For this PC those of `--port` stay |
 | `--progress` | 0 (off) | print a line in the terminal every so many seconds while a prompt is read and while an answer is written: the speed since the last line and the average. With `--slots`, the lines of an answer carry its slot, and reading is not shown |
 | `--ui` | off | `serve` only: also serves [the page](#page-and-api-on-one-address), on the same address and port |
 | `--api-key` | none | `serve` only: the API answers only programs that send this key, and the page of `--ui` [asks for it](#a-key-for-page-and-api) first. Without it nobody is asked. The variable `PYROCLAST_API_KEY` does the same |

@@ -97,6 +97,7 @@ pub struct Model {
     pub ctx: usize,
     pub vram: usize,
 }
+impl Model { pub fn ssd_bytes(&self) -> usize { self.rows.bytes() } }
 unsafe impl Send for Model {}
 unsafe impl Sync for Model {}
 

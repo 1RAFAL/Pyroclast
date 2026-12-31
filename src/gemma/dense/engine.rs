@@ -1069,6 +1069,7 @@ impl crate::run::Engine for Engine {
     fn pcie(&self) -> f64 { 0.0 }
     fn max_ctx(&self) -> usize { self.ctx }
     fn vram_bytes(&self) -> usize { self.own }
+    fn model_storage(&self) -> [usize; 3] { [self.m.vram + self.draft.as_ref().map_or(0, |d| d.vram), 0, 0] }
     fn vram_experts(&self) -> usize { 0 }
     fn all_experts(&self) -> usize { 0 }
     fn lookups(&self) -> usize { 0 }
