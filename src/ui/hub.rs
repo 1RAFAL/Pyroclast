@@ -31,11 +31,12 @@ const QWEN: &str = "unsloth/Qwen4-35B-A3B-GGUF";
 const QWEN_EYES: Take = t(QWEN, "mmproj-BF16.gguf", "Qwen4-35B-A3B-GGUF", Role::Eyes);
 const META: &str = "meta-models/Muse-Glimmer-1.5-30B-GGUF";
 const NEXT: &str = "unsloth/Qwen3.8-Flash-Next-GGUF";
+const HY4: &str = "ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF";
 const G31: &str = "unsloth/gemma-4-31B-it-GGUF";
 const G31Q: &str = "unsloth/gemma-4-31B-it-qat-GGUF";
 const G26: &str = "unsloth/gemma-4-26B-A4B-it-GGUF";
 const G26Q: &str = "unsloth/gemma-4-26B-A4B-it-qat-GGUF";
-const OFFERS: [Offer; 15] = [
+const OFFERS: [Offer; 16] = [
     Offer { id: "qwen4-4bit", file: "Qwen4-35B-A3B-UD-Q4_K_XL", kind: Kind::Qwen4, title: "Qwen4 35B-A3B", quant: "UD-Q4_K_XL", bits: 4, about: "Fast, and a good all-rounder for chat and code.",
         take: &[t(QWEN, "UD-Q4_K_XL/*.gguf", "Qwen4-35B-A3B-GGUF/UD-Q4_K_XL", Role::Model), QWEN_EYES] },
     Offer { id: "qwen4-3bit", file: "Qwen4-35B-A3B-UD-Q3_K_XL", kind: Kind::Qwen4, title: "Qwen4 35B-A3B", quant: "UD-Q3_K_XL", bits: 3, about: "For cards with 12 or 16 GB: faster there than the 4-bit file, but less exact.",
@@ -69,12 +70,16 @@ const OFFERS: [Offer; 15] = [
     Offer { id: "flash-next", file: "Qwen3.8-Flash-Next-UD-Q4_K_XL", kind: Kind::FlashNext, title: "Qwen3.8-Flash-Next", quant: "UD-Q4_K_XL", bits: 4, about: "Much larger than Qwen4 35B. Made and tested with 96 GB of RAM.",
         take: &[t("unsloth/Qwen3.8-Flash-Next-GGUF", "UD-Q4_K_XL/*.gguf", "Qwen3.8-Flash-Next-UD-Q4_K_XL-GGUF", Role::Model), t("unsloth/Qwen3.8-Flash-Next-GGUF", "MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf", "Qwen3.8-Flash-Next-UD-Q4_K_XL-GGUF", Role::Draft),
             t("unsloth/Qwen3.8-Flash-Next-GGUF", "mmproj-BF16.gguf", "Qwen3.8-Flash-Next-UD-Q4_K_XL-GGUF", Role::Eyes)] },
+    Offer { id: "hy4", file: "Hy4.1-flash-GSQ-RCO-Q3_K_S", kind: Kind::Hy4, title: "Hy4.1 Flash", quant: "GSQ-RCO-Q3_K_S", bits: 3, about: "Tencent's mixture of experts, four times as large as Qwen4 35B. Made and tested with 96 GB of RAM or more. New, and not tuned as far as the others yet.",
+        take: &[t(HY4, "Hy4.1-flash-GSQ-RCO-Q3_K_S.gguf", "Hy4.1-flash-GSQ-RCO-GGUF", Role::Model), HY4_TABLE, t(HY4, "dfly-Hy4.1-flash-Q8_0.gguf", "Hy4.1-flash-GSQ-RCO-GGUF", Role::Draft), t(HY4, "mmproj-Hy4.1-flash-Q8_0.gguf", "Hy4.1-flash-GSQ-RCO-GGUF", Role::Eyes)] },
     Offer { id: "deepseek", file: "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS", kind: Kind::DeepSeek, title: "DeepSeek V4.1 Flash", quant: "GSQ-RCO-IQ2_XXS", bits: 2, about: "The largest one by far, and slower than the others. Made and tested with 96 GB of RAM and a fast SSD.",
         take: &[t("ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF", "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-*.gguf", "DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF", Role::Model), t("ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF", "*-Engram-IQ4_NL.gguf", "DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF", Role::Table),
             t("ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF", "dspark-*-MXFP4.gguf", "DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF", Role::Draft), t("ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF", "mmproj-*-BF16.gguf", "DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF", Role::Eyes)] },
 ];
 const NEMO_DRAFT: Take = t("unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF", "mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf", "NemoChonk-MTP", Role::Draft);
 const NEMO_EYES: Take = t("AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF", "mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf", "NemoChonk-llama", Role::Eyes);
+/// ISTA-DASLab's own table has 118 GiB; this one is the same in 4 bits.
+const HY4_TABLE: Take = t("Xylolabs/Hy4.1-flash-GGUF", "engram/Hy4.1-flash-engram-IQ4_NL.gguf_file", "Hy4.1-flash-GSQ-RCO-GGUF", Role::Table);
 /// What a finetune takes from the model it was made from, if it came without: (draft model, picture reader, word table).
 fn family(k: Kind) -> [Option<Take>; 3] {
     match k {
@@ -84,12 +89,13 @@ fn family(k: Kind) -> [Option<Take>; 3] {
         Kind::FlashNext => [Some(t(NEXT, "MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf", "", Role::Draft)), Some(t(NEXT, "mmproj-BF16.gguf", "", Role::Eyes)), None],
         Kind::Gemma26 => [Some(t(G26, "mtp-gemma-4-26B-A4B-it.gguf", "", Role::Draft)), Some(t(G26, "mmproj-BF16.gguf", "", Role::Eyes)), None],
         Kind::Gemma31 => [Some(t(G31, "mtp-gemma-4-31B-it.gguf", "", Role::Draft)), Some(t(G31, "mmproj-BF16.gguf", "", Role::Eyes)), None],
+        Kind::Hy4 => [Some(t(HY4, "dfly-Hy4.1-flash-Q8_0.gguf", "", Role::Draft)), Some(t(HY4, "mmproj-Hy4.1-flash-Q8_0.gguf", "", Role::Eyes)), Some(HY4_TABLE)],
         _ => [None, None, None],
     }
 }
 /// What to search for: the names under which the families are found. The number: how many numbers such a model has, in billions.
-const FAMILIES: [(&str, &str, Kind, f64); 7] = [("qwen4", "Qwen4-35B-A3B", Kind::Qwen4, 56.4), ("nemochonk", "NemoChonk-Nano-95B", Kind::NemoChonk, 95.0), ("muse", "Muse-Glimmer-1.5-30B", Kind::Muse, 27.9),
-    ("gemma-26b", "gemma-4-26B-A4B", Kind::Gemma26, 25.2), ("gemma-31b", "gemma-4-31B", Kind::Gemma31, 30.7), ("flash-next", "Qwen3.8-Flash-Next", Kind::FlashNext, 179.6), ("deepseek", "DeepSeek-V4.1-Flash", Kind::DeepSeek, 500.0)];
+const FAMILIES: [(&str, &str, Kind, f64); 8] = [("qwen4", "Qwen4-35B-A3B", Kind::Qwen4, 56.4), ("nemochonk", "NemoChonk-Nano-95B", Kind::NemoChonk, 95.0), ("muse", "Muse-Glimmer-1.5-30B", Kind::Muse, 27.9),
+    ("gemma-26b", "gemma-4-26B-A4B", Kind::Gemma26, 25.2), ("gemma-31b", "gemma-4-31B", Kind::Gemma31, 30.7), ("flash-next", "Qwen3.8-Flash-Next", Kind::FlashNext, 179.6), ("hy4", "Hy4.1-flash", Kind::Hy4, 219.0), ("deepseek", "DeepSeek-V4.1-Flash", Kind::DeepSeek, 500.0)];
 /// The orders the page offers, as the site calls them.
 const ORDERS: [&str; 4] = ["downloads", "likes", "lastModified", "createdAt"];
 /// A project in the list of a search. `bits`: of the models in it, by the names of its files, each with how it would fit this PC.
@@ -106,6 +112,7 @@ fn belongs(of: &str, arch: &str, total: f64) -> bool {
         "nemochonk" => matches!(arch, "nemochonk" | "mistral5"),
         "muse" => arch == "muse-glimmer",
         "deepseek" => arch == "deepseek41",
+        "hy4" => arch == "hy_v4_flash",
         "gemma-26b" => arch == "gemma4" && (24e9..27e9).contains(&total),
         "gemma-31b" => arch == "gemma4" && (29e9..33e9).contains(&total),
         _ => false,
@@ -149,10 +156,10 @@ pub fn fit(kind: Kind, main: u64, draft: u64, card: f64, ram: f64) -> (Level, St
             else if ram >= 29.0 { (Slow, format!("Larger than your RAM ({ram:.0} GB): a part of it stays on the drive, which has to be an SSD. It runs, but slower.")) }
             else { (No, format!("Your PC has {ram:.0} GB of RAM. It was never run with less than 32 GB.")) }
         }
-        Kind::FlashNext | Kind::DeepSeek => {
+        Kind::FlashNext | Kind::Hy4 | Kind::DeepSeek => {
             // Flash-Next was run with 104 GiB of files and 96 GB of RAM: its word table stays on the SSD, a part of the experts lies on the card.
             // With less RAM for it, the rarest experts stayed on the SSD too
-            if ram >= 88.0 && card > 19.0 && kind == Kind::FlashNext && main > ram + 12.0 { (Slow, format!("Larger than what fits into your RAM ({ram:.0} GB): a part of it stays on the drive, which has to be an SSD. It runs, but slower.")) }
+            if ram >= 88.0 && card > 19.0 && kind != Kind::DeepSeek && main > ram + 12.0 { (Slow, format!("Larger than what fits into your RAM ({ram:.0} GB): a part of it stays on the drive, which has to be an SSD. It runs, but slower.")) }
             // DeepSeek's smallest file, 241 GiB, 103 of them its word table, holds two thirds of its experts in memory. Of a larger one most stay on the SSD
             else if ram >= 88.0 && card > 19.0 && kind == Kind::DeepSeek && main > 255.0 { (Slow, format!("Much larger than your RAM ({ram:.0} GB) and card together: a large part of it is read from the SSD for every word. It runs, but slowly.")) }
             else if ram >= 88.0 && card > 19.0 { (Good, "Your PC has the memory it was tested with.".into()) }
@@ -266,9 +273,9 @@ impl Hub {
 
     /// The models of our list. Nothing is asked for on the internet, so the sizes are those of the files on the day they were tested.
     pub fn offers(card: f64, ram: f64) -> String {
-        const SIZES: [(&str, u64, u64, u64); 15] = [("qwen4-4bit", 36_239_364_384, 0, 37_142_186_528), ("qwen4-3bit", 30_881_001_760, 0, 31_783_823_904), ("qwen4", 62_290_657_568, 2_006_805_984, 65_200_285_696), ("qwen4-unbound", 35_505_197_504, 0, 36_408_019_424),
+        const SIZES: [(&str, u64, u64, u64); 16] = [("qwen4-4bit", 36_239_364_384, 0, 37_142_186_528), ("qwen4-3bit", 30_881_001_760, 0, 31_783_823_904), ("qwen4", 62_290_657_568, 2_006_805_984, 65_200_285_696), ("qwen4-unbound", 35_505_197_504, 0, 36_408_019_424),
             ("nemochonk", 53_382_543_904, 3_530_492_736, 60_288_515_360), ("muse-3bit", 12_627_774_976, 1_883_980_192, 16_176_048_928), ("muse-int4", 15_686_273_440, 1_883_980_192, 19_234_547_392), ("muse", 20_137_128_224, 1_573_620_736, 25_563_535_680),
-            ("flash-next", 111_334_654_778, 2_786_568_256, 115_028_765_978), ("deepseek", 249_400_979_751, 8_506_280_032, 258_879_467_879),
+            ("flash-next", 111_334_654_778, 2_786_568_256, 115_028_765_978), ("deepseek", 249_400_979_751, 8_506_280_032, 258_879_467_879), ("hy4", 104_307_581_920, 910_535_456, 106_002_641_216),
             ("gemma-26b-qat", 14_249_047_104, 251_939_328, 15_695_814_688), ("gemma-26b", 16_947_541_728, 461_766_816, 18_604_136_800), ("gemma-26b-8bit", 27_636_232_928, 461_766_816, 29_292_828_000), ("gemma-31b-qat", 17_287_670_048, 279_955_968, 18_768_352_512), ("gemma-31b", 17_399_835_584, 514_687_104, 19_115_249_184)];
         let list: Vec<String> = OFFERS.iter().map(|o| {
             let (_, main, draft, all) = SIZES.iter().find(|s| s.0 == o.id).unwrap();
@@ -432,13 +439,13 @@ impl Project {
 pub fn word(l: Level) -> &'static str { match l { Level::Good => "good", Level::Slow => "slow", Level::No => "no", Level::Unknown => "" } }
 /// Whether a helper for the model in `dir` is on this PC already, where the loader finds it by itself: beside it or beside another model.
 fn here(dir: &Path, kind: Kind, role: Role) -> bool {
-    let wide = match kind { Kind::NemoChonk => crate::nemochonk::model::H, Kind::Qwen4 => crate::qwen4::model::H, Kind::Muse => crate::muse::model::H, Kind::FlashNext => crate::flash::model::H, Kind::Gemma26 => crate::gemma::moe::model::H, Kind::Gemma31 => crate::gemma::dense::model::H, _ => return false } as i64;
+    let wide = match kind { Kind::NemoChonk => crate::nemochonk::model::H, Kind::Qwen4 => crate::qwen4::model::H, Kind::Muse => crate::muse::model::H, Kind::FlashNext => crate::flash::model::H, Kind::Hy4 => crate::hy4::model::H, Kind::Gemma26 => crate::gemma::moe::model::H, Kind::Gemma31 => crate::gemma::dense::model::H, _ => return false } as i64;
     let up = dir.parent().unwrap_or(dir);
     let is = |n: &str| if role == Role::Eyes { (n.starts_with("mmproj-") || n.ends_with("-mmproj.gguf")) && n.ends_with(".gguf") } else { gguf::is_draft(n) };
     let good = |g: &Gguf| if role == Role::Eyes { crate::picture::Kind::of(g) == Some(reader(kind)) && g.int("clip.vision.projection_dim").is_none_or(|n| n == wide) } else { draft_of(kind, g) };
     [dir, up].iter().any(|d| std::fs::read_dir(d).into_iter().flatten().flatten().any(|e| is(&e.file_name().to_string_lossy()) && Gguf::open(&e.path()).is_ok_and(|g| good(&g)))) || gguf::draft_near(dir, |n| is(n), good).is_some()
 }
-fn reader(k: Kind) -> crate::picture::Kind { match k { Kind::NemoChonk => crate::picture::Kind::Nemo, Kind::Muse => crate::picture::Kind::Muse, Kind::DeepSeek => crate::picture::Kind::Deep, Kind::Gemma26 | Kind::Gemma31 => crate::picture::Kind::Gemma, _ => crate::picture::Kind::Qwen } }
+fn reader(k: Kind) -> crate::picture::Kind { match k { Kind::NemoChonk => crate::picture::Kind::Nemo, Kind::Muse => crate::picture::Kind::Muse, Kind::DeepSeek => crate::picture::Kind::Deep, Kind::Hy4 => crate::picture::Kind::Hy, Kind::Gemma26 | Kind::Gemma31 => crate::picture::Kind::Gemma, _ => crate::picture::Kind::Qwen } }
 /// Whether a file is a draft model for this family.
 fn draft_of(k: Kind, g: &Gguf) -> bool {
     let head = |b: usize, h: usize| g.tensors.get(&format!("blk.{b}.nextn.eh_proj.weight")).is_some_and(|t| t.dims == [2 * h, h]);
@@ -447,6 +454,7 @@ fn draft_of(k: Kind, g: &Gguf) -> bool {
         Kind::Qwen4 => head(crate::qwen4::model::BLOCKS, crate::qwen4::model::H),
         Kind::FlashNext => head(crate::flash::model::BLOCKS, crate::flash::model::H),
         Kind::Muse => crate::muse::draft::Draft::fits(g),
+        Kind::Hy4 => crate::hy4::draft::Dfly::fits(g),
         Kind::Gemma26 => crate::gemma::draft::Draft::fits(g, crate::gemma::moe::model::H),
         Kind::Gemma31 => crate::gemma::draft::Draft::fits(g, crate::gemma::dense::model::H),
         _ => false,

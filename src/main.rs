@@ -127,7 +127,7 @@ fn model_dir(a: &Args) -> Result<PathBuf, String> {
         "gemma-26b-8bit" => ("gemma-4-26B-A4B-it-GGUF", "gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf"),
         "gemma-31b-qat" => ("gemma-4-31B-it-qat-GGUF", "gemma-4-31B-it-qat-UD-Q4_K_XL.gguf"),
         "gemma-31b" => ("gemma-4-31B-it-GGUF", "gemma-4-31B-it-Q4_K_S.gguf"),
-        "hy4" => ("Hy4.1-flash", "Hy4.1-flash-Q4_K_M-00001-of-00002.gguf"),
+        "hy4" => ("Hy4.1-flash-GSQ-RCO-GGUF", "Hy4.1-flash-GSQ-RCO-Q3_K_S.gguf"),
         m => return gguf::folder_of_model(m.into()),
     };
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
