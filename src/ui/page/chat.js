@@ -621,9 +621,10 @@ async function answer() {
   if (growing) { growing.done = true; drawSaid(growing, performance.now()); }
   growing = a; follow = true;
   drawSaid(a, performance.now()); drawChatState(); saveChat(chat);
+  let model = ""; // the whole answer comes from one, whatever other programs ask for meanwhile
   /// One turn of the model; the calls it ends with.
   const turn = async () => {
-    const body = { stream: true, return_progress: true, messages: [...(sysParts.length ? [{ role: "system", content: sysParts.join("\n\n") }] : []), ...before.flatMap(forModel), ...(a.steps ? forModel(a) : [])] }, calls = [];
+    const body = { model, stream: true, return_progress: true, messages: [...(sysParts.length ? [{ role: "system", content: sysParts.join("\n\n") }] : []), ...before.flatMap(forModel), ...(a.steps ? forModel(a) : [])] }, calls = [];
     if (effort) body.reasoning_effort = effort;
     if (tuned.temperature !== "") body.temperature = Number(tuned.temperature);
     if (tuned.topP !== "") body.top_p = Number(tuned.topP);
@@ -691,6 +692,7 @@ async function answer() {
       a.starting = "";
       drawIf(a);
     }
+    model = state ? state.name : "";
     for (let done = 0, extra = 0; ;) {
       const calls = await turn();
       if (!calls.length) break;
