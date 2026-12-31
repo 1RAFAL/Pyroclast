@@ -16,6 +16,26 @@ DEV f32 act(f32 x) {                                       // clamped squared Re
 DEV f32 act(f32 x) { return x; }
 #endif
 
+// ================================================================ rows, one after the other
+// f(row, its blocks) for RW rows, which `load` fetches. AHEAD: a wave holds two rows; one is worked on, the next is on its way from memory.
+// They take turns in the same registers. `start` runs once the first ones are asked for.
+template <bool AHEAD, int RW, class Raw, class Load, class Start, class Do> DEV void by_rows(Load load, Start start, Do f) {
+    if constexpr (AHEAD) {
+        auto fetch = [&](int r, Raw& m) { load(r, m); __atomic_signal_fence(__ATOMIC_ACQ_REL); };   // for the compiler: loads above stay above
+        Raw ring[2];
+        fetch(0, ring[0]); fetch(1, ring[1]);
+        start();
+#pragma unroll 1
+        for (int r = 0; r < RW; r += 2)
+#pragma unroll
+            for (int i = 0; i < 2; ++i) { f(r + i, ring[i]); if (r + 2 < RW) fetch(r + i + 2, ring[i]); }
+    } else {
+        start();
+#pragma unroll 1
+        for (int r = 0; r < RW; ++r) { Raw m; load(r, m); f(r, m); }
+    }
+}
+
 // ================================================================ weight formats
 enum { Q8, MX4, F16P, BF16P, Q8T, MX4C, K6, K4T, K5T, K6T, NV4T, I3T, I4T, KR4, KR5, XR4, IQ8T, IQ4T, IQ4XT, K8T, K40T, BFW, RAW0, RAW1, RAW2, K51T, ANYT, ANYP, ANYC, RAW3, RAW4, RAW5, RAW6, RAW7, RAW8, RAW9, RAW10 }; // Q8T: Q8 stored in the tiles that `gemm` reads, see there; MX4C: MXFP4 by columns, NemoChonk's second expert matrix; K*, XR4, NV4T, IQ*: see below
 
