@@ -1,7 +1,7 @@
 // Watches the engine on our port, whoever started it: /health and /stats a few times per second while a
 // page is open, now and then otherwise. The last speeds of every model are kept in logs/speeds.json, what it has done so far in logs/history.json.
 use super::keeper::{self, Phase};
-use super::history::{Counted, History};
+use super::history::{self, Counted, History};
 use super::insight::{self, Facts, Log};
 use super::sensors::{self, Now, Sensors};
 use super::Ui;
@@ -81,7 +81,7 @@ fn kept(ui: &Ui, file: &str) -> Option<Vec<(String, J)>> {
     }
 }
 pub fn speeds(ui: &Ui) -> HashMap<String, Speeds> { kept(ui, SPEEDS).unwrap_or_default().iter().map(|(k, v)| (k.clone(), Speeds::from(v))).collect() }
-fn history(ui: &Ui, name: &str) -> History { kept(ui, HISTORY).unwrap_or_default().iter().find(|x| x.0 == name).map_or(History::default(), |x| History::from(&x.1)) }
+fn done_so_far(ui: &Ui, name: &str) -> History { kept(ui, HISTORY).unwrap_or_default().iter().find(|x| x.0 == name).map_or(History::default(), |x| History::from(&x.1)) }
 fn keep(ui: &Ui, file: &str, name: &str, json: &str) {
     let (Some(mut all), Ok(new)) = (kept(ui, file), J::parse(json)) else { return };
     if let Some(x) = all.iter_mut().find(|x| x.0 == name) { x.1 = new; } else { all.push((name.into(), new)); }
@@ -250,7 +250,7 @@ impl Seen {
     /// Another model: nothing of the one before holds any more.
     fn become_(&mut self, ui: &Ui, name: &str) {
         if self.name == name { return; }
-        *self = Seen { name: name.into(), last: speeds(ui).remove(name).unwrap_or_default(), history: history(ui, name), pc: std::mem::take(&mut self.pc), ..Seen::default() };
+        *self = Seen { name: name.into(), last: speeds(ui).remove(name).unwrap_or_default(), history: done_so_far(ui, name), pc: std::mem::take(&mut self.pc), ..Seen::default() };
     }
 }
 
@@ -354,7 +354,7 @@ pub fn state(ui: &Ui) -> String {
     // with `serve --ui` it is about our own address, whatever the engine does
     let (port, lan, control, way) = match ui.front() { Some(f) => (f.ports[0], f.open.load(SeqCst), f.lan.is_some(), f.lan.as_ref().map_or(Default::default(), |l| l.lock().unwrap().way)), None => (ui.engine[0], live && s.lan, live && s.lan_control, s.way) };
     let way = way.json(port);
-    let mut o = format!("{{\"ui\":\"pyroclast\",\"version\":{},\"port\":{port},\"served\":{},\"login\":{},\"lan\":{lan},\"lan_control\":{control},{way},\"engine\":\"{engine}\",\"own\":{},\"id\":{},\"name\":{},", q(crate::VERSION), ui.served(), ui.front().is_some_and(|f| f.login.is_some()), ours || s.theirs().is_some(), q(&id), q(&name));
+    let mut o = format!("{{\"ui\":\"pyroclast\",\"files\":\"{:x}\",\"version\":{},\"port\":{port},\"served\":{},\"login\":{},\"lan\":{lan},\"lan_control\":{control},{way},\"engine\":\"{engine}\",\"own\":{},\"id\":{},\"name\":{},", super::files(), q(crate::VERSION), ui.served(), ui.front().is_some_and(|f| f.login.is_some()), ours || s.theirs().is_some(), q(&id), q(&name));
     o += &format!("\"since\":{},\"stage\":{},\"why\":{},\"note\":{},\"log\":[{}],", if ours { secs(Some(own.since)) } else { "null".into() }, if engine == "loading" { q(stage) } else { "null".into() },
         q(if crashed { &own.why } else { "" }), q(if ours || crashed { &own.note } else { "" }), if crashed { lines(keeper::last_words(&ui.root)) } else { String::new() });
     o += &format!("\"engine_version\":{},\"pictures\":{},\"ctx\":{},\"fit\":{},\"experts\":{},", q(if live { &s.version } else { "" }), live && s.sees, if live { some(s.ctx) } else { "null".into() }, s.fit, s.experts);
@@ -367,7 +367,7 @@ pub fn state(ui: &Ui) -> String {
     let n = &s.pc.now;
     let whole = |x: Option<u32>| x.map_or("null".into(), |x| x.to_string());
     let part = |x: Option<f64>| x.map_or("null".into(), |x| format!("{x:.3}"));
-    o += &format!("\"pc\":{{\"load\":{},\"memory\":{},\"most\":{},\"clock\":{},\"power\":{},\"hot\":{},\"cpu\":{},\"own_cpu\":{}}},", whole(n.load), whole(n.memory), whole(n.most), whole(n.clock), whole(n.power), whole(n.hot), part(n.cpu), part(n.own_cpu));
+    o += &format!("\"pc\":{{\"load\":{},\"memory\":{},\"most\":{},\"clock\":{},\"power\":{},\"hot\":{},\"cpu\":{},\"own_cpu\":{},\"files\":{}}},", whole(n.load), whole(n.memory), whole(n.most), whole(n.clock), whole(n.power), whole(n.hot), part(n.cpu), part(n.own_cpu), n.files.map_or("null".into(), |f| format!("[{:.4},{:.4}]", f[0], f[1])));
     let up = (live || engine == "loading") && s.up;
     let seconds = s.from.filter(|_| up).and_then(|t| t.elapsed().ok()).map(|t| t.as_secs_f64());
     let prompts = s.prompts.0 + s.prompts.1;
@@ -382,7 +382,9 @@ pub fn state(ui: &Ui) -> String {
     let past: Vec<String> = s.past.iter().map(|p| format!("[{:.2},{},{},{}]", since(p.at), p.reads, one(p.read), one(p.write))).collect();
     let f = s.facts();
     let two = |v: Option<(String, String)>| v.map_or("null".into(), |v| format!("[{},{}]", q(&v.0), q(&v.1)));
-    o += &format!("\"history\":{},\"limit\":{},", s.history.page(), two(s.history.limit()));
+    // of the last answer while the model runs, else on average
+    let limit = s.token_time.filter(|_| live).map(|t| [t[1], t[2], t[3], t[4]]).or(s.history.parts()).map(history::limit);
+    o += &format!("\"history\":{},\"limit\":{},", s.history.page(), limit.map_or("null".into(), |l| format!("[{},{},{}]", l.0, q(l.1), q(&l.2))));
     o + &format!("\"clock\":{:.2},\"past\":[{}],\"alarm\":{},\"facts\":[{}]}}", since(Instant::now()), if live { past.join(",") } else { String::new() }, two(insight::alarm(&f).filter(|_| up)), if live { lines(insight::facts(&f)) } else { String::new() })
 }
 

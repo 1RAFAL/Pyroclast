@@ -71,9 +71,10 @@ pub struct Shared {
     memory: Mutex<prompt::Memory>,
     storage: Mutex<[usize; 3]>,
     time_per_token: Mutex<Option<[f64; 5]>>, // of the last answer, in ms: all of it, then `Stats::time`
-    /// Of all answers since the start: tokens, milliseconds, `Stats::time` in milliseconds, passes, experts looked up, those not on the card, and
-    /// bytes: read from RAM by the processor, sent to the card, and sent to the card for prompts. Then how many had been sent at the last look.
-    work: Mutex<([f64; 12], u64)>,
+    /// Of all answers since the start: tokens, milliseconds, `Stats::time` in milliseconds, passes, experts looked up, those not on the card;
+    /// bytes read from RAM by the processor, sent to the card while writing and for prompts, and come from the card while writing and for
+    /// prompts; and guesses. Then the bytes to and from the card at the last look.
+    work: Mutex<([f64; 15], [u64; 2])>,
     paths: Mutex<[f64; 2]>, // `Engine::paths`
     sees: AtomicBool, // there is a picture reader
     kind: AtomicUsize, // which of KINDS
@@ -99,12 +100,12 @@ impl Shared {
         // The parts are measured, not what is left of the whole: what they lack is the start and the end of the answer.
         let more = |a: u64, b: u64| a.saturating_sub(b) as f64;
         let part = |i: usize| more(after.time[i], before.time[i]) / 1e6;
-        let new = [tokens as f64, elapsed * 1000.0, part(0), part(1), part(2), part(3), more(after.passes, before.passes), more(after.lookups, before.lookups), more(after.cold, before.cold), more(after.bytes[0], before.bytes[0]), more(after.bytes[1], before.bytes[1])];
-        *self.time_per_token.lock().unwrap() = Some(std::array::from_fn(|i| new[1 + i] / tokens as f64));
         let mut work = self.work.lock().unwrap();
+        let new = [tokens as f64, elapsed * 1000.0, part(0), part(1), part(2), part(3), more(after.passes, before.passes), more(after.lookups, before.lookups), more(after.cold, before.cold), more(after.bytes[0], before.bytes[0]), more(after.bytes[1], before.bytes[1]), more(before.bytes[1], work.1[0]),
+            more(after.bytes[2], before.bytes[2]), more(before.bytes[2], work.1[1]), more(after.guesses, before.guesses)];
+        *self.time_per_token.lock().unwrap() = Some(std::array::from_fn(|i| new[1 + i] / tokens as f64));
         for (sum, x) in work.0.iter_mut().zip(new) { *sum += x; }
-        work.0[11] += more(before.bytes[1], work.1);
-        work.1 = after.bytes[1];
+        work.1 = [after.bytes[1], after.bytes[2]];
     }
     /// The slots as JSON; none with one slot, where the other numbers say it all.
     fn agents(&self) -> String {
@@ -232,7 +233,7 @@ impl Server {
         self.shared.slots.store(e.slots(), SeqCst);
         *self.shared.storage.lock().unwrap() = e.model_storage();
         *self.shared.paths.lock().unwrap() = e.paths();
-        self.shared.work.lock().unwrap().1 = e.stats().bytes[1]; // what came to the card before the first prompt
+        { let b = e.stats().bytes; self.shared.work.lock().unwrap().1 = [b[1], b[2]]; } // before the first prompt
         let _ = self.shared.ready.set((tk.clone(), e.max_ctx()));
         if e.slots() > 1 { return self.run_many(e, tk, eyes, x); }
         let mut sources = crate::source::Sources::default();

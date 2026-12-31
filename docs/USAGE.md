@@ -26,17 +26,17 @@ On this page you get models, start and stop them, change their settings, chat, a
 
 ### What limits the speed
 
-This section of the Status page adds up everything a model has done on this PC, over all its runs, and moves on while it works:
+This section of the Status page names the part of your PC that holds up the writing, and what would help. It adds up everything a model has done on this PC, over all its runs, and moves on after every answer.
 
-- **The bar** says where the time of writing goes, on average for every token:
-  - **graphics card:** only the card works.
-  - **experts from RAM:** the processor reads and calculates those that are not on the card. The card works on its own meanwhile.
-  - **waiting for the SSD:** experts that are neither on the card nor in RAM.
-  - **choosing and guessing words:** from the last layer with experts of one pass to the first of the next.
+- **The picture** shows the parts of the PC in the order in which the model's data passes them. The rings say how much of the time of writing each part takes, in the last answer and on average. The one with the most glows, it is the limit. A light runs around the parts that work right now, faster the busier they are, and dots between them show which way data flows:
+  - **Graphics card:** only the card works.
+  - **Processor and RAM:** the processor reads and calculates the experts that are not on the card. The card works on its own meanwhile.
+  - **SSD:** waiting for experts that are neither on the card nor in RAM. "Not needed" when the whole model fits into those two.
+  - **Choosing words:** from the last layer with experts of one pass to the first of the next.
 
-  The parts are measured, on one clock, by what Pyroclast waits for. Models without experts (Muse Glimmer, Gemma 4 31B) have no such parts.
-- **The table** has what the PC does now, its averages while writing and while reading, and what is possible: 100% for the card, its memory and the processor, and for the speeds the fastest that was measured with this model.
-  How busy the card's memory is comes from AMD's driver; not every card says it.
+  The parts are measured, on one clock, by what Pyroclast waits for. Models without experts (Muse Glimmer, Gemma 4 31B) have no such parts: there it is always the card.
+- **All numbers** opens a table with the averages while writing and while reading, and what is possible: 100% for the card and its memory, the highest clock that was seen, and the GB/s that Pyroclast has measured at its start for the ways from RAM to the
+  processor and to the card. How busy the card's memory is comes from AMD's driver; not every card says it.
 
 The sums lie in `logs/history.json`. Delete that file, or the model's entry in it, to begin anew, for example after a new graphics card.
 What is wrong right now, such as a card that is too hot or graphics memory that is full, appears above it.
@@ -44,7 +44,7 @@ What is wrong right now, such as a card that is too hot or graphics memory that 
 **Where the model is** shows how much of the weights lies in graphics memory, in RAM and on the SSD. Every weight counts once, where it is used: an expert on the card that also has a copy in RAM counts for the card.
 
 Programs get the same from `/stats`: `storage` (bytes in graphics memory, RAM and on the SSD), `token_time` (of the last answer, in ms for one token: all of it, then the four parts) and `work` (of all answers since the start: tokens, ms, the four
-parts in ms, passes, experts looked up, and those not on the card).
+parts in ms, passes, experts looked up, those not on the card, and bytes: read from RAM by the processor, sent to the card while writing and while reading, come from there while writing and while reading; and guesses), `paths` (the GB/s measured at the start, from RAM to the processor and to the card).
 
 ### Chat
 

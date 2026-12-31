@@ -12,8 +12,9 @@ pub type ProgressCallback = Box<dyn FnMut(usize, usize, bool) + Send>;
 #[derive(Default, Clone, Copy)]
 pub struct Stats { pub lookups: u64, pub cold: u64, pub reads: u64, pub swaps: u64, pub cpu_us: u64, pub passes: u64, pub guesses: u64, pub right: u64, /// experts read from the SSD while writing, and how long the GPU waited for them
     pub ssd: u64, pub ssd_us: u64,
-    /// Experts on their way, in bytes: read from RAM by the processor while writing, and sent to the card, for prompts too.
-    pub bytes: [u64; 2],
+    /// What was on its way, in bytes: experts read from RAM by the processor while writing; experts and the processor's results sent to the
+    /// card, for prompts too; and what the experts in RAM are to work on, from the card.
+    pub bytes: [u64; 3],
     /// Where the time of writing went, in ns, by what the thread that answers the GPU was doing. One interval begins where the other ends, so
     /// they add up: waiting for the GPU inside a pass; calculating experts from RAM (the GPU works on those in VRAM meanwhile); waiting
     /// for the SSD; from the last layer of a pass to the first of the next (sampling, guessing, launching).

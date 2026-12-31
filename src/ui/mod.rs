@@ -45,6 +45,16 @@ const PORT: u16 = 8090;
 /// With `serve --ui`: from here on a free port is looked for, for the engine. Below those that systems give to outgoing connections.
 const INNER: u16 = 18083;
 
+/// Tells the files of the page apart from those of another version: a page that was left open over an update loads itself anew.
+fn files() -> u64 {
+    static MARK: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MARK.get_or_init(|| {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        [include_str!("page/index.html"), include_str!("page/ui.css"), include_str!("page/ui.js"), include_str!("page/get.js"), include_str!("page/chat.js")].hash(&mut h);
+        h.finish()
+    })
+}
 /// What the page remembers: a folder with models that the user named, and the model that ran last (id and name). In ui.json.
 #[derive(Default, Clone, PartialEq)]
 struct Kept { folder: String, last: (String, String) }

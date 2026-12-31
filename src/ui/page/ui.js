@@ -324,16 +324,66 @@ function division(id, parts, least, say) {
   keep($(id), parts, x => el("i", "part-" + x[0]), (e, x) => { e.style.flexGrow = x[2]; show(e, x[2] >= least); });
   keep($(id + "-parts"), there, x => el("li", "", el("i", "part-" + x[0]), el("span"), el("span", "dim")), (e, x) => { put(e.children[1], x[1]); put(e.children[2], say(x[2])); });
 }
+/// What the time of writing goes into, in the order of `parts`: icon and name. PATH: the order in which the model's data passes them.
+const COMPONENTS = [["card", "Graphics card"], ["chip", "Processor and RAM"], ["drive", "SSD"], ["words", "Choosing words"]], PATH = [2, 1, 0, 3];
+/// How hard each of them works right now, from 0 to 1, in the order of `COMPONENTS`.
+function efforts(s) {
+  const p = s.pc, at = x => Math.max(.15, Math.min(1, x)), measured = x => x == null ? .5 : at(x / 100);
+  const [reads, writes] = p.files || [0, 0], files = reads + writes > .005 ? at((reads + writes) / 4) : 0; // GB/s; the log alone does not count
+  if (s.engine === "loading") return [.4, .4, files || .5, 0];
+  if (s.engine !== "ready" || s.doing === "idle") return [0, 0, files, 0];
+  const writing = s.doing === "writing", t = writing && s.token_time, all = t ? t[1] + t[2] + t[3] + t[4] : 0;
+  const cpu = p.own_cpu == null ? 0 : p.own_cpu;
+  const ram = writing ? cpu >= 2 && !(all && !t[2]) : cpu >= 2 || s.history.bus[1] > 0;
+  return [measured(p.load), ram ? at(cpu / 100) : 0, files, all && t[4] ? .5 : 0];
+}
+/// A circle with a light that runs around it. Its speed changes without a jump.
+function ring() {
+  const s = modelSvg("ring");
+  s.light = s.lastChild.animate([{ transform: "rotate(0deg)" }, { transform: "rotate(360deg)" }], { duration: 1600, iterations: Infinity });
+  s.light.pause();
+  return s;
+}
+function spin(ring, hard) {
+  ring.classList.toggle("works", hard > 0);
+  if (!hard || matchMedia("(prefers-reduced-motion: reduce)").matches) return ring.light.pause();
+  ring.light.updatePlaybackRate(.3 + hard);
+  if (ring.light.playState !== "running") ring.light.play();
+}
 /// What limits the speed: averages over all that was ever done with this model, beside what the hardware can do. What it does right now stands
 /// in the panels above.
 function drawLimit(s) {
   const h = s.history, most = h.most, dash = "–";
   show($("limit-panel"), s.engine === "ready" || h.write + h.read > 0);
   put($("limit-note"), h.since ? `${count(h.write)} tokens written, ${count(h.read)} read since ${new Date(h.since * 1000).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" })}` : "nothing measured yet");
-  const [head, why] = $("limit").children, [title, text] = s.limit || ["Not known yet", "After the first answer this shows the averages of all your chats with this model."];
-  put(head.firstChild, title); put(why, text);
-  const all = h.parts.reduce((a, b) => a + b, 0);
-  division("token-time", [["gpu", "graphics card", h.parts[0]], ["ram", "experts from RAM, by the processor", h.parts[1]], ["ssd", "waiting for the SSD", h.parts[2]], ["between", "choosing and guessing words", h.parts[3]]].filter(x => x[2]), all / 200, x => `${Math.round(100 * x / all)}%, ${x.toFixed(1)} ms per token`);
+  const live = s.engine === "ready", now = live && s.token_time, sum = l => l.reduce((a, b) => a + b, 0);
+  const [head, why] = $("limit").children, [at, title, text] = s.limit || [-1, "Not known yet", "After the first answer this shows which part of your PC holds up the writing."];
+  put(head.firstChild, at < 0 ? "" : now ? "The limit right now:" : "The limit on average:"); put(head.lastChild, title); put(why, text);
+  // how much of the time of writing goes into each of them: in the last answer, and on average
+  const last = now ? now.slice(1) : h.parts, share = (l, i) => sum(l) > 0 ? l[i] / sum(l) : i ? 0 : 1;
+  // the parts of the PC always, choosing words only where it is measured
+  const works = efforts(s), parts = PATH.filter(i => i < 3 || sum(last) > 0).map(i => { const [icon, name] = COMPONENTS[i]; return [name, icon, i === at, at < 0 ? 0 : share(last, i), at < 0 ? 0 : share(h.parts, i), works[i]]; });
+  // Between two of them the way of the data, with its speed where that is known. It moves while both work. Chats are kept on
+  // the SSD, the card and the processor send each other results, and every chosen word goes back to the card.
+  const bus = h.bus[s.doing === "reading" ? 1 : 0];
+  const [reads, writes] = s.pc.files || [0, 0], speed = x => x >= .095 ? `${x.toFixed(1)} GB/s` : x >= .0005 ? `${Math.round(1000 * x)} MB/s` : "";
+  const picture = parts.flatMap((x, i) => {
+    if (!i) return [x];
+    const both = parts[i - 1][5] > 0 && x[5] > 0;
+    // name, not a part of the PC, speed there, speed back, whether it moves there, and back
+    if (i === 1) return [["files", null, speed(reads), speed(writes), reads > .005 || s.engine === "loading", writes > .005], x];
+    const [there, back] = !live ? ["", ""] : x[1] === "card" ? [speed(bus), speed(h.back[s.doing === "reading" ? 1 : 0])] : [now ? `${num(1000 / now[0])} tokens/s` : "", h.guesses ? `${num(h.guesses)} guesses/s` : ""];
+    return [[`to ${x[0]}`, null, there, back, both, both && live], x];
+  });
+  keep($("components"), picture, x => x[1] ? el("div", "component", el("span", "tag", "Limit"), el("div", "ring", ring(), modelSvg(x[1])), el("span", "name", x[0]), el("strong"), el("span", "dim")) : el("div", "way", el("span"), el("i"), el("i", "back"), el("span")), (e, x) => {
+    if (!x[1]) { const [there, one, two, back] = e.children; put(there, x[2]); put(back, x[3]); one.classList.toggle("on", x[4]); two.classList.toggle("on", x[5]); return; }
+    const some = x => x < .01 ? "under 1%" : `${Math.round(100 * x)}%`, used = Math.max(x[3], x[4]) >= .005, circle = e.children[1].firstChild;
+    e.classList.toggle("limit", x[2]); e.classList.toggle("unused", !used && !x[5]);
+    circle.children[1].style.strokeDasharray = `${100 * x[3]} 100`;
+    spin(circle, x[5]);
+    put(e.children[3], used ? `${some(x[3])} of the time` : x[5] ? live ? writes > reads ? "saving" : "reading" : "loading" : at < 0 ? "not measured yet" : "not needed");
+    put(e.children[4], now && used ? `average ${some(x[4])}` : "");
+  });
   // name, while writing, while reading, what is possible, and how each of them is written
   const row = (name, wrote, read, can, say, possible) => wrote == null && read == null ? null : [name, ...[wrote, read].map(x => x == null ? null : [can ? x / can : 0, say(x)]), possible || (can ? say(can) : dash)];
   const percent = x => `${Math.round(x)}%`, rate = x => `${x.toFixed(1)} GB/s`;
@@ -343,9 +393,10 @@ function drawLimit(s) {
     row("Its clock", h.clock[0], h.clock[1], most.clock, x => `${num(x)} MHz`),
     row("From RAM to the processor", h.ram, null, most.ram && Math.max(most.ram, h.ram), rate),
     row("From RAM to the card (PCIe)", h.bus[0], h.bus[1], most.bus, rate),
+    row("From the card to RAM", h.back[0], h.back[1], most.bus, x => speed(x) || dash, most.bus ? rate(most.bus) : ""),
     row("Experts found on the card", h.hit == null ? null : 100 * h.hit, null, 100, percent),
     h.step == null ? null : ["Tokens per step", [0, h.step.toFixed(1)], null, dash]].filter(x => x);
-  show($("work"), rows.length > 0);
+  show($("numbers"), rows.length > 0);
   keep($("work").tBodies[0], rows, x => { const name = el("th", "", x[0]); name.scope = "row"; return el("tr", "", name, ...[1, 2].map(() => el("td", "", el("span"), bar())), el("td")); }, (e, x) => {
     [1, 2].forEach(i => { const [text, line] = e.children[i].children, v = x[i]; put(text, v ? v[1] : dash); show(line, !!v && v[0] > 0); if (v) fillBar(line, v[0], v[0] >= .9 ? "full" : ""); });
     put(e.children[3], x[3]);
@@ -374,7 +425,7 @@ function drawDetails(s) {
     s.experts ? ["Experts used", s.hit || 0, s.hit == null ? dash : `${Math.round(100 * s.hit)}% on the card`, s.hit != null && s.hit < .8 ? "hot" : ""] : ["On the card", 1, "the whole model"],
     s.experts && ["Experts there", s.fit / s.experts, `${num(s.fit)} of ${num(s.experts)}`],
     ["Per step", (s.step || 0) / 4, s.step == null ? dash : `${s.step.toFixed(1)} tokens`],
-    ["Remembered", s.kept || 0, s.kept == null ? dash : `${Math.round(100 * s.kept)}% of prompts`],
+    ["Remembered", s.kept || 0, s.kept == null ? dash : s.kept ? `${Math.round(100 * s.kept)}% of prompts` : "nothing yet"],
     s.ctx && ["Last chat", (s.chat || 0) / s.ctx, `${count(s.chat || 0)} of ${Math.round(s.ctx / 1024)}K`]]);
   const v = s.vram;
   show($("vram-panel"), !!v);
@@ -588,7 +639,10 @@ async function look() {
   if (looking) return;
   looking = true;
   try {
-    state = await get("/api/state");
+    const news = await get("/api/state");
+    // the program was updated while this page was open: its new answers need the new page. Not while somebody is writing here.
+    if (state && state.files !== news.files && !$("text").value && !files.length && !document.activeElement.matches("input, textarea")) return location.reload();
+    state = news;
     const o = state.clock - performance.now() / 1000;
     offset = offset == null || Math.abs(o - offset) > 1 ? o : offset + (o - offset) * .1;
     if (lost > 1) complain("");
@@ -662,6 +716,11 @@ async function part(m, trigger) {
 }
 let drawn = "", modelsFilter = "all";
 const MODEL_ICONS = {
+  ring: '<circle cx="12" cy="12" r="11" pathLength="100"/><circle cx="12" cy="12" r="11" pathLength="100"/><circle cx="12" cy="12" r="13" pathLength="100"/>',
+  card: '<rect x="2" y="6" width="20" height="11" rx="2"/><circle cx="8" cy="11.500" r="2.500"/><circle cx="16" cy="11.500" r="2.500"/><path d="M5 17v3M9 17v3"/>',
+  chip: '<rect x="6" y="6" width="12" height="12" rx="1.500"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/>',
+  drive: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 14h18"/><path d="M7 16.500h.01M11 16.500h.01"/>',
+  words: '<path d="M4 6h16M4 12h10M4 18h7"/><path d="m16 16 2 2 4-4"/>',
   settings: '<path d="M4 6h16"/><path d="M4 12h16"/><path d="M4 18h16"/><circle cx="9" cy="6" r="2" fill="var(--surface-1)"/><circle cx="15" cy="12" r="2" fill="var(--surface-1)"/><circle cx="10" cy="18" r="2" fill="var(--surface-1)"/>',
   trash: '<path d="M3 6h18"/><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/>',
   folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',

@@ -96,9 +96,9 @@
 
           <div class="panel" id="alarm" role="alert" hidden><p><strong></strong></p><p></p></div>
           <div class="panel" id="limit-panel" hidden><h2>What limits the speed</h2><p id="limit-note" class="note"></p>
-            <div id="limit"><p><strong></strong></p><p></p></div>
-            <div id="token-time" class="division"></div><ul id="token-time-parts" class="division-parts"></ul>
-            <div class="scroll"><table id="work"><thead><tr><td></td><th scope="col">Writing, average</th><th scope="col">Reading, average</th><th scope="col">Possible</th></tr></thead><tbody></tbody></table></div>
+            <div id="limit"><p><span></span> <strong></strong></p><p></p></div>
+            <div id="components"></div>
+            <details id="numbers" class="fold"><summary>All numbers</summary><div class="scroll"><table id="work"><thead><tr><td></td><th scope="col">Writing, average</th><th scope="col">Reading, average</th><th scope="col">Possible</th></tr></thead><tbody></tbody></table></div></details>
           </div>
 
           <div class="status-last">
@@ -245,7 +245,7 @@
           <p id="link-trouble" class="bad" role="alert" hidden></p>
           <div id="link-models"></div>
           <p id="link-note" class="dim" hidden></p>
-          <details id="link-more" hidden><summary>Manual config</summary><p class="row"><button type="button" class="small" id="link-copy">Copy</button><span id="link-file" class="dim"></span></p><pre id="link-json"></pre></details>
+          <details id="link-more" class="fold" hidden><summary>Manual config</summary><p class="row"><button type="button" class="small" id="link-copy">Copy</button><span id="link-file" class="dim"></span></p><pre id="link-json"></pre></details>
         </div>
         <div class="panel" id="connect"><h2>For other programs</h2>
           <div id="lan-panel">
