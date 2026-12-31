@@ -8,15 +8,18 @@ use crate::json::{q, J};
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::Ordering::SeqCst;
 use std::time::{Duration, Instant, SystemTime};
 
 const GIB: f64 = (1u64 << 30) as f64;
 
 /// GET on this PC. None if nobody answers in time.
-pub fn ask(port: u16, path: &str) -> Option<String> {
+pub fn ask(port: u16, path: &str) -> Option<String> { ask_as(port, path, "") }
+/// `pass`: the line with the key, if there is one.
+fn ask_as(port: u16, path: &str, pass: &str) -> Option<String> {
     let mut s = connect(port)?;
     s.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
-    s.write_all(format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes()).ok()?;
+    s.write_all(format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{pass}Connection: close\r\n\r\n").as_bytes()).ok()?;
     let mut b = vec![];
     let _ = s.take(1 << 20).read_to_end(&mut b);
     let text = String::from_utf8_lossy(&b);
@@ -33,7 +36,7 @@ pub fn set_lan(ui: &Ui, on: bool) -> Result<(), String> {
     s.set_read_timeout(Some(Duration::from_secs(3))).ok();
     s.set_write_timeout(Some(Duration::from_secs(3))).ok();
     let body = format!("{{\"on\":{on}}}");
-    s.write_all(format!("POST /_pyroclast/lan HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).map_err(|e| e.to_string())?;
+    s.write_all(format!("POST /_pyroclast/lan HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", ui.pass(), body.len()).as_bytes()).map_err(|e| e.to_string())?;
     let mut b = vec![];
     let _ = s.take(1 << 20).read_to_end(&mut b);
     let text = String::from_utf8_lossy(&b);
@@ -251,14 +254,15 @@ pub fn run(ui: &Ui) {
     since(Instant::now());
     let (mut n, mut sensed) = (0usize, None::<Instant>);
     let mut sensors = Sensors::new(ui.card.as_ref());
+    let pass = ui.pass();
     loop {
         let watched = ui.asked.lock().unwrap().is_some_and(|t| t.elapsed() < Duration::from_secs(5));
         let (serial, own_pid) = { let o = ui.own.lock().unwrap(); (o.serial, matches!(o.phase, Phase::Loading | Phase::Ready).then_some(o.pid)) };
         let (ready, up, known, switched) = { let s = ui.seen.lock().unwrap(); (s.ready, s.up, s.pid, s.switched) };
         let port = ui.engine[0];
         let health = if n % 8 == 0 || !ready { Some(ask(port, "/health").and_then(|b| ours(&b))) } else { None };
-        let stats = if ready || matches!(&health, Some(Some(h)) if h.get("status").and_then(J::str) == Some("ok")) { ask(port, "/stats").and_then(|b| J::parse(&b).ok()) } else { None };
-        let metrics = if ready && n % 4 == 0 { ask(port, "/metrics") } else { None };
+        let stats = if ready || matches!(&health, Some(Some(h)) if h.get("status").and_then(J::str) == Some("ok")) { ask_as(port, "/stats", &pass).and_then(|b| J::parse(&b).ok()) } else { None };
+        let metrics = if ready && n % 4 == 0 { ask_as(port, "/metrics", &pass) } else { None };
         // somebody else's engine: its process is the one that listens on the port
         let pid = own_pid.or_else(|| if !up && !matches!(&health, Some(Some(_))) { None } else if known.is_some() && n % 8 != 0 { known } else { sensors::listener(port) });
         let from = pid.and_then(sensors::started);
@@ -328,7 +332,9 @@ pub fn state(ui: &Ui) -> String {
     let lines = |l: Vec<String>| l.iter().map(|x| q(x)).collect::<Vec<_>>().join(",");
     let secs = |t: Option<Instant>| t.map_or("null".into(), |t| format!("{:.1}", t.elapsed().as_secs_f64()));
     let stage = s.log.stage.unwrap_or("Starting");
-    let mut o = format!("{{\"ui\":\"pyroclast\",\"version\":{},\"port\":{},\"lan\":{},\"lan_control\":{},\"engine\":\"{engine}\",\"own\":{},\"id\":{},\"name\":{},", q(crate::VERSION), ui.engine[0], if live { s.lan } else { false }, if live { s.lan_control } else { false }, ours || s.theirs().is_some(), q(&id), q(&name));
+    // with `serve --ui` it is about our own address, whatever the engine does
+    let (port, lan, control) = match ui.front() { Some(f) => (f.ports[0], f.open.load(SeqCst), f.lan.is_some()), None => (ui.engine[0], live && s.lan, live && s.lan_control) };
+    let mut o = format!("{{\"ui\":\"pyroclast\",\"version\":{},\"port\":{port},\"served\":{},\"login\":{},\"lan\":{lan},\"lan_control\":{control},\"engine\":\"{engine}\",\"own\":{},\"id\":{},\"name\":{},", q(crate::VERSION), ui.served(), ui.front().is_some_and(|f| f.login.is_some()), ours || s.theirs().is_some(), q(&id), q(&name));
     o += &format!("\"since\":{},\"stage\":{},\"why\":{},\"note\":{},\"log\":[{}],", if ours { secs(Some(own.since)) } else { "null".into() }, if engine == "loading" { q(stage) } else { "null".into() },
         q(if crashed { &own.why } else { "" }), q(if ours || crashed { &own.note } else { "" }), if crashed { lines(keeper::last_words(&ui.root)) } else { String::new() });
     o += &format!("\"engine_version\":{},\"pictures\":{},\"ctx\":{},\"fit\":{},\"experts\":{},", q(if live { &s.version } else { "" }), live && s.sees, if live { some(s.ctx) } else { "null".into() }, s.fit, s.experts);

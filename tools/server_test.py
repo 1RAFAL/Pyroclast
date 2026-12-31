@@ -1,7 +1,9 @@
-"""Tests a running Pyroclast server from outside, the way opencode uses it. Prints one line per check."""
-import base64, http.client, json, re, socket, struct, sys, threading, time, urllib.error, urllib.parse, urllib.request, zlib
+"""Tests a running Pyroclast server from outside, the way opencode uses it. Prints one line per check. For a server with --api-key put the key into PYROCLAST_API_KEY."""
+import base64, http.client, json, os, re, socket, struct, sys, threading, time, urllib.error, urllib.parse, urllib.request, zlib
 
 B = "http://127.0.0.1:8083"
+KEY = {"Authorization": "Bearer " + os.environ["PYROCLAST_API_KEY"]} if os.environ.get("PYROCLAST_API_KEY") else {}
+web = urllib.request.build_opener(); web.addheaders += KEY.items(); urllib.request.install_opener(web)
 bad = 0
 def check(name, ok, info=""):
     global bad
@@ -106,7 +108,7 @@ def slots_test():
         ts = [threading.Thread(target=lambda i=i: res.__setitem__(i, crowd([count(i + 1, 60)])[0])) for i in range(n) if i != gone]
         k = http.client.HTTPConnection("127.0.0.1", 8083)
         for i in range(n):
-            if i == gone: k.request("POST", "/v1/chat/completions", json.dumps({"messages": [u("Write a very long novel.")], "stream": True}), {"Content-Type": "application/json"})
+            if i == gone: k.request("POST", "/v1/chat/completions", json.dumps({"messages": [u("Write a very long novel.")], "stream": True}), {"Content-Type": "application/json", **KEY})
             else: ts[i - (i > gone)].start()
             time.sleep(0.12)
         time.sleep(0.3); k.sock.shutdown(socket.SHUT_RDWR); k.close(); [t.join() for t in ts]
@@ -143,6 +145,10 @@ def ask(path, headers):
     k.endheaders(); r = k.getresponse(); r.read(); return r.status
 codes = [ask("/health", x) for x in ({"Host": "localhost:8083"}, {"Host": "192.168.1.5:8080"}, {"Host": "evil.example:8083"}, {"Host": "127.0.0.1:8083", "Origin": "https://evil.example"}, {"Host": "192.168.1.5:8080", "Origin": "http://192.168.1.5:8080"})]
 check("web pages refused, proxies served", codes == [200, 200, 403, 403, 403], codes)
+if KEY:
+    me = {"Host": "127.0.0.1:8083"}; right = KEY["Authorization"]
+    codes = [ask("/v1/models", {**me, **({"Authorization": x} if x else {})}) for x in (None, right + "x", right[:-1], right[7:], right)] + [ask("/stats", me), ask("/health", me)]
+    check("only with the key, but /health without it", codes == [401] * 4 + [200, 401, 200], codes)
 
 # answers
 c, r = post({"messages": [u("What is 17 * 23? Answer with the number only.")], "temperature": 0, "reasoning_effort": "none"})
@@ -313,7 +319,7 @@ check("damaged pictures and links get error 400", not h["vision"] or [post({"mes
 
 # a client that leaves: while writing, and while a long prompt is read
 def leave(body, wait):
-    k = http.client.HTTPConnection("127.0.0.1", 8083); k.request("POST", "/v1/chat/completions", json.dumps({**body, "stream": True}), {"Content-Type": "application/json"}); time.sleep(wait)
+    k = http.client.HTTPConnection("127.0.0.1", 8083); k.request("POST", "/v1/chat/completions", json.dumps({**body, "stream": True}), {"Content-Type": "application/json", **KEY}); time.sleep(wait)
     k.sock.shutdown(socket.SHUT_RDWR) if k.sock else None; k.close()
     t = time.time()
     while get("/stats")["active"] and time.time() - t < 60: time.sleep(0.1)

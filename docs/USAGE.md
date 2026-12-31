@@ -13,6 +13,8 @@ On this page you get models, start and stop them, change their settings, chat, a
 **To open it,** double-click `open-pyroclast.bat` or `pyroclast.exe`, or run `pyroclast ui`. Its address is `http://127.0.0.1:8090`. It also opens by itself when `pyroclast.ps1` (Windows),
 `pyroclast.sh` (Linux) or opencode, if you set it up to call one of them, starts a model, unless you have it open already. `PYROCLAST_PAGE=0` switches that off.
 
+**From other devices,** or with one program for page and API: [`pyroclast serve --ui`](#page-and-api-on-one-address).
+
 | | |
 | --- | --- |
 | **Status** | reading and writing speed, how far a long prompt is, graphs of the last minute, every agent, what limits the speed right now, how busy the PC is and what fills the graphics memory. If a model does not start, it says why |
@@ -73,12 +75,47 @@ The settings are kept in `settings.json` beside `pyroclast.ps1` and `pyroclast.s
 
 **Names of your proxy** are typed, not chosen: the names under which a proxy on this PC, such as llama-swap, passes requests on, with commas between them. In `settings.json` that is `"hosts": "ai.example.com,my-box"`, without spaces. An address copied from the browser is cut down to its name.
 
+### Page and API on one address
+
+`pyroclast serve --ui` serves the page on the server's own address and port, so `--bind`, `--lan` and `--port` count for both:
+
+```
+pyroclast serve --model qwen4-4bit --bind 192.168.1.5 --port 8080 --ui --api-key KEY
+```
+
+| Address | |
+| --- | --- |
+| `http://192.168.1.5:8080` | the page |
+| `http://192.168.1.5:8080/v1` | the [API](#api), with `/health`, `/stats` and the others beside it as always |
+
+- **With `--bind` or `--lan on`, everybody who reaches the address can do all that the page can:** start and stop models, delete them, download others, change settings and read the chats that are kept on this PC. So give it
+  [a key](#a-key-for-page-and-api), or do that only in a network where you trust everybody. Web pages from elsewhere are still refused. Without both only this PC gets in.
+- **The switch LAN access** on the Status page opens and closes the page and the API together, until Pyroclast ends; to have it on from the start, add `--lan on`. Only the PC that Pyroclast runs on can switch it.
+- **The page stays** when you change the model, stop it, or when it ends with an error, and so does the address for your programs. Requests that come while a model loads wait for it. Without a model the API answers with code 503.
+  A model that has ended with an error is not started again by itself: the page says why and has a button for it.
+- **What you type counts for the model you name:** it starts with exactly these options. If you start it again on the page, the [settings](#settings) you have chosen there come on top, and count more where both say something.
+  Other models that you start on the page get their own settings, and of what you typed only `--api-key`, `--gpu`, `--simd`, `--hosts`, `--progress`, `--tailscale` and `--slot-save-path`.
+- **Without `--model`** it starts NemoChonk as `serve` always does; if that is not on the PC, nothing, and you choose a model on the page. `--models DIR` looks for models there too.
+- **The engine is a process of its own,** which listens on a port from 18083 on that only this PC reaches. It ends with the program you started. What it says appears in your terminal, and in the folder `logs`.
+
+### A key for page and API
+
+With `--api-key KEY` only those who know the key get in. Without it nobody is asked for one.
+
+- **The page** (`--ui`) shows a login that asks for the key. A browser stays logged in for 30 days, until you click **Log out**, or until Pyroclast is started anew.
+- **Programs** send it as their API key, that is as `Authorization: Bearer KEY`. Without it, or with a wrong one, they get error 401. Only `/health` answers everybody: it says whether Pyroclast runs, and with which model.
+- **opencode** gets the key too if you connect it on the page. It is then in opencode's settings file.
+- **Take a long one,** for example from `openssl rand -hex 24`. It may have letters, digits and signs, but no spaces. A wrong key is answered only after a second, so that nobody can try many.
+- **There is still no encryption.** Who can listen in on your network can read the key and your chats. Over the internet put a proxy with https in front, or use [Tailscale](#start-options).
+- **Other users of the same PC** can see what follows a command. `PYROCLAST_API_KEY=KEY pyroclast serve ...` keeps it out of there.
+- **`pyroclast ui`** asks for no key, because only this PC can open it. For a server that was started with one, give it the same: `pyroclast ui --api-key KEY`.
+
 ### Good to know
 
 - **Closing its window stops the model.** The window that `pyroclast ui` runs in belongs to the page, and the model that was started there ends with it. Closing only the browser stops nothing.
 - **A page that a script opened** has no window. It ends by itself when no model runs and nobody has had it open for ten minutes, and a model that the script started runs on without it.
   The page can stop and restart that one too, but not a model of another copy of Pyroclast.
-- **Only this PC can open it.** Without a desktop, for example over SSH, open it on your own PC through a tunnel: `ssh -L 8090:127.0.0.1:8090 NAME`.
+- **Only this PC can open it.** Without a desktop, for example over SSH, open it on your own PC through a tunnel: `ssh -L 8090:127.0.0.1:8090 NAME`. Or let the server show it: [`serve --ui`](#page-and-api-on-one-address).
 - **It has not been tried on Linux yet.** If something looks wrong there, please open an issue.
 
 | Option of `pyroclast ui` | |
@@ -87,6 +124,7 @@ The settings are kept in `settings.json` beside `pyroclast.ps1` and `pyroclast.s
 | `--browser off` | does not open the browser |
 | `--models DIR` | looks for models there too |
 | `--engine-port A,B` | ports of the engine, 8083,8082 |
+| `--api-key KEY` | the key of the server, if it was started with [one](#a-key-for-page-and-api) |
 
 On Linux a script starts a model in the background and opens the page:
 
@@ -202,11 +240,13 @@ For `pyroclast serve`, `chat` and the other commands. Most of them are also on t
 | `--table` | auto | Qwen4 only: where its word table for the layers is (4-bit file 10.7 GiB, 8-bit 20.3). `ram`, or `disk`: it stays on the SSD, and only the rows that are needed get read. The answers are the same. `auto` takes the SSD if RAM is so short that Pyroclast would not start or the longest chat would be under 65,536 tokens. [More](HARDWARE.md#qwen4-with-32-gb-of-ram) |
 | `--belt` | auto | how many batches of experts move between RAM and the graphics card at once. More than 1 also lets the card calculate some experts straight from RAM (Qwen4 only). `auto` is 4 where few experts fit on the card, otherwise 1. The answers are as good either way |
 | `--port` | 8083,8082 | ports to listen on |
-| `--bind` | 127.0.0.1 | address to listen on. `0.0.0.0` opens Pyroclast to your network: **every device there can use it, without password or encryption** |
+| `--bind` | 127.0.0.1 | address to listen on. `0.0.0.0` opens Pyroclast to your network: **every device there can use it, without encryption, and without password unless you set `--api-key`** |
 | `--temp`, `--top-p` | what suits the model | temperature and top-p for requests that name none. [More](#how-words-are-chosen) |
 | `--parts` | none | another folder in which parts of a split model may lie, for example on another drive; several as in `PATH`. The page looks in all its folders by itself |
-| `--lan` | off | `on`: other devices in this PC's network can use the model too, **without password or encryption**. The Setup page switches it while the model runs. While it is off, Pyroclast does not listen on the network at all |
+| `--lan` | off | `on`: other devices in this PC's network can use the model too, **without encryption, and without password unless you set `--api-key`**. The Setup page switches it while the model runs. While it is off, Pyroclast does not listen on the network at all |
 | `--progress` | 0 (off) | print a line in the terminal every so many seconds while a prompt is read and while an answer is written: the speed since the last line and the average. With `--slots`, the lines of an answer carry its slot, and reading is not shown |
+| `--ui` | off | `serve` only: also serves [the page](#page-and-api-on-one-address), on the same address and port |
+| `--api-key` | none | `serve` only: the API answers only programs that send this key, and the page of `--ui` [asks for it](#a-key-for-page-and-api) first. Without it nobody is asked. The variable `PYROCLAST_API_KEY` does the same |
 | `--tailscale` | off | `on`: learn this PC's name from Tailscale at the start, so that `tailscale serve --bg 8083`, which you run yourself, can pass requests on. Everyone your tailnet lets in can then use the model |
 | `--hosts` | none | names under which a proxy on this PC, such as llama-swap, is reached, separated by commas. Also on the [Settings page](#settings). Not needed for `localhost` and plain addresses, except if a web page served by the proxy is to use Pyroclast |
 | `--kv` | f16 | Not for DeepSeek. Keeps the context's keys and values in fewer bits than 16, so that more tokens fit on the card. Qwen4: `int8`, or `nvfp4` or `q4_0` with 4 bits, for 1.7 or 2.6 times as many tokens. NemoChonk, Muse Glimmer and Gemma 4: `int8`, `k6v4` (keys in 6 bits, values in 4) or `q4_0`, for 1.6, 2.1 or 2.4 times as many with NemoChonk and 1.9, 2.9 or 3.6 times with Muse. **Not exact:** answers can differ from those without it ([Qwen4](MODELS.md#qwen4-files-with-nvfp4-experts), [NemoChonk and Muse](MODELS.md#a-chat-in-fewer-bits)) |
@@ -315,7 +355,7 @@ many texts. So `serve` counts which experts your chats really use, and the next 
 
 ## API
 
-`POST /v1/chat/completions` and `POST /v1/responses`, streaming or not. The Responses API is stateless: send the full conversation in `input`;
+`POST /v1/chat/completions` and `POST /v1/responses`, streaming or not. With [`--api-key`](#a-key-for-page-and-api) every request needs the key, except `/health`. The Responses API is stateless: send the full conversation in `input`;
 `previous_response_id` and `conversation` are not supported. Also `/v1/models`, `/v1/models/{id}`, `/v1/context`, `/health`, `/stats`, `/status` (busy or not, sizes of the last request), `/metrics` (counters
 for Prometheus, named as in llama.cpp), `/props` and [`/slots`](#chats-that-outlast-a-restart). While the model loads, `/health` answers with
 code 503 and `"status":"loading"`; chat requests wait until it is ready.

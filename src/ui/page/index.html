@@ -35,6 +35,7 @@
         <div class="strip-head"><span id="strip-name">Nothing is running</span></div>
         <div class="strip-meta"><span id="strip-live"></span><span id="strip-hw"></span></div>
       </div>
+      <button type="button" id="logout" class="ghost small" hidden>Log out</button>
       <footer class="dim"><span id="version"></span></footer>
     </div>
   </aside>
@@ -247,10 +248,10 @@
               <p class="lan-label">API address</p>
               <ul id="lan-address-list"></ul>
               <div class="row lan-actions"><button type="button" id="lan-toggle" class="main small">Enable LAN access</button><span id="lan-note" class="dim" role="status"></span></div>
-              <p class="dim lan-warn">With LAN access, every device in your network can use the model without a password or encryption. Your firewall may ask once whether to allow it.</p>
+              <p class="dim lan-warn" id="lan-about">With LAN access, every device in your network can use the model without a password or encryption. Your firewall may ask once whether to allow it.</p>
             </div>
           </div>
-          <p class="connect-foot dim">OpenAI-compatible API. No API key needed.</p>
+          <p class="connect-foot dim" id="api-about">OpenAI-compatible API. No API key needed.</p>
         </div>
         <div class="panel checks-panel">
           <div class="panel-head-row"><h2>System check</h2><div class="row"><span class="dim" id="check-text" role="status">Read-only diagnostics.</span><button type="button" class="small" id="recheck">Check again</button></div></div>

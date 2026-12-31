@@ -114,9 +114,17 @@ def stop():
     return False
 
 
-def open_page(name, env):
+def shown(args):
+    """Options for the log and the terminal, without the key."""
+    return " ".join("..." if i and args[i - 1] == "--api-key" else "--api-key=..." if x.startswith("--api-key=") else x for i, x in enumerate(args))
+
+
+def open_page(name, env, line=()):
     """The page in the browser: opened once, however often this is called. PYROCLAST_PAGE=0 switches it off."""
+    if "--ui" in line and value(line, "--ui", "on") != "off": say(name, "the page: http://{}:{}".format(*address(line))); return  # the server has it itself
     if os.environ.get("PYROCLAST_PAGE") == "0": return
+    key = value(line, "--api-key", None)
+    if key: env = {**env, "PYROCLAST_API_KEY": key}  # the page asks the server too
     if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")): say(name, "the page: http://127.0.0.1:8090 (from another PC: ssh -L 8090:127.0.0.1:8090)")
     subprocess.Popen([EXE, "ui", "--aside", "on"], cwd=ROOT, env={**os.environ, **env}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 
@@ -125,7 +133,7 @@ def start(name, model, given, again):
     if not os.path.exists(EXE): say(name, f"not built: {EXE} (run cargo build --release)"); return 1
     opts = chosen(name, given)
     line = [EXE, "serve", "--model", model, *opts, *given]; host, port = address(line)
-    if not again and line in servers().values(): open_page(name, {}); say(name, "already running"); return 0
+    if not again and line in servers().values(): open_page(name, {}, line); say(name, "already running"); return 0
     env = {k: v for k, v in os.environ.items() if KEPT.fullmatch(k)}
     if again: env = {**last().get("env", {}), **env}
     if not stop(): say(name, "the old Pyroclast process does not end"); return 1
@@ -134,11 +142,11 @@ def start(name, model, given, again):
         if s.connect_ex((host, port)) == 0: say(name, f"port {port} is used by another program"); return 1
     for f in ("server", "engine"):
         if os.path.exists(f"{LOGS}/{f}.log"): os.replace(f"{LOGS}/{f}.log", f"{LOGS}/{f}.prev.log")
-    say(name, f"starting Pyroclast ({MODELS.get(model, model)}) on http://{host}:{port}/v1" + (f", options: {' '.join(opts + given)}" if opts or given else ""))
+    say(name, f"starting Pyroclast ({MODELS.get(model, model)}) on http://{host}:{port}/v1" + (f", options: {shown(opts + given)}" if opts or given else ""))
     with open(f"{LOGS}/server.log", "wb") as out, open(f"{LOGS}/engine.log", "wb") as err:  # a session of its own: closing the terminal does not end it
         p = subprocess.Popen(line, cwd=ROOT, env={**os.environ, **env}, stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
     with open(os.open(NOTE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf8") as f: json.dump(dict(pid=p.pid, env=env, name=name, model=model, args=given), f)
-    open_page(name, env)
+    open_page(name, env, line)
     for i in range(300):
         time.sleep(1)
         if p.poll() is not None:

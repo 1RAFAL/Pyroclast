@@ -31,6 +31,8 @@ services:
     environment:
       HOME: /tmp
       PYROCLAST_NOTES: /notes
+      # only who sends this key may use the API; empty: nobody is asked
+      PYROCLAST_API_KEY: ${API_KEY:-}
     volumes:
       - type: bind
         source: ${MODELS:?set MODELS to your model folder}

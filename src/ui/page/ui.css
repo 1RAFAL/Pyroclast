@@ -305,8 +305,8 @@ body.chatting #main { display: flex; flex-direction: column; overflow: hidden; }
   color: var(--muted-foreground);
 }
 
-/* Status banner (only on #status!) */
-#status header {
+/* Status banner, on the login page too */
+#status header, .outside header {
   position: relative;
   height: 70px;
   overflow: hidden;
@@ -316,10 +316,18 @@ body.chatting #main { display: flex; flex-direction: column; overflow: hidden; }
   display: flex;
   align-items: center;
 }
-#status header h1 { position: relative; z-index: 1; line-height: 0; width: 344px; max-width: 100%; }
+#status header h1, .outside header h1 { position: relative; z-index: 1; line-height: 0; width: 344px; max-width: 100%; }
 .logo { width: 100%; height: auto; display: block; }
 .logo .thin { fill: none; stroke-width: 1.6; }
 #field { position: absolute; right: 0; top: 0; width: 100%; height: 100%; pointer-events: none; }
+
+/* The page that asks for the key: the banner at rest, and one panel. */
+.outside { padding: 16px 20px; }
+.outside main { max-width: 440px; margin: 48px auto 0; }
+#login label { display: block; color: var(--muted-foreground); }
+#login input { display: block; width: 100%; margin-top: 6px; font-family: var(--mono); }
+#login .bad, #login .buttons, #login #hint { margin-top: 12px; }
+#login code { white-space: nowrap; }
 
 /* ---------------------------------------------------------------- status bento grid */
 .status-grid {

@@ -1,5 +1,5 @@
 "use strict";
-// The page of `pyroclast ui`. File names, logs and answers only ever become text (textContent), never HTML.
+// The page of `pyroclast ui` and `pyroclast serve --ui`. File names, logs and answers only ever become text (textContent), never HTML.
 const $ = id => document.getElementById(id);
 const el = (tag, cls, ...kids) => { const e = document.createElement(tag); if (cls) e.className = cls; e.append(...kids.filter(k => k != null)); return e; };
 const put = (e, text) => { if (e.textContent !== text) e.textContent = text; };
@@ -17,9 +17,11 @@ const MONO = getComputedStyle(document.documentElement).getPropertyValue("--mono
 let state = null, models = [], scanning = false, folders = [], options = null, network = null;
 
 // ---------------------------------------------------------------- questions to the program
-async function get(path) { const r = await fetch(path); if (!r.ok) throw new Error(await r.text()); return r.json(); }
+/// Every answer comes through here. 401: nobody is logged in any more, because Pyroclast was started anew or a month has passed. Then the login page comes.
+const heard = r => { if (r.status === 401 && state && state.served) location.reload(); return r; };
+async function get(path) { const r = heard(await fetch(path)); if (!r.ok) throw new Error(await r.text()); return r.json(); }
 async function post(path, body) {
-  const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
+  const r = heard(await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) }));
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(j.error || `It did not work (${r.status}).`);
   return j;
@@ -52,11 +54,15 @@ function toast(text) {
   if (text) toastTimer = setTimeout(() => { show(t, false); toastTimer = 0; }, 2600);
 }
 const GONE = "Pyroclast's page program does not answer. Was its window closed? Start it again with: pyroclast ui";
+const STOPPED = "Pyroclast does not answer. Was it stopped, or is there no connection to it?";
+const lostIt = () => state && state.served ? STOPPED : GONE;
+/// Whether the page is open on the PC that Pyroclast runs on. With `serve --ui` it can be another one.
+const atHome = ["127.0.0.1", "localhost", "[::1]"].includes(location.hostname);
 /// Runs what a button does: the button waits, an error is shown at the top.
 async function act(b, go) {
   if (b) b.disabled = true;
   complain("");
-  try { await go(); } catch (e) { complain(e instanceof TypeError ? GONE : e.message); window.scrollTo(0, 0); }
+  try { await go(); } catch (e) { complain(e instanceof TypeError ? lostIt() : e.message); window.scrollTo(0, 0); }
   if (b) b.disabled = false;
   await look();
 }
@@ -356,6 +362,7 @@ function draw() {
   const s = state, l = s.last, writing = s.doing === "writing", reading = s.doing === "reading";
   if ($("state-word")) $("state-word").className = `state-${s.engine}`;
   put($("version"), `Pyroclast ${s.version}`);
+  show($("logout"), !!s.login);
   document.title = s.engine === "ready" ? (writing ? `${speed(s.speed)} tokens/s - Pyroclast` : "Pyroclast") : s.engine === "none" ? "Pyroclast" : `${WORDS[s.engine]} - Pyroclast`;
   put($("strip-name"), s.engine === "none" ? "No model" : nameNow());
   if ($("strip-live")) {
@@ -430,9 +437,11 @@ function drawConnect(s) {
   const ips = network && Array.isArray(network.ips) ? network.ips : [];
   const live = s.engine === "ready";
   const loading = s.engine === "loading";
-  const on = live ? !!s.lan : !!(m && m.chosen.lan === "on");
+  const on = live || s.served ? !!s.lan : !!(m && m.chosen.lan === "on");
   $("lan-panel").classList.toggle("live", on);
   put($("lan-state"), on ? "On" : "Off");
+  put($("api-about"), s.login ? "OpenAI-compatible API. Programs need the key that you logged in with." : "OpenAI-compatible API. No API key needed.");
+  if (s.served) return drawServed(s, ips);
   showAddresses(on ? ips.map(ip => `http://${ip}:${s.port}/v1`) : [`http://127.0.0.1:${s.port}/v1`]);
   if (!can) {
     $("lan-toggle").disabled = true;
@@ -446,6 +455,17 @@ function drawConnect(s) {
   $("lan-toggle").className = on ? "small" : "main small";
   put($("lan-toggle"), on ? "Disable LAN access" : "Enable LAN access");
   put($("lan-note"), loading ? "Wait for the model to finish loading." : live && !s.lan_control ? "Started with --bind, which decides this." : on && live && !ips.length ? "This PC has no network address." : on ? "Other devices on your network can use the model." : live ? "Only this PC can use the model." : "Applied the next time the model starts.");
+}
+/// With `serve --ui` the page and the API have one address, and the switch is about both, whether a model runs or not.
+function drawServed(s, ips) {
+  const on = s.lan;
+  showAddresses(!s.lan_control ? [`${location.origin}/v1`] : on && ips.length ? ips.map(ip => `http://${ip}:${s.port}/v1`) : [`http://127.0.0.1:${s.port}/v1`]);
+  $("lan-toggle").disabled = !s.lan_control || !atHome;
+  $("lan-toggle").className = on ? "small" : "main small";
+  put($("lan-toggle"), on ? "Disable LAN access" : "Enable LAN access");
+  put($("lan-note"), !s.lan_control ? "Started with --bind, which decides this." : !atHome ? "Only the PC that Pyroclast runs on can switch this." : on ? "Until Pyroclast ends. To have it on from the start: --lan on" : "Only this PC can use the model and this page.");
+  put($("lan-about"), s.login ? "With LAN access, every device in your network can use the model and this page if it knows the key. Nothing is encrypted. Your firewall may ask once whether to allow it."
+    : "With LAN access, every device in your network can use the model and this page, without password or encryption: it can also delete models and read your chats. To ask for a key first, start Pyroclast with --api-key. Your firewall may ask once whether to allow it.");
 }
 function showAddresses(urls) {
   const at = $("lan-address-list"), key = urls.join("|");
@@ -470,14 +490,15 @@ function showAddresses(urls) {
 }
 $("lan-toggle").onclick = () => act($("lan-toggle"), async () => {
   const m = modelOf(state);
-  if (!m) return;
+  if (!m && !state.served) return;
   const on = $("lan-panel").classList.contains("live");
-  await post("/api/lan", { id: m.id, on: !on });
+  await post("/api/lan", { id: m && m.id, on: !on });
   await loadNetwork();
   await loadModels();
   await look();
   toast(!on ? "LAN access enabled" : "LAN access disabled");
 });
+$("logout").onclick = () => act($("logout"), async () => { await post("/api/logout"); location.reload(); });
 $("stop").onclick = () => act($("stop"), () => post("/api/stop"));
 $("away").onclick = () => act($("away"), () => post("/api/stop"));
 let copyLogTimer = 0;
@@ -521,7 +542,7 @@ async function look() {
     if (lost > 1) complain("");
     lost = 0;
     draw();
-  } catch (e) { if (++lost === 2) complain(GONE); }
+  } catch (e) { if (++lost === 2) complain(lostIt()); }
   looking = false;
 }
 
@@ -582,7 +603,7 @@ async function part(m, trigger) {
     if (parting !== mine) return;
     fillDeleteDialog(m, mine.look);
   } catch (e) {
-    complain(e instanceof TypeError ? GONE : e.message);
+    complain(e instanceof TypeError ? lostIt() : e.message);
     if (parting === mine) parting = null;
     d.close();
   }
@@ -786,7 +807,7 @@ async function check() {
       return el("li", c.state, el("strong", "", c.name), el("div", "check-detail", el("p", "", c.found, statusNote ? " " : null, statusNote), c.todo ? el("p", "dim", c.todo) : null));
     }));
     return all;
-  } catch (e) { complain(GONE); }
+  } catch (e) { complain(lostIt()); }
 }
 /// The check takes only a moment, and mostly the same comes out again. So it is shown long enough to be seen, and says when it was.
 $("recheck").onclick = () => act($("recheck"), async () => {

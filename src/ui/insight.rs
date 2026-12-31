@@ -41,7 +41,7 @@ impl Log {
     }
 }
 /// Whole lines after `at`, which moves on.
-fn new_lines(file: &Path, at: &mut u64) -> String {
+pub fn new_lines(file: &Path, at: &mut u64) -> String {
     let mut b = vec![];
     if let Ok(mut f) = std::fs::File::open(file) {
         if f.metadata().map_or(0, |m| m.len()) < *at { *at = 0; } // a new file
