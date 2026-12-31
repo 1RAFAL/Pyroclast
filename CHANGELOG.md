@@ -11,12 +11,15 @@ Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from versio
 - **The parts of a model may lie on different drives** (#190): the page looks in all its folders for a missing part. Without the page, `--parts` names the other folder.
 
 **Faster**
-- **NemoChonk in i-quants writes faster on processors with AVX-512**, by [mldixdev](https://github.com/mldixdev) (#191): 10 to 19%\* with the IQ3_S file on a Ryzen 7 7800X3D.
+- **Prompts are read about 5% faster** with Qwen4, Gemma 4 26B and DeepSeek (long prompts), and 3% with NemoChonk in 2 bits, on an RX 7900 XTX. By [leisenx111](https://github.com/leisenx111) (#182).
+- **NemoChonk in i-quants writes faster on processors with AVX-512**, by [mldixdev](https://github.com/mldixdev) (#191): 10 to 19%\* with the IQ3_S file on a Ryzen 7 7800X3D. With the 2-bit file it made no difference here.
 
 **Changed**
 - **Gemma 4 31B leaves its draft model in the bits of the file.** In 0.7.2 an 8-bit one became 4 bits without a word. It is as fast without that.
 
 **Fixed**
+- **DeepSeek could stop at the start with error 719** on Windows, when page-locked RAM left nothing to promise to other programs. Pyroclast now waits for the page file to grow, and unlocks a little if it does not.
+- After such a failure the next start locks less RAM. The note for that was not always written.
 - A folder that holds only a picture reader, with the model in a folder in it, starts the model (#178).
 
 \* Measured by the author.
