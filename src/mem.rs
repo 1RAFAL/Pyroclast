@@ -74,11 +74,14 @@ pub fn big_host(n: usize) -> Result<*mut u8, String> {
 pub fn lock(p: *mut u8, parts: usize, each: usize, spare: usize) -> usize {
     assert!(each % 4096 == 0);
     let Ok(hold) = big_host(spare) else { return 0 };
-    let held = hip::host_register(hold, spare).is_ok();
+    // piece by piece: Windows refused 3 GiB at once where it allowed 72 in small ones
+    let pieces: Vec<(*mut u8, usize)> = (0..spare).step_by(1 << 30).map(|at| (unsafe { hold.add(at) }, (spare - at).min(1 << 30))).collect();
+    let got = pieces.iter().take_while(|p| hip::host_register(p.0, p.1).is_ok()).count();
+    let held = got == pieces.len();
     // PYROCLAST_LOCK: GiB at most, for PCs whose driver does not cope with more, and to try what a PC with less RAM does
     let parts = match std::env::var("PYROCLAST_LOCK").ok().and_then(|v| v.parse::<f64>().ok()) { Some(g) => parts.min((g * (1u64 << 30) as f64) as usize / each), None => pins::allow(parts, each) };
     let n = if held { (0..parts).take_while(|i| hip::host_register(unsafe { p.add(i * each) }, each).is_ok()).count() } else { 0 };
-    if held { hip::host_unregister(hold); }
+    for p in &pieces[..got] { hip::host_unregister(p.0); }
     free_host(hold, spare);
     pins::LOCKED.fetch_add(n * each, Relaxed);
     pins::pretend();
