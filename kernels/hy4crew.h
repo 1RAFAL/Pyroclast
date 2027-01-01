@@ -16,8 +16,8 @@
 
 constexpr int CREW = 1024, CREW_RING = 64, CREW_WORDS = 128, FRONT_MOST = 12;
 // The words of a layer: how many meetings all have attended, whether to stop, two counts of rows, who has come, how many are the crew, the meetings of
-// those who do the attention; then how many portions of each step are taken, and how many of the token's experts are here, and which of its KX they are.
-enum { MEET_HERE, MEET_QUIT, MEET_ROWS, MEET_LAST, MEET_JOIN, MEET_CREW, MEET_PART, MEET_TAKEN = 32, MEET_HOT = 64, HOT_LIST };
+// those who do the attention, a third count of rows, how many halves of the letter to the processor are written; then how many portions of each step are taken, and how many of the token's experts are here, and which of its KX they are.
+enum { MEET_HERE, MEET_QUIT, MEET_ROWS, MEET_LAST, MEET_JOIN, MEET_CREW, MEET_PART, MEET_INPUT, MEET_LETTER, MEET_TAKEN = 32, MEET_HOT = 64, HOT_LIST };
 #ifndef DONE_TICKS
 #define DONE_TICKS 160000000u
 #endif
@@ -30,8 +30,9 @@ DEV int here() { u32 t = tid(); __asm__ volatile("" : "+v"(t)); return (int)t; }
 
 // Rows of matrices times a vector, in portions of `each` rows, and of one of `segs` parts of their columns where rows are very long: then y has
 // a number for each part, and who reads it adds them up. `kind`: what the weights are and where the results go.
-// ROW_COUNT: the wave that finishes the last of all such rows of a step does at once what needs them, while the others go on.
-enum { ROW_F32 = 1, ROW_GLU = 2, ROW_INDEX = 4, ROW_COUNT = 8 };
+// ROW_COUNT: the wave that finishes the last portion of this matrix does at once what needs it, while the others go on. ROW_INPUT: it is the one with
+// the experts' input, which has a count of its own.
+enum { ROW_F32 = 1, ROW_GLU = 2, ROW_INDEX = 4, ROW_COUNT = 8, ROW_INPUT = 16 };
 struct RowJob { const u8* w; const u8* s; const u8* w2; const u8* s2; const f32* x; f32* y; const f32* add; f32 scale; i32 k, rows, kind, each, segs, portions, cols; };
 struct HcHalf { const f32* fn; const f32* scale; const f32* base; const f32* norm; };
 // What does not change from token to token. graph.rs fills it in; the order of the fields is the same there.
@@ -181,7 +182,8 @@ DEV f32 f32_line(const f32* w, const f32* xp, int k, int row) {
 }
 // The first `waves` portions belong to the waves with those numbers, `me`; who has none (-1) takes what is left.
 // All rows of `n` jobs, with the next loads always on their way while this is calculated: two lines and N steps of 128 columns each time. Without
-// that all waves wait for the memory at the same time, and then the memory for all of them. `goal` rows are counted at `count`, then comes `last`.
+// that all waves wait for the memory at the same time, and then the memory for all of them. ROW_COUNT: portions are counted at `count`, or with
+// ROW_INPUT at MEET_INPUT, and after a matrix' last one comes `last`.
 #ifndef SPAN
 #define SPAN 4
 #endif
@@ -191,7 +193,7 @@ DEV f32 f32_line(const f32* w, const f32* xp, int k, int row) {
 // Number i of a product that came in PARTS parts of its columns.
 constexpr int PARTS = 3;
 DEV f32 whole(const f32* p, int i) { return (p[i * PARTS] + p[i * PARTS + 1]) + p[i * PARTS + 2]; }
-struct RowAt { const u8 *w, *w2, *s, *s2; const f32* x; f32* y; const f32* add; f32 scale; i32 k, kind, each, segs, first, seg, cols; };   // `cols`: columns of a part
+struct RowAt { const u8 *w, *w2, *s, *s2; const f32* x; f32* y; const f32* add; f32 scale; i32 k, kind, each, segs, first, seg, cols, portions; };   // `cols`: columns of a part
 template <int N> struct RowLoad { u32 q[2][N]; f16 sc[2][N]; f32x4 x[N]; };
 DEV bool row_at(const RowJob* jobs, int n, int at, RowAt& p) {
     int i = 0;
@@ -200,7 +202,7 @@ DEV bool row_at(const RowJob* jobs, int n, int at, RowAt& p) {
     if (i == n) return false;
     const RowJob& j = jobs[i];
     const int q = (int)((u32)at * (j.segs == 1 ? 65536u : j.segs == 2 ? 32768u : j.segs == 3 ? 21846u : 16384u) >> 16), seg = at - q * j.segs;   // at / segs, for up to 32768 portions
-    p = {j.w, j.w2, j.s, j.s2, j.x, j.y, j.add, j.scale, j.k, j.kind, j.each, j.segs, q * j.each, seg, j.cols};
+    p = {j.w, j.w2, j.s, j.s2, j.x, j.y, j.add, j.scale, j.k, j.kind, j.each, j.segs, q * j.each, seg, j.cols, j.portions};
     return true;
 }
 template <int N> DEV void row_load(RowLoad<N>& b, const RowAt& p, int done, int i, int lane) {
@@ -217,7 +219,7 @@ template <int N> DEV void row_load(RowLoad<N>& b, const RowAt& p, int done, int 
         b.x[c] = ((const f32x4*)x)[e * 32 + lane];
     }
 }
-template <int N = SPAN, class F> DEV void rows_ahead(const FrontArgs& a, const RowJob* jobs, int n, int me, int waves, u32* taken, u32* count, u32 goal, F last) {
+template <int N = SPAN, class F> DEV void rows_ahead(const FrontArgs& a, const RowJob* jobs, int n, int me, int waves, u32* taken, u32* count, F last) {
     const int lane = here() & 31;
     RowAt p;
     const auto take = [&] { u32 v = 0; if (lane == 0) v = __atomic_fetch_add(taken, 1u, __ATOMIC_RELAXED); return v; };
@@ -255,10 +257,11 @@ template <int N = SPAN, class F> DEV void rows_ahead(const FrontArgs& a, const R
             v[0] = v[1] = 0;
         }
         if (portion && p.kind & ROW_COUNT) {
+            const bool input = p.kind & ROW_INPUT;
             __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
             u32 had = 0;
-            if (lane == 0) had = __atomic_fetch_add(count, (u32)p.each, __ATOMIC_RELAXED);
-            if (__builtin_amdgcn_readfirstlane(had) + p.each == goal * p.segs) { __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent"); last(); }
+            if (lane == 0) had = __atomic_fetch_add(input ? a.meet + a.turn * CREW_WORDS + MEET_INPUT : count, 1u, __ATOMIC_RELAXED);
+            if ((int)__builtin_amdgcn_readfirstlane(had) == p.portions - 1) { __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent"); last(input); }
         }
         if (!more) return;
         b = c; p = p2; done = done2; i = i2;
@@ -651,11 +654,15 @@ DEV void front_experts(const FrontArgs& a, u32* m, int which, int me, int waves,
         }
     });
 }
-// The choice of the experts and the letter to the processor (d_route_share), by one wave. `slots`: room in LDS.
-DEV void front_route(const FrontArgs& a, i32* slots) {
+// The letter to the processor has two halves, which two waves write: who is done last sends it.
+DEV void front_letter(const FrontArgs& a) {
+    __builtin_amdgcn_fence(__ATOMIC_SEQ_CST, "");
+    if ((here() & 31) == 0 && __atomic_fetch_add(a.meet + a.turn * CREW_WORDS + MEET_LETTER, 1u, __ATOMIC_ACQ_REL) == 1) host_store(&((MailH*)a.mail)->seq, a.seq);
+}
+// The choice of the experts (d_route_share), by one wave.
+DEV void front_route(const FrontArgs& a) {
     const int lane = here() & 31;
     const FrontLayer& f = layer_of(a);
-    MailH* mail = (MailH*)a.mail;
     f32 key[EXPERTS / 32], logit[EXPERTS / 32];
 #pragma unroll
     for (int j = 0; j < EXPERTS / 32; ++j) { const int e = lane + j * 32; logit[j] = whole(f.logits_parts, e); key[j] = sigmoid(logit[j]) + f.expert_bias[e]; }
@@ -665,66 +672,76 @@ DEV void front_route(const FrontArgs& a, i32* slots) {
     f32 value = 0;
     best_of<KX>(key, id, value, nullptr);
     const bool in = lane < KX;
-    const f32 p = in ? sigmoid(whole(f.logits_parts, id)) : 0.0f, sum = lane_sum<32>(p), w = p / (sum > NORM_CLAMP ? sum : NORM_CLAMP) * EXPERT_SCALE;
-    i32 slot = in ? f.table[id] : 0;
-    slots[lane] = slot;
-    __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup", "local");
-    u32 cold = 0, can = 0, mine = 0, take = 0;
+    i32 slot = f.table[id];
+    const f32 z = whole(f.logits_parts, id), p = in ? sigmoid(z) : 0.0f, sum = lane_sum<32>(p), w = p / (sum > NORM_CLAMP ? sum : NORM_CLAMP) * EXPERT_SCALE;
+    const u32 missing = __builtin_amdgcn_ballot_w32(in && slot < 0), known = __builtin_amdgcn_ballot_w32(in && slot < -1), before = (1u << lane) - 1;       // -1: the card does not know where it is
+    u32 cold = __builtin_popcount(missing), take = 0;
 #pragma unroll
-    for (int k = 0; k < KX; ++k) { const i32 v = slots[k]; cold += v < 0; can += v < -1; mine += k < lane && v < -1; }
-#pragma unroll
-    for (int k = 0; k < KX; ++k) if (take < can && a.begin_us + a.gpu_us * (f32)(take + 1) <= a.cpu_us * (f32)(cold - take)) ++take;
-    if (in && slot < -1 && mine < take) slot = FROM_RAM | (-2 - slot);
+    for (int k = 0; k < KX; ++k) if (take < (u32)__builtin_popcount(known) && a.begin_us + a.gpu_us * (f32)(take + 1) <= a.cpu_us * (f32)(cold - take)) ++take;
+    if (in && slot < -1 && (u32)__builtin_popcount(known & before) < take) slot = FROM_RAM | (-2 - slot);
     cold -= take;
     RouteS* route = (RouteS*)f.route;
+    MailH* mail = (MailH*)a.mail;
     if (in) {
-        route->ids[lane] = id; route->wts[lane] = w; route->slots[lane] = slot;
         mail->ids[lane] = id; mail->wts[lane] = w; mail->slots[lane] = slot;
+        route->ids[lane] = id; route->wts[lane] = w; route->slots[lane] = slot;
     }
-    if (lane == 0) { route->n_cold = cold; mail->n_cold = cold; mail->batch = 1; }
+    if (lane == 0) { mail->n_cold = cold; mail->batch = 1; route->n_cold = cold; }
+    front_letter(a);
     if (a.todo & 8) {
         u32* m = a.meet + a.turn * CREW_WORDS;
-        const u32 here_ = __builtin_amdgcn_ballot_w32(in && slot >= 0);
-        if (in && slot >= 0) m[HOT_LIST + __builtin_popcount(here_ & ((1u << lane) - 1))] = lane;
-        if (lane == 0) m[MEET_HOT] = __builtin_popcount(here_);
-#pragma unroll 4
-        for (int i = lane; i < EXPERT_TILES; i += 32) f.tiles[i] = 0;
+        const u32 hot = __builtin_amdgcn_ballot_w32(in && slot >= 0);
+        if (in && slot >= 0) m[HOT_LIST + __builtin_popcount(hot & before)] = lane;
+        if (lane == 0) m[MEET_HOT] = __builtin_popcount(hot);
     }
-    // the experts' input, put together from its parts
+}
+// The experts' input, put together from its parts, for the card and for the processor, by one wave.
+DEV void front_input(const FrontArgs& a) {
+    const int lane = here() & 31;
+    const FrontLayer& f = layer_of(a);
     static_assert(LAT % 128 == 0);
     f32x4 lat[LAT / 128];
 #pragma unroll
     for (int i = 0; i < LAT / 128; ++i) { const int e = (i * 32 + lane) * 4; lat[i] = {whole(f.lat_parts, e), whole(f.lat_parts, e + 1), whole(f.lat_parts, e + 2), whole(f.lat_parts, e + 3)}; }
 #pragma unroll
+    for (int i = 0; i < LAT / 128; ++i) ((f32x4*)((MailH*)a.mail)->lat)[i * 32 + lane] = lat[i];
+#pragma unroll
     for (int i = 0; i < LAT / 128; ++i) ((f32x4*)f.latf)[i * 32 + lane] = lat[i];
-    if (cold) {
-        f32x4 v[LAT / 128];
-#pragma unroll
-        for (int i = 0; i < LAT / 128; ++i) v[i] = lat[i];
-#pragma unroll
-        for (int i = 0; i < LAT / 128; ++i) ((f32x4*)mail->lat)[i * 32 + lane] = v[i];
-    }
-    __builtin_amdgcn_fence(__ATOMIC_SEQ_CST, "");
-    if (lane == 0) host_store(&mail->seq, a.seq);
+    front_letter(a);
 }
-// What the experts of the layer before gave, with the processor's part (d_merge_shared), by one group.
+// What the experts of the layer before gave, with the processor's part (d_merge_shared), by one group. All that lies on the card is asked for before the
+// processor's answer is there.
 DEV void front_merge(const FrontArgs& a, bool* late, u64 from) {
     const FrontLayer& f = layer_of(a);
     const RouteS* r = (const RouteS*)f.route;
-    if (r->n_cold != 0) {
-        if (here() == 0) {
-            bool l = false;
-            while (!l && (i32)(host_load(a.flag) - a.before) < 0) { __builtin_amdgcn_s_sleep(1); l = __builtin_readsteadycounter() - from > 125000000ull; }
-            *late = l;
+    constexpr int T = (LAT + CREW - 1) / CREW;
+    const int l = here();
+    f32 wts[KX], gave[T][KX], acc[T];
+    i32 slots[KX];
+    const u32 cold = r->n_cold;
+#pragma unroll
+    for (int k = 0; k < KX; ++k) {
+        wts[k] = r->wts[k]; slots[k] = r->slots[k];
+#pragma unroll
+        for (int t = 0; t < T; ++t) { const int i = l + t * CREW; gave[t][k] = f.expert_out[(i64)k * LAT + (i < LAT ? i : l)]; }
+    }
+    if (cold != 0) {
+        if (l == 0) {
+            bool stop = false;
+            while (!stop && (i32)(host_load(a.flag) - a.before) < 0) { __builtin_amdgcn_s_sleep(1); stop = __builtin_readsteadycounter() - from > 125000000ull; }
+            *late = stop;
         }
         barrier();
-        if (*late) { for (int i = here(); i < LAT; i += CREW) f.lat_out[i] = __builtin_nanf(""); return; }
+        if (*late) { for (int i = l; i < LAT; i += CREW) f.lat_out[i] = __builtin_nanf(""); return; }
     }
-    for (int i = here(); i < LAT; i += CREW) {
-        f32 acc = r->n_cold != 0 ? a.cpu[i] : 0.0f;
 #pragma unroll
-        for (int k = 0; k < KX; ++k) if (r->slots[k] >= 0) acc += r->wts[k] * f.expert_out[(i64)k * LAT + i];
-        f.lat_out[i] = acc;
+    for (int t = 0; t < T; ++t) { const int i = l + t * CREW; acc[t] = cold != 0 ? a.cpu[i < LAT ? i : l] : 0.0f; }
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        const int i = l + t * CREW;
+#pragma unroll
+        for (int k = 0; k < KX; ++k) if (slots[k] >= 0) acc[t] += wts[k] * gave[t][k];
+        if (i < LAT) f.lat_out[i] = acc[t];
     }
 }
 
@@ -809,12 +826,12 @@ template <int V> DEV bool front_layer(u64 args, u32* room, bool* on, int g, int 
         u32* const taken = mine + MEET_TAKEN + step;
         if (some && g >= part) {
             if (a.hint && g == part && l < 32 && wait_for(mine + MEET_ROWS, f.first[0].portions, mine + MEET_QUIT, from)) front_look(a);
-            rows_ahead<BACK>(a, f.first + 5, 1, (l >> 5) * (groups - part) + g - part, (groups - part) * 32, mine + MEET_TAKEN + GATE, nullptr, 0, [] {});
+            rows_ahead<BACK>(a, f.first + 5, 1, (l >> 5) * (groups - part) + g - part, (groups - part) * 32, mine + MEET_TAKEN + GATE, nullptr, [](bool) {});
             step = GATE - 1;
             continue;
         }
         const auto matrices = [&](const RowJob* jobs, int count) {
-            rows_ahead(a, jobs, count, me, waves, taken, mine + (step == THIRD ? MEET_LAST : MEET_ROWS), step == THIRD ? EXPERTS + LAT : EXPERTS, [&] { if (step == THIRD) front_route(a, (i32*)room); else if (part == groups) front_look(a); });
+            rows_ahead(a, jobs, count, me, waves, taken, mine + (step == THIRD ? MEET_LAST : MEET_ROWS), [&](bool input) { if (step != THIRD) { if (part == groups) front_look(a); } else if (input) front_input(a); else front_route(a); });
         };
         switch (step) {
             case MERGE: if (g == 0) front_merge(a, on, from); break;
@@ -823,6 +840,7 @@ template <int V> DEV bool front_layer(u64 args, u32* room, bool* on, int g, int 
                 const bool first = step == MIX, go = a.todo & 2, add = !first || (a.todo & 1), look = first && go && a.hint;
                 if (g == 0) streams(*(StreamLds*)room, f.st, add ? first ? f.routed : f.attn_out : nullptr, first ? f.up.segs : f.output.segs, first ? f.before_norm : f.post_norm, (first ? f.mix2 : f.mix1) + 4,
                     go ? first ? &f.attn : &f.ffn : nullptr, f.xn, first ? f.mix1 : f.mix2, look ? &f.ffn : nullptr, f.xl);
+                if (!first && a.todo & 8 && g == groups - 1) for (int i = l; i < EXPERT_TILES; i += CREW) f.tiles[i] = 0;
                 break;
             }
             case FIRST: if (a.new_pool >= 0 && me == waves - 1) front_pool(a, red); matrices(f.first, 5); break;
@@ -845,7 +863,7 @@ template <int V> DEV bool front_layer(u64 args, u32* room, bool* on, int g, int 
             case HEADS: front_heads(a, room, g, n, false); break;
             case GATE:
                 if (part == groups) matrices(f.first + 5, 1);
-                else if (g < part) rows_ahead(a, f.first + 5, 1, -1, (groups - part) * 32, taken, nullptr, 0, [] {});
+                else if (g < part) rows_ahead(a, f.first + 5, 1, -1, (groups - part) * 32, taken, nullptr, [](bool) {});
                 break;
             case GATED: for (int i = g * CREW + l; i < f.heads * VAL_MLA; i += groups * CREW) f.lat[i] *= sigmoid(f.gate[i]); break;
             case OUTPUT: matrices(&f.output, 1); break;
@@ -865,7 +883,7 @@ template <int V> DEV bool front_layer(u64 args, u32* room, bool* on, int g, int 
                 // The shared expert keeps the memory busy, the chosen ones the threads: half of the waves begin with this, half with that.
 #pragma unroll 1
                 for (int i = 0; i < 2; ++i) {
-                    if ((me & 1) == i) rows_ahead(a, first ? f.third + 2 : &f.down, 1, -1, 0, taken, nullptr, 0, [] {});
+                    if ((me & 1) == i) rows_ahead(a, first ? f.third + 2 : &f.down, 1, -1, 0, taken, nullptr, [](bool) {});
                     else experts(-1, 0);
                 }
                 break;

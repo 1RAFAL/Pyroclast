@@ -8,6 +8,7 @@ const ROW_F32: i32 = 1;
 const ROW_GLU: i32 = 2;
 const ROW_INDEX: i32 = 4;
 const ROW_COUNT: i32 = 8;
+const ROW_INPUT: i32 = 16;
 const CREW_WORDS: usize = 128;
 /// So many experts at most come over PCIe while a layer's matrices are read.
 /// Bytes for what the waves give for the parts of the experts' tiles: of 32 rows, for two matrices and 12 parts of the columns.
@@ -163,7 +164,7 @@ impl Engine {
         if let Some(q) = moe(b) {
             let mi = b - 1;
             f.third[2] = RowJob { w2: q.shared_up.w, s2: q.shared_up.s, kind: ROW_GLU, ..job(&q.shared_gate, sc.xn, sc.shared_mid, H, M) };
-            f.third[1] = RowJob { kind: ROW_COUNT, ..job(&q.routed_down, sc.xn, f.lat_parts, H, LATENT) };
+            f.third[1] = RowJob { kind: ROW_COUNT | ROW_INPUT, ..job(&q.routed_down, sc.xn, f.lat_parts, H, LATENT) };
             f.third[0] = RowJob { w: q.router, x: sc.xn, y: f.logits_parts, scale: 1.0, k: H as i32, rows: EXPERTS as i32, kind: ROW_F32 | ROW_COUNT, ..RowJob::default() };
             f.down = job(&q.shared_down, sc.shared_mid, sc.shared_out, M, H);
             f.kind = model::Model::kernel_kind(m.kinds[mi]);
