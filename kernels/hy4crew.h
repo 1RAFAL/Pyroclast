@@ -18,7 +18,10 @@ constexpr int CREW = 1024, CREW_RING = 64, CREW_WORDS = 128, HAULS = 8;
 // The words of a launch: how many meetings were attended, whether to stop, two counts of rows, who has come, how many are the crew; then what the hauling group has to do and has done.
 enum { MEET_HERE, MEET_QUIT, MEET_ROWS, MEET_LAST, MEET_JOIN, MEET_CREW, HAUL_LIST, HAUL_NEXT, HAUL_STOP, MEET_PART, HAUL_IDS = 16, HAUL_FROM = HAUL_IDS + HAULS, HAUL_DONE = HAUL_FROM + HAULS, MEET_TAKEN = HAUL_DONE + HAULS,
        MEET_HOT = 64, HOT_LIST };                               // how many of the token's experts are here, and which of its KX they are
-constexpr u32 PAUSE = 300u, DONE_IN = 160000000u;              // ticks of 10 ns: so long nobody new has come, and for everything
+#ifndef DONE_TICKS
+#define DONE_TICKS 160000000u
+#endif
+constexpr u32 PAUSE = 300u, DONE_IN = DONE_TICKS;              // ticks of 10 ns: so long nobody new has come, and for everything
 constexpr u32 CLOSED = 1u << 31;
 
 // The thread's number, as something the compiler cannot know in advance. Otherwise it works out the addresses of all steps before the first and
@@ -474,14 +477,22 @@ template <int N> DEV void best_of(f32 (&key)[EXPERTS / 32], u32& id, f32& value,
 // While the crew reads the matrices, the bus to the computer's memory has nothing to do. So one group of its own brings the likeliest experts that
 // the card does not have: those that are complete when the choice is made are calculated here, the others by the processor as always.
 constexpr u32 HAUL = 4096;
+#ifndef POLL
+#define POLL 4
+#endif
 DEV void front_haul(const FrontArgs& a, u32* m, u64 from) {
     const int lane = here() & 31;
     const auto look = [&](int i) { u32 v = 0; if (lane == 0) v = __atomic_fetch_add(m + i, 0u, __ATOMIC_RELAXED); return __builtin_amdgcn_readfirstlane(v); };
-    u32 n;
-    while (!(n = look(HAUL_LIST))) {
-        __builtin_amdgcn_s_sleep(4);
-        if (look(MEET_QUIT) || __builtin_readsteadycounter() - from > DONE_IN) return;
-    }
+    // One thread looks whether the list is there, the others sleep at the barrier. When all 32 waves asked again and again, a group here and
+    // there got no answer from the memory until this one went home.
+    if (here() == 0)
+        while (!__atomic_fetch_add(m + HAUL_LIST, 0u, __ATOMIC_RELAXED)) {
+            __builtin_amdgcn_s_sleep(POLL);
+            if (__atomic_fetch_add(m + MEET_QUIT, 0u, __ATOMIC_RELAXED) || __builtin_readsteadycounter() - from > DONE_IN) break;
+        }
+    barrier();
+    const u32 n = look(HAUL_LIST);
+    if (!n) return;
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
     const u32 parts = a.size / HAUL;
 #pragma unroll 1
@@ -688,11 +699,9 @@ DEV void front_route(const FrontArgs& a, i32* slots) {
     for (int j = 0; j < EXPERTS / 32; ++j) { const int e = lane + j * 32; logit[j] = whole(f.logits_parts, e); key[j] = sigmoid(logit[j]) + f.expert_bias[e]; }
 #pragma unroll
     for (int j = 0; j < EXPERTS / 32; ++j) f.logits[lane + j * 32] = logit[j];
-    if (a.marks && lane == 0) a.marks[8] = __builtin_readsteadycounter(); // TIMED
     u32 id = 0;
     f32 value = 0;
     best_of<KX>(key, id, value, nullptr);
-    if (a.marks && lane == 0) a.marks[9] = __builtin_readsteadycounter(); // TIMED
     const bool in = lane < KX;
     const f32 p = in ? sigmoid(whole(f.logits_parts, id)) : 0.0f, sum = lane_sum<32>(p), w = p / (sum > NORM_CLAMP ? sum : NORM_CLAMP) * EXPERT_SCALE;
     i32 slot = in ? f.table[id] : 0, hauled = -1;
@@ -729,7 +738,6 @@ DEV void front_route(const FrontArgs& a, i32* slots) {
 #pragma unroll 4
         for (int i = lane; i < EXPERT_TILES; i += 32) f.tiles[i] = 0;
     }
-    if (a.marks && lane == 0) a.marks[10] = __builtin_readsteadycounter(); // TIMED
     // the experts' input, put together from its parts
     static_assert(LAT % 128 == 0);
     f32x4 lat[LAT / 128];
@@ -737,7 +745,6 @@ DEV void front_route(const FrontArgs& a, i32* slots) {
     for (int i = 0; i < LAT / 128; ++i) { const int e = (i * 32 + lane) * 4; lat[i] = {whole(f.lat_parts, e), whole(f.lat_parts, e + 1), whole(f.lat_parts, e + 2), whole(f.lat_parts, e + 3)}; }
 #pragma unroll
     for (int i = 0; i < LAT / 128; ++i) ((f32x4*)f.latf)[i * 32 + lane] = lat[i];
-    if (a.marks && lane == 0) a.marks[11] = __builtin_readsteadycounter(); // TIMED
     if (cold) {
         f32x4 v[LAT / 128];
 #pragma unroll
@@ -745,7 +752,6 @@ DEV void front_route(const FrontArgs& a, i32* slots) {
 #pragma unroll
         for (int i = 0; i < LAT / 128; ++i) ((f32x4*)mail->lat)[i * 32 + lane] = v[i];
     }
-    if (a.marks && lane == 0) a.marks[12] = __builtin_readsteadycounter(); // TIMED
     __builtin_amdgcn_fence(__ATOMIC_SEQ_CST, "");
     if (lane == 0) { if (a.marks) a.marks[15] = __builtin_readsteadycounter(); host_store(&mail->seq, a.seq); }
 }
@@ -855,7 +861,7 @@ template <int V> DEV void front(u64 args) {
     f32* red = (f32*)room;
     // The gate is the largest matrix, and nothing waits for it until the heads are done. So a quarter of the crew begins with it at once, while the
     // others do what the heads need, which leaves the memory little to do; then all finish it together.
-    const int part = __builtin_amdgcn_readfirstlane(all) - __builtin_amdgcn_readfirstlane(fourths);
+    const int most = (int)(__builtin_amdgcn_readfirstlane(all) - __builtin_amdgcn_readfirstlane(fourths)), part = most < groups ? most : groups;
     u32 goal = 0, goal_part = 0;
     int tick = 1;
 #pragma unroll 1
