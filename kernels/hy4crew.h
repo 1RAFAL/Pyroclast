@@ -21,7 +21,7 @@ enum { MEET_HERE, MEET_QUIT, MEET_ROWS, MEET_LAST, MEET_JOIN, MEET_CREW, MEET_PA
 #ifndef DONE_TICKS
 #define DONE_TICKS 160000000u
 #endif
-constexpr u32 PAUSE = 300u, DONE_IN = DONE_TICKS;              // ticks of 10 ns: so long nobody new has come, and for everything
+constexpr u32 PAUSE = 5000u, DONE_IN = DONE_TICKS;              // ticks of 10 ns: so long nobody new has come, and for everything
 constexpr u32 CLOSED = 1u << 31;
 
 // The thread's number, as something the compiler cannot know in advance. Otherwise it works out the addresses of all steps before the first and
@@ -79,10 +79,13 @@ template <class T> DEV const T& fresh(u64 at) { __asm__ volatile("" : "+s"(at));
 DEV const FrontLayer& layer_of(const FrontArgs& a) { return *(const FrontLayer*)(const CONSTANT FrontLayer*)(u64)a.f; }
 
 static_assert(sizeof(FrontArgs) == ARGS_BYTES);
+// Every layer clears the words of the one after it, in this launch or the next one.
+DEV void clear_next(const FrontArgs& a) { if (const int l = here(); l < CREW_WORDS) a.meet[(a.turn + 1) % CREW_RING * CREW_WORDS + l] = 0; }
 // Something does not go on: the streams become NaN, and the processor gets a letter that asks for nothing, so that nobody waits for anybody.
 DEV void front_quit(const FrontArgs& a) {
     for (int i = 0; i < WIDE; i += 64) layer_of(a).st[i] = __builtin_nanf("");
     ((RouteS*)layer_of(a).route)->n_cold = 0;
+    clear_next(a);
     if (!(a.todo & 4)) return;
     MailH* mail = (MailH*)a.mail;
     for (int k = 0; k < KX; ++k) { mail->ids[k] = k; mail->wts[k] = 0; mail->slots[k] = 0; }
@@ -804,9 +807,8 @@ DEV void front_heads(const FrontArgs& a, u32* room, int g, int groups, bool gate
 template <int V> DEV bool front_layer(u64 args, u32* room, bool* on, int g, int groups, int part, u64 from) {
     if (g == 0) {
         const FrontArgs& a = fresh<FrontArgs>(args);
-        const int l = here();
-        if (l < CREW_WORDS) a.meet[(a.turn + 1) % CREW_RING * CREW_WORDS + l] = 0;           // for the next layer, in this launch or another
-        if (l == 0 && a.clock) a.clock[0] = __builtin_readsteadycounter();
+        clear_next(a);
+        if (here() == 0 && a.clock) a.clock[0] = __builtin_readsteadycounter();
     }
     f32* red = (f32*)room;
     // The gate is the largest matrix, and nothing waits for it until the heads are done. So a quarter of the crew begins with it at once, while the
@@ -908,7 +910,8 @@ template <int V> DEV void front(u64 list) {
         barrier();
         if (!all || !a.todo) return;
     }
-    const int g = (int)__builtin_amdgcn_readfirstlane(number), groups = (int)__builtin_amdgcn_readfirstlane(all), part = groups - (int)__builtin_amdgcn_readfirstlane(fourths);
+    // `part` of them do the attention. When most have come late, those who are here may all be fourths: then there are no roles, or nobody would do it.
+    const int g = (int)__builtin_amdgcn_readfirstlane(number), groups = (int)__builtin_amdgcn_readfirstlane(all), behind = (int)__builtin_amdgcn_readfirstlane(fourths), part = behind * 2 > groups ? groups : groups - behind;
     bool go = true;
 #pragma unroll 1
     for (u32 left = fresh<FrontList>(list).n; left; --left, args += sizeof(FrontArgs)) {
