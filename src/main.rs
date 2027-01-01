@@ -522,10 +522,15 @@ const SAMPLE: [&str; 5] = [include_str!("engine.rs"), include_str!("nemochonk/gr
 
 fn bench(a: &Args) -> Result<(), String> {
     let (pp, tg, rounds) = (a.num("pp", 4096usize)?, a.num("tg", 256usize)?, a.num("rounds", 3usize)?);
+    let needed = pp.checked_add(tg).ok_or("--pp plus --tg is too large")?;
     let mut sp = a.sampling()?;
     sp.temp = a.num("temp", 0.0)?;
     sp.seed = a.num("seed", 1)?;
     let (mut e, tk) = load(a)?;
+    let limit = e.max_ctx();
+    if needed > limit {
+        return Err(format!("benchmark requests {needed} tokens but only {limit} fit; reduce --pp or --tg, or increase the available context"));
+    }
     // Real text, so that expert choice is realistic: a file, or this program's own source code.
     let text = match a.str("text") { Some(f) => std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?, None => SAMPLE.concat() };
     let mut ids = tk.encode(&text);
@@ -546,6 +551,9 @@ fn bench(a: &Args) -> Result<(), String> {
         let t = Instant::now();
         let mut out = vec![];
         e.generate(p[pp], tg, &sp, None, &mut |x| { n += 1; out.push(x); if n == 1 { first = t.elapsed().as_secs_f64(); } true });
+        if n == 0 {
+            return Err("benchmark generated no tokens; check the available context".into());
+        }
         println!("         wrote {n} tokens: {}", report(&*e, before, n - 1, t.elapsed().as_secs_f64() - first));
         if let Some(f) = a.str("save") { std::fs::write(format!("{f}.{r}"), out.iter().map(|x| x.to_string()).collect::<Vec<_>>().join("\n")).map_err(|e| e.to_string())?; }
     }
