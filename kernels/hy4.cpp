@@ -872,10 +872,10 @@ static constexpr i32 XI = LAT;
 static constexpr i32 XO = LAT;
 static constexpr u32 MAIL = 8192;
 static constexpr u32 ROUTE = 4 + KX * 12;
-static constexpr i32 FROM_RAM = 1 << 30, HAULED = 1 << 29;
-// Where the expert with this slot number lies: in the card's cache, in the computer's memory, or where d_front has brought it for this token.
+static constexpr i32 FROM_RAM = 1 << 30;
+// Where the expert with this slot number lies: in the card's cache or in the computer's memory.
 template <class A> DEV const u8* expert_weights(const A& a, i32 slot) {
-    return (slot & FROM_RAM ? a.ram : slot & HAULED ? a.hauled : a.arena) + (i64)(slot & ~(FROM_RAM | HAULED)) * 4096;
+    return (slot & FROM_RAM ? a.ram : a.arena) + (i64)(slot & ~FROM_RAM) * 4096;
 }
 struct RouteS { u32 n_cold; u32 ids[KX]; f32 wts[KX]; i32 slots[KX]; };
 struct MailH { volatile u32 seq; u32 n_cold; u32 batch; u32 ids[KX]; f32 wts[KX]; i32 slots[KX]; f32 lat[XI]; };
@@ -998,7 +998,7 @@ KERNEL WG(32) void d_look(LookArgs a) {
     barrier();
     if (lane == 0) host_store(&hint->seq, a.seq);
 }
-struct ExpertsShared1Args { const u8* arena; const u8* ram; const u8* hauled; const u8* route; const f32* x; f32* mid; i32 kind; };
+struct ExpertsShared1Args { const u8* arena; const u8* ram; const u8* route; const f32* x; f32* mid; i32 kind; };
 KERNEL WG(192) void d_experts_shared1(ExpertsShared1Args a) {
     const int y = gidy(), k = y % KX, t = y / KX, grp = gid(), l = tid();
     const RouteS* route = (const RouteS*)(a.route + (i64)t * ROUTE);
@@ -1018,7 +1018,7 @@ KERNEL WG(192) void d_experts_shared1(ExpertsShared1Args a) {
     };
     tile_any<LAT, X1>(w, x, grp * 64, a.kind >> 8, out);
 }
-struct ExpertsShared2Args { const u8* arena; const u8* ram; const u8* hauled; const u8* route; const f32* mid; f32* y; i32 kind; };
+struct ExpertsShared2Args { const u8* arena; const u8* ram; const u8* route; const f32* mid; f32* y; i32 kind; };
 KERNEL WG(192) void d_experts_shared2(ExpertsShared2Args a) {
     const int y = gidy(), k = y % KX, t = y / KX, grp = gid(), l = tid();
     const RouteS* route = (const RouteS*)(a.route + (i64)t * ROUTE);

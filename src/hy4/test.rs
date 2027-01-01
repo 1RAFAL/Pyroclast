@@ -70,8 +70,8 @@ fn wide(v: &[f32]) -> Vec<f64> { v.iter().map(|x| *x as f64).collect() }
 #[repr(C)] #[derive(Clone, Copy)] struct Expert2Args { w: Ptr, mid: Ptr, y: Ptr, kind: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Experts1Args { w: [Ptr; KX], x: Ptr, mid: Ptr, kind: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Experts2Args { w: [Ptr; KX], mid: Ptr, y: Ptr, kind: i32 }
-#[repr(C)] #[derive(Clone, Copy)] struct ExpertsShared1Args { arena: Ptr, ram: Ptr, hauled: Ptr, route: Ptr, x: Ptr, mid: Ptr, kind: i32 }
-#[repr(C)] #[derive(Clone, Copy)] struct ExpertsShared2Args { arena: Ptr, ram: Ptr, hauled: Ptr, route: Ptr, mid: Ptr, y: Ptr, kind: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct ExpertsShared1Args { arena: Ptr, ram: Ptr, route: Ptr, x: Ptr, mid: Ptr, kind: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct ExpertsShared2Args { arena: Ptr, ram: Ptr, route: Ptr, mid: Ptr, y: Ptr, kind: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PExperts1Args { w: Ptr, x: Ptr, mid: Ptr, kind: i32, n: i32, toks: [i32; VT] }
 #[repr(C)] #[derive(Clone, Copy)] struct PExperts2Args { w: Ptr, mid: Ptr, y: Ptr, kind: i32, n: i32, dst: [i32; VT] }
 #[repr(C)] #[derive(Clone, Copy)] struct PGroupDesc { w: Ptr, off: u32, cnt: u32 }
@@ -1245,10 +1245,10 @@ pub fn verify_share() -> Result<String, String> {
     route[off..off + 4].copy_from_slice(&((1i32 << 30) | 0).to_le_bytes());
     let proute2 = l.up(&route);
     let kind = kkind(kind);
-    l.run("d_experts_shared1", (XM / 32, KX), 192, &ExpertsShared1Args { arena, ram: 0, hauled: 0, route: proute1, x: px, mid: pmid1, kind });
-    l.run("d_experts_shared2", (LAT / 64, KX), 192, &ExpertsShared2Args { arena, ram: 0, hauled: 0, route: proute1, mid: pmid1, y: pout1, kind });
-    l.run("d_experts_shared1", (XM / 32, KX), 192, &ExpertsShared1Args { arena, ram, hauled: 0, route: proute2, x: px, mid: pmid2, kind });
-    l.run("d_experts_shared2", (LAT / 64, KX), 192, &ExpertsShared2Args { arena, ram, hauled: 0, route: proute2, mid: pmid2, y: pout2, kind });
+    l.run("d_experts_shared1", (XM / 32, KX), 192, &ExpertsShared1Args { arena, ram: 0, route: proute1, x: px, mid: pmid1, kind });
+    l.run("d_experts_shared2", (LAT / 64, KX), 192, &ExpertsShared2Args { arena, ram: 0, route: proute1, mid: pmid1, y: pout1, kind });
+    l.run("d_experts_shared1", (XM / 32, KX), 192, &ExpertsShared1Args { arena, ram, route: proute2, x: px, mid: pmid2, kind });
+    l.run("d_experts_shared2", (LAT / 64, KX), 192, &ExpertsShared2Args { arena, ram, route: proute2, mid: pmid2, y: pout2, kind });
     let a = l.get::<f32>(pout1, LAT);
     let b = l.get::<f32>(pout2, LAT);
     let same = a == b;
@@ -1703,8 +1703,8 @@ fn any_experts(l: &mut Lab) {
         route[off..off + 4].copy_from_slice(&0i32.to_le_bytes());
         let proute = l.up(&route);
         let (pm2, po2) = (l.room(KX * XM * 4), l.room(KX * LAT * 4));
-        l.run("d_experts_shared1_any", (XM / 32, KX), 192, &ExpertsShared1Args { arena: pw, ram: 0, hauled: 0, route: proute, x: px, mid: pm2, kind: kind as i32 });
-        l.run("d_experts_shared2_any", (LAT / 64, KX), 192, &ExpertsShared2Args { arena: pw, ram: 0, hauled: 0, route: proute, mid: pm2, y: po2, kind: kind as i32 });
+        l.run("d_experts_shared1_any", (XM / 32, KX), 192, &ExpertsShared1Args { arena: pw, ram: 0, route: proute, x: px, mid: pm2, kind: kind as i32 });
+        l.run("d_experts_shared2_any", (LAT / 64, KX), 192, &ExpertsShared2Args { arena: pw, ram: 0, route: proute, mid: pm2, y: po2, kind: kind as i32 });
         let got2 = l.get::<f32>(po2, LAT);
         l.near(&format!("d_experts_shared any kind {types:?} against CPU maths::expert"), &got2, &wide(&want), 5e-5);
         for p in [pw, px, pmid, py, groups, toks, dsts, proute, pm2, po2] { hip::free(p); }

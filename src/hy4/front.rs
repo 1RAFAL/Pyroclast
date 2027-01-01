@@ -2,13 +2,14 @@
 // It is for passes of a single token with matrices in Q8_0; `eval_batch` does everything else step by step.
 
 const CREW_RING: usize = 64;
+/// Layers in one launch, as in hy4crew.h. The card does nothing else meanwhile, not even what the screen shows: about half a millisecond per layer.
+const FRONT_MOST: usize = 12;
 const ROW_F32: i32 = 1;
 const ROW_GLU: i32 = 2;
 const ROW_INDEX: i32 = 4;
 const ROW_COUNT: i32 = 8;
 const CREW_WORDS: usize = 128;
 /// So many experts at most come over PCIe while a layer's matrices are read.
-const HAULS: usize = 8;
 /// Bytes for what the waves give for the parts of the experts' tiles: of 32 rows, for two matrices and 12 parts of the columns.
 const EXPERT_SUMS: usize = KX * XM / 32 * 2 * 12 * 32 * 4;
 #[repr(C)] #[derive(Clone, Copy, Default)] struct RowJob { w: Ptr, s: Ptr, w2: Ptr, s2: Ptr, x: Ptr, y: Ptr, add: Ptr, scale: f32, k: i32, rows: i32, kind: i32, each: i32, segs: i32, portions: i32, cols: i32 }
@@ -44,11 +45,11 @@ struct FrontArgs {
     turn: u32, todo: u32, seq: u32, before: u32,
     pos: i32, start: i32, p: [i32; 3], mrope: i32, new_pool: i32,
     tail: [u32; 4], cpu_us: f32, gpu_us: f32, begin_us: f32,
-    size: u32, hauls: u32, sure: u32,
-    arena: Ptr, ram: Ptr, hauled: Ptr,
-    marks: Ptr,
+    arena: Ptr, ram: Ptr,
 }
-const _: () = assert!(std::mem::size_of::<RowJob>() == 88 && std::mem::size_of::<FrontLayer>() == 1912 && std::mem::size_of::<FrontArgs>() == 200 && VT >= 7); // as in hy4crew.h
+/// The layers of a launch.
+#[repr(C)] #[derive(Clone, Copy)] struct FrontList { n: u32, pad: u32, a: [FrontArgs; FRONT_MOST] }
+const _: () = assert!(std::mem::size_of::<RowJob>() == 88 && std::mem::size_of::<FrontLayer>() == 1912 && std::mem::size_of::<FrontArgs>() == 168 && VT >= 7); // as in hy4crew.h
 /// What a launch does: the end of the layer before; this layer's attention and the input of its second half; its routing and shared expert;
 /// the experts that are on the card, in the formats of any.h.
 const END: u32 = 1;
@@ -57,8 +58,9 @@ const ROUTING: u32 = 4;
 const EXPERTS_TOO: u32 = 8;
 /// What the launches of one pass have in common.
 #[derive(Clone, Copy)] struct Front { pos: usize, start: i32, place: [i32; 3], tail: [u32; 4], mrope: i32 }
-/// How many workgroups to launch (None: not tried yet, 0: the model's matrices are not for this), and the buffers that the layers' table is for.
-#[derive(Default)] struct Crew { groups: Cell<Option<u32>>, turn: Cell<u32>, made: RefCell<Option<Scratch>> }
+/// How many workgroups to launch (None: not tried yet, 0: the model's matrices are not for this), the buffers that the layers' table is for, and the
+/// layers that wait for their launch.
+#[derive(Default)] struct Crew { groups: Cell<Option<u32>>, turn: Cell<u32>, made: RefCell<Option<Scratch>>, list: RefCell<Vec<FrontArgs>> }
 
 fn ab() -> bool { static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *ON.get_or_init(|| std::env::var_os("PYROCLAST_AB").is_some()) }
 fn other(s: &'static str) -> &'static str {
@@ -97,6 +99,7 @@ impl Engine {
             let most = (0..3).map(|_| {
                 let at = self.sc.meet + ((crew.turn.get() as usize * CREW_WORDS + 5) * 4) as Ptr;
                 self.front(0, 0, &Front { pos: 0, start: 0, place: [0; 3], tail: [0; 4], mrope: 0 }, -1);
+                self.front_go();
                 let mut n = 0u32;
                 self.main.copy_d2h(&mut n as *mut u32 as _, at, 4);
                 self.main.sync();
@@ -174,7 +177,7 @@ impl Engine {
         }
         f
     }
-    /// Queues the launch for layer `b`. `new_pool`: the indexer's pool that the token before has made complete, or -1.
+    /// Layer `b` joins the next launch: call `front_go` before anything else is queued. `new_pool`: the indexer's pool that the token before has made complete, or -1.
     fn front(&self, b: usize, todo: u32, t: &Front, new_pool: i32) {
         let (sc, crew) = (&self.sc, &self.near.crew);
         let turn = crew.turn.get();
@@ -193,19 +196,13 @@ impl Engine {
             (a.cpu, a.flag, a.before) = (self.replies as Ptr + (mi * VT * XO * 4) as Ptr, self.reply_flags as Ptr + (mi * 64) as Ptr, seq_of(self.step, mi));
             if b < BLOCKS && todo & ATTENTION != 0 { a.hint = mail(mi) + HINT as Ptr; }
         }
-        if let (Some(_), true) = (self.share, b > 2 && todo & (ATTENTION | ROUTING) == ATTENTION | ROUTING) {
-            static WANT: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
-            (a.hauls, a.sure) = *WANT.get_or_init(|| { let v: Vec<u32> = std::env::var("PYROCLAST_HAUL").unwrap_or("0,0".into()).split(',').map(|x| x.parse().unwrap()).collect(); (v[0].min(HAULS as u32), v[1]) });
-            if ab() && self.step % 2 == 0 && std::env::var("PYROCLAST_AB").is_ok_and(|v| v == "haul") { a.hauls = 0; }
-            (a.hauled, a.size) = (sc.haul, self.place((b - 1) * EXPERTS) as u32);
-        }
         if todo & ROUTING != 0 { (a.mail, a.seq) = (mail(b - 1), seq_of(self.step, b - 1)); }
         if let (Some(h), true) = (stamps(), todo != 0) {
             // the kernel writes the clock at every meeting: as if each step between two were a launch
             let mut l = STAMPED.lock().unwrap();
             let first = l.len();
-            a.clock = p((h + l.len() * 8) as *mut u8);
-            if b < BLOCKS { a.marks = p((h + (1 << 20) - 8192 + b * 128) as *mut u8); }
+            if first + 32 < 1 << 17 {
+            a.clock = p((h + first * 8) as *mut u8);
             l.push("the threads arrive");
             if todo & END != 0 { l.extend(["waiting for the CPU's experts", "ffn end"]); }
             if todo & ATTENTION != 0 {
@@ -213,25 +210,26 @@ impl Engine {
                 if sparse { l.extend(["indexer: scores", "indexer: choice"]); }
                 l.extend([if sparse { "attention: sparse layers" } else { "attention: window layers" }, "the rest of the gate", "gated", "output"]);
             }
-            if todo & ROUTING != 0 { l.extend(["streams", "router, routed down", "shared expert, experts: gate, up"]); }
+            if todo & ROUTING != 0 { l.extend(["streams", "router, routed down", "shared expert, experts: gate, up", "shared expert, experts: down"]); } else { l.push("streams"); }
             if ab() && self.step % 2 == 1 { for x in &mut l[first..] { *x = other(x); } }
+            }
         }
+        let full = { let mut l = crew.list.borrow_mut(); l.push(a); l.len() == FRONT_MOST };
+        if full { self.front_go(); }
+    }
+    /// Launches what `front` has collected.
+    fn front_go(&self) {
+        let crew = &self.near.crew;
+        let mut l = crew.list.borrow_mut();
+        if l.is_empty() { return; }
+        let mut all = FrontList { n: l.len() as u32, pad: 0, a: [FrontArgs::default(); FRONT_MOST] };
+        all.a[..l.len()].copy_from_slice(&l);
+        l.clear();
         let odd = ab() && self.step % 2 == 1;
         static DEV_CO: std::sync::OnceLock<Option<(Module, Kernel, Kernel)>> = std::sync::OnceLock::new();
         let dev = DEV_CO.get_or_init(|| std::env::var("CREW_CO").ok().map(|p| { let m = Module::load(&std::fs::read(p).unwrap()).unwrap(); let (a, b) = (m.get("d_front"), m.get("d_front_b")); (m, a, b) }));
         let (ka, kb) = dev.as_ref().map_or((self.k.d_front, self.k.d_front_b), |d| (d.1, d.2));
-        self.main.launch(if odd { kb } else { ka }, (crew.groups.get().unwrap_or(1), 1), 1024, &a);
-        if let (Some(h), true) = (stamps(), b == 0) {
-            // one word's round trips to the processor: from the letter to the answer, and how long the card had nothing else to do
-            static SUM: Mutex<(f64, f64, f64, u64)> = Mutex::new((0.0, 0.0, 0.0, 0));
-            let v = unsafe { std::slice::from_raw_parts_mut((h + (1 << 20) - 8192) as *mut u64, BLOCKS * 16) };
-            let mut s = SUM.lock().unwrap();
-            for b in 1..BLOCKS - 1 { let (mail, begin, end) = (v[b * 16 + 15], v[b * 16 + 29], v[b * 16 + 30]); if mail != 0 && end > mail && begin > mail { s.0 += (end - mail) as f64 / 100.0; s.1 += (begin - mail) as f64 / 100.0; s.2 += (end - begin) as f64 / 100.0; s.3 += 1; } }
-            let (us, cycles) = (2..BLOCKS).map(|b| &v[b * 16..]).filter(|w| w[7] > w[5] && w[5] != 0).fold((0.0, 0.0), |s, w| (s.0 + (w[7] - w[5]) as f64 / 100.0, s.1 + (w[12].wrapping_sub(w[6]) & 0xFFFFF) as f64));
-            if self.step % 25 == 24 && us > 0.0 { println!("  the card's clock: {:.0} MHz", cycles / us); }
-            v.fill(0);
-            if self.step % 50 == 49 && s.3 > 0 { let n = s.3 as f64; println!("  letter to answer {:.0} us, of which the card calculated {:.0} and waited {:.0} ({} times)", s.0 / n, s.1 / n, s.2 / n, s.3); }
-        }
-        if todo != 0 { let what = if todo & ROUTING != 0 { "shared expert, experts: down" } else { "streams" }; self.stamp(if odd { other(what) } else { what }); }
+        self.main.launch(if odd { kb } else { ka }, (crew.groups.get().unwrap_or(1), 1), 1024, &all);
+        if self.eager { self.flush(); }
     }
 }
