@@ -23,6 +23,8 @@ enum { MEET_HERE, MEET_QUIT, MEET_ROWS, MEET_LAST, MEET_JOIN, MEET_CREW, MEET_PA
 constexpr u32 PAUSE = 5000u, DONE_IN = DONE_TICKS;              // ticks of 10 ns: so long nobody new has come, and for everything
 constexpr u32 CLOSED = 1u << 31;
 
+// For lambdas that are used more than once: a real call would push most registers out to memory.
+#define INLINE __attribute__((always_inline))
 // The thread's number, as something the compiler cannot know in advance. Otherwise it works out the addresses of all steps before the first and
 // keeps them in registers, of which there are not enough.
 DEV int here() { u32 t = tid(); __asm__ volatile("" : "+v"(t)); return (int)t; }
@@ -861,7 +863,7 @@ template <int T> DEV bool front_layer(u64 args, u32* room, bool* on, int g, int 
             step = GATE - 1;
             continue;
         }
-        const auto matrices = [&](const RowJob* jobs, int count) {
+        const auto matrices = [&](const RowJob* jobs, int count) INLINE {
             rows_ahead<T, AHEAD>(a, jobs, count, me, waves, taken, mine + (step == THIRD ? MEET_LAST : MEET_ROWS), [&](bool input) {
                 u32 here_yet = 0;
                 if (step != THIRD && part != groups) return;
@@ -928,7 +930,7 @@ template <int T> DEV bool front_layer(u64 args, u32* room, bool* on, int g, int 
                 const f16x4* fours = (const f16x4*)room;
                 if (with && first) { signed_fours((f16x4*)room); barrier(); }
                 u32* const more = mine + MEET_TAKEN + STEPS;
-                const auto experts = [&](int start, int had) {
+                const auto experts = [&](int start, int had) INLINE {
                     if (!with) return;
                     if (!first) front_experts<T>(a, mine, 0, start, had, more, fours);
                     else

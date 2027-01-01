@@ -73,7 +73,7 @@ template <int T> DEV bool guess_layer(u64 args, u32* room, bool* on, int g, int 
             step = G_GATE - 1;
             continue;
         }
-        const auto matrices = [&](const RowJob* jobs, int count, int mine, int dealt) { rows_ahead<T, AHEAD>(a, jobs, count, mine, dealt, taken, nullptr, [](bool) {}); };
+        const auto matrices = [&](const RowJob* jobs, int count, int mine, int dealt) INLINE { rows_ahead<T, AHEAD>(a, jobs, count, mine, dealt, taken, nullptr, [](bool) {}); };
         switch (step) {
             case G_IN: case G_BACK: {
                 const bool first = step == G_IN;
