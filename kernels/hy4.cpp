@@ -27,6 +27,16 @@ DEV void barrier_global() {
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "global");
 }
 
+// ================================================================ what a chat leaves behind
+// It lies in blocks of KV_POS positions, each below the one before. From its lowest address on a block has the latent keys of all layers and of
+// the guesser that some files have, then the indexer's rows of the sparse layers and the guesser, then their pooled keys; see graph.rs.
+// `base` is where a layer's part of the first block begins.
+constexpr u32 KV_POS = 4096, POOL_POS = KV_POS / KPOOL;
+constexpr i64 KV_BLOCK = (i64)KV_POS * (43 * KEY_LEN * 2 + 13 * IDX_ROW * 2) + (i64)POOL_POS * 13 * INDEXER_KEY * 4;
+DEV f16* kv_row(const u8* base, u32 pos) { return (f16*)(base - (i64)(pos / KV_POS) * KV_BLOCK + (i64)(pos % KV_POS) * KEY_LEN * 2); }
+DEV f16* idx_row(const u8* base, u32 pos) { return (f16*)(base - (i64)(pos / KV_POS) * KV_BLOCK + (i64)(pos % KV_POS) * IDX_ROW * 2); }
+DEV const f32* pool_key(const f32* base, u32 pool) { return (const f32*)((const u8*)base - (i64)(pool / POOL_POS) * KV_BLOCK) + (i64)(pool % POOL_POS) * INDEXER_KEY; }
+
 // ================================================================ norms and hyper-connections
 // These work in a single group per token, whose loops would wait for the memory once per 256 numbers. So they ask for four times as many at
 // once. The order of the sums stays that of one row after the other, and so do the bits.
@@ -1915,7 +1925,7 @@ KERNEL WG(256) void d_attn_swa_ref(AttnSwaArgs a) {
     f32* logits = a.work + (i64)head * SWA_RING;
     for (int i = wave; i < n; i += 8) {
         const int slot = a.start + i;
-        const f16* key = (const f16*)(a.ring + (i64)slot * KEY_LEN * 2);
+        const f16* key = kv_row(a.ring, slot);
         f32 acc = 0;
         for (int k = lane; k < KEY_LEN; k += 32) acc = __builtin_fmaf(ql[k], (f32)key[k], acc);
         acc = lane_sum<32>(acc) * KQ_SCALE;
@@ -1938,7 +1948,7 @@ KERNEL WG(256) void d_attn_swa_ref(AttnSwaArgs a) {
         f32 acc = 0;
         for (int i = 0; i < n; ++i) {
             const int slot = a.start + i;
-            const f16* row = (const f16*)(a.ring + (i64)slot * KEY_LEN * 2);
+            const f16* row = kv_row(a.ring, slot);
             acc = __builtin_fmaf(logits[i] * invz, (f32)row[d], acc);
         }
         lat[d] = acc;
@@ -1958,7 +1968,7 @@ KERNEL WG(256) void d_attn_swa_ref(AttnSwaArgs a) {
 constexpr u32 NO_CELL = 0xFFFFFFFFu;
 template <class C> DEV void mla_look(const f32* ql, f32* logits, f32* lat, f32* red, const u8* cache, int n, f32 sink, C cell) {
     const int l = tid(), lane = l & 31, wave = l >> 5;
-    const auto row = [&](u32 c) { return (const f16*)(cache + (i64)(c == NO_CELL ? 0 : c) * KEY_LEN * 2); };
+    const auto row = [&](u32 c) { return (const f16*)kv_row(cache, c == NO_CELL ? 0 : c); };
     constexpr int KEYS = 4, VALS = 8, STEPS = KEY_LEN / 32;
 #pragma unroll 1
     for (int i = wave; i < n; i += 8 * KEYS) {
@@ -2074,10 +2084,10 @@ KERNEL WG(256) void d_indexer_pool(IdxPoolArgs a) {
     if (p >= a.n) return;
     const u32* cells = a.cells + (i64)p * KPOOL;
     const u32 c0 = cells[0], c1 = cells[1], c2 = cells[2], c3 = cells[3];
-    const f16* r0 = (const f16*)(a.cache + (i64)c0 * IDX_ROW * 2);
-    const f16* r1 = (const f16*)(a.cache + (i64)c1 * IDX_ROW * 2);
-    const f16* r2 = (const f16*)(a.cache + (i64)c2 * IDX_ROW * 2);
-    const f16* r3 = (const f16*)(a.cache + (i64)c3 * IDX_ROW * 2);
+    const f16* r0 = idx_row(a.cache, c0);
+    const f16* r1 = idx_row(a.cache, c1);
+    const f16* r2 = idx_row(a.cache, c2);
+    const f16* r3 = idx_row(a.cache, c3);
     f32* out = a.out + (i64)p * INDEXER_KEY;
 #pragma unroll
     for (int q = 0; q < 4; ++q) {
@@ -2128,7 +2138,7 @@ KERNEL WG(256) void d_indexer_score(IdxScoreArgs a) {
     const f32* q = a.q + (i64)t * INDEXER_HEADS * INDEXER_KEY;
     const f32* w = a.w + (i64)t * INDEXER_HEADS;
     f32* out = a.out + (i64)t * a.stride;
-    const f32* k = a.keys + (i64)p * INDEXER_KEY;
+    const f32* k = pool_key(a.keys, p);
     f32 acc = 0;
 #pragma unroll
     for (int h = 0; h < INDEXER_HEADS; ++h) {
@@ -3066,8 +3076,7 @@ KERNEL WG(256) void p_kv_store(PKvStoreArgs a) {
     const i64 total = (i64)a.n * KEY_LEN, i = (i64)gid() * 256 + tid();
     if (i >= total) return;
     const int t = (int)(i / KEY_LEN), c = (int)(i % KEY_LEN);
-    const int slot = a.slots ? ((a.pos0 + t) & (a.slots - 1)) : (a.pos0 + t);
-    ((u16*)a.dst)[(i64)slot * KEY_LEN + c] = ((const u16*)a.src)[i];
+    ((u16*)kv_row(a.dst, a.slots ? ((a.pos0 + t) & (a.slots - 1)) : (a.pos0 + t)))[c] = ((const u16*)a.src)[i];
 }
 
 struct PAttnSwaArgs { const f32* q; const u8* ring; const u8* fresh; const f32* sinks; const u8* vw; const u8* vs; f32* out; f32* work; const i32* starts; i32 pos0, T; };
@@ -3092,7 +3101,7 @@ template <bool LAT> DEV void attn_swa_t(PAttnSwaArgs a) {
     for (int i = wave; i < n; i += 8) {
         const int qp = start + i;
         const f16* key = qp >= a.pos0 ? (const f16*)(a.fresh + (i64)(qp - a.pos0) * KEY_LEN * 2)
-                                      : (const f16*)(a.ring + (i64)qp * KEY_LEN * 2);
+                                      : kv_row(a.ring, qp);
         f32 acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0;
         for (int k = lane; k < KEY_LEN; k += 32) {
             const f32 kv = (f32)key[k];
@@ -3125,7 +3134,7 @@ template <bool LAT> DEV void attn_swa_t(PAttnSwaArgs a) {
         for (int i = 0; i < n; ++i) {
             const int qp = start + i;
             const f16* row = qp >= a.pos0 ? (const f16*)(a.fresh + (i64)(qp - a.pos0) * KEY_LEN * 2)
-                                          : (const f16*)(a.ring + (i64)qp * KEY_LEN * 2);
+                                          : kv_row(a.ring, qp);
             const f32 r0 = (f32)row[l], r1 = (f32)row[l + 256];
             const f32 w0 = logits[0][i] * invz[0], w1 = logits[1][i] * invz[1];
             const f32 w2 = logits[2][i] * invz[2], w3 = logits[3][i] * invz[3];
@@ -3176,7 +3185,7 @@ KERNEL WG(256) void p_attn_swa_long(PAttnSwaArgs a) {
         for (int i = wave; i < n; i += 8) {
             const int qp = start + i;
             const f16* key = qp >= a.pos0 ? (const f16*)(a.fresh + (i64)(qp - a.pos0) * KEY_LEN * 2)
-                                          : (const f16*)(a.ring + (i64)qp * KEY_LEN * 2);
+                                          : kv_row(a.ring, qp);
             f32 acc = 0;
             for (int k = lane; k < KEY_LEN; k += 32) acc += ql[k] * (f32)key[k];
             acc = lane_sum<32>(acc) * KQ_SCALE;
@@ -3200,7 +3209,7 @@ KERNEL WG(256) void p_attn_swa_long(PAttnSwaArgs a) {
             for (int i = 0; i < n; ++i) {
                 const int qp = start + i;
                 const f16* row = qp >= a.pos0 ? (const f16*)(a.fresh + (i64)(qp - a.pos0) * KEY_LEN * 2)
-                                              : (const f16*)(a.ring + (i64)qp * KEY_LEN * 2);
+                                              : kv_row(a.ring, qp);
                 acc += logits[i] * invz * (f32)row[d];
             }
             lat[d] = acc;
@@ -3234,8 +3243,8 @@ template <bool LAT> DEV void attn_sparse_t(PAttnSparseArgs a) {
         const u32 cell0 = cells[c];
         const u32 cell1 = c1 < nc ? cells[c1] : 0xFFFFFFFFu;
         if (cell0 != 0xFFFFFFFFu && cell1 != 0xFFFFFFFFu) {
-            const f16* key0 = (const f16*)(a.cache + (i64)cell0 * KEY_LEN * 2);
-            const f16* key1 = (const f16*)(a.cache + (i64)cell1 * KEY_LEN * 2);
+            const f16* key0 = kv_row(a.cache, cell0);
+            const f16* key1 = kv_row(a.cache, cell1);
             f32 acc0 = 0, acc1 = 0;
             for (int k = lane; k < KEY_LEN; k += 32) {
                 acc0 = __builtin_fmaf(ql[k], (f32)key0[k], acc0);
@@ -3247,7 +3256,7 @@ template <bool LAT> DEV void attn_sparse_t(PAttnSparseArgs a) {
         } else {
             if (cell0 == 0xFFFFFFFFu) { if (lane == 0) logits[c] = -__builtin_inff(); }
             else {
-                const f16* key = (const f16*)(a.cache + (i64)cell0 * KEY_LEN * 2);
+                const f16* key = kv_row(a.cache, cell0);
                 f32 acc = 0;
                 for (int k = lane; k < KEY_LEN; k += 32) acc = __builtin_fmaf(ql[k], (f32)key[k], acc);
                 acc = lane_sum<32>(acc) * KQ_SCALE;
@@ -3256,7 +3265,7 @@ template <bool LAT> DEV void attn_sparse_t(PAttnSparseArgs a) {
             if (c1 < nc) {
                 if (cell1 == 0xFFFFFFFFu) { if (lane == 0) logits[c1] = -__builtin_inff(); }
                 else {
-                    const f16* key = (const f16*)(a.cache + (i64)cell1 * KEY_LEN * 2);
+                    const f16* key = kv_row(a.cache, cell1);
                     f32 acc = 0;
                     for (int k = lane; k < KEY_LEN; k += 32) acc = __builtin_fmaf(ql[k], (f32)key[k], acc);
                     acc = lane_sum<32>(acc) * KQ_SCALE;
@@ -3281,7 +3290,7 @@ template <bool LAT> DEV void attn_sparse_t(PAttnSparseArgs a) {
         for (int c = 0; c < nc; ++c) {
             const u32 cell = cells[c];
             if (cell == 0xFFFFFFFFu) continue;
-            const f16* row = (const f16*)(a.cache + (i64)cell * KEY_LEN * 2);
+            const f16* row = kv_row(a.cache, cell);
             const f32 w = logits[c] * invz;
             acc0 = __builtin_fmaf(w, (f32)row[l], acc0);
             acc1 = __builtin_fmaf(w, (f32)row[l + 256], acc1);
@@ -3334,7 +3343,7 @@ template <int NH> DEV void attn_swa_wmma_t(PAttnSwaArgs a) {
             Operand fb = zero;
             if (ki < n) {
                 const f16* key = qp >= a.pos0 ? (const f16*)(a.fresh + (i64)(qp - a.pos0) * KEY_LEN * 2)
-                                              : (const f16*)(a.ring + (i64)qp * KEY_LEN * 2);
+                                              : kv_row(a.ring, qp);
                 fb = *(const Operand*)(key + k + khalf * 8);
             }
             acc = mmul(fa, fb, acc);
@@ -3347,7 +3356,7 @@ template <int NH> DEV void attn_swa_wmma_t(PAttnSwaArgs a) {
             Operand fb = zero;
             if (ki < n) {
                 const f16* key = qp >= a.pos0 ? (const f16*)(a.fresh + (i64)(qp - a.pos0) * KEY_LEN * 2)
-                                              : (const f16*)(a.ring + (i64)qp * KEY_LEN * 2);
+                                              : kv_row(a.ring, qp);
                 fb = *(const Operand*)(key + k);
             }
             acc = mmul(fa, fb, acc);
@@ -3385,7 +3394,7 @@ template <int NH> DEV void attn_swa_wmma_t(PAttnSwaArgs a) {
         for (int i = 0; i < n; ++i) {
             const int qp = start + i;
             const f16* row = qp >= a.pos0 ? (const f16*)(a.fresh + (i64)(qp - a.pos0) * KEY_LEN * 2)
-                                          : (const f16*)(a.ring + (i64)qp * KEY_LEN * 2);
+                                          : kv_row(a.ring, qp);
             const f32 r0 = (f32)row[l], r1 = (f32)row[l + 256];
 #pragma unroll
             for (int h = 0; h < NH; ++h) {
@@ -3439,7 +3448,7 @@ template <bool BOUNDED> DEV void attn_sparse_wmma_t(PAttnSparseArgs a) {
             if (ci < nc) {
                 const u32 cell = cells[ci];
                 if (cell != 0xFFFFFFFFu) {
-                    const f16* key = (const f16*)(a.cache + (i64)cell * KEY_LEN * 2);
+                    const f16* key = kv_row(a.cache, cell);
                     fb = *(const Operand*)(key + k + khalf * 8);
                 }
             }
@@ -3453,7 +3462,7 @@ template <bool BOUNDED> DEV void attn_sparse_wmma_t(PAttnSparseArgs a) {
             if (ci < nc) {
                 const u32 cell = cells[ci];
                 if (cell != 0xFFFFFFFFu) {
-                    const f16* key = (const f16*)(a.cache + (i64)cell * KEY_LEN * 2);
+                    const f16* key = kv_row(a.cache, cell);
                     fb = *(const Operand*)(key + k);
                 }
             }
@@ -3493,7 +3502,7 @@ template <bool BOUNDED> DEV void attn_sparse_wmma_t(PAttnSparseArgs a) {
     for (int c = 0; c < nc; ++c) {
         const u32 cell = cells[c];
         if (cell == 0xFFFFFFFFu) continue;
-        const f16* row = (const f16*)(a.cache + (i64)cell * KEY_LEN * 2);
+        const f16* row = kv_row(a.cache, cell);
         const f32 r0 = (f32)row[l], r1 = (f32)row[l + 256];
         const f32 w0 = logits[0][c] * invz[0], w1 = logits[1][c] * invz[1];
         const f32 w2 = logits[2][c] * invz[2], w3 = logits[3][c] * invz[3];
@@ -3598,7 +3607,7 @@ KERNEL WG(256) void p_attn_swa_any(PAttnSwaAnyArgs a) {
     for (int i = wave; i < n; i += 8) {
         const int qp = start + i;
         const f16* key = qp >= a.pos0 ? (const f16*)(a.fresh + (i64)(qp - a.pos0) * KEY_LEN * 2)
-                                      : (const f16*)(a.ring + (i64)qp * KEY_LEN * 2);
+                                      : kv_row(a.ring, qp);
         f32 acc0 = 0, acc1 = 0;
         for (int k = lane; k < KEY_LEN; k += 32) {
             const f32 kv = (f32)key[k];
@@ -3627,7 +3636,7 @@ KERNEL WG(256) void p_attn_swa_any(PAttnSwaAnyArgs a) {
             for (int i = 0; i < n; ++i) {
                 const int qp = start + i;
                 const f16* row = qp >= a.pos0 ? (const f16*)(a.fresh + (i64)(qp - a.pos0) * KEY_LEN * 2)
-                                              : (const f16*)(a.ring + (i64)qp * KEY_LEN * 2);
+                                              : kv_row(a.ring, qp);
                 acc += logits[i] * invz * (f32)row[d];
             }
             lat[d] = acc;
@@ -3660,7 +3669,7 @@ KERNEL WG(256) void p_attn_swa_long_any(PAttnSwaAnyArgs a) {
         for (int i = wave; i < n; i += 8) {
             const int qp = start + i;
             const f16* key = qp >= a.pos0 ? (const f16*)(a.fresh + (i64)(qp - a.pos0) * KEY_LEN * 2)
-                                          : (const f16*)(a.ring + (i64)qp * KEY_LEN * 2);
+                                          : kv_row(a.ring, qp);
             f32 acc = 0;
             for (int k = lane; k < KEY_LEN; k += 32) acc += ql[k] * (f32)key[k];
             acc = lane_sum<32>(acc) * KQ_SCALE;
@@ -3684,7 +3693,7 @@ KERNEL WG(256) void p_attn_swa_long_any(PAttnSwaAnyArgs a) {
             for (int i = 0; i < n; ++i) {
                 const int qp = start + i;
                 const f16* row = qp >= a.pos0 ? (const f16*)(a.fresh + (i64)(qp - a.pos0) * KEY_LEN * 2)
-                                              : (const f16*)(a.ring + (i64)qp * KEY_LEN * 2);
+                                              : kv_row(a.ring, qp);
                 acc += logits[i] * invz * (f32)row[d];
             }
             lat[d] = acc;
@@ -3714,7 +3723,7 @@ KERNEL WG(256) void p_attn_sparse_any(PAttnSparseAnyArgs a) {
     for (int c = wave; c < nc; c += 8) {
         const u32 cell = cells[c];
         if (cell == 0xFFFFFFFFu) { if (lane == 0) logits[c] = -__builtin_inff(); continue; }
-        const f16* key = (const f16*)(a.cache + (i64)cell * KEY_LEN * 2);
+        const f16* key = kv_row(a.cache, cell);
         f32 acc = 0;
         for (int k = lane; k < KEY_LEN; k += 32) acc += ql[k] * (f32)key[k];
         acc = lane_sum<32>(acc) * KQ_SCALE;
@@ -3737,7 +3746,7 @@ KERNEL WG(256) void p_attn_sparse_any(PAttnSparseAnyArgs a) {
         for (int c = 0; c < nc; ++c) {
             const u32 cell = cells[c];
             if (cell == 0xFFFFFFFFu) continue;
-            const f16* row = (const f16*)(a.cache + (i64)cell * KEY_LEN * 2);
+            const f16* row = kv_row(a.cache, cell);
             acc += logits[c] * invz * (f32)row[d];
         }
         lat[d] = acc;
@@ -3749,14 +3758,14 @@ KERNEL WG(256) void p_attn_sparse_any(PAttnSparseAnyArgs a) {
         if (lane == 0) a.out[((i64)t * HEADS_SPARSE + head) * VAL_MLA + row] = v;
     }
 }
-struct PIdxStoreArgs { const f32* ik; const u8* vw; const u8* vs; const u8* gw; const u8* gs; const f32* vf; const f32* gf; u8* out; i32 T; };
+struct PIdxStoreArgs { const f32* ik; const u8* vw; const u8* vs; const u8* gw; const u8* gs; const f32* vf; const f32* gf; u8* out; i32 pos0, T; };
 KERNEL WG(256) void p_indexer_store(PIdxStoreArgs a) {
     const int l = tid(), wave = l >> 5, lane = l & 31, row = gid() * 8 + wave, t = gidy();
     if (row >= IDX_ROW || t >= a.T) return;
     const bool gate = row >= INDEXER_KEY;
     const int r = gate ? row - INDEXER_KEY : row;
     const f32 v = idx_store(gate ? a.gf : a.vf, gate ? a.gw : a.vw, gate ? a.gs : a.vs, a.ik + (i64)t * INDEXER_KEY, r, lane);
-    if (lane == 0) ((f16*)(a.out + (i64)t * IDX_ROW * 2))[row] = (f16)v;
+    if (lane == 0) idx_row(a.out, a.pos0 + t)[row] = (f16)v;
 }
 
 struct PIdxWArgs { const f32* w; const f32* x; f32* out; f32 scale; i32 T; };
