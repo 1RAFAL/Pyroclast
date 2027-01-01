@@ -84,7 +84,7 @@ kernels! {
     d_table d_token d_copy d_flag d_stamp s_adjust s_max s_gum s_sum s_pick t_hist t_pick t_count t_emit m_sum m_pick
     d_rms_norm d_q8 p_q8 p_q8_wmma d_rope p_rope d_add d_ihc_pre d_ihc_post d_ihc_head d_sandwich p_sandwich
     d_q8_glu p_q8_glu p_q8_glu_up_wmma p_q8_glu_wmma d_routed_up d_routed_down d_f32_rows p_f32_rows p_f32_rows_wmma d_gate_mul
-    d_absorb_q p_absorb_q p_absorb_q_wmma d_mla_kv d_attn_swa d_attn_swa_ref p_attn_swa p_attn_swa_wmma p_attn_swa_long d_attn_sparse p_attn_sparse p_attn_sparse_wmma p_attn_v_wmma
+    d_absorb_q p_absorb_q p_absorb_q_wmma d_mla_kv d_attn_swa d_attn_swa_ref p_attn_swa p_attn_swa_wide p_attn_swa_long d_attn_sparse p_attn_sparse p_attn_sparse_wide p_attn_v_wmma
     d_indexer_store p_indexer_store d_indexer_pool d_pool_norm d_indexer_weights p_indexer_weights d_indexer_score d_indexer_topk
     d_put3 d_put4 d_embed p_embed d_engram_norm d_engram_kv d_engram_delta d_head_bf16 p_head_bf16 p_kv_store
     d_route_shared d_route_share d_look d_experts_shared1 d_experts_shared2 d_merge_shared
@@ -666,7 +666,7 @@ impl Engine {
         t("mla_kv", 42 * slices, &|| s.launch(k.d_mla_kv, (sn as u32, 1), 256, &MlaKvArgs { raw: sc.kvraw, norm: sw.kv_a_norm, out: sc.kv_chunk, turns: turns_w, pos: sc.chunk_pos, p0: 0, p1: 0, p2: 0, n: sn as i32, mrope }));
         t("kv_store SWA", 30 * slices, &|| s.launch(k.p_kv_store, (((sn * KEY_LEN) as u32).div_ceil(256), 1), 256, &PKvStoreArgs { src: sc.kv_chunk, dst: swa_base, pos0: at as i32, n: sn as i32, slots: 0 }));
         t("attention SWA (QK + latent)", 30 * slices, &|| if sw.v_b.fmt == 0 {
-            s.launch(k.p_attn_swa_wmma, ((HEADS_SWA / 8) as u32, sn as u32), 256, &PAttnSwaArgs { q: sc.qcur, ring: swa_base, fresh: sc.kv_chunk, sinks: sw.sinks, vw: sw.v_b.w, vs: sw.v_b.s, out: sc.attn_lat, work: sc.swa_work, starts: sc.chunk_start, pos0: at as i32, t: sn as i32 });
+            s.launch(k.p_attn_swa_wide, ((HEADS_SWA / 32) as u32, sn as u32), 1024, &PAttnSwaArgs { q: sc.qcur, ring: swa_base, fresh: sc.kv_chunk, sinks: sw.sinks, vw: sw.v_b.w, vs: sw.v_b.s, out: sc.attn_lat, work: sc.swa_work, starts: sc.chunk_start, pos0: at as i32, t: sn as i32 });
         } else {
             s.launch(k.p_attn_swa_any, ((HEADS_SWA / 2) as u32, sn as u32), 256, &PAttnSwaAnyArgs { q: sc.qcur, ring: swa_base, fresh: sc.kv_chunk, sinks: sw.sinks, vw: sw.v_b.w, vs: sw.v_b.s, out: sc.attn_lat, work: sc.swa_work, starts: sc.chunk_start, pos0: at as i32, t: sn as i32, vfmt: sw.v_b.fmt });
         });
@@ -684,7 +684,7 @@ impl Engine {
         t("indexer topk", 12 * slices, &|| s.launch(k.d_indexer_topk, (1, sn as u32), 256, &TopkArgs { scores: sc.scores, pools: sc.pool_cells, tail: sc.tail, out: sc.selected, n: max_sel as i32, pos0: at as i32, t: sn as i32, stride: max_pool as i32 }));
         t("kv_store sparse", 12 * slices, &|| s.launch(k.p_kv_store, (((sn * KEY_LEN) as u32).div_ceil(256), 1), 256, &PKvStoreArgs { src: sc.kv_chunk, dst: spa_base, pos0: at as i32, n: sn as i32, slots: 0 }));
         t("attention sparse (QK + latent)", 12 * slices, &|| if att.v_b.fmt == 0 {
-            s.launch(k.p_attn_sparse_wmma, ((HEADS_SPARSE / 4) as u32, sn as u32), 256, &PAttnSparseArgs { q: sc.qcur, cache: spa_base, cells: sc.selected, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, n_cells: TOP_K as i32, pos0: at as i32, t: sn as i32 });
+            s.launch(k.p_attn_sparse_wide, (sn as u32, 1), 1024, &PAttnSparseArgs { q: sc.qcur, cache: spa_base, cells: sc.selected, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, n_cells: TOP_K as i32, pos0: at as i32, t: sn as i32 });
         } else {
             s.launch(k.p_attn_sparse_any, (HEADS_SPARSE as u32, sn as u32), 256, &PAttnSparseAnyArgs { q: sc.qcur, cache: spa_base, cells: sc.selected, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, n_cells: TOP_K as i32, t: sn as i32, vfmt: att.v_b.fmt });
         });
@@ -1506,7 +1506,7 @@ impl Engine {
                             stored = true;
                             s.launch(k.d_attn_swa, (HEADS_SWA as u32, 1), 1024, &AttnSwaArgs { q: sc.qcur, ring: base, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, work: sc.swa_work, pos: spos as i32, start: starts[t0] });
                         } else {
-                            s.launch(k.p_attn_swa_wmma, ((HEADS_SWA / 8) as u32, sn as u32), 256, &args);
+                            s.launch(k.p_attn_swa_wide, ((HEADS_SWA / 32) as u32, sn as u32), 1024, &args);
                             s.launch(k.p_attn_v_wmma, (HEADS_SWA as u32, sn.div_ceil(128) as u32), 256, &VProjArgs { lat: sc.qcur, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, heads: HEADS_SWA as i32, t: sn as i32 });
                         }
                     } else {
@@ -1557,7 +1557,7 @@ impl Engine {
                             s.launch(k.d_attn_sparse, (HEADS_SPARSE as u32, 1), 1024, &AttnSparseArgs { q: sc.qcur, cache: sbase, cells, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, n_cells: TOP_K as i32 });
                         } else {
                             let args = PAttnSparseArgs { q: sc.qcur, cache: sbase, cells, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, n_cells: TOP_K as i32, pos0: spos as i32, t: sn as i32 };
-                            s.launch(k.p_attn_sparse_wmma, ((HEADS_SPARSE / 4) as u32, sn as u32), 256, &args);
+                            s.launch(k.p_attn_sparse_wide, (sn as u32, 1), 1024, &args);
                             s.launch(k.p_attn_v_wmma, (HEADS_SPARSE as u32, sn.div_ceil(128) as u32), 256, &VProjArgs { lat: sc.qcur, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, heads: HEADS_SPARSE as i32, t: sn as i32 });
                         }
                     } else {

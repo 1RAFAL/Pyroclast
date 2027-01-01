@@ -1792,9 +1792,9 @@ fn q8_glu_wmma(l: &mut Lab) {
     }
 }
 
-/// The 16-head SWA kernel and the bounded sparse attention kernel equal their predecessors bit for bit.
+/// The attention of a prompt, 32 heads per workgroup, against the kernels before it: only the weights are rounded otherwise.
 fn attn_wmma(l: &mut Lab) {
-    println!("Matrix-unit attention: 16 heads per workgroup, bounded sparse tiles");
+    println!("Attention of a prompt: 32 heads per workgroup");
     let sinks: Vec<f32> = (0..HEADS_SWA).map(|_| l.num() * 2.0).collect();
     let psinks = l.up(&sinks);
     let sv_slot = tiled_q8_make(l, HEADS_SWA, VAL_MLA, KVR);
@@ -1812,9 +1812,10 @@ fn attn_wmma(l: &mut Lab) {
         let pstarts = l.up(&starts);
         let (pq8, pq16) = (l.up(&qraw), l.up(&qraw));
         l.run("p_attn_swa_wmma", (HEADS_SWA / 8, 1), 256, &PAttnSwaArgs { q: pq8, ring: pring, fresh: pfresh, sinks: psinks, vw: psv, vs: psv + sv_total as Ptr, out: pout, work: pwork, starts: pstarts, pos0: pos0 as i32, t: 1 });
-        l.run("p_attn_swa_wmma16", (HEADS_SWA / 16, 1), 256, &PAttnSwaArgs { q: pq16, ring: pring, fresh: pfresh, sinks: psinks, vw: psv, vs: psv + sv_total as Ptr, out: pout, work: pwork, starts: pstarts, pos0: pos0 as i32, t: 1 });
-        let (g8, g16) = (l.get::<u32>(pq8, HEADS_SWA * KEY_LEN), l.get::<u32>(pq16, HEADS_SWA * KEY_LEN));
-        l.told(&format!("p_attn_swa_wmma: 16 heads per workgroup match 8 at window {w} bit for bit"), g8 == g16, format!("{} words", g8.len()));
+        l.run("p_attn_swa_wide", (HEADS_SWA / 32, 1), 1024, &PAttnSwaArgs { q: pq16, ring: pring, fresh: pfresh, sinks: psinks, vw: psv, vs: psv + sv_total as Ptr, out: pout, work: pwork, starts: pstarts, pos0: pos0 as i32, t: 1 });
+        let latent = |l: &Lab, p| (0..HEADS_SWA).flat_map(|h| l.get::<f32>(p + (h * KEY_LEN * 4) as Ptr, KVR)).collect::<Vec<f32>>();
+        let (want, got) = (latent(l, pq8).iter().map(|&x| x as f64).collect::<Vec<_>>(), latent(l, pq16));
+        l.near(&format!("p_attn_swa_wide at window {w}"), &got, &want, 1e-3);
         for p in [pring, pfresh, pstarts, pq8, pq16] { hip::free(p); }
     }
     hip::free(psinks); hip::free(psv); hip::free(pout); hip::free(pwork);
@@ -1838,9 +1839,10 @@ fn attn_wmma(l: &mut Lab) {
         let pcells = l.up(&cells);
         let (pqb, pqu) = (l.up(&qs), l.up(&qs));
         l.run("p_attn_sparse_wmma", (HEADS_SPARSE / 4, 1), 256, &PAttnSparseArgs { q: pqb, cache: pcache, cells: pcells, sinks: pssinks, vw: psv, vs: psv + sv_total as Ptr, out: psout, n_cells: nc as i32, pos0: pos as i32, t: 1 });
-        l.run("p_attn_sparse_wmma_full", (HEADS_SPARSE / 4, 1), 256, &PAttnSparseArgs { q: pqu, cache: pcache, cells: pcells, sinks: pssinks, vw: psv, vs: psv + sv_total as Ptr, out: psout, n_cells: nc as i32, pos0: pos as i32, t: 1 });
-        let (gb, gu) = (l.get::<u32>(pqb, HEADS_SPARSE * KEY_LEN), l.get::<u32>(pqu, HEADS_SPARSE * KEY_LEN));
-        l.told(&format!("p_attn_sparse_wmma: bounded tiles match unbounded at position {pos} bit for bit"), gb == gu, format!("{} words", gb.len()));
+        l.run("p_attn_sparse_wide", (1, 1), 1024, &PAttnSparseArgs { q: pqu, cache: pcache, cells: pcells, sinks: pssinks, vw: psv, vs: psv + sv_total as Ptr, out: psout, n_cells: nc as i32, pos0: pos as i32, t: 1 });
+        let latent = |l: &Lab, p| (0..HEADS_SPARSE).flat_map(|h| l.get::<f32>(p + (h * KEY_LEN * 4) as Ptr, KVR)).collect::<Vec<f32>>();
+        let (want, got) = (latent(l, pqb).iter().map(|&x| x as f64).collect::<Vec<_>>(), latent(l, pqu));
+        l.near(&format!("p_attn_sparse_wide at position {pos}"), &got, &want, 1e-3);
         for p in [pcells, pqb, pqu] { hip::free(p); }
     }
     for p in [pcache, pssinks, psv, psout] { hip::free(p); }

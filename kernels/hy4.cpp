@@ -3471,9 +3471,8 @@ template <int NH> DEV void attn_swa_wmma_t(PAttnSwaArgs a) {
         for (int h = 0; h < NH; ++h) { qout[h * KEY_LEN + l] = s0[h]; qout[h * KEY_LEN + l + 256] = s1[h]; }
     }
 }
-// 8 heads per workgroup: the 16-head variant (50 KB LDS, one workgroup per CU) measured about 8% slower at 2048 tokens.
+// What p_attn_swa_wide is compared with.
 KERNEL WG(256) void p_attn_swa_wmma(PAttnSwaArgs a) { attn_swa_wmma_t<8>(a); }
-KERNEL WG(256) void p_attn_swa_wmma16(PAttnSwaArgs a) { attn_swa_wmma_t<16>(a); }
 
 // Matrix-unit sparse attention core: 4 heads per workgroup, 16 selected cells per wave tile.
 // BOUNDED: the QK loop runs only the tiles over the first n * 4 cells and the last tile (the tail pool), with
@@ -3579,8 +3578,10 @@ template <bool BOUNDED> DEV void attn_sparse_wmma_t(PAttnSparseArgs a) {
     qout[l] = s00; qout[l + 256] = s01; qout[KEY_LEN + l] = s10; qout[KEY_LEN + l + 256] = s11;
     qout[2 * KEY_LEN + l] = s20; qout[2 * KEY_LEN + l + 256] = s21; qout[3 * KEY_LEN + l] = s30; qout[3 * KEY_LEN + l + 256] = s31;
 }
+// What p_attn_sparse_wide is compared with.
 KERNEL WG(256) void p_attn_sparse_wmma(PAttnSparseArgs a) { attn_sparse_wmma_t<true>(a); }
-KERNEL WG(256) void p_attn_sparse_wmma_full(PAttnSparseArgs a) { attn_sparse_wmma_t<false>(a); }
+
+#include "hy4read.h"
 
 struct PVProjArgs { const f32* lat; const u8* vw; const u8* vs; f32* out; i32 heads, T; };
 KERNEL WG(256) void p_attn_v_wmma(PVProjArgs a) {
