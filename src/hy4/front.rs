@@ -54,6 +54,8 @@ struct FrontArgs {
 const _: () = assert!(std::mem::size_of::<RowJob>() == 88 && std::mem::size_of::<FrontLayer>() == 1912 && std::mem::size_of::<FrontArgs>() == 280 && VT >= 7); // as in hy4crew.h
 /// What a launch does: the end of the layer before; this layer's attention and the input of its second half; its routing and shared expert;
 /// the experts that are on the card, in the formats of any.h.
+/// Tokens in a block of the guesser when it goes this way, see hy4guess.h.
+const GUESS: usize = 3;
 const END: u32 = 1;
 const ATTENTION: u32 = 2;
 const ROUTING: u32 = 4;
@@ -79,7 +81,8 @@ impl Engine {
             if !plain || std::env::var_os("PYROCLAST_FRONT").is_some_and(|v| v == "0") { crew.groups.set(Some(0)); return false; }
         }
         if crew.made.borrow().as_ref() != Some(&self.sc) {
-            let all: Vec<FrontLayer> = (0..=BLOCKS).map(|b| self.front_layer(b)).collect();
+            let mut all: Vec<FrontLayer> = (0..=BLOCKS).map(|b| self.front_layer(b)).collect();
+            if let Some(d) = self.plain_dfly() { all.extend(self.guess_layers(d)); }
             self.main.copy_h2d(self.sc.front, all.as_ptr() as _, std::mem::size_of_val(&all[..]));
             self.main.sync();
             *crew.made.borrow_mut() = Some(self.sc);
@@ -169,6 +172,48 @@ impl Engine {
             }
         }
         f
+    }
+    /// The guesser, if its matrices are for this.
+    fn plain_dfly(&self) -> Option<&draft::Dfly> {
+        let Some(draft::Drafter::Dfly(d)) = self.m.draft.as_ref() else { return None };
+        d.layers.iter().all(|l| [&l.q_a, &l.q_b, &l.kv_a, &l.gate, &l.output, &l.ffn_gate, &l.ffn_up, &l.ffn_down].iter().all(|m| m.fmt == 0) && l.k_b.fmt == 0 && l.v_b.fmt == 0).then_some(&**d)
+    }
+    /// Its layers, and the end of the last one.
+    fn guess_layers(&self, d: &draft::Dfly) -> Vec<FrontLayer> {
+        let sc = &self.sc;
+        let job = |w: &model::Mat, x: Ptr, y: Ptr, k: usize, rows: usize, parts: i32| RowJob { w: w.w, s: w.s, x, y, scale: 1.0, k: k as i32, rows: rows as i32, ..RowJob::default() }.portioned(parts);
+        let wide = HEADS_SPARSE * VAL_MLA;
+        let (buffers, norm) = (FrontLayer { st: sc.dl_h, routed: sc.dl_ffn_out, heads: HEADS_SPARSE as i32, turns: sc.turns_sparse, ..FrontLayer::default() }, |w: Ptr| HcHalf { norm: w, ..HcHalf::default() });
+        let mut all: Vec<FrontLayer> = d.layers.iter().map(|l| {
+            let mut f = FrontLayer {
+                attn: norm(l.norm), ffn: norm(l.ffn_norm), post_norm: l.post_norm, q_norm: l.q_a_norm, kv_norm: l.kv_a_norm, sinks: l.sinks, kw: l.k_b.w, ks: l.k_b.s, vw: l.v_b.w, vs: l.v_b.s,
+                xn: sc.dl_xn, qr_raw: sc.dl_qr_raw, qr: sc.dl_qr, qraw: sc.dl_qraw, qcur: sc.dl_qcur, kvraw: sc.dl_kvraw, lat: sc.dl_attn_lat, gate: sc.dl_gate, attn_out: sc.dl_attn_out, ..buffers
+            };
+            (f.first[1], f.first[2], f.first[5]) = (job(&l.q_a, sc.dl_xn, sc.dl_qr_raw, H, QR, 3), job(&l.kv_a, sc.dl_xn, sc.dl_kvraw, H, KEY_LEN, 3), job(&l.gate, sc.dl_xn, sc.dl_gate, H, wide, 1));
+            f.second[0] = job(&l.q_b, sc.dl_qr, sc.dl_qraw, QR, HEADS_SPARSE * KEY_MLA, 1);
+            f.output = job(&l.output, sc.dl_attn_lat, sc.dl_attn_out, wide, H, (wide / 4096) as i32);
+            f.third[2] = RowJob { w2: l.ffn_up.w, s2: l.ffn_up.s, kind: ROW_GLU, ..job(&l.ffn_gate, sc.dl_xn, sc.dl_mid, H, draft::FFN, 1) }.portioned(1);
+            f.down = job(&l.ffn_down, sc.dl_mid, sc.dl_ffn_out, draft::FFN, H, 1);
+            f
+        }).collect();
+        all.push(FrontLayer { attn: norm(d.norm), xn: sc.dl_out, ..buffers });
+        all
+    }
+    /// The guesser's layers for a block of GUESS tokens from `pos` on, whose inputs are in `dl_h`: their normed state comes to `dl_out`. `cells`: what
+    /// the model's own layers have chosen for the token before, `cache`: where those layers' part of the chat begins.
+    fn guess_go(&self, pos: usize, cells: &[Ptr], cache: &[Ptr]) {
+        let (sc, crew) = (&self.sc, &self.near.crew);
+        let mut all = FrontList { n: cells.len() as u32 + 1, pad: 0, a: [FrontArgs::default(); FRONT_MOST] };
+        for (i, a) in all.a.iter_mut().enumerate().take(cells.len() + 1) {
+            let turn = crew.turn.get();
+            crew.turn.set((turn + 1) % CREW_RING as u32);
+            let here = i < cells.len();
+            *a = FrontArgs {
+                f: sc.front + ((BLOCKS + 1 + i) * std::mem::size_of::<FrontLayer>()) as Ptr, meet: sc.meet, turn, todo: if i > 0 { END } else { 0 } | if here { ATTENTION } else { 0 },
+                kv: if here { cache[i] } else { 0 }, idx: if here { cells[i] } else { 0 }, pos: pos as i32, p: std::array::from_fn(|t| [(pos + t) as i32; 3]), mrope: 1, ..FrontArgs::default()
+            };
+        }
+        self.main.launch(self.k.d_guess_3, (crew.groups.get().unwrap_or(1), 1), 1024, &all);
     }
     /// Layer `b` joins the next launch: call `front_go` before anything else is queued. `pools`: the first of the indexer's pools that have become
     /// complete, and how many they are.

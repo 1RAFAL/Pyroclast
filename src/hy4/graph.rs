@@ -92,7 +92,7 @@ kernels! {
     d_embed_any p_any p_any_glu d_head_any p_head_any
     p_absorb_q_any p_attn_swa_any p_attn_swa_long_any p_attn_sparse_any
     d_experts_shared1_any d_experts_shared2_any p_groups_s1_any p_groups_s2_any
-    d_front d_front_2 d_front_3 d_front_4 p_dfly_attn p_dfly_attn_any d_draft_embed d_dfly_fuse d_dfly_take d_dfly_conf
+    d_front d_front_2 d_front_3 d_front_4 d_guess_3 p_dfly_attn p_dfly_attn_any d_draft_embed d_dfly_fuse d_dfly_take d_dfly_conf
 }
 
 struct Batched;
@@ -203,7 +203,7 @@ impl Scratch {
             pic_buf: ffn_io, swa_work,
             expert_mid, expert_out, part,
             snap, dl_h, dl_xn, dl_qr_raw, dl_qr, dl_qraw, dl_qcur, dl_kvraw, dl_kvchunk, dl_attn_lat, dl_gate, dl_attn_out, dl_mid, dl_ffn_out, dl_out, dl_fusion, dl_fused, dl_cnorm, dl_corr_mid, dl_corr_low, dl_delta, dl_embed, dl_ids, dl_prev_tok, dl_toks, dl_conf, n_hid, near: self.near,
-            front: if init { get((BLOCKS + 1) * std::mem::size_of::<FrontLayer>()) } else { self.front }, meet: if init { get(CREW_RING * CREW_WORDS * 4) } else { self.meet },
+            front: if init { get((BLOCKS + 1 + draft::LAYERS + 1) * std::mem::size_of::<FrontLayer>()) } else { self.front }, meet: if init { get(CREW_RING * CREW_WORDS * 4) } else { self.meet },
             expert_sums: if init { get(EXPERT_SUMS + MOST_TOKENS * KX * XM / 32 * 2 * 4) } else { self.expert_sums },
             ..Scratch::default()
         };
@@ -254,6 +254,7 @@ struct Near {
     was: Vec<u32>,                       // the tokens the chunk rows on their way are for
     pending: Option<(Vec<u32>, Vec<u32>, Vec<[f32; ENGRAM_COLS]>)>, // next chunk's tokens, row ids and valid flags
     crew: Crew,
+    told: usize,                         // page-locked: what the guesser says, DFLY_QMAX tokens and how sure it is of each
 }
 unsafe impl Send for Near {}
 impl Near {
@@ -262,7 +263,7 @@ impl Near {
         let bytes = m.rows.row() * ROWS_PER_TOKEN;
         let each = (IN_ROWS + VT * bytes).next_multiple_of(4096);
         let (ring, b0, b1) = (hip::host_alloc(NEAR * each, true) as usize, hip::host_alloc(slots * bytes, true) as usize, hip::host_alloc(slots * bytes, true) as usize);
-        Near { ring, each, big: [b0, b1], asked: [None, None], here: None, turn: 0, soon: Vec::new(), now: RefCell::new(vec![]), next: Vec::new(), was: Vec::new(), pending: None, crew: Crew::default() }
+        Near { ring, each, big: [b0, b1], asked: [None, None], here: None, turn: 0, soon: Vec::new(), now: RefCell::new(vec![]), next: Vec::new(), was: Vec::new(), pending: None, crew: Crew::default(), told: hip::host_alloc(2 * DFLY_QMAX * 4, true) as usize }
     }
 }
 impl Drop for Near {
@@ -270,6 +271,7 @@ impl Drop for Near {
         hip::host_free(self.ring as *mut u8);
         hip::host_free(self.big[0] as *mut u8);
         hip::host_free(self.big[1] as *mut u8);
+        hip::host_free(self.told as *mut u8);
     }
 }
 
@@ -771,12 +773,28 @@ impl Engine {
             None => (p(self.h_ids) + 32, vec![]),
         }
     }
+    /// Before the guesser begins: nothing of what it says is there yet.
+    fn hush(&self) { for i in 0..2 * DFLY_QMAX { unsafe { (*(self.near.told as *const AtomicU32).add(i)).store(u32::MAX, Release) }; } }
+    /// Waits for the guesser's `q` tokens, and with `sure` for how sure it is of each (1 otherwise). The kernels write them to the processor's memory
+    /// themselves. If they do not come there are no guesses, which costs time and never changes the text.
+    fn said(&self, q: usize, sure: bool) -> Vec<(u32, f32)> {
+        self.flush();
+        let (word, t0) = (|i: usize| unsafe { (*(self.near.told as *const AtomicU32).add(i)).load(Acquire) }, Instant::now());
+        for i in (0..q).chain(DFLY_QMAX..DFLY_QMAX + if sure { q } else { 0 }) {
+            while word(i) == u32::MAX { if t0.elapsed() > crate::fetch::PATIENCE { eprintln!("  the guesser gave no answer"); return vec![]; } std::hint::spin_loop(); }
+        }
+        (0..q).map(|i| (word(i), if sure { f32::from_bits(word(DFLY_QMAX + i)).max(0.0).min(1.0) } else { 1.0 })).collect()
+    }
     fn draft_dfly(&mut self, d: &draft::Dfly, input: u32, most: usize, luck: (f32, [f32; ROWS])) -> (Ptr, Vec<(u32, f32)>) {
         let m = self.m.clone();
-        let q = most.min(d.slots).min(DFLY_QMAX - 1).min(VT - 1);
+        let mut q = most.min(d.slots).min(DFLY_QMAX - 1).min(VT - 1);
         let pos = self.tokens.len();
+        // a block of GUESS goes in one launch; a longer block does not change its first guesses
+        let merged = (1..=GUESS).contains(&q) && d.slots >= GUESS && pos + GUESS <= self.sc.ctx && self.front_ready() && self.plain_dfly().is_some();
+        if merged { q = GUESS; }
         if q == 0 || self.last_n == 0 || self.last_n > VT || pos + q > self.sc.ctx { return (p(self.h_ids) + 32, vec![]); }
         let (sc, k, s) = (self.sc, self.k, self.main);
+        self.hush();
         let source_row = self.last_n - 1;
         let target_cache: Vec<Ptr> = d.target_kv.iter().map(|&il| self.kv_base(il)).collect();
         let target_hist: Vec<Ptr> = d.target_index.iter().map(|&il| {
@@ -821,7 +839,8 @@ impl Engine {
         norm(target_hidden, d.fusion_hnorm, sc.dl_fusion + (H * 4) as Ptr, H, 1);
         proj(&d.fusion_eh, sc.dl_fusion, sc.dl_fused, 2 * H, H, 1);
         s.launch(k.d_dfly_fuse, (1, 1), 256, &DFlyFuseArgs { h: sc.dl_h, fused: sc.dl_fused, gate: d.fusion_gate, gate1: d.fusion_gate1, gate2: d.fusion_gate2, q: q as i32 });
-        for (i, ly) in d.layers.iter().enumerate() {
+        if merged { self.guess_go(pos, &target_hist, &target_cache); }
+        for (i, ly) in d.layers.iter().enumerate().take(if merged { 0 } else { d.layers.len() }) {
             norm(sc.dl_h, ly.norm, sc.dl_xn, H, q);
             proj(&ly.q_a, sc.dl_xn, sc.dl_qr_raw, H, QR, q);
             norm(sc.dl_qr_raw, ly.q_a_norm, sc.dl_qr, QR, q);
@@ -855,7 +874,7 @@ impl Engine {
             proj(&ly.ffn_down, sc.dl_mid, sc.dl_ffn_out, draft::FFN, H, q);
             s.launch(k.d_add, (flat.div_ceil(256) as u32, 1), 256, &AddArgs { a: sc.dl_h, b: sc.dl_ffn_out, n: flat as i32 });
         }
-        norm(sc.dl_h, d.norm, sc.dl_out, H, q);
+        if !merged { norm(sc.dl_h, d.norm, sc.dl_out, H, q); }
         self.gemv(&m.head, sc.dl_out, sc.vocab, q);
         let inv_temp = luck.0;
         let mode = if inv_temp > 0.0 { 2 } else { 0 };
@@ -879,18 +898,15 @@ impl Engine {
             sa.u[0] = luck.1.get(step).copied().unwrap_or(0.0);
             s.launch(k.s_max, (64, 1), 256, &sa);
             if mode == 2 { s.launch(k.s_gum, (64, 1), 256, &sa); }
-            s.launch(k.d_dfly_take, (1, 1), 32, &DFlyTakeArgs { red: sc.red, token: sc.dl_prev_tok, slot: sc.dl_toks + (step * 4) as Ptr, mode });
-            s.launch(k.d_dfly_conf, (1, 1), 256, &DFlyConfArgs { hidden, low: sc.dl_corr_low, w: d.conf_w, bias: d.conf_b, out: sc.dl_conf + (step * 4) as Ptr, scale });
+            s.launch(k.d_dfly_take, (1, 1), 32, &DFlyTakeArgs { red: sc.red, token: sc.dl_prev_tok, slot: self.near.told as Ptr + (step * 4) as Ptr, mode });
+            s.launch(k.d_dfly_conf, (1, 1), 256, &DFlyConfArgs { hidden, low: sc.dl_corr_low, w: d.conf_w, bias: d.conf_b, out: self.near.told as Ptr + ((DFLY_QMAX + step) * 4) as Ptr, scale });
         }
-        let (mut toks, mut confs) = ([0u32; DFLY_QMAX], [0f32; DFLY_QMAX]);
-        s.copy_d2h(toks.as_mut_ptr() as _, sc.dl_toks, q * 4);
-        s.copy_d2h(confs.as_mut_ptr() as _, sc.dl_conf, q * 4);
-        s.sync();
-        let mut out: Vec<(u32, f32)> = (0..q).map(|i| (toks[i], confs[i].max(0.0).min(1.0))).collect();
+        let mut out = self.said(q, true);
         // A guess makes the pass longer whether it is right or not: those go along that are likely enough, by how often guesses like them were right.
         let mut all = 1.0;
         let good = out.iter().enumerate().take_while(|&(i, x)| { all *= self.trust[i][bin(x.1)]; all >= self.opt.bar }).count();
-        self.refused = out.get(good).copied();
+        let good = good.min(most);
+        self.refused = out.get(good).filter(|_| good < most).copied();
         out.truncate(good);
         (p(self.h_ids) + 32, out)
     }
@@ -1306,6 +1322,7 @@ impl Engine {
         self.sync_pos();
         let rope0 = *self.chats[self.cur].own.tpos.borrow().last().unwrap_or(&(last_pos as i32));
         let (sc, k, s) = (self.sc, self.k, self.main);
+        self.hush();
         s.launch(k.d_token, (1, 1), 1, &TokenA { token: sc.dl_prev_tok, v: input });
         self.nextn_forward(nx, sc.dl_prev_tok, self.last_h + ((c - 1) * H * 4) as Ptr, last_pos, rope0);
         let inv_temp = luck.0;
@@ -1316,14 +1333,11 @@ impl Engine {
             sa.u[0] = luck.1.get(step).copied().unwrap_or(0.0);
             s.launch(k.s_max, (64, 1), 256, &sa);
             if mode == 2 { s.launch(k.s_gum, (64, 1), 256, &sa); }
-            s.launch(k.d_dfly_take, (1, 1), 32, &DFlyTakeArgs { red: sc.red, token: sc.dl_prev_tok, slot: sc.dl_toks + (step * 4) as Ptr, mode });
+            s.launch(k.d_dfly_take, (1, 1), 32, &DFlyTakeArgs { red: sc.red, token: sc.dl_prev_tok, slot: self.near.told as Ptr + (step * 4) as Ptr, mode });
             if step + 1 < q { self.nextn_forward(nx, sc.dl_prev_tok, sc.n_hid, last_pos + 1 + step, rope0 + 1 + step as i32); }
         }
         self.pairs += c;
-        let mut toks = [0u32; DFLY_QMAX];
-        s.copy_d2h(toks.as_mut_ptr() as _, sc.dl_toks, q * 4);
-        s.sync();
-        let out: Vec<(u32, f32)> = (0..q).map(|i| (toks[i], 1.0f32)).collect();
+        let out = self.said(q, false);
         (p(self.h_ids) + 32, out)
     }
     fn expert_shape(&self, _: usize) -> (usize, u32, Kernel, Kernel) { (XT.0, XT.1, self.k.p_groups_s1, self.k.p_groups_s2) }

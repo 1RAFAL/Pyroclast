@@ -950,7 +950,8 @@ template <int T> DEV bool front_layer(u64 args, u32* room, bool* on, int g, int 
     }
     return true;
 }
-template <int T> DEV void front(u64 list) {
+#include "hy4guess.h"
+template <int T, bool GUESS = false> DEV void front(u64 list) {
     LDS alignas(16) u32 room[14400];
     static_assert(FOURS_BYTES <= (int)sizeof(room));
     LDS bool on;
@@ -968,8 +969,13 @@ template <int T> DEV void front(u64 list) {
     bool go = true;
 #pragma unroll 1
     for (u32 left = fresh<FrontList>(list).n; left; --left, args += sizeof(FrontArgs)) {
-        if (go) go = front_layer<T>(args, room, &on, g, groups, part, from);
-        if (!go) front_quit<T>(fresh<FrontArgs>(args));
+        if constexpr (GUESS) {
+            if (go) go = guess_layer<T>(args, room, &on, g, groups, part, from);
+            if (!go) guess_quit<T>(fresh<FrontArgs>(args));
+        } else {
+            if (go) go = front_layer<T>(args, room, &on, g, groups, part, from);
+            if (!go) front_quit<T>(fresh<FrontArgs>(args));
+        }
     }
 }
 #ifndef CREW_KERNEL
@@ -979,3 +985,4 @@ CREW_KERNEL void d_front(FrontList) { front<1>((u64)__builtin_amdgcn_kernarg_seg
 CREW_KERNEL void d_front_2(FrontList) { front<2>((u64)__builtin_amdgcn_kernarg_segment_ptr()); }
 CREW_KERNEL void d_front_3(FrontList) { front<3>((u64)__builtin_amdgcn_kernarg_segment_ptr()); }
 CREW_KERNEL void d_front_4(FrontList) { front<4>((u64)__builtin_amdgcn_kernarg_segment_ptr()); }
+CREW_KERNEL void d_guess_3(FrontList) { front<3, true>((u64)__builtin_amdgcn_kernarg_segment_ptr()); }
