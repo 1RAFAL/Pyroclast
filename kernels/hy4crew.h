@@ -1,4 +1,4 @@
-// One launch for all that up to FRONT_MOST layers of Hy4.1 flash do for one token, or for two or four in a row: T of them, the last ones guessed.
+// One launch for all that up to FRONT_MOST layers of Hy4.1 flash do for one token, or for up to four in a row: T of them, all but the first guessed.
 //
 // A layer has some thirty small steps. As launches of their own each of them empties the card and fills it again, and together that takes
 // longer than the matrices themselves. Here the threads stay on the card: one workgroup of 1024 on every WGP, and between two steps that
@@ -839,7 +839,7 @@ template <int T> DEV bool front_layer(u64 args, u32* room, bool* on, int g, int 
         if (here() == 0 && a.clock) a.clock[0] = __builtin_readsteadycounter();
     }
     f32* red = (f32*)room;
-    constexpr int AHEAD = T < 4 ? SPAN : 2;                      // four tokens' inputs need the registers
+    constexpr int AHEAD = T == 1 ? SPAN : T == 2 ? 3 : 2;       // the inputs of several tokens need the registers
     // The gate is the largest matrix, and nothing waits for it until the heads are done. So a quarter of the crew begins with it at once, while the
     // others do what the heads need, which leaves the memory little to do; then all finish it together.
     u32 goal = 0, goal_part = 0;
@@ -977,4 +977,5 @@ template <int T> DEV void front(u64 list) {
 #endif
 CREW_KERNEL void d_front(FrontList) { front<1>((u64)__builtin_amdgcn_kernarg_segment_ptr()); }
 CREW_KERNEL void d_front_2(FrontList) { front<2>((u64)__builtin_amdgcn_kernarg_segment_ptr()); }
+CREW_KERNEL void d_front_3(FrontList) { front<3>((u64)__builtin_amdgcn_kernarg_segment_ptr()); }
 CREW_KERNEL void d_front_4(FrontList) { front<4>((u64)__builtin_amdgcn_kernarg_segment_ptr()); }

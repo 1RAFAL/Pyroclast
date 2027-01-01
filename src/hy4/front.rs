@@ -1,4 +1,4 @@
-// One launch for all that a layer does for one, two or four tokens: see kernels/hy4crew.h, whose structures these are.
+// One launch for all that a layer does for one to four tokens: see kernels/hy4crew.h, whose structures these are.
 // It is for matrices in Q8_0; `eval_batch` does everything else step by step.
 
 const CREW_RING: usize = 64;
@@ -218,7 +218,7 @@ impl Engine {
         let mut all = FrontList { n: l.len() as u32, pad: 0, a: [FrontArgs::default(); FRONT_MOST] };
         all.a[..l.len()].copy_from_slice(&l);
         l.clear();
-        let kernel = match n { 1 => self.k.d_front, 2 => self.k.d_front_2, _ => self.k.d_front_4 };
+        let kernel = match n { 1 => self.k.d_front, 2 => self.k.d_front_2, 3 => self.k.d_front_3, _ => self.k.d_front_4 };
         self.main.launch(kernel, (crew.groups.get().unwrap_or(1), 1), 1024, &all);
         if self.eager { self.flush(); }
     }

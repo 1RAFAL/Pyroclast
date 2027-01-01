@@ -92,7 +92,7 @@ kernels! {
     d_embed_any p_any p_any_glu d_head_any p_head_any
     p_absorb_q_any p_attn_swa_any p_attn_swa_long_any p_attn_sparse_any
     d_experts_shared1_any d_experts_shared2_any p_groups_s1_any p_groups_s2_any
-    d_front d_front_2 d_front_4 p_dfly_attn p_dfly_attn_any d_draft_embed d_dfly_fuse d_dfly_take d_dfly_conf
+    d_front d_front_2 d_front_3 d_front_4 p_dfly_attn p_dfly_attn_any d_draft_embed d_dfly_fuse d_dfly_take d_dfly_conf
 }
 
 struct Batched;
@@ -886,7 +886,12 @@ impl Engine {
         s.copy_d2h(toks.as_mut_ptr() as _, sc.dl_toks, q * 4);
         s.copy_d2h(confs.as_mut_ptr() as _, sc.dl_conf, q * 4);
         s.sync();
-        let out: Vec<(u32, f32)> = (0..q).map(|i| (toks[i], confs[i].max(0.0).min(1.0))).collect();
+        let mut out: Vec<(u32, f32)> = (0..q).map(|i| (toks[i], confs[i].max(0.0).min(1.0))).collect();
+        // A guess makes the pass longer whether it is right or not: those go along that are likely enough, by how often guesses like them were right.
+        let mut all = 1.0;
+        let good = out.iter().enumerate().take_while(|&(i, x)| { all *= self.trust[i][bin(x.1)]; all >= self.opt.bar }).count();
+        self.refused = out.get(good).copied();
+        out.truncate(good);
         (p(self.h_ids) + 32, out)
     }
     fn restored(&self) { self.clear_pools(); self.sync_pos(); }
@@ -1350,7 +1355,7 @@ impl Engine {
         let starts = self.swa_starts(&pos_hist, &posv, pos0);
         self.update_pool_pos(&posv, pos0);
         let model = self.m.clone();
-        let front = (decode && matches!(n, 1 | 2 | MOST_TOKENS) && starts.iter().enumerate().all(|(i, &from)| pos0 + i + 1 - from as usize <= model::SWA) && self.front_ready()).then(|| {
+        let front = (decode && n <= MOST_TOKENS && starts.iter().enumerate().all(|(i, &from)| pos0 + i + 1 - from as usize <= model::SWA) && self.front_ready()).then(|| {
             let mut t = Front { n, pos: pos0, mrope: (model.rope_sections || !self.pictures.is_empty()) as i32, ..Front::default() };
             for i in 0..n {
                 let b0 = (pos0 + i) / KPOOL * KPOOL;
