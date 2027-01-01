@@ -116,7 +116,7 @@ impl Engine {
         let mut f = self.front_jobs(b);
         let long = f.output.k / 4096;
         for (j, parts) in [(&mut f.up, 2), (&mut f.output, long.max(1)), (&mut f.down, 1)] { *j = j.portioned(parts); }
-        for (j, parts) in f.first.iter_mut().zip([3, 3, 1, 1, 3, 1]).chain(f.second.iter_mut().zip([1; 4])).chain(f.third.iter_mut().zip([3, 3, 1])) { *j = j.portioned(parts); }
+        for (j, parts) in f.first.iter_mut().zip([3, 3, 3, 1, 1, 1]).chain(f.second.iter_mut().zip([1; 4])).chain(f.third.iter_mut().zip([3, 3, 1])) { *j = j.portioned(parts); }
         f
     }
     fn front_jobs(&self, b: usize) -> FrontLayer {
@@ -139,8 +139,8 @@ impl Engine {
         let (a, sparse, heads) = (&x.attn, model::is_sparse(b), model::head_count(b));
         let wide = heads * VAL_MLA;
         f.first[5] = job(&a.gate, sc.xn, sc.gate_logits, H, wide);
-        f.first[0] = job(&a.q_a, sc.xn, sc.qr_raw, H, QR);
-        f.first[1] = job(&a.kv_a_mqa, sc.xn, sc.kvraw, H, KEY_LEN);
+        f.first[1] = job(&a.q_a, sc.xn, sc.qr_raw, H, QR);
+        f.first[2] = job(&a.kv_a_mqa, sc.xn, sc.kvraw, H, KEY_LEN);
         f.second[0] = job(&a.q_b, sc.qr, sc.qraw, QR, heads * KEY_MLA);
         f.output = job(&a.output, sc.attn_lat, sc.attn_out, wide, H);
         let half = |h: &model::Half, norm: Ptr| HcHalf { func: h.func, scale: h.scale, base: h.base, norm };
@@ -150,8 +150,8 @@ impl Engine {
         (f.heads, f.sparse) = (heads as i32, sparse as i32);
         if let (true, Some(ix)) = (sparse, a.indexer.as_ref()) {
             f.turns = sc.turns_sparse;
-            f.first[2] = job(&ix.attn_k, sc.xn, sc.idx_ik_raw, H, INDEXER_KEY);
-            f.first[3] = RowJob { w: ix.proj, x: sc.xn, y: sc.idx_w, scale: 1.0 / ((INDEXER_KEY * INDEXER_HEADS) as f32).sqrt(), k: H as i32, rows: INDEXER_HEADS as i32, kind: ROW_F32, ..RowJob::default() };
+            f.first[3] = job(&ix.attn_k, sc.xn, sc.idx_ik_raw, H, INDEXER_KEY);
+            f.first[4] = RowJob { w: ix.proj, x: sc.xn, y: sc.idx_w, scale: 1.0 / ((INDEXER_KEY * INDEXER_HEADS) as f32).sqrt(), k: H as i32, rows: INDEXER_HEADS as i32, kind: ROW_F32, ..RowJob::default() };
             f.second[1] = job(&ix.attn_q_b, sc.qr, sc.idx_q, QR, INDEXER_HEADS * INDEXER_KEY);
             for (i, (q, plain)) in [(&ix.comp_value, ix.comp_value_f32), (&ix.comp_gate, ix.comp_gate_f32)].into_iter().enumerate() {
                 let y = (i * INDEXER_KEY) as Ptr; // within the token's row, see ROW_INDEX
@@ -172,7 +172,7 @@ impl Engine {
                 // the look at this layer's experts, and what the one at the layer before was off by
                 let ((bias, was), (next, now)) = (self.foreseen(mi - 1), self.foreseen(mi));
                 (f.bias, f.was, f.next, f.now) = (bias, if mi > 1 { was } else { 0 }, next, now);
-                f.first[4] = RowJob { x: sc.cur_h, y: f.now_parts, ..f.third[0] };
+                f.first[0] = RowJob { x: sc.cur_h, y: f.now_parts, ..f.third[0] };
             }
         }
         f

@@ -769,6 +769,15 @@ pub unsafe fn less<const TY: u32>(s: &Scales, t: &[f32], off: &mut [f32; 32]) {
         _mm256_storeu_ps(off.as_mut_ptr().add(r), add(_mm256_loadu_ps(off.as_ptr().add(r)), v));
     }
 }
+/// How many steps of 64 columns ahead `k_rows32` asks for a tight matrix. With all 16 threads of a Ryzen 9 9950X3D reading, 2 steps give what two
+/// channels of DDR5-6000 can deliver (76 GB/s), 1 step 70, 6 steps 64.
+pub const AHEAD: usize = 2;
+/// Asks for the 64 columns of 32 rows that begin at block `at`, all parts of a tight format.
+#[inline(always)] pub unsafe fn ask<const TY: u32>(m: &Matrix<TY>, at: usize) {
+    for l in 0..8 { _mm_prefetch::<_MM_HINT_T0>(m.m.add(at * 8 + l * 64) as _); }
+    if !squeezed(TY) { for l in 0..2 { _mm_prefetch::<_MM_HINT_T0>(m.m.add(tight2_at(m.n) + at * 2 + l * 64) as _); } }
+    if fours(TY) { for l in 0..4 { _mm_prefetch::<_MM_HINT_T0>(m.m.add(ext_of(TY, m.n) + at * 4 + l * 64) as _); } }
+}
 /// 32 rows from row `q` on, times x. `sums`: the sums of x over every 16 columns.
 pub unsafe fn rows32<const TY: u32, const KB: usize>(m: Matrix<TY>, q: usize, x: *const f32, sums: &[f32], out: &mut [f32; 32]) { if wide() { avx512::k_rows32::<TY, KB>(m, q, x, sums, out) } else { avx2::k_rows32::<TY, KB>(m, q, x, sums, out) } }
 /// Y[t][r] = W[r] . X[t] for up to 32 tokens.

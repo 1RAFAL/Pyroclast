@@ -227,6 +227,40 @@ mod tests {
             println!("{t:?} {:.2} MB: read {plain:.0}, one token {one:.0}, in pieces {pieces:.0}, 32 tokens {all_:.0}", used(kind) as f64 / 1e6);
         }
     }
+    /// As the engine does it: a few experts at a time, in pieces, by all threads. From RAM, and from the caches.
+    #[test] #[ignore] fn speed_in_pieces() {
+        const MANY: usize = 160;
+        let pool = crate::cpu::Pool::new(std::thread::available_parallelism().unwrap().get() / 2);
+        let x: Vec<f32> = (0..H).map(|i| ((i * 7919) % 2001) as f32 / 1000.0 - 1.0).collect();
+        for t in [[IQ2_T, IQ2_T, IQ2_T], [IQ2_XXS, IQ2_XXS, IQ2_T], [IQ2_T, IQ2_T, IQ3_T], [IQ2_T, IQ2_T, IQ3_U]] {
+            let Some(kind) = kind(t) else { continue };
+            let size = used(kind).next_multiple_of(4096);
+            let all = vec![1u8; size * MANY + 4096];
+            let base = unsafe { all.as_ptr().add(all.as_ptr().align_offset(4096)) } as usize;
+            pool.hot(true);
+            let per = super::super::maths::PARTS;
+            let run = |first: usize, n: usize| {
+                let (mut mid, mut out) = (vec![0f32; n * M], vec![0f32; n * H]);
+                let did: Vec<std::sync::atomic::AtomicU32> = (0..n).map(|_| std::sync::atomic::AtomicU32::new(0)).collect();
+                let (mp, op) = (mid.as_mut_ptr() as usize, out.as_mut_ptr() as usize);
+                let t0 = std::time::Instant::now();
+                pool.run(n * (per + PIECES), &|j| unsafe {
+                    let (first_, j) = (j < n * per, if j < n * per { j } else { j - n * per });
+                    let parts = if first_ { per } else { PIECES };
+                    let (u, q) = (j / 2 % n, j / 2 / n * 2 + j % 2);
+                    let e = (base + (first + u) * 37 % MANY * size) as *const u8;
+                    if first_ { layer1(e, kind, x.as_ptr(), q * M / parts, (q + 1) * M / parts, (mp as *mut f32).add(u * M)); did[u].fetch_add(1, std::sync::atomic::Ordering::Release); }
+                    else { while did[u].load(std::sync::atomic::Ordering::Acquire) < per as u32 { std::hint::spin_loop(); } layer2(e, kind, (mp as *const f32).add(u * M), q, (op as *mut f32).add(u * H)); }
+                });
+                t0.elapsed().as_secs_f64() * 1e6 / n as f64
+            };
+            let mut cold: Vec<f64> = (0..120).map(|i| run(i * 5, 5)).collect();
+            let mut warm: Vec<f64> = (0..120).map(|_| run(0, 5)).collect();
+            cold.sort_by(f64::total_cmp); warm.sort_by(f64::total_cmp);
+            println!("{t:?} {:.2} MB, us per expert from RAM {:.1}, from the caches {:.1}", used(kind) as f64 / 1e6, cold[60], warm[60]);
+            pool.hot(false);
+        }
+    }
     #[test] fn experts_of_any_kind() {
         const LIMIT: f64 = 4e-6 * if H > 2560 { 1.5 } else { 1.0 }; // longer sums
         let mut seed = 7u32;

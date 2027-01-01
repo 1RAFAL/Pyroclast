@@ -1897,7 +1897,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
                 svc.done.store(step as u32 + 1, Release);
                 // Until the next letter comes the RAM has nothing to do: the experts that will probably be in it come into the caches.
                 if HINT > 0 && mi + 1 < MOE && warm > 0 {
-                    let (all, n) = likely(mails, mi, want, batch, &|_, v| v > NEARLY);
+                    let (all, n) = likely(mails, mi, want, batch, true, &|_, v| v > NEARLY);
                     let mut list = [(0usize, 0usize); WARM];
                     let mut k = 0;
                     if let Ok(g) = svc.cache.try_lock() { for x in &all[..n] { if k < warm && g.0.table[x.1] == -1 { if let Some(p) = m.store.seat(x.1) { list[k] = (x.1, p as usize); k += 1; } } } }
@@ -3223,13 +3223,16 @@ fn read_in(c: &Cache, st: &crate::store::Store, fetch: &crate::fetch::Fetch, wan
 }
 /// The experts that the layer after `mi` will probably use, the likeliest first: those of the card's guess that `keep` likes, given how
 /// far above the line each one lies.
-fn likely(mails: usize, mi: usize, want: u32, batch: usize, keep: &dyn Fn(usize, f32) -> bool) -> ([(f32, usize); VT * LOOK], usize) {
+/// `patient`: waits for the guess until that layer's letter is there, otherwise 150 us.
+fn likely(mails: usize, mi: usize, want: u32, batch: usize, patient: bool, keep: &dyn Fn(usize, f32) -> bool) -> ([(f32, usize); VT * LOOK], usize) {
     let mut all = [(0f32, 0usize); VT * LOOK];
     let mut n = 0;
     let t0 = Instant::now();
+    let next = unsafe { &*((mails + (mi + 1).min(MOE - 1) * VT * MAIL) as *const Mail) };
+    let enough = || if patient { (next.seq.load(Acquire).wrapping_sub(want + 1) as i32) >= 0 || t0.elapsed().as_millis() > 20 } else { t0.elapsed().as_micros() > 150 };
     for t in 0..batch {
         let h = unsafe { &*((mails + (mi * VT + t) * MAIL + HINT) as *const Hint) };
-        while h.seq.load(Acquire) != want { if t0.elapsed().as_micros() > 150 { return (all, 0); } std::hint::spin_loop(); }
+        while h.seq.load(Acquire) != want { if enough() { return (all, 0); } std::hint::spin_loop(); }
         let (ids, by) = unsafe { std::ptr::read_volatile(&(h.ids, h.above)) };
         for (&e, &v) in ids.iter().zip(&by) {
             let e = (mi + 1) * EXPERTS + e as usize % EXPERTS;
@@ -3243,7 +3246,7 @@ fn likely(mails: usize, mi: usize, want: u32, batch: usize, keep: &dyn Fn(usize,
 /// Starts to read the experts that the layer after `mi` will probably need and that are only on the SSD. `busy`: those in use now. That
 /// layer's own keep their places, unless no other layer has experts of this size: then those go that the guess does not name.
 fn look_ahead(svc: &Service, st: &crate::store::Store, mails: usize, mi: usize, want: u32, batch: usize, busy: &dyn Fn(usize) -> bool) {
-    let (all, n) = likely(mails, mi, want, batch, &|_, v| v >= ABOVE);
+    let (all, n) = likely(mails, mi, want, batch, false, &|_, v| v >= ABOVE);
     let named = &all[..n];
     if named.iter().all(|x| st.has(x.1) || st.coming(x.1)) { return; }
     let g = svc.cache.lock().unwrap();

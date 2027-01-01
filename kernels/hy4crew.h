@@ -144,6 +144,19 @@ __attribute__((device, always_inline)) static bool gather(const FrontArgs& a, bo
     return *on;
 }
 
+// One wave waits until `count` has come to `goal`; what was written before that is there then. Only one: when many ask for the same word again and again,
+// single groups elsewhere get no answer from the memory any more.
+DEV bool wait_for(u32* count, u32 goal, u32* quit, u64 from) {
+    u32 ok = 1;
+    if ((here() & 31) == 0)
+        while (__atomic_fetch_add(count, 0u, __ATOMIC_RELAXED) < goal) {
+            __builtin_amdgcn_s_sleep(1);
+            if (__atomic_fetch_add(quit, 0u, __ATOMIC_RELAXED) || __builtin_readsteadycounter() - from > DONE_IN) { ok = 0; break; }
+        }
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+    return __builtin_amdgcn_readfirstlane(ok);
+}
+
 // ---------------------------------------------------------------- rows
 // Where a row begins to be read: after a meeting all waves start at the same moment, and if all read the same columns, their addresses are so
 // regular that only a few of the card's memory channels have work. So every row has a beginning of its own and goes round.
@@ -467,7 +480,8 @@ template <int N> DEV void best_of(f32 (&key)[EXPERTS / 32], u32& id, f32& value,
         for (int j = 0; j < EXPERTS / 32; ++j) if (i == (u32)(lane + j * 32)) key[j] = -__builtin_inff();
     }
 }
-// The guess at this layer's experts (d_look), by one wave.
+// The guess at this layer's experts (d_look), by one wave. Named are only those that the card does not have: there is room for 32 names, and about three
+// in four of the likeliest are here.
 DEV void front_look(const FrontArgs& a) {
     const int lane = here() & 31;
     const FrontLayer& f = layer_of(a);
@@ -484,7 +498,10 @@ DEV void front_look(const FrontArgs& a) {
     const f32 mean = lane_sum<32>(sum) / EXPERTS, var = lane_sum<32>(sq) / EXPERTS - mean * mean;
     u32 id = 0;
     f32 value = 0, line = 0;
-    best_of<NAMED>(key, id, value, &line);
+    best_of<KX + 1>(key, id, value, &line);
+#pragma unroll
+    for (int j = 0; j < N; ++j) { const int e = lane + j * 32; const f32 z = sigmoid(f.now[e] + f.next[e]) + f.expert_bias[e]; key[j] = f.table[e] < 0 ? z : -__builtin_inff(); }
+    best_of<NAMED>(key, id, value, nullptr);
     Hint* hint = (Hint*)a.hint;
     const f32 above = (value - line) / __builtin_sqrtf(var + 1e-20f);
     hint->ids[lane] = id; hint->above[lane] = above;
@@ -791,12 +808,13 @@ template <int V> DEV bool front_layer(u64 args, u32* room, bool* on, int g, int 
         const int l = here(), n = some ? part : groups, me = (l >> 5) * n + g, waves = n * 32;      // few jobs still lie on all parts of the card
         u32* const taken = mine + MEET_TAKEN + step;
         if (some && g >= part) {
-            rows_ahead<BACK>(a, f.first + 4, 2, (l >> 5) * (groups - part) + g - part, (groups - part) * 32, mine + MEET_TAKEN + GATE, mine + MEET_ROWS, EXPERTS, [&] { front_look(a); });
+            if (a.hint && g == part && l < 32 && wait_for(mine + MEET_ROWS, f.first[0].portions, mine + MEET_QUIT, from)) front_look(a);
+            rows_ahead<BACK>(a, f.first + 5, 1, (l >> 5) * (groups - part) + g - part, (groups - part) * 32, mine + MEET_TAKEN + GATE, nullptr, 0, [] {});
             step = GATE - 1;
             continue;
         }
         const auto matrices = [&](const RowJob* jobs, int count) {
-            rows_ahead(a, jobs, count, me, waves, taken, mine + (step == THIRD ? MEET_LAST : MEET_ROWS), step == THIRD ? EXPERTS + LAT : EXPERTS, [&] { if (step == THIRD) front_route(a, (i32*)room); else front_look(a); });
+            rows_ahead(a, jobs, count, me, waves, taken, mine + (step == THIRD ? MEET_LAST : MEET_ROWS), step == THIRD ? EXPERTS + LAT : EXPERTS, [&] { if (step == THIRD) front_route(a, (i32*)room); else if (part == groups) front_look(a); });
         };
         switch (step) {
             case MERGE: if (g == 0) front_merge(a, on, from); break;
@@ -807,7 +825,7 @@ template <int V> DEV bool front_layer(u64 args, u32* room, bool* on, int g, int 
                     go ? first ? &f.attn : &f.ffn : nullptr, f.xn, first ? f.mix1 : f.mix2, look ? &f.ffn : nullptr, f.xl);
                 break;
             }
-            case FIRST: if (a.new_pool >= 0 && me == waves - 1) front_pool(a, red); matrices(f.first, part < groups ? 4 : 5); break;
+            case FIRST: if (a.new_pool >= 0 && me == waves - 1) front_pool(a, red); matrices(f.first, 5); break;
             case NORMS:
                 if (g == 0) norm1024(red, f.qr_raw, f.q_norm, f.qr);
                 if (g == 1 % n) front_key(a, red);
@@ -827,7 +845,7 @@ template <int V> DEV bool front_layer(u64 args, u32* room, bool* on, int g, int 
             case HEADS: front_heads(a, room, g, n, false); break;
             case GATE:
                 if (part == groups) matrices(f.first + 5, 1);
-                else if (g < part) rows_ahead(a, f.first + 4, 2, -1, (groups - part) * 32, taken, mine + MEET_ROWS, EXPERTS, [&] { front_look(a); });
+                else if (g < part) rows_ahead(a, f.first + 5, 1, -1, (groups - part) * 32, taken, nullptr, 0, [] {});
                 break;
             case GATED: for (int i = g * CREW + l; i < f.heads * VAL_MLA; i += groups * CREW) f.lat[i] *= sigmoid(f.gate[i]); break;
             case OUTPUT: matrices(&f.output, 1); break;

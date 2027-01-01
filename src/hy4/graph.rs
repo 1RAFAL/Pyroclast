@@ -27,7 +27,7 @@ const AHEAD_TOKENS: usize = usize::MAX;
 /// Behind the table of experts: for every layer how much its router's values usually differ from the guess, the guessed values of two
 /// layers in turns.
 const FORESEEN: usize = MOE * EXPERTS * 4 + 2 * VT * EXPERTS * 4;
-const WARM: usize = KX; // experts of the next layer that come into the processor's caches ahead of time, at most
+const WARM: usize = 2 * KX; // experts of the next layer that come into the processor's caches ahead of time, at most
 const WARMED: f32 = 1.0;
 const TURNS: bool = true; // the threads calculate all experts of a layer in turns: some come from RAM, others from the caches
 const HINT: usize = 6400; // where in a mail the guess at the next layer's experts is

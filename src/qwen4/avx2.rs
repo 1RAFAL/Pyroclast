@@ -2,7 +2,7 @@
 // at a time instead of sixteen, so the results are the same to the last bit: change both together.
 use super::experts::{place, place_in, tile, TILE};
 use super::iq;
-use super::kq::{by16, first_of, fours, is_tight, less, look, scales_of, Matrix, Picks, Scales, LOOK};
+use super::kq::{ask, by16, first_of, fours, is_tight, less, look, scales_of, Matrix, Picks, Scales, AHEAD, LOOK};
 use super::nv::UE;
 use crate::cpu::sum16;
 use crate::gguf::{Q5_0, Q5_1, Q5_K, Q6_K, Q8_0};
@@ -180,9 +180,11 @@ pub unsafe fn k_rows32<const TY: u32, const KB: usize>(m: Matrix<TY>, q: usize, 
     let (ext, mut picks) = (m.ext, Picks::new(TY));
     let all = m.n / (KB * 32);
     let step = tile(all, q) * 2;
+    let far = if is_tight(TY) { AHEAD * 2 } else { 0 };
+    if is_tight(TY) { for c in (0..far.min(KB)).step_by(2) { ask(&m, place_in(all, q, c, KB)); } }
     for c in (0..KB).step_by(2) {
         let at = place_in(all, q, c, KB);
-        if c + 2 < KB { for l in 0..first_of(TY) { _mm_prefetch::<_MM_HINT_T0>(m.m.add((at + step) * first_of(TY) + l * 64) as _); } }
+        if is_tight(TY) { if c + far < KB { ask(&m, place_in(all, q, c + far, KB)); } } else if c + 2 < KB { for l in 0..first_of(TY) { _mm_prefetch::<_MM_HINT_T0>(m.m.add((at + step) * first_of(TY) + l * 64) as _); } }
         scales_of(&m, q, c, KB, at, 32, &mut s);
         if is_tight(TY) { picks.find::<TY>(m.m, m.n, at, 64); }
         let xp = x.add(c * 32);
