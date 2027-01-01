@@ -12,7 +12,7 @@
 #pragma once
 #define CREW_AB
 #define LAYER_BYTES 1912
-#define ARGS_BYTES 168
+#define ARGS_BYTES 176
 
 constexpr int CREW = 1024, CREW_RING = 64, CREW_WORDS = 128, FRONT_MOST = 12;
 // The words of a layer: how many meetings all have attended, whether to stop, two counts of rows, who has come, how many are the crew, the meetings of
@@ -68,6 +68,7 @@ struct FrontArgs {
     u32 tail[4];
     f32 cpu_us, gpu_us, begin_us;
     const u8 *arena, *ram;
+    volatile u32* lost;                                         // see no_answer
 };
 // The layers of a launch, one after the other.
 struct FrontList { u32 n, pad; FrontArgs a[FRONT_MOST]; };
@@ -728,11 +729,7 @@ DEV void front_merge(const FrontArgs& a, bool* late, u64 from) {
         for (int t = 0; t < T; ++t) { const int i = l + t * CREW; gave[t][k] = f.expert_out[(i64)k * LAT + (i < LAT ? i : l)]; }
     }
     if (cold != 0) {
-        if (l == 0) {
-            bool stop = false;
-            while (!stop && (i32)(host_load(a.flag) - a.before) < 0) { __builtin_amdgcn_s_sleep(1); stop = __builtin_readsteadycounter() - from > 125000000ull; }
-            *late = stop;
-        }
+        if (l == 0) *late = no_answer(a.flag, a.before, a.lost, from);
         barrier();
         if (*late) { for (int i = l; i < LAT; i += CREW) f.lat_out[i] = __builtin_nanf(""); return; }
     }

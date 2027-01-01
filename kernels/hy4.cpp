@@ -1062,19 +1062,26 @@ KERNEL WG(192) void d_experts_shared2_any(ExpertsShared2Args a) {
     const AnyM down = any_down_m(w, a.kind);
     tile_any<XM, XM / 256, XN, false>(down, down, mid, grp * 64, fin);
 }
-struct MergeSharedArgs { const u8* route; const f32* gpu; const f32* cpu; const volatile u32* flag; f32* y; u32 seq, batch; };
+// Waits until the processor has answered, `flag` at `seq`. If it does not within 1.25 seconds by the card's clock of 100 MHz (a little more than
+// fetch::PATIENCE), the numbers have to become NaN, which ends the answer with an error: a card that waits for two makes Windows restart its driver,
+// which can take the PC down. So only the first wait takes that long: `lost`, for the whole answer, tells all others not to begin. True: no answer.
+DEV bool no_answer(const volatile u32* flag, u32 seq, volatile u32* lost, unsigned long long from) {
+    bool first = true;
+    while ((i32)(host_load(flag) - seq) < 0) {
+        if (first && lost && host_load(lost)) return true;
+        first = false;
+        __builtin_amdgcn_s_sleep(1);
+        if (__builtin_readsteadycounter() - from > 125000000ull) { if (lost) host_store(lost, 1); return true; }
+    }
+    return false;
+}
+struct MergeSharedArgs { const u8* route; const f32* gpu; const f32* cpu; const volatile u32* flag; f32* y; u32 seq, batch; volatile u32* lost; };
 KERNEL WG(256) void d_merge_shared(MergeSharedArgs a) {
     const int i = gid() * 256 + tid(), t = gidy();
     const RouteS* r = (const RouteS*)(a.route + (i64)t * ROUTE);
     if (r->n_cold != 0 && a.flag) {
-        // If the processor does not answer within 1.25 seconds by the card's clock of 100 MHz (a little more than fetch::PATIENCE), the numbers
-        // become NaN, which ends the answer with an error: a card that waits for two makes Windows restart its driver, which can take the PC down.
         LDS bool late;
-        if (tid() == 0) {
-            const unsigned long long from = __builtin_readsteadycounter();
-            late = false;
-            while (!late && (i32)(host_load(a.flag) - a.seq) < 0) { __builtin_amdgcn_s_sleep(1); late = __builtin_readsteadycounter() - from > 125000000ull; }
-        }
+        if (tid() == 0) late = no_answer(a.flag, a.seq, a.lost, __builtin_readsteadycounter());
         barrier();
         if (late) { if (i < LAT) a.y[(i64)t * LAT + i] = __builtin_nanf(""); return; }
     }

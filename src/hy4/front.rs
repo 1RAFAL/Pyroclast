@@ -46,11 +46,11 @@ struct FrontArgs {
     turn: u32, todo: u32, seq: u32, before: u32,
     pos: i32, start: i32, p: [i32; 3], mrope: i32, new_pool: i32,
     tail: [u32; 4], cpu_us: f32, gpu_us: f32, begin_us: f32,
-    arena: Ptr, ram: Ptr,
+    arena: Ptr, ram: Ptr, lost: Ptr,
 }
 /// The layers of a launch.
 #[repr(C)] #[derive(Clone, Copy)] struct FrontList { n: u32, pad: u32, a: [FrontArgs; FRONT_MOST] }
-const _: () = assert!(std::mem::size_of::<RowJob>() == 88 && std::mem::size_of::<FrontLayer>() == 1912 && std::mem::size_of::<FrontArgs>() == 168 && VT >= 7); // as in hy4crew.h
+const _: () = assert!(std::mem::size_of::<RowJob>() == 88 && std::mem::size_of::<FrontLayer>() == 1912 && std::mem::size_of::<FrontArgs>() == 176 && VT >= 7); // as in hy4crew.h
 /// What a launch does: the end of the layer before; this layer's attention and the input of its second half; its routing and shared expert;
 /// the experts that are on the card, in the formats of any.h.
 const END: u32 = 1;
@@ -190,7 +190,7 @@ impl Engine {
             f: sc.front + (b * std::mem::size_of::<FrontLayer>()) as Ptr, meet: sc.meet, turn, todo,
             kv: self.kv_base(b.min(BLOCKS - 1)), idx: self.idx_base(i), pool: self.pool_base(i),
             pos: t.pos as i32, start: t.start, p: t.place, mrope: t.mrope, new_pool, tail: t.tail,
-            cpu_us: share.cpu, gpu_us: share.gpu, begin_us: share.begin, arena: self.arena, ram: share.ram, ..FrontArgs::default()
+            cpu_us: share.cpu, gpu_us: share.gpu, begin_us: share.begin, arena: self.arena, ram: share.ram, lost: self.lost_flag(), ..FrontArgs::default()
         };
         if b >= 2 {
             let mi = b - 2;

@@ -1963,7 +1963,7 @@ fn guessing(l: &mut Lab) {
     #[repr(C)] #[derive(Clone, Copy)] struct TakeArgs { red: Ptr, token: Ptr, slot: Ptr, mode: i32 }
     #[repr(C)] #[derive(Clone, Copy)] struct ConfArgs { hidden: Ptr, low: Ptr, w: Ptr, bias: Ptr, out: Ptr, scale: f32 }
     #[repr(C)] #[derive(Clone, Copy)] struct EmbedArgs { table: Ptr, ids: Ptr, y: Ptr, t: i32, fmt: u32 }
-    #[repr(C)] #[derive(Clone, Copy)] struct MergeArgs { route: Ptr, gpu: Ptr, cpu: Ptr, flag: Ptr, y: Ptr, seq: u32, batch: u32 }
+    #[repr(C)] #[derive(Clone, Copy)] struct MergeArgs { route: Ptr, gpu: Ptr, cpu: Ptr, flag: Ptr, y: Ptr, seq: u32, batch: u32, lost: Ptr }
     println!("Guessing");
     let sigmoid = |x: f64| 1.0 / (1.0 + (-x).exp());
     const T: usize = 3;
@@ -2044,11 +2044,13 @@ fn guessing(l: &mut Lab) {
     for k in 0..KX { route[1 + KX + k] = (1.0f32 / KX as f32).to_bits(); route[1 + 2 * KX + k] = if k == 0 { u32::MAX } else { k as u32 }; }
     let (gpu, cpu) = (l.nums(KX * LATENT, 1.0), l.nums(LATENT, 1.0));
     let (pro, pgp, pcp) = (l.up(&route), l.up(&gpu), l.up(&cpu));
-    let flag = hip::host_alloc(64, true);
+    let flag = hip::host_alloc(128, true);
+    let lost = flag as Ptr + 64;
+    unsafe { (*(lost as *const std::sync::atomic::AtomicU32)).store(0, std::sync::atomic::Ordering::SeqCst) };
     for answered in [true, false] {
         unsafe { (*(flag as *const std::sync::atomic::AtomicU32)).store(if answered { 5 } else { 4 }, std::sync::atomic::Ordering::SeqCst) };
         let t = Instant::now();
-        l.run("d_merge_shared", (LATENT.div_ceil(256), 1), 256, &MergeArgs { route: pro, gpu: pgp, cpu: pcp, flag: flag as Ptr, y: py, seq: 5, batch: 1 });
+        l.run("d_merge_shared", (LATENT.div_ceil(256), 1), 256, &MergeArgs { route: pro, gpu: pgp, cpu: pcp, flag: flag as Ptr, y: py, seq: 5, batch: 1, lost });
         let ms = t.elapsed().as_millis();
         let got = l.get::<f32>(py, LATENT);
         if answered {
@@ -2056,6 +2058,11 @@ fn guessing(l: &mut Lab) {
             l.near("d_merge_shared with the processor's answer", &got, &want, 1e-5);
         } else { l.told("d_merge_shared gives up if the processor never answers", got.iter().all(|x| x.is_nan()) && (1000..1700).contains(&ms), format!("after {ms} ms")); }
     }
+    // Only the first wait takes that long: with 41 layers, each waiting for itself, Windows would have restarted the driver long ago.
+    let t = Instant::now();
+    for _ in 0..41 { l.run("d_merge_shared", (LATENT.div_ceil(256), 1), 256, &MergeArgs { route: pro, gpu: pgp, cpu: pcp, flag: flag as Ptr, y: py, seq: 5, batch: 1, lost }); }
+    let ms = t.elapsed().as_millis();
+    l.told("d_merge_shared: the layers after that do not wait", l.get::<f32>(py, LATENT).iter().all(|x| x.is_nan()) && ms < 200, format!("41 in {ms} ms"));
     hip::host_free(flag);
     for p in [pro, pgp, pcp, py] { hip::free(p); }
 }

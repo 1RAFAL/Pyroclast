@@ -545,7 +545,7 @@ impl Engine {
         } else {
             s.launch(k.d_experts_shared2, ((LATENT / 64) as u32, KX as u32), 192, &ExpertsShared2Args { arena: self.arena, ram, route: sc.route, mid: sc.expert_mid, y: sc.expert_out, kind });
         });
-        t("merge_shared", 41.0, 0, &|| s.launch(k.d_merge_shared, (LATENT.div_ceil(256) as u32, 1), 256, &MergeSharedArgs { route: sc.route, gpu: sc.expert_out, cpu: 0, flag: 0, y: sc.lat_out, seq: 0, batch: 1 }));
+        t("merge_shared", 41.0, 0, &|| s.launch(k.d_merge_shared, (LATENT.div_ceil(256) as u32, 1), 256, &MergeSharedArgs { route: sc.route, gpu: sc.expert_out, cpu: 0, flag: 0, y: sc.lat_out, seq: 0, batch: 1, lost: 0 }));
         t("routed_up (d_q8)", 41.0, moe.routed_up.bytes(), &|| s.launch(k.d_q8, (H.div_ceil(8) as u32, 1), 256, &Q8Args { w: moe.routed_up.w, s: moe.routed_up.s, x: sc.lat_out, y: sc.routed_full, k: LATENT as i32, rows: H as i32, scale: 1.0, bias: 0 }));
         t("add", 41.0, 0, &|| s.launch(k.d_add, (H.div_ceil(256) as u32, 1), 256, &AddArgs { a: sc.routed_full, b: sc.shared_out, n: H as i32 }));
         // dense block 0
@@ -949,7 +949,7 @@ impl Engine {
 #[repr(C)] #[derive(Clone, Copy)] struct RouteShareArgs { logits: Ptr, bias: Ptr, x: Ptr, table: Ptr, route: Ptr, mail: Ptr, seq: u32, batch: u32, cpu: f32, gpu: f32, begin: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct ExpertsShared1Args { arena: Ptr, ram: Ptr, route: Ptr, x: Ptr, mid: Ptr, kind: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct ExpertsShared2Args { arena: Ptr, ram: Ptr, route: Ptr, mid: Ptr, y: Ptr, kind: i32 }
-#[repr(C)] #[derive(Clone, Copy)] struct MergeSharedArgs { route: Ptr, gpu: Ptr, cpu: Ptr, flag: Ptr, y: Ptr, seq: u32, batch: u32 }
+#[repr(C)] #[derive(Clone, Copy)] struct MergeSharedArgs { route: Ptr, gpu: Ptr, cpu: Ptr, flag: Ptr, y: Ptr, seq: u32, batch: u32, lost: Ptr }
 #[repr(C)] #[derive(Clone, Copy)] struct PRouteSArgs { logits: Ptr, bias: Ptr, ids: Ptr, wts: Ptr }
 #[repr(C)] #[derive(Clone, Copy)] struct PGroupsS1Args { groups: Ptr, tasks: Ptr, x: Ptr, mid: Ptr, kind: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PGroupsS2Args { groups: Ptr, tasks: Ptr, mid: Ptr, part: Ptr, kind: i32 }
@@ -1642,7 +1642,7 @@ impl Engine {
                         let cpu = self.replies as Ptr + (mi * VT * XO * 4) as Ptr;
                         let flag = self.reply_flags as Ptr + (mi * 64) as Ptr;
                         if front.is_some() { continue; } // the next launch goes on from here
-                        s.launch(k.d_merge_shared, (LATENT.div_ceil(256) as u32, n as u32), 256, &MergeSharedArgs { route: sc.route, gpu: sc.expert_out, cpu, flag, y: sc.lat_out, seq, batch: n as u32 });
+                        s.launch(k.d_merge_shared, (LATENT.div_ceil(256) as u32, n as u32), 256, &MergeSharedArgs { route: sc.route, gpu: sc.expert_out, cpu, flag, y: sc.lat_out, seq, batch: n as u32, lost: self.lost_flag() });
                         self.stamp("waiting for the CPU's experts");
                     } else {
                         s.launch(k.p_route_shared, (n as u32, 1), 32, &PRouteSArgs { logits: sc.route_logits, bias: moe.bias, ids: self.h_route as Ptr, wts: self.h_wts as Ptr });
