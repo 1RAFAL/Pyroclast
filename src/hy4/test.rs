@@ -1891,6 +1891,166 @@ fn batched(l: &mut Lab) {
     hip::free(pt);
 }
 
+/// How long the small kernels take that every layer launches for a single token, one launch after the other.
+fn pace(l: &mut Lab) {
+    println!("Microseconds per launch for one token");
+    let (st, f, w, x) = (l.nums(WIDE, 1.0), l.nums(8 * WIDE, 0.02), l.nums(H, 1.0), l.nums(4 * H, 1.0));
+    let (pst, pf, pw, px) = (l.up(&st), l.up(&f), l.up(&w), l.up(&x));
+    let (ps, pb, py, pm) = (l.up(&[0.9f32, 1.3]), l.up(&[0.1f32; 8]), l.room(64 * H * 4), l.room(64 * 4));
+    let router = l.nums(EXPERTS * H, 0.01);
+    let router = l.up(&router);
+    fn each<A: Copy>(l: &Lab, name: &str, groups: (u32, u32), local: u32, a: &A) {
+        let (k, n) = (l.m.get(name), 2000);
+        for _ in 0..200 { l.s.launch(k, groups, local, a); }
+        l.s.sync();
+        let t = Instant::now();
+        for _ in 0..n { l.s.launch(k, groups, local, a); }
+        let sent = t.elapsed().as_secs_f64();
+        l.s.sync();
+        println!("  {name:24} {:6.1}   (the processor needs {:.1} to launch it)", t.elapsed().as_secs_f64() * 1e6 / n as f64, sent * 1e6 / n as f64);
+    }
+    each(l, "d_ihc_pre", (1, 1), 256, &IhcPreArgs { h: pst, f: pf, scale: ps, base: pb, cur: py, mix: pm, n: H as i32, t: 1 });
+    each(l, "d_rms_norm", (1, 1), 256, &RmsArgs { x: px, w: pw, y: py, n: H as i32, rows: 1, eps: NORM_EPS_ });
+    each(l, "p_sandwich", (1, 1), 256, &PSandwichArgs { x: px, w: pw, st: pst, mix: pm, n: H as i32, t: 1 });
+    #[repr(C)] #[derive(Clone, Copy)] struct Rows { w: Ptr, x: Ptr, y: Ptr, k: i32, rows: i32 }
+    each(l, "d_f32_rows", ((EXPERTS / 8) as u32, 1), 256, &Rows { w: router, x: px, y: py, k: H as i32, rows: EXPERTS as i32 });
+    // choosing the experts, with and without some that are not on the card, and the look at the next layer's
+    #[repr(C)] #[derive(Clone, Copy)] struct RouteShareArgs { logits: Ptr, bias: Ptr, x: Ptr, table: Ptr, route: Ptr, mail: Ptr, seq: u32, batch: u32, cpu: f32, gpu: f32, begin: f32 }
+    #[repr(C)] #[derive(Clone, Copy)] struct LookArgs { logits: Ptr, was: Ptr, bias: Ptr, now: Ptr, next: Ptr, fixed: Ptr, mail: Ptr, seq: u32, rate: f32 }
+    let (logits, bias, lat) = (l.nums(EXPERTS, 2.0), l.nums(EXPERTS, 0.1), l.nums(LATENT, 1.0));
+    let (pl, pbi, pla, route) = (l.up(&logits), l.up(&bias), l.up(&lat), l.room(4096));
+    let (here, away) = (l.up(&vec![0i32; EXPERTS]), l.up(&vec![-1i32; EXPERTS]));
+    let mail = hip::host_alloc(8192, true);
+    for (what, table) in [("all on the card", here), ("none on the card", away)] {
+        println!("  {what}:");
+        each(l, "d_route_share", (1, 1), 32, &RouteShareArgs { logits: pl, bias: pbi, x: pla, table, route, mail: mail as Ptr, seq: 1, batch: 1, cpu: 45.0, gpu: 90.0, begin: 12.0 });
+    }
+    each(l, "d_look", (1, 1), 32, &LookArgs { logits: pl, was: pl, bias: pbi, now: pl, next: pbi, fixed: pbi, mail: mail as Ptr, seq: 1, rate: 0.03 });
+    // sparse attention with every cell taken, as in a chat of more than 2,048 tokens
+    let cache = l.up(&vec![0x2C00u16; 2 * TOP_K * KEY_LEN]);
+    let cells = l.up(&(0..TOP_K as u32).map(|c| c * 2).collect::<Vec<u32>>());
+    let (q, sinks, vb) = (l.nums(HEADS_SPARSE * KEY_LEN, 1.0), l.nums(HEADS_SPARSE, 0.7), tiled_q8_make(l, HEADS_SPARSE, VAL_MLA, KVR));
+    let (pq, psi, pv, po) = (l.up(&q), l.up(&sinks), l.up(&vb), l.room(HEADS_SPARSE * VAL_MLA * 4));
+    each(l, "d_attn_sparse", (HEADS_SPARSE as u32, 1), 256, &AttnSparseArgs { q: pq, cache, cells, sinks: psi, vw: pv, vs: pv + (HEADS_SPARSE * VAL_MLA * KVR) as Ptr, out: po, n_cells: TOP_K as i32 });
+    let (wq, wsi, wv) = (l.nums(HEADS_SWA * KEY_LEN, 1.0), l.nums(HEADS_SWA, 0.7), tiled_q8_make(l, HEADS_SWA, VAL_MLA, KVR));
+    let (pwq, pws, pwv, pwo) = (l.up(&wq), l.up(&wsi), l.up(&wv), l.room(HEADS_SWA * VAL_MLA * 4));
+    each(l, "d_attn_swa", (HEADS_SWA as u32, 1), 256, &AttnSwaArgs { q: pwq, ring: cache, sinks: pws, vw: pwv, vs: pwv + (HEADS_SWA * VAL_MLA * KVR) as Ptr, out: pwo, work: 0, pos: 2000, start: 2001 - SWA as i32 });
+    // the largest matrix of a layer, 53 MB: 59 microseconds at the 900 GB/s that the memory of an RX 7900 XTX gives at best
+    #[repr(C)] #[derive(Clone, Copy)] struct Q8 { w: Ptr, s: Ptr, x: Ptr, y: Ptr, k: i32, rows: i32, scale: f32, bias: Ptr }
+    let big = q8_make(l, HEADS_SWA * VAL_MLA, H);
+    let pbig = l.up(&big);
+    each(l, "d_q8", ((HEADS_SWA * VAL_MLA / 8) as u32, 1), 256, &Q8 { w: pbig, s: pbig + (HEADS_SWA * VAL_MLA * H) as Ptr, x: px, y: py, k: H as i32, rows: (HEADS_SWA * VAL_MLA) as i32, scale: 1.0, bias: 0 });
+    for p in [pwq, pws, pwv, pwo, pbig] { hip::free(p); }
+    hip::host_free(mail);
+    for p in [pl, pbi, pla, route, here, away, cache, cells, pq, psi, pv, po] { hip::free(p); }
+    for p in [pst, pf, pw, px, ps, pb, py, pm, router] { hip::free(p); }
+}
+
+/// The draft model's own kernels, the look at the next layer's experts, and what the card does if the processor never answers.
+fn guessing(l: &mut Lab) {
+    #[repr(C)] #[derive(Clone, Copy)] struct LookArgs { logits: Ptr, was: Ptr, bias: Ptr, now: Ptr, next: Ptr, fixed: Ptr, mail: Ptr, seq: u32, rate: f32 }
+    #[repr(C)] #[derive(Clone, Copy)] struct DFlyAttnArgs { q: Ptr, cache: Ptr, cells: Ptr, sinks: Ptr, vw: Ptr, vs: Ptr, out: Ptr, n_hist: i32, pos: i32, t: i32, vfmt: u32 }
+    #[repr(C)] #[derive(Clone, Copy)] struct FuseArgs { h: Ptr, fused: Ptr, gate: Ptr, gate1: Ptr, gate2: Ptr, q: i32 }
+    #[repr(C)] #[derive(Clone, Copy)] struct TakeArgs { red: Ptr, token: Ptr, slot: Ptr, mode: i32 }
+    #[repr(C)] #[derive(Clone, Copy)] struct ConfArgs { hidden: Ptr, low: Ptr, w: Ptr, bias: Ptr, out: Ptr, scale: f32 }
+    #[repr(C)] #[derive(Clone, Copy)] struct EmbedArgs { table: Ptr, ids: Ptr, y: Ptr, t: i32, fmt: u32 }
+    #[repr(C)] #[derive(Clone, Copy)] struct MergeArgs { route: Ptr, gpu: Ptr, cpu: Ptr, flag: Ptr, y: Ptr, seq: u32, batch: u32 }
+    println!("Guessing");
+    let sigmoid = |x: f64| 1.0 / (1.0 + (-x).exp());
+    const T: usize = 3;
+    // d_look: the mails as in graph.rs
+    const MAIL: usize = 8192;
+    const HINT: usize = 6400;
+    let (logits, was, bias, now, next, fixed) = (l.nums(EXPERTS, 2.0), l.nums(EXPERTS, 2.0), l.nums(EXPERTS, 0.2), l.nums(T * EXPERTS, 2.0), l.nums(EXPERTS, 0.2), l.nums(EXPERTS, 0.3));
+    let (pl, pw, pb, pn, px, pf, pm) = (l.up(&logits), l.up(&was), l.up(&bias), l.up(&now), l.up(&next), l.up(&fixed), l.room(T * MAIL));
+    l.run("d_look", (T, 1), 32, &LookArgs { logits: pl, was: pw, bias: pb, now: pn, next: px, fixed: pf, mail: pm, seq: 77, rate: 0.03 });
+    let mails = l.get::<u32>(pm, T * MAIL / 4);
+    let (mut good, mut off) = (true, 0f64);
+    for t in 0..T {
+        let key: Vec<f64> = (0..EXPERTS).map(|e| sigmoid((now[t * EXPERTS + e] + next[e]) as f64) + fixed[e] as f64).collect();
+        let mut order: Vec<usize> = (0..EXPERTS).collect();
+        order.sort_by(|&a, &b| key[b].total_cmp(&key[a]).then(a.cmp(&b)));
+        let mean = key.iter().sum::<f64>() / EXPERTS as f64;
+        let dev = (key.iter().map(|k| k * k).sum::<f64>() / EXPERTS as f64 - mean * mean).sqrt();
+        let line = (key[order[KX - 1]] + key[order[KX]]) * 0.5;
+        let m = &mails[(t * MAIL + HINT) / 4..];
+        good &= m[0] == 77;
+        for k in 0..KX { good &= m[1 + k] as usize == order[k]; off = off.max((f32::from_bits(m[1 + KX + k]) as f64 - (key[order[k]] - line) / dev).abs()); }
+    }
+    l.told("d_look: the next layer's likeliest experts, in order", good && off < 1e-3, format!("off by {off:.1e}"));
+    let got = l.get::<f32>(pb, EXPERTS);
+    let want: Vec<f64> = (0..EXPERTS).map(|e| bias[e] as f64 + 0.03 * (logits[e] as f64 - was[e] as f64 - bias[e] as f64)).collect();
+    l.near("d_look: the running average", &got, &want, 1e-5);
+    // the draft model's attention: cells of the chat, some of them not yet written, then the block's own rows
+    let (ctx, pos) = (12usize, 6usize);
+    let rows = f16_vec_bits(&l.nums(ctx * KEY_LEN, 1.0));
+    let mut cells = vec![u32::MAX; TOP_K];
+    for (i, &c) in [5u32, 0, 7, 2, 6].iter().enumerate() { cells[i * 5 + i % 3] = c; } // 6 and 7 do not count
+    let (q, sinks, vb) = (l.nums(T * HEADS_SPARSE * KEY_LEN, 1.0), l.nums(HEADS_SPARSE, 0.7), tiled_q8_make(l, HEADS_SPARSE, VAL_MLA, KVR));
+    let (pq, ps, pv, pr, pc, po) = (l.up(&q), l.up(&sinks), l.up(&vb), l.up(&rows), l.up(&cells), l.room(T * HEADS_SPARSE * VAL_MLA * 4));
+    l.run("p_dfly_attn", (HEADS_SPARSE, T), 256, &DFlyAttnArgs { q: pq, cache: pr, cells: pc, sinks: ps, vw: pv, vs: pv + (HEADS_SPARSE * VAL_MLA * KVR) as Ptr, out: po, n_hist: TOP_K as i32, pos: pos as i32, t: T as i32, vfmt: 0 });
+    let got = l.get::<f32>(po, T * HEADS_SPARSE * VAL_MLA);
+    let want: Vec<f64> = (0..T).flat_map(|t| {
+        let keys: Vec<Vec<f64>> = cells.iter().map(|&c| c as usize).filter(|&c| c < pos).chain(pos..=pos + t).map(|c| rows[c * KEY_LEN..(c + 1) * KEY_LEN].iter().map(|&b| f16_to_f32(b) as f64).collect()).collect();
+        let vals: Vec<Vec<f64>> = keys.iter().map(|k| k[..KVR].to_vec()).collect();
+        attn_ref(&q[t * HEADS_SPARSE * KEY_LEN..][..HEADS_SPARSE * KEY_LEN], HEADS_SPARSE, &keys, &vals, &sinks, &vb)
+    }).collect();
+    l.near("p_dfly_attn: the chat's cells and the block's own rows", &got, &want, 5e-5);
+    // what goes into the first three places of a block
+    let (h, fused, gates) = (l.nums(4 * H, 1.0), l.nums(H, 1.0), l.nums(3 * H, 1.0));
+    let (ph, pfu, pg) = (l.up(&h), l.up(&fused), l.up(&gates));
+    l.run("d_dfly_fuse", (1, 1), 256, &FuseArgs { h: ph, fused: pfu, gate: pg, gate1: pg + (H * 4) as Ptr, gate2: pg + (2 * H * 4) as Ptr, q: 4 });
+    let got = l.get::<f32>(ph, 4 * H);
+    let want: Vec<f64> = (0..4 * H).map(|i| h[i] as f64 + if i < 3 * H { gates[i] as f64 * fused[i % H] as f64 } else { 0.0 }).collect();
+    l.near("d_dfly_fuse", &got, &want, 1e-5);
+    // the best of 64 groups
+    let red: Vec<[u32; 4]> = (0..128).map(|i| [(l.num() * 9.0).to_bits(), 1000 + i, 0, 0]).collect();
+    let (pred, pt) = (l.up(&red), l.room(256));
+    let mut good = true;
+    for (mode, from) in [(0, 0usize), (2, 64)] {
+        l.run("d_dfly_take", (1, 1), 32, &TakeArgs { red: pred, token: pt, slot: pt + 4, mode });
+        let want = red[from..from + 64].iter().max_by(|a, b| f32::from_bits(a[0]).total_cmp(&f32::from_bits(b[0]))).unwrap()[1];
+        good &= l.get::<u32>(pt, 2) == [want, want];
+    }
+    l.told("d_dfly_take: the best, drawn or not", good, String::new());
+    // how sure the guess is
+    let (hidden, low, w) = (l.nums(H, 1.0), l.nums(128, 1.0), l.nums(H + 128, 0.02));
+    let (phi, plo, pwc, pbi) = (l.up(&hidden), l.up(&low), l.up(&w), l.up(&[0.3f32]));
+    l.run("d_dfly_conf", (1, 1), 256, &ConfArgs { hidden: phi, low: plo, w: pwc, bias: pbi, out: pt, scale: 0.7 });
+    let want = sigmoid((0..H).map(|i| w[i] as f64 * hidden[i] as f64).sum::<f64>() + (0..128).map(|i| w[H + i] as f64 * low[i] as f64 * 0.7f32 as f64).sum::<f64>() + 0.3f32 as f64);
+    let got = l.get::<f32>(pt, 1);
+    l.near("d_dfly_conf", &got, &[want], 1e-5);
+    // rows of the word table as the file has them
+    let table: Vec<u8> = (0..5 * H / 32).flat_map(|_| { let s = f32_to_f16(1e-3 + (l.next() % 100) as f32 * 1e-5); let q: Vec<u8> = (0..32).map(|_| l.next() as u8).collect(); s.to_le_bytes().into_iter().chain(q).collect::<Vec<u8>>() }).collect();
+    let ids = [4u32, 0, 3];
+    let (pta, pid, py) = (l.up(&table), l.up(&ids), l.room(T * H * 4));
+    l.run("d_draft_embed", (T, 1), 128, &EmbedArgs { table: pta, ids: pid, y: py, t: T as i32, fmt: 0 });
+    let got = l.get::<f32>(py, T * H);
+    let want: Vec<f64> = ids.iter().flat_map(|&r| table[r as usize * H / 32 * 34..][..H / 32 * 34].chunks_exact(34).flat_map(|b| { let s = f16_to_f32(u16::from_le_bytes([b[0], b[1]])) as f64; b[2..].iter().map(move |&q| q as i8 as f64 * s) })).collect();
+    l.near("d_draft_embed", &got, &want, 1e-6);
+    for p in [pl, pw, pb, pn, px, pf, pm, pq, ps, pv, pr, pc, po, ph, pfu, pg, pred, pt, phi, plo, pwc, pbi, pta, pid] { hip::free(p); }
+    // A processor that never answers: the numbers become NaN well before Windows would restart the driver. With an answer they are right.
+    let mut route = vec![0u32; 1 + 3 * KX];
+    route[0] = 1;
+    for k in 0..KX { route[1 + KX + k] = (1.0f32 / KX as f32).to_bits(); route[1 + 2 * KX + k] = if k == 0 { u32::MAX } else { k as u32 }; }
+    let (gpu, cpu) = (l.nums(KX * LATENT, 1.0), l.nums(LATENT, 1.0));
+    let (pro, pgp, pcp) = (l.up(&route), l.up(&gpu), l.up(&cpu));
+    let flag = hip::host_alloc(64, true);
+    for answered in [true, false] {
+        unsafe { (*(flag as *const std::sync::atomic::AtomicU32)).store(if answered { 5 } else { 4 }, std::sync::atomic::Ordering::SeqCst) };
+        let t = Instant::now();
+        l.run("d_merge_shared", (LATENT.div_ceil(256), 1), 256, &MergeArgs { route: pro, gpu: pgp, cpu: pcp, flag: flag as Ptr, y: py, seq: 5, batch: 1 });
+        let ms = t.elapsed().as_millis();
+        let got = l.get::<f32>(py, LATENT);
+        if answered {
+            let want: Vec<f64> = (0..LATENT).map(|i| cpu[i] as f64 + (1..KX).map(|k| gpu[k * LATENT + i] as f64 / KX as f64).sum::<f64>()).collect();
+            l.near("d_merge_shared with the processor's answer", &got, &want, 1e-5);
+        } else { l.told("d_merge_shared gives up if the processor never answers", got.iter().all(|x| x.is_nan()) && (1000..1700).contains(&ms), format!("after {ms} ms")); }
+    }
+    hip::host_free(flag);
+    for p in [pro, pgp, pcp, py] { hip::free(p); }
+}
+
 pub fn run() -> Result<(), String> {
     let t0 = Instant::now();
     let mut l = Lab::new()?;
@@ -1913,6 +2073,8 @@ pub fn run() -> Result<(), String> {
     engine_helpers(&mut l);
     vision(&mut l);
     prompt_parity(&mut l);
+    guessing(&mut l);
+    pace(&mut l);
     let r = runtime();
     let vi = verify_indexer()?;
     println!("  {vi}");

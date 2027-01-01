@@ -57,8 +57,10 @@ const LENT: usize = 1 << 24; // slot numbers from here on lie in the buffers of 
 #[repr(C)] #[derive(Clone, Copy)] struct Guess { logits: Ptr, red: Ptr, token: Ptr, host: Ptr, n: i32 }
 
 #[repr(C)] struct Mail { seq: AtomicU32, n_cold: u32, batch: u32, ids: [u32; KX], wts: [f32; KX], slots: [i32; KX], lat: [f32; XI] }
-/// The best ten for the next layer, and how far above the line each one lies: see d_look.
-#[repr(C)] struct Hint { seq: AtomicU32, ids: [u32; 10], above: [f32; 10] }
+/// So many experts are named for the next layer: ten, or as many as a token takes.
+const LOOK: usize = if KX > 10 { KX } else { 10 };
+/// The best for the next layer, and how far above the line each one lies: see d_look.
+#[repr(C)] struct Hint { seq: AtomicU32, ids: [u32; LOOK], above: [f32; LOOK] }
 #[repr(C)] struct Out { seq: AtomicU32, token: u32, overflow: u32, max_logit: f32 }
 
 macro_rules! kernels { ($($n:ident)*) => { #[derive(Clone, Copy)] struct Kernels { $($n: Kernel,)* } impl Kernels { fn new(m: &Module) -> Kernels { Kernels { $($n: m.get(stringify!($n)),)* } } } } }
@@ -3209,8 +3211,8 @@ fn read_in(c: &Cache, st: &crate::store::Store, fetch: &crate::fetch::Fetch, wan
 }
 /// The experts that the layer after `mi` will probably use, the likeliest first: those of the card's guess that `keep` likes, given how
 /// far above the line each one lies.
-fn likely(mails: usize, mi: usize, want: u32, batch: usize, keep: &dyn Fn(usize, f32) -> bool) -> ([(f32, usize); VT * 10], usize) {
-    let mut all = [(0f32, 0usize); VT * 10];
+fn likely(mails: usize, mi: usize, want: u32, batch: usize, keep: &dyn Fn(usize, f32) -> bool) -> ([(f32, usize); VT * LOOK], usize) {
+    let mut all = [(0f32, 0usize); VT * LOOK];
     let mut n = 0;
     let t0 = Instant::now();
     for t in 0..batch {

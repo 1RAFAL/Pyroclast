@@ -24,11 +24,13 @@ const XO: usize = LATENT;
 const XM: usize = M;
 const LOGITS: usize = 262144;
 const AHEAD_TOKENS: usize = usize::MAX;
-const FORESEEN: usize = 0;
-const WARM: usize = 0;
+/// Behind the table of experts: for every layer how much its router's values usually differ from the guess, the guessed values of two
+/// layers in turns.
+const FORESEEN: usize = MOE * EXPERTS * 4 + 2 * VT * EXPERTS * 4;
+const WARM: usize = KX; // experts of the next layer that come into the processor's caches ahead of time, at most
 const WARMED: f32 = 1.0;
-const TURNS: bool = false;
-const HINT: usize = 0;
+const TURNS: bool = true; // the threads calculate all experts of a layer in turns: some come from RAM, others from the caches
+const HINT: usize = 6400; // where in a mail the guess at the next layer's experts is
 const SSD_CHUNK: usize = 2048; // the longest chunk of a prompt if some experts stay on the SSD
 const LONG_CHUNK: usize = 16384; // larger ones were not tried
 const MAX_PARTS: usize = 40;
@@ -78,7 +80,7 @@ kernels! {
     d_absorb_q p_absorb_q p_absorb_q_wmma d_mla_kv d_attn_swa d_attn_swa_ref p_attn_swa p_attn_swa_wmma p_attn_swa_long d_attn_sparse p_attn_sparse p_attn_sparse_wmma p_attn_v_wmma
     d_indexer_store p_indexer_store d_indexer_pool d_pool_norm d_indexer_weights p_indexer_weights d_indexer_score d_indexer_topk
     d_put4 d_embed p_embed d_engram_norm d_engram_kv d_engram_delta d_head_bf16 p_head_bf16 p_kv_store
-    d_route_shared d_route_share d_experts_shared1 d_experts_shared2 d_merge_shared
+    d_route_shared d_route_share d_look d_experts_shared1 d_experts_shared2 d_merge_shared
     p_route_shared p_groups_s1 p_groups_s2 p_groups_s1_wmma p_groups_s1_any_wmma p_groups_s2_wmma p_groups_s2_any_wmma p_merge_shared
     d_embed_any p_any p_any_glu d_head_any p_head_any
     p_absorb_q_any p_attn_swa_any p_attn_swa_long_any p_attn_sparse_any
@@ -858,6 +860,7 @@ impl Engine {
 #[repr(C)] #[derive(Clone, Copy)] struct Q8Args { w: Ptr, s: Ptr, x: Ptr, y: Ptr, k: i32, rows: i32, scale: f32, bias: Ptr }
 #[repr(C)] #[derive(Clone, Copy)] struct Q8VecArgs { w: Ptr, s: Ptr, x: Ptr, y: Ptr }
 #[repr(C)] #[derive(Clone, Copy)] struct Q8GluArgs { gw: Ptr, gs: Ptr, uw: Ptr, us: Ptr, x: Ptr, mid: Ptr, k: i32, rows: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct LookArgs { logits: Ptr, was: Ptr, bias: Ptr, now: Ptr, next: Ptr, fixed: Ptr, mail: Ptr, seq: u32, rate: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct RopeArgs { x: Ptr, turns: Ptr, pos: Ptr, p0: i32, p1: i32, p2: i32, n: i32, stride: i32, off: i32, mrope: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct MlaKvArgs { raw: Ptr, norm: Ptr, out: Ptr, turns: Ptr, pos: Ptr, p0: i32, p1: i32, p2: i32, n: i32, mrope: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct AbsorbArgs { qraw: Ptr, qcur: Ptr, kw: Ptr, ks: Ptr, heads: i32 }
@@ -1399,7 +1402,7 @@ impl Engine {
                 s.launch(k.d_engram_norm, (n as u32, 1), 256, &EngramNormArgs { rows: rows_ptr, norm: eng.lookup_norm, valid: sc.valid, y: sc.eng_norm, t: n as i32, row_stride: near_bytes as i32, row_bytes: row_bytes as i32, kind: engram_kind });
                 proj(&eng.kv, sc.eng_norm, sc.eng_kv, eng.kv_b, eng.kv.k, eng.kv.n, n);
                 s.launch(k.d_engram_delta, (n as u32, 1), 256, &EngramDeltaArgs { st: sc.st, kv: sc.eng_kv, gate: eng.gate, pre_gamma: eng.pre_gamma, hc_scale: eng.hc_scale, valid: sc.valid, t: n as i32 });
-                if !decode { self.stamp("engram"); }
+                self.stamp("engram");
             }
             let hc = &blk.hc_attn;
             let att = &blk.attn;
@@ -1428,10 +1431,12 @@ impl Engine {
                 };
                 s.launch(k.d_ihc_pre, (sn as u32, 1), 256, &IhcPreArgs { h: st_s, f: hc.func, scale: hc.scale, base: hc.base, cur: cur_s, mix: mix_s, n: H as i32, t: sn as i32 });
                 s.launch(k.d_rms_norm, (sn as u32, 1), 256, &RmsArgs { x: cur_s, w: att.norm, y: xn_s, n: H as i32, rows: sn as i32, eps: NORM_EPS as f32 });
+                self.stamp("attention: streams in");
                 pproj(&att.q_a, xn_s, sc.qr_raw, 0, H, QR);
                 s.launch(k.d_rms_norm, (sn as u32, 1), 256, &RmsArgs { x: sc.qr_raw, w: att.q_a_norm, y: sc.qr, n: QR as i32, rows: sn as i32, eps: NORM_EPS as f32 });
                 let qrows = heads * KEY_MLA;
                 pproj(&att.q_b, sc.qr, sc.qraw, 0, QR, qrows);
+                self.stamp("attention: q_a, q_b");
                 s.launch(k.p_rope, (sn as u32, 1), 32, &PRopeArgs { x: sc.qraw, turns, pos: cpos_s, p0: 0, p1: 0, p2: 0, n: heads as i32, stride: KEY_MLA as i32, off: NOPE as i32, mrope, t: sn as i32 });
                 if att.k_b.fmt == 0 {
                     if decode && sn == 1 {
@@ -1442,8 +1447,10 @@ impl Engine {
                 } else {
                     s.launch(k.p_absorb_q_any, ((heads * (KVR / 8)) as u32, sn as u32), 256, &PAbsorbAnyArgs { qraw: sc.qraw, qcur: sc.qcur, kw: att.k_b.w, ks: att.k_b.s, heads: heads as i32, t: sn as i32, kfmt: att.k_b.fmt });
                 }
+                self.stamp("attention: k_b");
                 pproj(&att.kv_a_mqa, xn_s, sc.kvraw, 0, H, KEY_LEN);
                 s.launch(k.d_mla_kv, (sn as u32, 1), 256, &MlaKvArgs { raw: sc.kvraw, norm: att.kv_a_norm, out: sc.kv_chunk, turns, pos: cpos_s, p0: 0, p1: 0, p2: 0, n: sn as i32, mrope });
+                self.stamp("attention: kv_a");
                 if !sparse {
                     let base = self.swa_base(b);
                     let long = (t0..t0 + sn).any(|i| pos0 + i + 1 - starts[i] as usize > model::SWA);
@@ -1486,6 +1493,7 @@ impl Engine {
                     } else {
                         s.launch(k.p_indexer_weights, (1, sn as u32), 256, &PIdxWArgs { w: ix.proj, x: xn_s, out: sc.idx_w, scale: iw_scale, t: sn as i32 });
                     }
+                    self.stamp("indexer: projections");
                     let max_sel = (spos + sn - 1) / KPOOL;
                     let max_pool = sc.ctx.div_ceil(KPOOL).max(1) + 1;
                     let sidx = sparse_index(b).unwrap();
@@ -1523,12 +1531,13 @@ impl Engine {
                         s.launch(k.p_attn_sparse_any, (HEADS_SPARSE as u32, sn as u32), 256, &PAttnSparseAnyArgs { q: sc.qcur, cache: sbase, cells: sc.selected, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, n_cells: TOP_K as i32, t: sn as i32, vfmt: att.v_b.fmt });
                     }
                 }
+                self.stamp(if sparse { "attention: sparse layers" } else { "attention: window layers" });
                 pproj(&att.gate, xn_s, sc.gate_logits, 0, H, vdim);
                 let flat = vdim * sn;
                 s.launch(k.d_gate_mul, (flat.div_ceil(256) as u32, 1), 256, &GateArgs { a: sc.attn_lat, g: sc.gate_logits, n: flat as i32 });
                 pproj(&att.output, sc.attn_lat, sc.attn_out, 0, vdim, H);
                 s.launch(k.p_sandwich, (sn as u32, 1), 256, &PSandwichArgs { x: sc.attn_out, w: att.post_norm, st: st_s, mix: mix_s, n: H as i32, t: sn as i32 });
-                if !decode { self.stamp("attention"); }
+                self.stamp("attention: gate, output, streams");
             }
             let hf = &blk.hc_ffn;
             s.launch(k.d_ihc_pre, (n as u32, 1), 256, &IhcPreArgs { h: sc.st, f: hf.func, scale: hf.scale, base: hf.base, cur: sc.cur2, mix: sc.mix2, n: H as i32, t: n as i32 });
@@ -1539,7 +1548,7 @@ impl Engine {
                     glu(gate, up, sc.xn, sc.ffn_mid, H, DENSE_FFN, n);
                     proj(down, sc.ffn_mid, sc.ffn_out, 0, DENSE_FFN, H, n);
                     ffn_src = sc.ffn_out;
-                    if !decode { self.stamp("dense ffn"); }
+                    self.stamp("dense ffn");
                 }
                 Ffn::Moe(moe) => {
                     if n == 1 {
@@ -1559,9 +1568,12 @@ impl Engine {
                         } else {
                             s.launch(k.d_route_shared, (n as u32, 1), 32, &RouteSharedArgs { logits: sc.route_logits, bias: moe.bias, x: sc.latf, table: self.table + (mi * EXPERTS * 4) as Ptr, route: sc.route, mail, seq, batch: n as u32 });
                         }
+                        self.foresee(mi, n, seq);
+                        self.stamp("router, route, look ahead");
                         let ram = self.share.map_or(0, |h| h.ram);
                         glu(&moe.shared_gate, &moe.shared_up, sc.xn, sc.shared_mid, H, M, n);
                         proj(&moe.shared_down, sc.shared_mid, sc.shared_out, 0, M, H, n);
+                        self.stamp("shared expert");
                         if any {
                             s.launch(k.d_experts_shared1_any, ((M / 32) as u32, (n * KX) as u32), 192, &ExpertsShared1Args { arena: self.arena, ram, route: sc.route, x: sc.latf, mid: sc.expert_mid, kind });
                             s.launch(k.d_experts_shared2_any, ((LATENT / 64) as u32, (n * KX) as u32), 192, &ExpertsShared2Args { arena: self.arena, ram, route: sc.route, mid: sc.expert_mid, y: sc.expert_out, kind });
@@ -1569,9 +1581,11 @@ impl Engine {
                             s.launch(k.d_experts_shared1, ((M / 32) as u32, (n * KX) as u32), 192, &ExpertsShared1Args { arena: self.arena, ram, route: sc.route, x: sc.latf, mid: sc.expert_mid, kind });
                             s.launch(k.d_experts_shared2, ((LATENT / 64) as u32, (n * KX) as u32), 192, &ExpertsShared2Args { arena: self.arena, ram, route: sc.route, mid: sc.expert_mid, y: sc.expert_out, kind });
                         }
+                        self.stamp("experts in VRAM");
                         let cpu = self.replies as Ptr + (mi * VT * XO * 4) as Ptr;
                         let flag = self.reply_flags as Ptr + (mi * 64) as Ptr;
                         s.launch(k.d_merge_shared, (LATENT.div_ceil(256) as u32, n as u32), 256, &MergeSharedArgs { route: sc.route, gpu: sc.expert_out, cpu, flag, y: sc.lat_out, seq, batch: n as u32 });
+                        self.stamp("waiting for the CPU's experts");
                     } else {
                         s.launch(k.p_route_shared, (n as u32, 1), 32, &PRouteSArgs { logits: sc.route_logits, bias: moe.bias, ids: self.h_route as Ptr, wts: self.h_wts as Ptr });
                         self.lat_to_ram(n);
@@ -1592,7 +1606,7 @@ impl Engine {
                 }
             }
             s.launch(k.p_sandwich, (n as u32, 1), 256, &PSandwichArgs { x: ffn_src, w: blk.post_ffw_norm, st: sc.st, mix: sc.mix2, n: H as i32, t: n as i32 });
-            if !decode { self.stamp("ffn end"); }
+            self.stamp("ffn end");
         }
         if decode {
             let hm = &model.head_hc;
@@ -1600,6 +1614,27 @@ impl Engine {
             s.launch(k.d_rms_norm, (n as u32, 1), 256, &RmsArgs { x: sc.cur_h, w: model.output_norm, y: sc.xa, n: H as i32, rows: n as i32, eps: NORM_EPS as f32 });
         }
         self.append_positions(&posv, new_pos);
+    }
+    /// Of MoE layer `mi`: the usual difference and the guessed values.
+    fn foreseen(&self, mi: usize) -> (Ptr, Ptr) {
+        let at = self.table + (ALL * 4) as Ptr;
+        (at + (mi * EXPERTS * 4) as Ptr, at + ((MOE + mi % 2 * VT) * EXPERTS * 4) as Ptr)
+    }
+    /// Which experts will the layer after `mi` choose? Its router looks at the streams as they are now, before `mi`'s own experts and the
+    /// next attention, and what that usually changes is added. Launched right after the mail, when the GPU would soon wait for the
+    /// processor anyway. `cur` and `mix1` are attention's, which is over in this layer and has not begun in the next; `cur_h` is the head's.
+    fn foresee(&self, mi: usize, n: usize, seq: u32) {
+        let (k, s, sc) = (self.k, self.main, &self.sc);
+        if mi + 1 >= MOE { return; }
+        let Some(x) = self.m.blocks.get(mi + 2) else { return };
+        let Ffn::Moe(q) = &x.ffn else { return };
+        let ((bias, was), (next, now)) = (self.foreseen(mi), self.foreseen(mi + 1));
+        let hf = &x.hc_ffn;
+        s.launch(k.d_ihc_pre, (n as u32, 1), 256, &IhcPreArgs { h: sc.st, f: hf.func, scale: hf.scale, base: hf.base, cur: sc.cur, mix: sc.mix1, n: H as i32, t: n as i32 });
+        s.launch(k.d_rms_norm, (n as u32, 1), 256, &RmsArgs { x: sc.cur, w: x.ffn_norm, y: sc.cur_h, n: H as i32, rows: n as i32, eps: NORM_EPS as f32 });
+        if n == 1 { s.launch(k.d_f32_rows, ((EXPERTS / 8) as u32, 1), 256, &F32RowsArgs { w: q.router, x: sc.cur_h, y: now, k: H as i32, rows: EXPERTS as i32 }); }
+        else { s.launch(k.p_f32_rows_wmma, (n.div_ceil(128) as u32, EXPERTS.div_ceil(128) as u32), 128, &PF32Args { w: q.router, x: sc.cur_h, y: now, k: H as i32, rows: EXPERTS as i32, t: n as i32 }); }
+        s.launch(k.d_look, (n as u32, 1), 32, &LookArgs { logits: sc.route_logits, was: if mi > 0 { was } else { 0 }, bias, now, next, fixed: q.bias, mail: self.mails as Ptr + (mi * VT * MAIL) as Ptr, seq, rate: 0.03 });
     }
     fn graph(&mut self, _ids: Ptr, pos: usize, n: usize, _rows: Option<&Rows>) {
         let toks = self.near.now.borrow().clone();
@@ -1621,6 +1656,27 @@ impl Engine {
 #[cfg(test)]
 mod graph_tests {
     use super::*;
+    /// How many of the word table's rows a cache of some size would have had for a text:
+    /// PYROCLAST_TABLE=MODEL PYROCLAST_TEXT=FILE cargo test --release what_a_cache_has -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn what_a_cache_has() {
+        let (Ok(file), Ok(text)) = (std::env::var("PYROCLAST_TABLE"), std::env::var("PYROCLAST_TEXT")) else { println!("PYROCLAST_TABLE and PYROCLAST_TEXT are not set: nothing measured"); return };
+        let g = crate::gguf::Gguf::open(std::path::Path::new(&file)).unwrap();
+        let (tk, table) = (crate::tok::Tokenizer::load(&g).unwrap(), EngramTable::load(&g).unwrap());
+        let ids = tk.encode(&std::fs::read_to_string(text).unwrap());
+        let nears: Vec<NearWords> = (0..ids.len()).map(|i| [Some(ids[i]), i.checked_sub(1).map(|j| ids[j]), i.checked_sub(2).map(|j| ids[j])]).collect();
+        let rows = many_ids(&table, &nears).0;
+        let row = g.tensor("per_layer_token_embd.weight").unwrap().bytes_of(ENGRAM_ROW);
+        println!("{} tokens, {} rows of {row} bytes", ids.len(), rows.len());
+        for mib in [32usize, 128, 512, 2048, 8192] {
+            let mut tags = vec![u32::MAX; (mib << 20) / row];
+            let n = tags.len();
+            let (mut had, mut late) = (0usize, 0usize);
+            for (i, &r) in rows.iter().enumerate() { let t = &mut tags[r as usize % n]; if *t == r { had += 1; if i >= rows.len() / 2 { late += 1; } } *t = r; }
+            println!("  {mib:5} MiB: {:.1}% of all rows, {:.1}% of the second half's", had as f64 * 100.0 / rows.len() as f64, late as f64 * 200.0 / rows.len() as f64);
+        }
+    }
     #[test] fn layouts_do_not_overlap() {
         let c = CacheLayout::new(0x1000, 0x2000, 0x3000, 16);
         assert_eq!(c.swa_base(0), None);
