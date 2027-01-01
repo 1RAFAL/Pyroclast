@@ -26,7 +26,10 @@
 //   IQ1_S, IQ1_M, IQ2_XXS and IQ2_XS are held as IQ2_S. That is more room than they take in the file; nothing is rounded.
 //   IQ2_T is IQ2_S once more, for Flash-Next's experts: in the 2.56 bits per weight of the file instead of 4.6. Per block 8 bytes, the low
 //   bytes of four indices and 32 signs; then 2 bytes per block, the upper bits of the indices and two scales of 4 bits; then an f16 per 256.
-//   Hy4's experts in IQ2_XXS and IQ2_XS lie the same way, each with its own codebook: also 2.56 bits, where the file has 2.06 and 2.31.
+//   Hy4's experts in all i-quants of 2 and 3 bits lie like this, each with its own codebook. In IQ2_XXS and IQ3_XXS the number of negative
+//   weights in every 8 is even: as in the file 28 bits say it all, and the scale has the other 4 of the 32, so there is no second part.
+//   IQ3_T (IQ3_S) and IQ3_U (IQ3_XXS) have eight indices per block, of 4 weights each; their signs are a fourth part, 4 bytes per block.
+//   Bits per weight: IQ2_XXS 2.06, IQ2_XS and IQ2_T 2.56, IQ3_U 3.06, IQ3_T 3.56; in the file 2.06, 2.31, 2.56, 3.06, 3.44.
 // Qwen3.8-Flash-Next has down in one of two formats with f16 per 32 weights, without anything per 256: its rows are no multiple of that.
 //   Q5_1: a weight is scale * q + low, two f16. The lows of all blocks follow their scales, then the upper bits as in Q5_K.
 //   Q8_0: as above, its upper bits right behind the scales.
@@ -38,26 +41,35 @@ use crate::cpu::wide;
 use crate::gguf::{f16_to_f32, IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_NL, IQ4_XS, Q1_0, Q2_0, Q2_K, Q3_K, Q4_0, Q4_1, Q4_K, Q5_0, Q5_1, Q5_K, Q6_K, Q8_0};
 use std::arch::x86_64::*;
 
-/// IQ2_S as tight as in the file. No GGUF file has this number for a matrix (it means whole numbers there).
+/// IQ2_S, IQ3_S and IQ3_XXS about as tight as in the file. No GGUF file has these numbers for a matrix (they mean whole numbers there).
 pub const IQ2_T: u32 = 24;
-/// Formats that lie like it. Only experts do; everywhere else IQ2_XXS and IQ2_XS mean what the file has.
-pub const fn is_tight(ty: u32) -> bool { matches!(ty, IQ2_T | IQ2_XXS | IQ2_XS) }
+pub const IQ3_T: u32 = 26;
+pub const IQ3_U: u32 = 27;
+/// Formats that lie like this. Only experts do; everywhere else IQ2_XXS and IQ2_XS mean what the file has.
+pub const fn is_tight(ty: u32) -> bool { matches!(ty, IQ2_T | IQ2_XXS | IQ2_XS) || fours(ty) }
+/// Those with an index per 4 weights instead of 8.
+pub const fn fours(ty: u32) -> bool { matches!(ty, IQ3_T | IQ3_U) }
+/// Those whose signs and scale share 32 bits.
+pub const fn squeezed(ty: u32) -> bool { matches!(ty, IQ2_XXS | IQ3_U) }
+/// What a tight format is called in the file, and the other way round.
+pub const fn in_file(ty: u32) -> u32 { match ty { IQ2_T => IQ2_S, IQ3_T => IQ3_S, IQ3_U => IQ3_XXS, _ => ty } }
+pub const fn made_tight(ty: u32) -> u32 { match ty { IQ2_S => IQ2_T, IQ3_S => IQ3_T, IQ3_XXS => IQ3_U, _ => ty } }
 /// Where its second and its third part begin.
 pub const fn tight2_at(n: usize) -> usize { n / 4 }
-pub const fn tight3_at(n: usize) -> usize { n / 4 + n / 16 }
+pub const fn tight3_at(ty: u32, n: usize) -> usize { n / 4 + if squeezed(ty) { 0 } else { n / 16 } }
 /// Bytes of a block of 32 weights in the first part of a matrix.
 pub const fn first_of(ty: u32) -> usize { if is_tight(ty) { 8 } else { 16 } }
 /// Where the parts of a matrix of `n` weights begin (after the low bits, at 0), and its size.
 pub const fn sc_at(n: usize) -> usize { n / 2 }
 pub const fn sup_at(n: usize) -> usize { n / 2 + n / 16 }
 pub const fn ext_at(n: usize) -> usize { n / 2 + n / 16 + n / 64 }
-/// Bytes of the upper bits.
-pub const fn upper(ty: u32, n: usize) -> usize { match ty { Q5_K | Q5_1 | Q5_0 => n / 8, Q6_K => n / 4, Q8_0 => n / 2, _ => 0 } }
+/// Bytes of the upper bits, or of the signs of IQ3_T and IQ3_U.
+pub const fn upper(ty: u32, n: usize) -> usize { match ty { Q5_K | Q5_1 | Q5_0 | IQ3_T | IQ3_U => n / 8, Q6_K => n / 4, Q8_0 => n / 2, _ => 0 } }
 /// Formats with an f16 per 32 weights that is added. These lie where others have the two f16 per 256, one for every block.
 pub const fn adds(ty: u32) -> bool { matches!(ty, Q4_1 | Q5_1) }
 /// Where the upper bits of a matrix in this format begin.
-pub const fn ext_of(ty: u32, n: usize) -> usize { if is_tight(ty) { tight2_at(n) } else if adds(ty) { n / 2 + n / 8 } else { ext_at(n) } }
-pub const fn size(ty: u32, n: usize) -> usize { if is_tight(ty) { return tight3_at(n) + n / 128; } ext_of(ty, n) + upper(ty, n) }
+pub const fn ext_of(ty: u32, n: usize) -> usize { if is_tight(ty) { tight3_at(ty, n) + n / 128 } else if adds(ty) { n / 2 + n / 8 } else { ext_at(n) } }
+pub const fn size(ty: u32, n: usize) -> usize { ext_of(ty, n) + upper(ty, n) }
 /// The same for Flash-Next's down: where the upper bits begin, and the size.
 pub const fn tight_at(ty: u32, n: usize) -> usize { if ty == Q5_1 { n / 2 + n / 8 } else { n / 2 + n / 16 } }
 pub const fn tight(ty: u32, n: usize) -> usize { tight_at(ty, n) + upper(ty, n) }
@@ -112,7 +124,7 @@ pub const fn look(ty: u32) -> usize { match ty { IQ4_XS | IQ4_NL => 1, IQ3_XXS =
 pub static LOOK: [[u8; 16]; 4] = { let (mut t, mut i) = ([[0; 16]; 4], 0); while i < 16 { t[0][i] = i as u8; t[1][i] = (STEPS[i] as i32 + 128) as u8; t[2][i] = (STEPS_X3[i] as i32 + 128) as u8; t[3][i] = (STEPS_X2[i] as i32 + 128) as u8; i += 1; } t };
 pub static FOUR: [[f32; 16]; 4] = { let (mut t, mut i) = ([[0.0; 16]; 4], 0); while i < 64 { t[i / 16][i % 16] = LOOK[i / 16][i % 16] as f32; i += 1; } t };
 /// What a look-up number is multiplied by besides scale and f16.
-const fn part(ty: u32) -> f32 { match ty { IQ3_XXS => 0.25, IQ2_S | IQ2_T | IQ2_XXS | IQ2_XS => 0.125, _ => 1.0 } }
+const fn part(ty: u32) -> f32 { match ty { IQ3_XXS | IQ3_U => 0.25, IQ2_S | IQ2_T | IQ2_XXS | IQ2_XS => 0.125, _ => 1.0 } }
 /// The groups of four that IQ3_S can have, (|v| - 1) / 2 in 3 bits each. From ggml (iq3s_grid), MIT License, Copyright (c) 2023-2026 The ggml authors.
 #[rustfmt::skip]
 const FOURS: [u16; 512] = [
@@ -136,7 +148,7 @@ const FOURS: [u16; 512] = [
 
 /// 256 weights as the file has them: q, {scale, low} of every 32 (or the 16 scales), the two f16; Q5_1: what is added, an f16 per 32.
 pub struct Block { pub q: [u8; 256], pub sc: [[u8; 2]; 8], pub sup: [u8; 4], pub low: [[u8; 2]; 8] }
-pub fn bytes(ty: u32) -> usize { match ty { Q1_0 => 36, Q2_0 => 72, Q2_K => 84, Q3_K => 110, Q5_0 => 176, Q8_0 => 272, Q4_0 | IQ4_NL => 144, Q5_1 => 192, Q4_1 => 160, IQ1_S => 50, IQ1_M | IQ2_XXS | IQ2_XS | IQ2_S | IQ3_XXS => iq::bytes(ty), IQ2_T => iq::bytes(IQ2_S), IQ3_S => 110, IQ4_XS => 136, Q4_K => 144, Q5_K => 176, Q6_K => 210, _ => unreachable!() } }
+pub fn bytes(ty: u32) -> usize { match in_file(ty) { Q1_0 => 36, Q2_0 => 72, Q2_K => 84, Q3_K => 110, Q5_0 => 176, Q8_0 => 272, Q4_0 | IQ4_NL => 144, Q5_1 => 192, Q4_1 => 160, IQ1_S => 50, IQ1_M | IQ2_XXS | IQ2_XS | IQ2_S | IQ3_XXS => iq::bytes(in_file(ty)), IQ3_S => 110, IQ4_XS => 136, Q4_K => 144, Q5_K => 176, Q6_K => 210, _ => unreachable!() } }
 /// IQ1_S has the codebook and the numbers of IQ1_M. After the f16 come the low bytes of all indices; then per 32 weights three more bits
 /// for each of the four, 3 bits of scale, and whether an eighth is taken off or added.
 fn one_s(b: &[u8]) -> iq::Block {
@@ -402,7 +414,7 @@ pub fn read_slowly(ty: u32, b: &[u8]) -> Block {
 }
 /// The weights of a block of the file.
 pub fn values(ty: u32, b: &[u8]) -> Vec<f32> {
-    let ty = if ty == IQ2_T { IQ2_S } else { ty };
+    let ty = in_file(ty);
     let k = read(ty, b);
     let half = |i: usize| f16_to_f32(u16::from_le_bytes([k.sup[i], k.sup[i + 1]]));
     let (d, l) = (half(0), if matches!(ty, Q4_K | Q5_K | Q2_K) { half(2) } else { 0.0 });
@@ -501,46 +513,88 @@ unsafe fn store_fast(ty: u32, b: &Block, to: [*mut u8; 4], sup: usize, at: &[usi
 /// Reads 256 weights that the file has in format `from` and stores them in `ty`, which has the same numbers.
 pub unsafe fn put(from: u32, ty: u32, b: &[u8], to: [*mut u8; 4], sup: usize, at: impl Fn(usize) -> usize) {
     if !is_tight(ty) { return store(ty, &read(from, b), to, sup, at); }
-    let from = if from == IQ2_T { IQ2_S } else { from };
-    assert!(from == if ty == IQ2_T { IQ2_S } else { ty } && b.len() >= iq::bytes(from));
-    (to[2].add(sup * 2) as *mut [u8; 2]).write_unaligned([b[0], b[1]]); // all three begin with their f16
+    let from = in_file(from);
+    assert!(from == in_file(ty) && b.len() >= iq::bytes(from));
+    (to[2].add(sup * 2) as *mut [u8; 2]).write_unaligned([b[0], b[1]]); // all of them begin with their f16
     let (x, book) = (iq::read(from, b), book_at(ty));
     for c in 0..8 {
-        let k = at(c);
+        let (k, s) = (at(c), x.sgn[c]);
+        // four times 7 bits of signs, then the scale
+        let both = s & 0x7F | s >> 1 & 0x3F80 | s >> 2 & 0x1F_C000 | s >> 3 & 0xFE0_0000 | (x.meta[c] as u32 & 15) << 28;
+        let signs = if squeezed(ty) { both } else { s };
+        if fours(ty) {
+            (to[0].add(k * 8) as *mut [u8; 8]).write_unaligned(x.idx[c]);
+            (to[3].add(k * 4) as *mut u32).write_unaligned(signs);
+            if !squeezed(ty) { (to[1].add(k * 2) as *mut [u8; 2]).write_unaligned([(x.meta[c] >> 8) as u8, x.meta[c] as u8]); }
+            continue;
+        }
         let e: [usize; 4] = std::array::from_fn(|l| u16::from_le_bytes([x.idx[c][l * 2], x.idx[c][l * 2 + 1]]) as usize - book);
         let low = e.iter().enumerate().fold(0u32, |a, (l, e)| a | (*e as u32 & 255) << (8 * l));
+        (to[0].add(k * 8) as *mut [u32; 2]).write_unaligned([low, signs]);
         let high = e.iter().enumerate().fold(0u8, |a, (l, e)| a | ((*e >> 8) as u8) << (2 * l));
-        (to[0].add(k * 8) as *mut [u32; 2]).write_unaligned([low, x.sgn[c]]);
-        (to[1].add(k * 2) as *mut [u8; 2]).write_unaligned([high, x.meta[c] as u8]);
+        if !squeezed(ty) { (to[1].add(k * 2) as *mut [u8; 2]).write_unaligned([high, x.meta[c] as u8]); }
     }
 }
-/// Where the codebook of a tight format begins in grids::eight().
-const fn book_at(ty: u32) -> usize { match ty { IQ2_XXS => 0, IQ2_XS => crate::qwen4::grids::XS_AT, _ => crate::qwen4::grids::S_AT } }
-/// For the tight formats: their codebook as floats, eight per entry and eight times the numbers without scale and sign, and which entries the
-/// blocks of a piece want. All of these are worked out at once: one by one they took half of the time.
+/// Where the codebook of a tight format begins in grids::eight(), or in grids::four().
+const fn book_at(ty: u32) -> usize { use crate::qwen4::grids::*; match ty { IQ2_XXS | IQ3_T => 0, IQ2_XS => XS_AT, IQ3_U => X3_AT, _ => S_AT } }
+/// For the tight formats: their codebook as floats, without scale, sign and `part`, and which entries the blocks of a piece want. All of these
+/// are worked out at once: one by one they took half of the time.
 #[repr(align(64))] pub struct Picks { /// how many bytes from the beginning of the book each entry is
-    at: [u16; 256], book: *const u8 }
+    at: [u16; 512], /// the signs of `squeezed` formats, a bit per weight
+    signs: [u32; 64], book: *const u8 }
 impl Picks {
-    pub fn new(ty: u32) -> Picks { Picks { at: [0; 256], book: if is_tight(ty) { floats_of(ty).0.as_ptr() as _ } else { std::ptr::null() } } }
-    /// For `blocks` blocks (a multiple of 4, at most 64) from `first` and `second` on, where these blocks are in the matrix' first two parts.
+    pub fn new(ty: u32) -> Picks { Picks { at: [0; 512], signs: [0; 64], book: if is_tight(ty) { floats_of(ty).0.as_ptr() as _ } else { std::ptr::null() } } }
+    /// For `blocks` blocks (a multiple of 4, at most 64) from block `k` on of the matrix of `n` weights at `m`.
     #[inline] #[target_feature(enable = "avx2")]
-    pub unsafe fn find(&mut self, first: *const u8, second: *const u8, blocks: usize) {
+    pub unsafe fn find<const TY: u32>(&mut self, m: *const u8, n: usize, k: usize, blocks: usize) {
+        let (first, second, last) = (m.add(k * 8), m.add(tight2_at(n) + k * 2), m.add(ext_of(TY, n) + k * 4));
+        if squeezed(TY) {
+            for b in (0..blocks).step_by(4) {
+                let p = if fours(TY) { _mm_loadu_si128(last.add(b * 4) as _) } else { _mm256_castsi256_si128(_mm256_permutevar8x32_epi32(_mm256_loadu_si256(first.add(b * 8) as _), _mm256_setr_epi32(1, 3, 5, 7, 1, 3, 5, 7))) };
+                let (and, or, xor) = (|a, m: i32| _mm_and_si128(a, _mm_set1_epi32(m)), |a, b| _mm_or_si128(a, b), |a, b| _mm_xor_si128(a, b));
+                let s = or(or(and(p, 0x7F), and(_mm_slli_epi32::<1>(p), 0x7F00)), or(and(_mm_slli_epi32::<2>(p), 0x7F_0000), and(_mm_slli_epi32::<3>(p), 0x7F00_0000)));
+                // the eighth of every 8 makes the number of negative weights even
+                let y = xor(s, _mm_srli_epi32::<4>(s));
+                let y = xor(y, _mm_srli_epi32::<2>(y));
+                let y = and(xor(y, _mm_srli_epi32::<1>(y)), 0x0101_0101);
+                _mm_storeu_si128(self.signs.as_mut_ptr().add(b) as _, or(s, _mm_slli_epi32::<7>(y)));
+            }
+        }
+        if fours(TY) {
+            let bit = _mm256_setr_epi16(1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128);
+            let each = _mm256_setr_epi8(0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3);
+            for b in (0..blocks).step_by(2) {
+                let mut at = _mm256_slli_epi16::<4>(_mm256_cvtepu8_epi16(_mm_loadu_si128(first.add(b * 8) as _)));
+                if TY == IQ3_T { // the ninth bits
+                    let h = _mm256_shuffle_epi8(_mm256_set1_epi32((second.add(b * 2) as *const i32).read_unaligned()), each);
+                    at = _mm256_or_si256(at, _mm256_and_si256(_mm256_cmpeq_epi16(_mm256_and_si256(h, bit), bit), _mm256_set1_epi16(0x1000)));
+                }
+                _mm256_store_si256(self.at.as_mut_ptr().add(b * 8) as _, at);
+            }
+            return;
+        }
         let low = _mm256_setr_epi8(0, -1, 1, -1, 2, -1, 3, -1, 8, -1, 9, -1, 10, -1, 11, -1, 0, -1, 1, -1, 2, -1, 3, -1, 8, -1, 9, -1, 10, -1, 11, -1);
         let high = _mm256_setr_epi8(0, -1, 0, -1, 0, -1, 0, -1, 2, -1, 2, -1, 2, -1, 2, -1, 4, -1, 4, -1, 4, -1, 4, -1, 6, -1, 6, -1, 6, -1, 6, -1);
-        for k in (0..blocks).step_by(4) {
-            let l = _mm256_shuffle_epi8(_mm256_loadu_si256(first.add(k * 8) as _), low);
-            let h = _mm256_shuffle_epi8(_mm256_set1_epi64x((second.add(k * 2) as *const i64).read_unaligned()), high);
-            let h = _mm256_and_si256(_mm256_mullo_epi16(h, _mm256_set1_epi64x(0x0004_0010_0040_0100)), _mm256_set1_epi16(0x300));
-            _mm256_store_si256(self.at.as_mut_ptr().add(k * 4) as _, _mm256_slli_epi16::<5>(_mm256_or_si256(l, h)));
+        for b in (0..blocks).step_by(4) {
+            let mut at = _mm256_shuffle_epi8(_mm256_loadu_si256(first.add(b * 8) as _), low);
+            if !squeezed(TY) {
+                let h = _mm256_shuffle_epi8(_mm256_set1_epi64x((second.add(b * 2) as *const i64).read_unaligned()), high);
+                at = _mm256_or_si256(at, _mm256_and_si256(_mm256_mullo_epi16(h, _mm256_set1_epi64x(0x0004_0010_0040_0100)), _mm256_set1_epi16(0x300)));
+            }
+            _mm256_store_si256(self.at.as_mut_ptr().add(b * 4) as _, _mm256_slli_epi16::<5>(at));
         }
     }
-    /// The four entries that block `b` of the piece wants.
-    #[inline(always)] pub unsafe fn entries(&self, b: usize) -> [*const f32; 4] { let at = *(self.at.as_ptr() as *const u64).add(b); [0, 16, 32, 48].map(|s| self.book.add((at >> s) as u16 as usize) as _) }
+    /// The four entries `i` to `i` + 3 of the piece: those that block `i` / 4 wants, or with `fours` half a block.
+    #[inline(always)] pub unsafe fn entries(&self, i: usize) -> [*const f32; 4] { let at = *(self.at.as_ptr() as *const u64).add(i / 4); [0, 16, 32, 48].map(|s| self.book.add((at >> s) as u16 as usize) as _) }
+    /// Which weights of block `b` of the piece, block `k` of the matrix, are negative. `ext`: where its fourth part is.
+    #[inline(always)] pub unsafe fn minus<const TY: u32>(&self, b: usize, first: *const u8, ext: *const u32, k: usize) -> u32 { if squeezed(TY) { *self.signs.get_unchecked(b) } else if fours(TY) { ext.add(k).read_unaligned() } else { (first.add(k * 8 + 4) as *const u32).read_unaligned() } }
 }
 #[repr(align(64))] struct Floats([f32; 8192]);
 fn floats_of(ty: u32) -> &'static Floats {
-    static T: [std::sync::OnceLock<Box<Floats>>; 3] = [const { std::sync::OnceLock::new() }; 3];
-    T[match ty { IQ2_XXS => 0, IQ2_XS => 1, _ => 2 }].get_or_init(|| Box::new(Floats(std::array::from_fn(|i| (iq::tables().eight[book_at(ty) + i / 8] >> (i % 8 * 8)) as u8 as f32))))
+    static T: [std::sync::OnceLock<Box<Floats>>; 5] = [const { std::sync::OnceLock::new() }; 5];
+    let g = iq::tables();
+    let number = |i: usize| if fours(ty) { (g.four.get(book_at(ty) + i / 4).copied().unwrap_or(0) >> (i % 4 * 8)) as u8 } else { (g.eight[book_at(ty) + i / 8] >> (i % 8 * 8)) as u8 };
+    T[match ty { IQ2_XXS => 0, IQ2_XS => 1, IQ3_T => 3, IQ3_U => 4, _ => 2 }].get_or_init(|| Box::new(Floats(std::array::from_fn(|i| number(i) as f32))))
 }
 /// `store` by its definition, one weight at a time.
 #[cfg(test)]
@@ -562,7 +616,7 @@ pub unsafe fn store_slowly(ty: u32, b: &Block, to: [*mut u8; 4], sup: usize, at:
 }
 pub fn parts(m: *mut u8, n: usize) -> [*mut u8; 4] { unsafe { [m, m.add(sc_at(n)), m.add(sup_at(n)), m.add(ext_at(n))] } }
 /// The same for a matrix in a format that may have its upper bits elsewhere, see `adds`.
-pub fn parts_in(ty: u32, m: *mut u8, n: usize) -> [*mut u8; 4] { if is_tight(ty) { let c = m.wrapping_add(tight2_at(n)); return [m, c, m.wrapping_add(tight3_at(n)), c]; } unsafe { [m, m.add(sc_at(n)), m.add(sup_at(n)), m.add(ext_of(ty, n))] } }
+pub fn parts_in(ty: u32, m: *mut u8, n: usize) -> [*mut u8; 4] { if is_tight(ty) { return [0, tight2_at(n), tight3_at(ty, n), ext_of(ty, n)].map(|at| m.wrapping_add(at)); } unsafe { [m, m.add(sc_at(n)), m.add(sup_at(n)), m.add(ext_of(ty, n))] } }
 /// The same for an expert of `kind` at `e`: of gate and up, or of down. `more`: what lies apart of it, if anything does.
 pub fn parts_of(e: *mut u8, more: *mut u8, kind: usize, down: bool) -> [*mut u8; 4] {
     let (m, n) = if down { (e, N2) } else { (unsafe { e.add(up_at(kind)) }, N1) };
@@ -589,18 +643,20 @@ pub struct Matrix<const TY: u32> { pub m: *const u8, pub n: usize, /// the upper
     pub ext: *const u32 }
 
 /// Whether the first and the second 16 weights of a block have scales of their own.
-pub const fn by16(ty: u32) -> bool { matches!(ty, Q6_K | Q3_K | Q2_K | IQ2_S) || is_tight(ty) }
+pub const fn by16(ty: u32) -> bool { matches!(ty, Q6_K | Q3_K | Q2_K | IQ2_S | IQ2_T | IQ2_XS) }
 /// Per 32 weights: what the first and the second 16 are multiplied by, and what is taken off after that.
 pub struct Scales { pub a: [f32; 64], pub b: [f32; 64], pub la: [f32; 64], pub lb: [f32; 64] }
 impl Scales { pub fn new() -> Scales { Scales { a: [0.0; 64], b: [0.0; 64], la: [0.0; 64], lb: [0.0; 64] } } }
 impl<const TY: u32> Matrix<TY> {
+    /// Where a `squeezed` format has the signs and the scale of block `k`.
+    #[inline(always)] unsafe fn both_at(&self, k: usize) -> *const u32 { self.m.add(if fours(TY) { ext_of(TY, self.n) + k * 4 } else { k * 8 + 4 }) as _ }
     /// For `rows` rows from `q` on, two blocks each from block `at` on, which begin at block `c` of their rows.
     #[inline(always)]
     pub unsafe fn scales(&self, q: usize, c: usize, kb: usize, at: usize, rows: usize, s: &mut Scales) {
         if is_tight(TY) {
             for r in 0..rows {
-                let d = f16_to_f32((self.m.add(tight3_at(self.n) + ((q + r) * (kb / 8) + c / 8) * 2) as *const u16).read_unaligned()) * part(TY);
-                for i in [r * 2, r * 2 + 1] { let x = *self.m.add(tight2_at(self.n) + (at + i) * 2 + 1); (s.a[i], s.b[i], s.la[i], s.lb[i]) = (d * ((x & 15) * 2 + 1) as f32, d * ((x >> 4) * 2 + 1) as f32, 0.0, 0.0); }
+                let d = f16_to_f32((self.m.add(tight3_at(TY, self.n) + ((q + r) * (kb / 8) + c / 8) * 2) as *const u16).read_unaligned()) * part(TY);
+                for i in [r * 2, r * 2 + 1] { let x = if squeezed(TY) { (self.both_at(at + i).read_unaligned() >> 28) as u8 * 17 } else { *self.m.add(tight2_at(self.n) + (at + i) * 2 + 1) }; (s.a[i], s.b[i], s.la[i], s.lb[i]) = (d * ((x & 15) * 2 + 1) as f32, d * ((x >> 4) * 2 + 1) as f32, 0.0, 0.0); }
             }
             return;
         }
@@ -638,12 +694,16 @@ pub unsafe fn scales_of<const TY: u32>(m: &Matrix<TY>, q: usize, c: usize, kb: u
     if adds(TY) { return m.scales(q, c, kb, at, rows, s); }
     if is_tight(TY) { // nothing is taken off: la and lb stay 0, as `Scales::new` has them
         for r in (0..rows).step_by(4) {
-            let two = |i: usize| (m.m.add(tight3_at(m.n) + ((q + r + i) * (kb / 8) + c / 8) * 2) as *const u16).read_unaligned() as i32 * 0x10001;
+            let two = |i: usize| (m.m.add(tight3_at(TY, m.n) + ((q + r + i) * (kb / 8) + c / 8) * 2) as *const u16).read_unaligned() as i32 * 0x10001;
             let d = _mm256_mul_ps(_mm256_cvtph_ps(_mm_setr_epi32(two(0), two(1), two(2), two(3))), _mm256_set1_ps(part(TY)));
-            let w = _mm256_cvtepu16_epi32(_mm_loadu_si128(m.m.add(tight2_at(m.n) + (at + r * 2) * 2) as _)); // the scales in the upper byte
+            // the scales in the upper byte, or in the upper 4 bits
+            let w = if TY == IQ2_XXS {
+                let (x, y) = (_mm256_loadu_ps(m.m.add((at + r * 2) * 8) as _), _mm256_loadu_ps(m.m.add((at + r * 2 + 4) * 8) as _));
+                _mm256_srli_epi32::<20>(_mm256_permute4x64_epi64::<0xD8>(_mm256_castps_si256(_mm256_shuffle_ps::<0xDD>(x, y))))
+            } else if squeezed(TY) { _mm256_srli_epi32::<20>(_mm256_loadu_si256(m.both_at(at + r * 2) as _)) } else { _mm256_cvtepu16_epi32(_mm_loadu_si128(m.m.add(tight2_at(m.n) + (at + r * 2) * 2) as _)) };
             let odd = |v: __m256i| _mm256_cvtepi32_ps(_mm256_or_si256(_mm256_and_si256(v, _mm256_set1_epi32(30)), _mm256_set1_epi32(1)));
             _mm256_storeu_ps(s.a.as_mut_ptr().add(r * 2), _mm256_mul_ps(d, odd(_mm256_srli_epi32::<7>(w))));
-            _mm256_storeu_ps(s.b.as_mut_ptr().add(r * 2), _mm256_mul_ps(d, odd(_mm256_srli_epi32::<11>(w))));
+            _mm256_storeu_ps(s.b.as_mut_ptr().add(r * 2), _mm256_mul_ps(d, odd(if squeezed(TY) { _mm256_srli_epi32::<7>(w) } else { _mm256_srli_epi32::<11>(w) })));
         }
         return;
     }
@@ -787,7 +847,7 @@ pub mod tests {
     /// The weights of a block of the file, straight from the description of the format.
     pub fn plain(ty: u32, b: &[u8]) -> Vec<f64> {
         let half = |i: usize| f16_to_f32(u16::from_le_bytes([b[i], b[i + 1]])) as f64;
-        if ty == IQ2_T { return plain(IQ2_S, b); }
+        if in_file(ty) != ty { return plain(in_file(ty), b); }
         if matches!(ty, IQ3_XXS | IQ2_S | IQ2_XXS | IQ2_XS) { return iq::values(ty, b).into_iter().map(|v| v as f64).collect(); } // iq.rs has the test of these
         if ty == Q4_1 { return (0..256).map(|i| { let x = b[i / 32 * 20 + 4 + i % 16]; half(i / 32 * 20) * if i % 32 < 16 { x & 15 } else { x >> 4 } as f64 + half(i / 32 * 20 + 2) }).collect(); }
         if ty == Q8_0 { return (0..256).map(|i| half(i / 32 * 34) * b[i / 32 * 34 + 2 + i % 32] as i8 as f64).collect(); }
@@ -858,7 +918,7 @@ pub mod tests {
             let mut m: Vec<u8> = (0..size(TY, n)).map(|_| next() as u8).collect();
             // f16 without infinities
             for at in (0..n / 16).step_by(2) { if matches!(TY, Q8_0 | Q4_0 | Q5_0 | IQ4_NL) { m[sc_at(n) + at + 1] &= 0xBB; } }
-            if is_tight(TY) { for at in (0..n / 128).step_by(2) { m[tight3_at(n) + at + 1] &= 0xBB; } } else { for at in (0..n / 64).step_by(2) { m[sup_at(n) + at + 1] &= 0xBB; } }
+            if is_tight(TY) { for at in (0..n / 128).step_by(2) { m[tight3_at(TY, n) + at + 1] &= 0xBB; } } else { for at in (0..n / 64).step_by(2) { m[sup_at(n) + at + 1] &= 0xBB; } }
             let m = Matrix::<TY> { m: m.as_ptr(), n, ext: std::ptr::null() };
             for (q, c, rows) in [(0, 0, 32), (32, 6, 32), (224, 22, 32), (8, 8, 8), (16, 10, 16)] {
                 let at = crate::qwen4::experts::place(q, c, KB);
@@ -878,7 +938,7 @@ pub mod tests {
         let mut next = move || { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x >> 16 };
         one::<Q4_K>(&mut next); one::<Q5_K>(&mut next); one::<Q6_K>(&mut next); one::<Q8_0>(&mut next); one::<Q4_0>(&mut next);
         one::<IQ4_XS>(&mut next); one::<IQ3_S>(&mut next); one::<Q3_K>(&mut next); one::<Q2_K>(&mut next); one::<Q5_0>(&mut next); one::<Q5_1>(&mut next);
-        one::<IQ4_NL>(&mut next); one::<IQ3_XXS>(&mut next); one::<IQ2_S>(&mut next); one::<IQ2_T>(&mut next); one::<IQ2_XXS>(&mut next); one::<IQ2_XS>(&mut next);
+        one::<IQ4_NL>(&mut next); one::<IQ3_XXS>(&mut next); one::<IQ2_S>(&mut next); one::<IQ2_T>(&mut next); one::<IQ2_XXS>(&mut next); one::<IQ2_XS>(&mut next); one::<IQ3_T>(&mut next); one::<IQ3_U>(&mut next);
     }
     /// The tight formats: every weight is the one of iq.rs to the last bit, wherever its blocks go, and nothing is written elsewhere.
     #[test] fn tight_as_in_the_file() {
@@ -886,25 +946,27 @@ pub mod tests {
         let mut seed = 5u32;
         let mut next = move || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); seed >> 8 };
         const N: usize = 1024;
-        for (file, ty) in [(IQ2_S, IQ2_T), (IQ2_XS, IQ2_XS), (IQ2_XXS, IQ2_XXS)] {
-        assert_eq!(size(ty, N), N / 256 * bytes(IQ2_S));
-        let files: Vec<Vec<u8>> = (0..N / 256).map(|_| iq::made_up(file, &mut next)).collect();
-        let mut m = vec![0xA5u8; size(ty, N) + 64];
-        let at = |i: usize, c: usize| (i * 8 + c) * 5 % 32;
-        for (i, b) in files.iter().enumerate() { unsafe { put(file, ty, b, parts_in(ty, m.as_mut_ptr(), N), i, |c| at(i, c)) }; }
-        assert!(m[size(ty, N)..].iter().all(|&x| x == 0xA5));
-        for (i, b) in files.iter().enumerate() {
-            let d = f16_to_f32(u16::from_le_bytes([m[tight3_at(N) + i * 2], m[tight3_at(N) + i * 2 + 1]]));
-            for (w, want) in iq::values(file, b).into_iter().enumerate() {
-                let k = at(i, w / 32);
-                let (first, second) = (m.as_ptr(), unsafe { m.as_ptr().add(tight2_at(N)) });
-                let eight = unsafe { match ty { IQ2_T => avx2::k_values::<IQ2_T>(first, second, k), IQ2_XS => avx2::k_values::<IQ2_XS>(first, second, k), _ => avx2::k_values::<IQ2_XXS>(first, second, k) } };
-                if wide() { assert_eq!(eight, unsafe { match ty { IQ2_T => avx512::k_values::<IQ2_T>(first, second, k), IQ2_XS => avx512::k_values::<IQ2_XS>(first, second, k), _ => avx512::k_values::<IQ2_XXS>(first, second, k) } }); }
-                let s = m[tight2_at(N) + k * 2 + 1] >> (w % 32 / 16 * 4) & 15;
-                assert_eq!(d * 0.125 * (s * 2 + 1) as f32 * eight[w % 32], want, "type {ty}, block {i}, weight {w}");
+        fn one<const TY: u32>(more: usize, next: &mut impl FnMut() -> u32) {
+            let file = in_file(TY);
+            assert_eq!(size(TY, N), N / 256 * (bytes(file) + more));
+            let files: Vec<Vec<u8>> = (0..N / 256).map(|_| iq::made_up(file, &mut *next)).collect();
+            let mut m = vec![0xA5u8; size(TY, N) + 64];
+            let at = |i: usize, c: usize| (i * 8 + c) * 5 % 32;
+            for (i, b) in files.iter().enumerate() { unsafe { put(file, TY, b, parts_in(TY, m.as_mut_ptr(), N), i, |c| at(i, c)) }; }
+            assert!(m[size(TY, N)..].iter().all(|&x| x == 0xA5));
+            let matrix = Matrix::<TY> { m: m.as_ptr(), n: N, ext: m[ext_of(TY, N)..].as_ptr() as _ };
+            for (i, b) in files.iter().enumerate() {
+                let d = f16_to_f32(u16::from_le_bytes([m[tight3_at(TY, N) + i * 2], m[tight3_at(TY, N) + i * 2 + 1]]));
+                for (w, want) in iq::values(file, b).into_iter().enumerate() {
+                    let k = at(i, w / 32);
+                    let size = unsafe { avx2::k_values(&matrix, k) };
+                    if wide() { assert_eq!(size, unsafe { avx512::k_values(&matrix, k) }); }
+                    let s = if squeezed(TY) { unsafe { matrix.both_at(k).read_unaligned() >> 28 } } else { m[tight2_at(N) + k * 2 + 1] as u32 >> (w % 32 / 16 * 4) & 15 };
+                    assert_eq!(d * part(TY) * (s * 2 + 1) as f32 * size[w % 32], want, "type {TY}, block {i}, weight {w}");
+                }
             }
         }
-        }
+        one::<IQ2_T>(0, &mut next); one::<IQ2_XS>(8, &mut next); one::<IQ2_XXS>(0, &mut next); one::<IQ3_U>(0, &mut next); one::<IQ3_T>(4, &mut next);
     }
     /// The i-quants that are looked up: the numbers of iq.rs, to the last bit.
     #[test] fn sixteen_numbers() {
@@ -1015,7 +1077,7 @@ pub mod tests {
             println!("{name:8} near {:.2} ns, far {:.2} ns  ({:.2} bits)", run(true), run(false), size(TY, n) as f64 * 8.0 / n as f64);
             std::hint::black_box(out);
         }
-        one::<IQ2_T>("IQ2_S"); one::<IQ2_XXS>("IQ2_XXS"); one::<IQ3_XXS>("IQ3_XXS"); one::<IQ3_S>("IQ3_S"); one::<Q4_K>("Q4_K");
+        one::<IQ2_T>("IQ2_S"); one::<IQ2_XXS>("IQ2_XXS"); one::<IQ3_XXS>("IQ3_XXS"); one::<IQ3_U>("tight"); one::<IQ3_S>("IQ3_S"); one::<IQ3_T>("tight"); one::<Q4_K>("Q4_K");
     }
     /// `cargo test pace_of_the_formats -- --ignored --nocapture`
     #[test] #[ignore] fn pace_of_the_formats() {

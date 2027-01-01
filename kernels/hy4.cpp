@@ -1579,7 +1579,7 @@ DEV void tile_rows_multi(const u8* a, const u8* b, XAt xat, int r0, int first, f
 #pragma unroll
     for (int r = 0; r < ROWS; ++r) {
         const int s = (r0 + r % PER * 16 + row) * (K / 256) + (wave * STEPS * 64 >> 8);
-        sup[r] = r < PER ? any_two<FA>(a + any_sc_at<FA>(N) + N / 16, s) : any_two<FB>(b + any_sc_at<FB>(N) + N / 16, s);
+        sup[r] = r < PER ? any_two<FA>(a + any_sup_at<FA>(N), s) : any_two<FB>(b + any_sup_at<FB>(N), s);
     }
 #pragma unroll 1
     for (int st = wave * STEPS; st < (wave + 1) * STEPS; ++st) {
@@ -1587,8 +1587,8 @@ DEV void tile_rows_multi(const u8* a, const u8* b, XAt xat, int r0, int first, f
         u32x4 v[4], up[4]; u32 sc[4];
 #pragma unroll
         for (int r = 0; r < ROWS; ++r) v[r] = r < PER ? any_low<FA>(a, N, at + r % PER * 32) : any_low<FB>(b, N, at + r % PER * 32);
-        any_more_of<FA, 0, PER, N>(a, at, up, sc);
-        if constexpr (TWO) any_more_of<FB, PER, PER, N>(b, at, up, sc);
+        any_more_of<FA, 0, PER, N>(a, at, v, up, sc);
+        if constexpr (TWO) any_more_of<FB, PER, PER, N>(b, at, v, up, sc);
 #pragma unroll 1
         for (int t = 0; t < TOK; ++t) {
             const f32* x = xat(t);

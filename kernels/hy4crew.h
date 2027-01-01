@@ -541,7 +541,14 @@ constexpr int BLOCKS16 = 2, EXPERT_ROWS = BLOCKS16 * 16, PART = 128, EXPERT_PART
 typedef f16 f16x4 __attribute__((ext_vector_type(4)));
 // Four weights of a 2-bit i-quant at once, with their signs, as numbers to multiply by: 8 bits of sizes, 4 of signs.
 constexpr int SIGNED = 4096;
+// Behind them for the 3-bit ones, whose numbers with signs would be too many: the sizes of every group of 4, and the signs' bits of 4 numbers.
+constexpr int SIZES = 768, FOURS_BYTES = (SIGNED + SIZES + 16) * 8;
 DEV void signed_fours(f16x4* to) {
+    if (const int l = here(); l < SIZES) {
+        const u32 e = GRID3X[l];
+        to[SIGNED + l] = {(f16)(f32)(e & 255u), (f16)(f32)(e >> 8 & 255u), (f16)(f32)(e >> 16 & 255u), (f16)(f32)(e >> 24)};
+        if (l < 16) ((u32x2*)(to + SIGNED + SIZES))[l] = {(u32)(l & 1) << 15 | (u32)(l & 2) << 30, (u32)(l & 4) << 13 | (u32)(l & 8) << 28};
+    }
 #pragma unroll 1
     for (int i = here(); i < SIGNED; i += CREW) {
         f16x4 v;
@@ -555,23 +562,40 @@ template <int F> struct ExpertLoad { u32x4 low[BLOCKS16], up[BLOCKS16]; u32 sc[B
 template <int F> DEV void expert_load(ExpertLoad<F>& b, const ExpertPlace& p, int step, int l) {
     const int sub = l & 1, row = (l & 31) >> 1, r0 = p.tile * EXPERT_ROWS, c = p.part * PART + step * 64;
     const int at = ((r0 >> 8) * 256 * LAT + (r0 & 255) * 64 + c * 256) / 32 + row * 2 + sub;
-    const u8* s = p.w + any_sc_at<F>(XN); const u8* ext = s + XN / 16 + any_third(F, XN);
+    const u8* s = p.w + any_sc_at<F>(XN); const u8* sup = p.w + any_sup_at<F>(XN); const u8* ext = p.w + any_ext_at<F>(XN);
 #pragma unroll
     for (int r = 0; r < BLOCKS16; ++r) {
-        if constexpr (any_tight(F)) { const u32x2 v = ((const u32x2*)p.w)[at + r * 32]; b.low[r] = {v.x, v.y, 0, 0}; b.sc[r] = ((const u16*)s)[at + r * 32]; }
-        else { b.low[r] = ((const u32x4*)p.w)[at + r * 32]; b.sc[r] = any_sc<F>(s, s + XN / 16, at + r * 32); }
+        if constexpr (any_tight(F)) { const u32x2 v = ((const u32x2*)p.w)[at + r * 32]; b.low[r] = {v.x, v.y, 0, 0}; b.sc[r] = any_squeezed(F) ? 0u : (u32)((const u16*)s)[at + r * 32]; }
+        else { b.low[r] = ((const u32x4*)p.w)[at + r * 32]; b.sc[r] = any_sc<F>(s, sup, at + r * 32); }
         b.up[r] = any_ext<F>(ext + (i64)(at + r * 32) * any_extra(F));
-        b.sup[r] = any_two<F>(s + XN / 16, (r0 + r * 16 + row) * (LAT / 256) + (c >> 8));
+        b.sup[r] = any_two<F>(sup, (r0 + r * 16 + row) * (LAT / 256) + (c >> 8));
     }
 #pragma unroll
     for (int i = 0; i < 8; ++i) b.x[i] = ((const f32x4*)(p.x + c + sub * 32))[i];
 }
 template <int F> DEV void expert_use(const ExpertLoad<F>& b, f32 (&acc)[BLOCKS16], const f16x4* fours) {
-    if constexpr (any_tight(F)) {
+    if constexpr (any_fours(F)) {
+        const f16x4* sizes = fours + SIGNED;
+        const u32x2* minus = (const u32x2*)(sizes + SIZES);
+#pragma unroll
+        for (int r = 0; r < BLOCKS16; ++r) {
+            const u32 more = b.up[r].x, high = b.sc[r], signs = any_squeezed(F) ? any_signs(more) : more;
+            f32 q = 0;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const u32 e = (b.low[r][i >> 2] >> (i & 3) * 8 & 255u) + (F == A_IQ3U ? GRID3_X : (high >> i & 1u) << 8);
+                const u32x2 v = __builtin_bit_cast(u32x2, sizes[e]) ^ minus[signs >> i * 4 & 15u];
+                const f16x4 w = __builtin_bit_cast(f16x4, v);
+                q = __builtin_fmaf((f32)w.x, b.x[i].x, q); q = __builtin_fmaf((f32)w.y, b.x[i].y, q); q = __builtin_fmaf((f32)w.z, b.x[i].z, q); q = __builtin_fmaf((f32)w.w, b.x[i].w, q);
+            }
+            const u32 s = any_squeezed(F) ? more >> 27 & 30u : high >> 7 & 30u;
+            acc[r] = __builtin_fmaf(q, (f32)b.sup[r].x * (F == A_IQ3U ? 0.25f : 1.0f) * (f32)(s | 1u), acc[r]);
+        }
+    } else if constexpr (any_tight(F)) {
         constexpr u32 BOOK = F == A_IQ2XXS ? 0u : F == A_IQ2XS ? 256u : 768u;             // as in any_low
 #pragma unroll
         for (int r = 0; r < BLOCKS16; ++r) {
-            const u32 high = b.sc[r], signs = b.low[r].y;
+            const u32 both = b.low[r].y, signs = any_squeezed(F) ? any_signs(both) : both, high = any_squeezed(F) ? (both >> 28) * 0x1100u : b.sc[r];
             f32 q[2] = {0, 0};
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
@@ -807,6 +831,7 @@ DEV void front_heads(const FrontArgs& a, u32* room, int g, int groups, bool gate
 // V: for comparing two versions of something in one run, word by word (PYROCLAST_AB).
 template <int V> DEV void front(u64 args) {
     LDS alignas(16) u32 room[14400];
+    static_assert(FOURS_BYTES <= (int)sizeof(room));
     LDS bool on;
     LDS u32 number, all, fourths;
     const u64 from = __builtin_readsteadycounter();

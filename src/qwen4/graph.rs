@@ -1056,7 +1056,7 @@ fn any_test() -> Result<(), String> {
         let e = unsafe { slot.as_mut_ptr().add(size) };
         let w: Vec<Vec<f32>> = (0..3).map(|which| fill(t[which], any::N, any::parts_of(e, kind, which), &|i| any::seat(which, i))).collect();
         // the shared expert: whole rows
-        let ts = if i < kinds.len() { any::types(kinds[(i + 4) % kinds.len()]).map(|t| if t == kq::IQ2_T { crate::gguf::IQ2_S } else { t }) /* only experts that come and go are tight */ } else { [[F16; 3], [BF16; 3], [Q8_0, BF16, F16]][i - kinds.len()] };
+        let ts = if i < kinds.len() { any::types(kinds[(i + 4) % kinds.len()]).map(kq::in_file) /* only experts that come and go are tight */ } else { [[F16; 3], [BF16; 3], [Q8_0, BF16, F16]][i - kinds.len()] };
         let first = any::size(ts[0], any::N);
         let mut sh1 = vec![0u8; first + any::size(ts[1], any::N)];
         let mut sh2 = vec![0u8; any::size(ts[2], any::N)];

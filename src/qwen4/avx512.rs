@@ -1,7 +1,7 @@
 // The experts' maths with AVX-512. avx2.rs does the same sums in the same order: change both together.
 use super::experts::{place, place_in, tile, TILE};
 use super::iq;
-use super::kq::{by16, first_of, is_tight, less, look, scales_of, Matrix, Picks, Scales, FOUR};
+use super::kq::{by16, first_of, fours, is_tight, less, look, scales_of, Matrix, Picks, Scales, FOUR};
 use super::nv::UE;
 use crate::gguf::{Q5_0, Q5_1, Q5_K, Q6_K, Q8_0};
 use std::arch::x86_64::*;
@@ -123,12 +123,18 @@ pub unsafe fn sums(x: *const f32, out: &mut [f32]) { for (i, s) in out.iter_mut(
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 unsafe fn k_block<const TY: u32>(picks: &Picks, b: usize, low: *const u8, ext: *const u32, k: usize) -> (__m512, __m512) {
     if is_tight(TY) {
-        let (e, minus) = (picks.entries(b), (low.add(k * 8 + 4) as *const u32).read_unaligned()); // a bit per weight says which are negative
-        let half = |e: *const f32, f: *const f32, minus: u32| {
-            let v = _mm512_insertf32x8::<1>(_mm512_castps256_ps512(_mm256_load_ps(e)), _mm256_load_ps(f));
-            _mm512_mask_xor_ps(v, minus as u16, v, _mm512_set1_ps(-0.0))
-        };
-        return (half(e[0], e[1], minus), half(e[2], e[3], minus >> 16));
+        let minus = picks.minus::<TY>(b, low, ext, k); // a bit per weight says which are negative
+        let signed = |v: __m512, minus: u32| _mm512_mask_xor_ps(v, minus as u16, v, _mm512_set1_ps(-0.0));
+        if fours(TY) {
+            let half = |e: [*const f32; 4]| {
+                let two = |a: *const f32, b: *const f32| _mm256_insertf128_ps::<1>(_mm256_castps128_ps256(_mm_load_ps(a)), _mm_load_ps(b));
+                _mm512_insertf32x8::<1>(_mm512_castps256_ps512(two(e[0], e[1])), two(e[2], e[3]))
+            };
+            return (signed(half(picks.entries(b * 8)), minus), signed(half(picks.entries(b * 8 + 4)), minus >> 16));
+        }
+        let e = picks.entries(b * 4);
+        let half = |e: *const f32, f: *const f32| _mm512_insertf32x8::<1>(_mm512_castps256_ps512(_mm256_load_ps(e)), _mm256_load_ps(f));
+        return (signed(half(e[0], e[1]), minus), signed(half(e[2], e[3]), minus >> 16));
     }
     let v = _mm_loadu_si128(low.add(k * 16) as _);
     if !matches!(TY, Q8_0 | Q5_K | Q5_1 | Q5_0 | Q6_K) { // no upper bits: the look-up uses the lower four
@@ -151,10 +157,10 @@ unsafe fn k_block<const TY: u32>(picks: &Picks, b: usize, low: *const u8, ext: *
 /// Block `k` of a matrix in a tight format, for a test.
 #[cfg(test)]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-pub unsafe fn k_values<const TY: u32>(first: *const u8, second: *const u8, k: usize) -> [f32; 32] {
+pub unsafe fn k_values<const TY: u32>(m: &Matrix<TY>, k: usize) -> [f32; 32] {
     let mut picks = Picks::new(TY);
-    picks.find(first.add(k / 4 * 32), second.add(k / 4 * 8), 4);
-    std::mem::transmute(k_block::<TY>(&picks, k % 4, first, second as _, k))
+    picks.find::<TY>(m.m, m.n, k / 4 * 4, 4);
+    std::mem::transmute(k_block::<TY>(&picks, k % 4, m.m, m.ext, k))
 }
 /// 32 rows from row `q` on, times x. `sums`: the sums of x over every 16 columns.
 #[inline]
@@ -170,7 +176,7 @@ pub unsafe fn k_rows32<const TY: u32, const KB: usize>(m: Matrix<TY>, q: usize, 
         let at = place_in(all, q, c, KB);
         if c + 2 < KB { for l in 0..first_of(TY) { _mm_prefetch::<_MM_HINT_T0>(m.m.add((at + step) * first_of(TY) + l * 64) as _); } }
         scales_of(&m, q, c, KB, at, 32, &mut s);
-        if is_tight(TY) { picks.find(m.m.add(at * 8), (ext as *const u8).add(at * 2), 64); }
+        if is_tight(TY) { picks.find::<TY>(m.m, m.n, at, 64); }
         let xp = x.add(c * 32);
         let v = [_mm512_loadu_ps(xp), _mm512_loadu_ps(xp.add(16)), _mm512_loadu_ps(xp.add(32)), _mm512_loadu_ps(xp.add(48))];
         let t = &sums[c * 2..c * 2 + 4];
@@ -211,7 +217,7 @@ pub unsafe fn k_gemm<const TY: u32, const KB: usize>(m: Matrix<TY>, x: &[*const 
             let at = place_in(all, q, c, KB);
             if c + 2 < KB { for l in 0..first_of(TY) / 2 { _mm_prefetch::<_MM_HINT_T0>(m.m.add((at + step) * first_of(TY) + l * 64) as _); } }
             scales_of(&m, q, c, KB, at, 16, &mut s);
-            if is_tight(TY) { picks.find(m.m.add(at * 8), (ext as *const u8).add(at * 2), 32); }
+            if is_tight(TY) { picks.find::<TY>(m.m, m.n, at, 32); }
             for b in 0..32 {
                 let (lo, hi) = k_block::<TY>(&picks, b, m.m, ext, at + b);
                 _mm512_store_ps(pp.add(b * 32), _mm512_fmsub_ps(lo, _mm512_set1_ps(s.a[b]), _mm512_set1_ps(s.la[b])));

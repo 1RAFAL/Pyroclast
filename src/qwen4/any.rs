@@ -5,7 +5,7 @@
 // weights, upper bits. The kernels look up the formats when they run (kernels/any.h). Nothing is rounded.
 // Gemma's may have 16 bits per number too (BF16): then the blocks of 32 lie in the same order, as they are.
 use super::experts::{glu, place_in, H, M, PIECES};
-use super::kq::{self, ext_of, gemm, rows32, sums, Matrix, IQ2_T};
+use super::kq::{self, ext_of, gemm, rows32, sums, Matrix, IQ2_T, IQ3_T, IQ3_U};
 use crate::gguf::{BF16, F16, IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_NL, IQ4_XS, Q1_0, Q2_0, Q2_K, Q3_K, Q4_0, Q4_1, Q4_K, Q5_0, Q5_1, Q5_K, Q6_K, Q8_0};
 
 /// The formats that NemoChonk's kernels of this kind know too (src/nemochonk/any.rs).
@@ -25,11 +25,11 @@ pub const fn held(ty: u32) -> u32 { if matches!(ty, Q2_0 | Q1_0) { Q4_0 } else {
 pub fn fits(ty: u32) -> bool { LIST.contains(&held(ty)) }
 /// The same for ALL.
 pub const fn own(ty: u32) -> u32 { match ty { IQ1_S | IQ1_M | IQ2_XXS | IQ2_XS => IQ2_S, _ => held(ty) } }
-/// What an expert's matrix is held in: Flash-Next's and Hy4's with 2 bits about as tight as in the file, or they would take 1.8 times the
-/// RAM, VRAM and PCIe.
-pub fn expert_own(ty: u32) -> u32 { if !super::sizes::TIGHT.contains(&ty) { own(ty) } else if ty == IQ2_S { IQ2_T } else { ty } }
+/// What an expert's matrix is held in: Flash-Next's with 2 bits and Hy4's with 2 or 3 about as tight as in the file, or they would
+/// take up to 2.2 times the RAM, VRAM and PCIe.
+pub fn expert_own(ty: u32) -> u32 { if !super::sizes::TIGHT.contains(&ty) { own(ty) } else { kq::made_tight(ty) } }
 /// Whether this model's experts may be held in this tight format.
-fn tight_here(ty: u32) -> bool { super::sizes::TIGHT.contains(&if ty == IQ2_T { IQ2_S } else { ty }) }
+fn tight_here(ty: u32) -> bool { super::sizes::TIGHT.contains(&kq::in_file(ty)) }
 pub fn takes(ty: u32) -> bool { ALL.contains(&own(ty)) }
 /// Bytes of a matrix of n weights. Shared experts may have 16 bits per number too: then it lies as in the file.
 pub const fn size(ty: u32, n: usize) -> usize { if matches!(ty, F16 | BF16) { n * 2 } else { kq::size(ty, n) } }
@@ -59,12 +59,12 @@ pub fn ranges(kind: usize, which: usize, from: usize, rows: usize, f: impl Fn(us
     let (kb, all) = if which < 2 { (H / 32, M) } else { (M / 32, H) };
     let (bits, first) = (kq::upper(ty, N) * 32 / N, kq::first_of(ty));
     // where the two bytes per block and the f16 of every 256 weights are, and how many bytes of these
-    let (second, third, each) = if kq::is_tight(ty) { (kq::tight2_at(N), kq::tight3_at(N), 2) } else { (kq::sc_at(N), kq::sup_at(N), 4) };
+    let (second, third, each) = if kq::is_tight(ty) { (kq::tight2_at(N), kq::tight3_at(ty, N), 2) } else { (kq::sc_at(N), kq::sup_at(N), 4) };
     for q in (from..from + rows).step_by(32) {
         for c in (0..kb).step_by(2) {
             let at = place_in(all, q, c, kb);
             f(base + at * first, 64 * first);
-            f(base + second + at * 2, 64 * 2);
+            if !kq::squeezed(ty) { f(base + second + at * 2, 64 * 2); }
             if kq::adds(ty) { f(base + third + at * 2, 64 * 2); }
             if bits > 0 { f(base + ext_of(ty, N) + at * bits, 64 * bits); }
         }
@@ -97,6 +97,7 @@ macro_rules! with { ($f:ident, $ty:expr, $kb:expr, $p:expr, $($a:expr),*) => { m
     Q4_1 => $f::<Q4_1, { $kb }>(matrix($p), $($a),*), Q5_1 => $f::<Q5_1, { $kb }>(matrix($p), $($a),*), IQ4_NL => $f::<IQ4_NL, { $kb }>(matrix($p), $($a),*),
     IQ3_XXS => $f::<IQ3_XXS, { $kb }>(matrix($p), $($a),*), IQ2_S => $f::<IQ2_S, { $kb }>(matrix($p), $($a),*), IQ2_T => $f::<IQ2_T, { $kb }>(matrix($p), $($a),*),
     IQ2_XXS => $f::<IQ2_XXS, { $kb }>(matrix($p), $($a),*), IQ2_XS => $f::<IQ2_XS, { $kb }>(matrix($p), $($a),*),
+    IQ3_T => $f::<IQ3_T, { $kb }>(matrix($p), $($a),*), IQ3_U => $f::<IQ3_U, { $kb }>(matrix($p), $($a),*),
     _ => $f::<Q5_0, { $kb }>(matrix($p), $($a),*),
 } } }
 pub unsafe fn layer1(e: *const u8, kind: usize, x: *const f32, r0: usize, r1: usize, mid: *mut f32) {
@@ -133,7 +134,7 @@ pub fn some() -> Vec<usize> {
     let pairs = [(Q6_K, Q8_0), (Q4_K, Q6_K), (Q5_K, Q8_0), (Q4_K, Q5_K), (IQ4_XS, Q5_K)];
     (0..n).map(|i| [ALL[i], ALL[(i + 3) % n], last[(i + 7) % last.len()]]).chain(ALL.map(|t| [t, t, if WHOLE { Q6_K } else { Q5_1 }])).chain(pairs.map(|(g, u)| [g, u, Q8_0]))
         .chain([[IQ2_T, IQ2_T, IQ4_NL], [IQ2_T, Q4_K, Q8_0], [Q6_K, IQ2_T, IQ4_NL]].into_iter().filter(|_| super::sizes::NEXT))
-        .chain([[IQ2_XXS, IQ2_XXS, IQ2_T], [IQ2_T, IQ2_T, IQ3_XXS], [IQ2_XS, IQ2_XS, IQ2_XXS], [IQ2_XXS, IQ2_T, IQ2_XS], [IQ2_XXS, IQ2_XXS, IQ3_S]].into_iter().filter(|_| tight_here(IQ2_XXS))).map(|t| kind(t).unwrap()).collect()
+        .chain([[IQ2_XXS, IQ2_XXS, IQ2_T], [IQ2_T, IQ2_T, IQ3_U], [IQ2_XS, IQ2_XS, IQ2_XXS], [IQ2_XXS, IQ2_T, IQ2_XS], [IQ2_XXS, IQ2_XXS, IQ3_T], [IQ3_T, IQ3_T, IQ3_U], [IQ3_U, IQ3_U, IQ2_T]].into_iter().filter(|_| tight_here(IQ2_XXS))).map(|t| kind(t).unwrap()).collect()
 }
 
 #[cfg(test)]

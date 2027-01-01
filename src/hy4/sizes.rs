@@ -1,7 +1,7 @@
 // The sizes Hy4.1 flash's routed-expert math uses: the Qwen4 expert files are compiled once more with these numbers.
 pub const NEXT: bool = false;
 /// Formats that its experts are held in as tight as in the file, see IQ2_T in kq.rs.
-pub const TIGHT: &[u32] = &[crate::gguf::IQ2_XXS, crate::gguf::IQ2_XS, crate::gguf::IQ2_S];
+pub const TIGHT: &[u32] = &[crate::gguf::IQ2_XXS, crate::gguf::IQ2_XS, crate::gguf::IQ2_S, crate::gguf::IQ3_XXS, crate::gguf::IQ3_S];
 pub const NAME: &str = "Hy4.1 flash";
 /// Routed experts run in the 1536-wide latent space.
 pub const H: usize = 1536;
