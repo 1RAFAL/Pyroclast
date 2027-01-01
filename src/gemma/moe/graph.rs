@@ -16,6 +16,8 @@ const AHEAD_TOKENS: usize = 40;
 const FORESEEN: usize = 0;
 const WARM: usize = 0;
 const WARMED: f32 = 1.0;
+/// Microseconds from the choice of a token's experts until the card can take one over PCIe.
+const BEGIN: f32 = 12.0;
 fn touch(_: &Model, _: usize, _: usize, _: usize) {}
 const MAIL: usize = 16384;
 const TURNS: bool = false;

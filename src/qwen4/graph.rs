@@ -42,6 +42,8 @@ fn touch(m: &Model, e: usize, p: usize, j: usize) { maths::touch(m.weights(e).ki
 const WARM: usize = if NEXT { 8 } else { 0 }; // of them come into the processor's caches ahead of time, at most
 /// What an expert from RAM costs the processor while writing, as a share of what `time_cpu` finds: more than half of them are in its caches by then.
 const WARMED: f32 = if NEXT { 0.43 } else { 1.0 };
+/// Microseconds from the choice of a token's experts until the card can take one over PCIe.
+const BEGIN: f32 = 12.0;
 const TURNS: bool = false; // the threads calculate one expert after the other
 /// Behind the table of experts: for every layer how much its router's values usually differ from the guess, the guessed values of two
 /// layers in turns.

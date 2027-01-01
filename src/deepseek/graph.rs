@@ -24,6 +24,8 @@ fn lines(m: &Model, e: usize, j: usize) -> [(usize, usize); 2] {
 const FORESEEN: usize = MOE * EXPERTS * 4 + 2 * VT * EXPERTS * 4;
 const WARM: usize = 8; // experts of the next layer that come into the processor's caches ahead of time, at most
 const WARMED: f32 = 1.0;
+/// Microseconds from the choice of a token's experts until the card can take one over PCIe.
+const BEGIN: f32 = 12.0;
 fn touch(m: &Model, e: usize, p: usize, j: usize) { for (a, n) in lines(m, e, j) { for i in (a..a + n).step_by(64) { unsafe { std::ptr::read_volatile((p + i) as *const u8) }; } } }
 /// Bytes per token: numbers for mixing the streams, sums they are made of; all that the guess at the next layer needs.
 const MIX: usize = 24 * 4;

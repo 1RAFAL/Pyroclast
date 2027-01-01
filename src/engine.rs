@@ -745,7 +745,7 @@ impl Engine {
         let want: Option<Vec<f32>> = std::env::var("PYROCLAST_SHARE").ok().map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect());
         if want.as_ref().is_some_and(|w| w.len() < 3) { return None; }
         let one = self.opt.cpu_times.map(|t| t.0).unwrap_or(self.m.timed()?.0 * self.opt.cpu_pace.unwrap_or((1.0, 1.0)).0);
-        let t = want.unwrap_or_else(|| vec![one as f32 * WARMED, self.pcie as f32 * 0.87, 12.0]);
+        let t = want.unwrap_or_else(|| vec![one as f32 * WARMED, self.pcie as f32 * 0.87, BEGIN]);
         Some(Share { ram: self.m.store.for_gpu()?, cpu: t[0], gpu: t[1], begin: t[2] })
     }
     /// What the GPU's table has for an expert that is not in VRAM: -1, or where in RAM the GPU can read it.

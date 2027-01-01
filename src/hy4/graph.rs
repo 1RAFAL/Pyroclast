@@ -28,7 +28,9 @@ const AHEAD_TOKENS: usize = usize::MAX;
 /// layers in turns.
 const FORESEEN: usize = MOE * EXPERTS * 4 + 2 * VT * EXPERTS * 4;
 const WARM: usize = 2 * KX; // experts of the next layer that come into the processor's caches ahead of time, at most
-const WARMED: f32 = 1.0;
+const WARMED: f32 = 0.74;
+/// Microseconds from the choice of a token's experts until the card can take one over PCIe. Here the same launch calculates those in VRAM first.
+const BEGIN: f32 = 60.0;
 const TURNS: bool = true; // the threads calculate all experts of a layer in turns: some come from RAM, others from the caches
 const HINT: usize = 6400; // where in a mail the guess at the next layer's experts is
 const SSD_CHUNK: usize = 2048; // the longest chunk of a prompt if some experts stay on the SSD

@@ -15,7 +15,7 @@ pub const PIECES: usize = 48;
 pub const FIRST: usize = 48;
 /// Routed SwiGLU clamps gate from above at 10 and up to [-10, 10].
 pub const CLAMP: bool = true;
-/// Measured on this PC from `PYROCLAST_PACE=1` (Hy4.1 flash): one expert from RAM with one token takes 128 us,
-/// with thirty-two tokens 917 us.
-pub const KQ_COST: (f64, f64) = (128.2, 916.7);
-pub const KQ_TIMED: (f64, f64) = (128.21, 916.66);
+/// Measured on a PC with a Ryzen 9 9950X3D and DDR5-6000 with `PYROCLAST_PACE=1`: an expert from RAM with one token takes 36.5 us, with 32 tokens 188.5.
+pub const KQ_TIMED: (f64, f64) = (36.5, 188.5);
+/// An expert, and a token of it, as reads prompts fastest there.
+pub const KQ_COST: (f64, f64) = (45.0, 10.0);
