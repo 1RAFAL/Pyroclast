@@ -38,43 +38,7 @@ const LOGITS: usize = 262144; // floats per row of logits; those past the vocabu
 const IMG: u32 = crate::tok::qwen::IMG;
 fn code() -> &'static [u8] { if NEXT { hip::gpu().qwen4f() } else { hip::gpu().qwen4() } }
 const AHEAD_TOKENS: usize = if NEXT { usize::MAX } else { 40 }; // of a prompt for every expert that is fetched ahead: the GPU is busy with them in other parts of a layer for as long as the transfer takes; Qwen3.8-Flash-Next has slots of several sizes: there early_from_ram does it
-/// Reads what part `j` of an expert needs into the caches: of `maths::PARTS` in the first layer, then of `maths::PIECES` in the second.
-fn touch(m: &Model, e: usize, p: usize, j: usize) {
-    use super::kq::{ext_at, sc_at, sup_at, tight_at, up_at, upper, KINDS, N1, N2};
-    let kind = m.kinds[e / EXPERTS] as usize;
-    let read = |at: usize, n: usize| for i in (at..at + n).step_by(64) { unsafe { std::ptr::read_volatile((p + i) as *const u8) }; };
-    if m.sort == super::kq::Sort::Any {
-        use super::any;
-        let piece = |which: usize, from: usize, rows: usize| any::ranges(kind, which, from, rows, read);
-        if j < maths::PARTS { for which in 0..2 { piece(which, j * (XM / maths::PARTS), XM / maths::PARTS); } } else { piece(2, (j - maths::PARTS) * (H / maths::PIECES), H / maths::PIECES); }
-        return;
-    }
-    if j < maths::PARTS {
-        let (rows, kb, base) = (2 * XM / maths::PARTS, H / 32, up_at(kind));
-        let q = j * rows;
-        let bits = upper(KINDS[kind].0, N1) * 32 / N1; // bytes per block of 32 weights
-        for c in (0..kb).step_by(2) {
-            let at = super::experts::place(q, c, kb);
-            read(base + at * 16, rows * 32);
-            read(base + sc_at(N1) + at * 2, rows * 4);
-            if bits > 0 { read(base + ext_at(N1) + at * bits, rows * 2 * bits); }
-        }
-        read(base + sup_at(N1) + q * (kb / 8) * 4, rows * (kb / 8) * 4);
-        return;
-    }
-    let (rows, kb, ty) = (H / maths::PIECES, XM / 32, KINDS[kind].1);
-    let q = (j - maths::PARTS) * rows;
-    let bits = upper(ty, N2) * 32 / N2;
-    for q in (q..q + rows).step_by(32) {
-        for c in (0..kb).step_by(2) {
-            let at = super::experts::place(q, c, kb);
-            read(at * 16, 32 * 32);
-            read(sc_at(N2) + at * 2, 32 * 4);
-            if ty == crate::gguf::Q5_1 { read(sup_at(N2) + at * 2, 32 * 4); }
-            if bits > 0 { read(tight_at(ty, N2) + at * bits, 64 * bits); }
-        }
-    }
-}
+fn touch(m: &Model, e: usize, p: usize, j: usize) { maths::touch(m.weights(e).kind, p, j) }
 const WARM: usize = if NEXT { 8 } else { 0 }; // of them come into the processor's caches ahead of time, at most
 /// What an expert from RAM costs the processor while writing, as a share of what `time_cpu` finds: more than half of them are in its caches by then.
 const WARMED: f32 = if NEXT { 0.43 } else { 1.0 };

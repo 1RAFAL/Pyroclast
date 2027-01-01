@@ -1975,7 +1975,7 @@ fn guessing(l: &mut Lab) {
         let line = (key[order[KX - 1]] + key[order[KX]]) * 0.5;
         let m = &mails[(t * MAIL + HINT) / 4..];
         good &= m[0] == 77;
-        for k in 0..KX { good &= m[1 + k] as usize == order[k]; off = off.max((f32::from_bits(m[1 + KX + k]) as f64 - (key[order[k]] - line) / dev).abs()); }
+        for k in 0..2 * KX { good &= m[1 + k] as usize == order[k]; off = off.max((f32::from_bits(m[1 + 2 * KX + k]) as f64 - (key[order[k]] - line) / dev).abs()); }
     }
     l.told("d_look: the next layer's likeliest experts, in order", good && off < 1e-3, format!("off by {off:.1e}"));
     let got = l.get::<f32>(pb, EXPERTS);

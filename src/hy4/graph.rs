@@ -76,9 +76,7 @@ fn kv_kv_layer(_: Kv) -> usize { 0 }
 fn kv_stage_layer(_: Kv) -> usize { 0 }
 struct SpillKernels;
 impl SpillKernels { fn new(_: &Module) -> SpillKernels { SpillKernels } }
-fn touch(m: &Model, e: usize, p: usize, _: usize) {
-    for i in (0..m.size(e)).step_by(64) { unsafe { std::ptr::read_volatile((p + i) as *const u8) }; }
-}
+fn touch(m: &Model, e: usize, p: usize, j: usize) { maths::touch(m.weights(e).kind, p, j) }
 
 kernels! {
     d_table d_token d_copy d_flag d_stamp s_adjust s_max s_gum s_sum s_pick t_hist t_pick t_count t_emit m_sum m_pick
@@ -1576,8 +1574,7 @@ impl Engine {
                         } else {
                             s.launch(k.d_route_shared, (n as u32, 1), 32, &RouteSharedArgs { logits: sc.route_logits, bias: moe.bias, x: sc.latf, table: self.table + (mi * EXPERTS * 4) as Ptr, route: sc.route, mail, seq, batch: n as u32 });
                         }
-                        self.foresee(mi, n, seq);
-                        self.stamp("router, route, look ahead");
+                        self.stamp("router, route");
                         let ram = self.share.map_or(0, |h| h.ram);
                         glu(&moe.shared_gate, &moe.shared_up, sc.xn, sc.shared_mid, H, M, n);
                         proj(&moe.shared_down, sc.shared_mid, sc.shared_out, 0, M, H, n);
@@ -1615,6 +1612,7 @@ impl Engine {
             }
             s.launch(k.p_sandwich, (n as u32, 1), 256, &PSandwichArgs { x: ffn_src, w: blk.post_ffw_norm, st: sc.st, mix: sc.mix2, n: H as i32, t: n as i32 });
             self.stamp("ffn end");
+            if decode && b > 0 { self.foresee(b - 1, n, seq_of(self.step, b - 1)); self.stamp("look ahead"); }
         }
         if decode {
             let hm = &model.head_hc;
@@ -1628,9 +1626,8 @@ impl Engine {
         let at = self.table + (ALL * 4) as Ptr;
         (at + (mi * EXPERTS * 4) as Ptr, at + ((MOE + mi % 2 * VT) * EXPERTS * 4) as Ptr)
     }
-    /// Which experts will the layer after `mi` choose? Its router looks at the streams as they are now, before `mi`'s own experts and the
-    /// next attention, and what that usually changes is added. Launched right after the mail, when the GPU would soon wait for the
-    /// processor anyway. `cur` and `mix1` are attention's, which is over in this layer and has not begun in the next; `cur_h` is the head's.
+    /// Which experts will the layer after `mi` choose? Its router looks at the streams as they are before its attention, and what that usually
+    /// changes is added. What is likely and not in VRAM comes nearer while the attention is calculated. `cur`, `mix1` and `cur_h` are free then.
     fn foresee(&self, mi: usize, n: usize, seq: u32) {
         let (k, s, sc) = (self.k, self.main, &self.sc);
         if mi + 1 >= MOE { return; }

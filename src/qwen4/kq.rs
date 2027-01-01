@@ -516,22 +516,31 @@ pub unsafe fn put(from: u32, ty: u32, b: &[u8], to: [*mut u8; 4], sup: usize, at
 }
 /// Where the codebook of a tight format begins in grids::eight().
 const fn book_at(ty: u32) -> usize { match ty { IQ2_XXS => 0, IQ2_XS => crate::qwen4::grids::XS_AT, _ => crate::qwen4::grids::S_AT } }
-/// The sizes that the indices of a tight format stand for, a byte per weight.
-fn sizes_of_eight(ty: u32) -> &'static [u64; 1024] {
-    static T: [std::sync::OnceLock<[u64; 1024]>; 3] = [const { std::sync::OnceLock::new() }; 3];
-    T[match ty { IQ2_XXS => 0, IQ2_XS => 1, _ => 2 }].get_or_init(|| std::array::from_fn(|i| iq::tables().eight[book_at(ty) + i]))
+/// For the tight formats: their codebook as floats, eight per entry and eight times the numbers without scale and sign, and which entries the
+/// blocks of a piece want. All of these are worked out at once: one by one they took half of the time.
+#[repr(align(64))] pub struct Picks { pub ids: [u16; 256], pub book: *const f32 }
+impl Picks {
+    pub fn new(ty: u32) -> Picks { Picks { ids: [0; 256], book: if is_tight(ty) { floats_of(ty).0.as_ptr() } else { std::ptr::null() } } }
+    /// For `blocks` blocks (a multiple of 4, at most 64) from `first` and `second` on, where these blocks are in the matrix' first two parts.
+    #[inline] #[target_feature(enable = "avx2")]
+    pub unsafe fn find(&mut self, first: *const u8, second: *const u8, blocks: usize) {
+        let low = _mm256_setr_epi8(0, -1, 1, -1, 2, -1, 3, -1, 8, -1, 9, -1, 10, -1, 11, -1, 0, -1, 1, -1, 2, -1, 3, -1, 8, -1, 9, -1, 10, -1, 11, -1);
+        let high = _mm256_setr_epi8(0, -1, 0, -1, 0, -1, 0, -1, 2, -1, 2, -1, 2, -1, 2, -1, 4, -1, 4, -1, 4, -1, 4, -1, 6, -1, 6, -1, 6, -1, 6, -1);
+        for k in (0..blocks).step_by(4) {
+            let l = _mm256_shuffle_epi8(_mm256_loadu_si256(first.add(k * 8) as _), low);
+            let h = _mm256_shuffle_epi8(_mm256_set1_epi64x((second.add(k * 2) as *const i64).read_unaligned()), high);
+            let h = _mm256_and_si256(_mm256_mullo_epi16(h, _mm256_set1_epi64x(0x0004_0010_0040_0100)), _mm256_set1_epi16(0x300));
+            _mm256_store_si256(self.ids.as_mut_ptr().add(k * 4) as _, _mm256_or_si256(l, h));
+        }
+    }
+    /// Entry `l` of the four that block `b` of the piece wants.
+    #[inline(always)] pub unsafe fn entry(&self, b: usize, l: usize) -> *const f32 { self.book.add(*self.ids.get_unchecked(b * 4 + l) as usize * 8) }
 }
-/// Block `k` of a matrix in a tight format: eight times its 32 weights without their scales, signed bytes. `second`: the matrix' second part.
-#[inline] #[target_feature(enable = "avx2")]
-pub unsafe fn tight_block(books: &[u64; 1024], first: *const u8, second: *const u8, k: usize) -> __m256i {
-    let [low, minus] = (first.add(k * 8) as *const [u32; 2]).read_unaligned();
-    let high = *second.add(k * 2) as u32;
-    let e = |l: u32| *books.get_unchecked((low >> (8 * l) & 0xFF | high << (8 - 2 * l) & 0x300) as usize) as i64;
-    let minus = spread(minus);
-    _mm256_sub_epi8(_mm256_xor_si256(_mm256_set_epi64x(e(3), e(2), e(1), e(0)), minus), minus)
+#[repr(align(64))] struct Floats([f32; 8192]);
+fn floats_of(ty: u32) -> &'static Floats {
+    static T: [std::sync::OnceLock<Box<Floats>>; 3] = [const { std::sync::OnceLock::new() }; 3];
+    T[match ty { IQ2_XXS => 0, IQ2_XS => 1, _ => 2 }].get_or_init(|| Box::new(Floats(std::array::from_fn(|i| (iq::tables().eight[book_at(ty) + i / 8] >> (i % 8 * 8)) as u8 as f32))))
 }
-/// What `tight_block` needs, looked up once per matrix.
-pub fn books_for(ty: u32) -> &'static [u64; 1024] { static NONE: [u64; 1024] = [0; 1024]; if is_tight(ty) { sizes_of_eight(ty) } else { &NONE } }
 /// `store` by its definition, one weight at a time.
 #[cfg(test)]
 pub unsafe fn store_slowly(ty: u32, b: &Block, to: [*mut u8; 4], sup: usize, at: impl Fn(usize) -> usize) {
@@ -718,6 +727,25 @@ macro_rules! second { ($f:ident, $e:expr, $m:expr, $kind:expr, $($a:expr),*) => 
     IQ4_XS => $f::<IQ4_XS, { M / 32 }>(down($e, $m, $kind), $($a),*), Q5_1 => $f::<Q5_1, { M / 32 }>(down($e, $m, $kind), $($a),*), Q8_0 => $f::<Q8_0, { M / 32 }>(down($e, $m, $kind), $($a),*), _ => $f::<Q4_0, { M / 32 }>(down($e, $m, $kind), $($a),*),
 } } }
 
+/// Which bytes of an expert `rows` rows from row `from` on of gate and up need, or of down (`second`), both multiples of 32: `f` gets where
+/// each piece begins and its size. What lies apart is left out.
+pub fn ranges(kind: usize, second: bool, from: usize, rows: usize, f: impl Fn(usize, usize)) {
+    let (ty, n, base) = if second { (KINDS[kind].1, N2, 0) } else { (KINDS[kind].0, N1, up_at(kind)) };
+    let (kb, from, rows) = if second { (M / 32, from, rows) } else { (H / 32, 2 * from, 2 * rows) };
+    let bits = if mixed(kind) { 0 } else { upper(ty, n) * 32 / n }; // upper bits of 32 weights
+    let ext = if second && kind >= NEXT && kind < NEXT_END { tight_at(ty, n) } else { ext_at(n) };
+    for q in (from..from + rows).step_by(32) {
+        for c in (0..kb).step_by(2) {
+            let at = super::experts::place(q, c, kb);
+            f(base + at * 16, 64 * 16);
+            f(base + sc_at(n) + at * 2, 64 * 2);
+            if adds(ty) { f(base + sup_at(n) + at * 2, 64 * 2); }
+            if bits > 0 { f(base + ext + at * bits, 64 * bits); }
+        }
+        if !second { f(base + sup_at(n) + q * (kb / 8) * 4, 32 * (kb / 8) * 4); }
+    }
+}
+
 /// `more`: the bits of the expert that lie apart (`apart(kind)` bytes), if there are any.
 pub unsafe fn layer1(e: *const u8, more: *const u8, kind: usize, x: *const f32, r0: usize, r1: usize, mid: *mut f32) {
     let t = sums::<{ H / 16 }>(x);
@@ -868,9 +896,11 @@ pub mod tests {
             let d = f16_to_f32(u16::from_le_bytes([m[tight3_at(N) + i * 2], m[tight3_at(N) + i * 2 + 1]]));
             for (w, want) in iq::values(file, b).into_iter().enumerate() {
                 let k = at(i, w / 32);
-                let eight: [i8; 32] = unsafe { std::mem::transmute(tight_block(books_for(ty), m.as_ptr(), m[tight2_at(N)..].as_ptr(), k)) };
+                let (first, second) = (m.as_ptr(), unsafe { m.as_ptr().add(tight2_at(N)) });
+                let eight = unsafe { match ty { IQ2_T => avx2::k_values::<IQ2_T>(first, second, k), IQ2_XS => avx2::k_values::<IQ2_XS>(first, second, k), _ => avx2::k_values::<IQ2_XXS>(first, second, k) } };
+                if wide() { assert_eq!(eight, unsafe { match ty { IQ2_T => avx512::k_values::<IQ2_T>(first, second, k), IQ2_XS => avx512::k_values::<IQ2_XS>(first, second, k), _ => avx512::k_values::<IQ2_XXS>(first, second, k) } }); }
                 let s = m[tight2_at(N) + k * 2 + 1] >> (w % 32 / 16 * 4) & 15;
-                assert_eq!(d * 0.125 * (s * 2 + 1) as f32 * eight[w % 32] as f32, want, "type {ty}, block {i}, weight {w}");
+                assert_eq!(d * 0.125 * (s * 2 + 1) as f32 * eight[w % 32], want, "type {ty}, block {i}, weight {w}");
             }
         }
         }

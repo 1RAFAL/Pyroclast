@@ -950,12 +950,13 @@ KERNEL WG(32) void d_route_shared(RouteSharedArgs a) {
 // what is read early: nothing is calculated with it. `logits`: this layer's, `was`: what the guess before took them for, `bias`: the usual
 // difference, a running average. `now` and `next` are the same for the layer to come, `fixed` is what its router adds to every expert.
 constexpr u32 HINT = 6400;
-struct Hint { volatile u32 seq; u32 ids[KX]; f32 above[KX]; };
+constexpr u32 NAMED = 2 * KX;
+struct Hint { volatile u32 seq; u32 ids[NAMED]; f32 above[NAMED]; };
 static_assert(sizeof(MailH) <= HINT && HINT + sizeof(Hint) <= MAIL);
 struct LookArgs { const f32* logits; const f32* was; f32* bias; const f32* now; const f32* next; const f32* fixed; u8* mail; u32 seq; f32 rate; };
 KERNEL WG(32) void d_look(LookArgs a) {
-    LDS u32 ids[KX];
-    LDS f32 best[KX];
+    LDS u32 ids[NAMED];
+    LDS f32 best[NAMED];
     constexpr int N = EXPERTS / 32;
     const int lane = tid(), t = gid();
     const f32* now = a.now + (i64)t * EXPERTS;
@@ -967,7 +968,7 @@ KERNEL WG(32) void d_look(LookArgs a) {
         for (int j = 0; j < N; ++j) { const int e = lane + j * 32; a.bias[e] += a.rate * (a.logits[e] - a.was[e] - a.bias[e]); }
     const f32 mean = lane_sum<32>(sum) / EXPERTS, var = lane_sum<32>(sq) / EXPERTS - mean * mean;
 #pragma unroll 1
-    for (int k = 0; k <= KX; ++k) {
+    for (int k = 0; k < NAMED; ++k) {
         f32 bk = key[0];
         u32 bi = lane;
 #pragma unroll
@@ -978,15 +979,17 @@ KERNEL WG(32) void d_look(LookArgs a) {
         merge(xmask<4>(as_u32(bk)), xmask<4>(bi));
         merge(xmask<8>(as_u32(bk)), xmask<8>(bi));
         merge(swap16(as_u32(bk)), swap16(bi));
-        if (k < KX) { if (lane == 0) { ids[k] = bi; best[k] = bk; } last = bk; }
-        else line = (last + bk) * 0.5f;
+        if (lane == 0) { ids[k] = bi; best[k] = bk; }
+        if (k == KX) line = (last + bk) * 0.5f;
+        last = bk;
 #pragma unroll
         for (int j = 0; j < N; ++j) if (bi == (u32)(lane + j * 32)) key[j] = -__builtin_inff();
     }
     barrier();
     const f32 per = 1.0f / __builtin_sqrtf(var + 1e-20f);
     Hint* hint = (Hint*)(a.mail + (i64)t * MAIL + HINT);
-    if (lane < KX) { hint->ids[lane] = ids[lane]; hint->above[lane] = (best[lane] - line) * per; }
+    static_assert(NAMED <= 32);
+    if (lane < NAMED) { hint->ids[lane] = ids[lane]; hint->above[lane] = (best[lane] - line) * per; }
     __builtin_amdgcn_fence(__ATOMIC_SEQ_CST, "");
     barrier();
     if (lane == 0) host_store(&hint->seq, a.seq);

@@ -2,7 +2,7 @@
 // at a time instead of sixteen, so the results are the same to the last bit: change both together.
 use super::experts::{place, place_in, tile, TILE};
 use super::iq;
-use super::kq::{books_for, by16, first_of, is_tight, less, look, scales_of, tight_block, Matrix, Scales, LOOK};
+use super::kq::{by16, first_of, is_tight, less, look, scales_of, Matrix, Picks, Scales, LOOK};
 use super::nv::UE;
 use crate::cpu::sum16;
 use crate::gguf::{Q5_0, Q5_1, Q5_K, Q6_K, Q8_0};
@@ -134,11 +134,13 @@ pub unsafe fn sums(x: *const f32, out: &mut [f32]) { for (i, s) in out.iter_mut(
 /// q of 32 weights as four vectors of f32.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn k_block<const TY: u32>(books: &[u64; 1024], low: *const u8, ext: *const u32, k: usize) -> [__m256; 4] {
+unsafe fn k_block<const TY: u32>(picks: &Picks, b: usize, low: *const u8, ext: *const u32, k: usize) -> [__m256; 4] {
     if is_tight(TY) {
-        let q = tight_block(books, low, ext as _, k);
-        let (a, b) = (_mm256_castsi256_si128(q), _mm256_extracti128_si256::<1>(q));
-        return [a, _mm_unpackhi_epi64(a, a), b, _mm_unpackhi_epi64(b, b)].map(|v| _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v)));
+        let to_top = _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0); // a bit per weight says which are negative: it becomes the sign
+        return [0, 1, 2, 3].map(|l| {
+            let minus = _mm256_sllv_epi32(_mm256_set1_epi8(*low.add(k * 8 + 4 + l) as i8), to_top);
+            _mm256_xor_ps(_mm256_load_ps(picks.entry(b, l)), _mm256_and_ps(_mm256_castsi256_ps(minus), _mm256_set1_ps(-0.0)))
+        });
     }
     let v = _mm256_broadcastsi128_si256(_mm_loadu_si128(low.add(k * 16) as _));
     let mut q = _mm256_and_si256(_mm256_srlv_epi64(v, _mm256_setr_epi64x(0, 0, 4, 4)), _mm256_set1_epi8(15));
@@ -155,6 +157,14 @@ unsafe fn k_block<const TY: u32>(books: &[u64; 1024], low: *const u8, ext: *cons
     let (a, b) = (_mm256_castsi256_si128(q), _mm256_extracti128_si256::<1>(q));
     [a, _mm_unpackhi_epi64(a, a), b, _mm_unpackhi_epi64(b, b)].map(|v| _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(v)))
 }
+/// Block `k` of a matrix in a tight format, for a test.
+#[cfg(test)]
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn k_values<const TY: u32>(first: *const u8, second: *const u8, k: usize) -> [f32; 32] {
+    let mut picks = Picks::new(TY);
+    picks.find(first.add(k / 4 * 32), second.add(k / 4 * 8), 4);
+    std::mem::transmute(k_block::<TY>(&picks, k % 4, first, second as _, k))
+}
 /// 32 rows from row `q` on, times x. `sums`: the sums of x over every 16 columns.
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c")]
@@ -162,21 +172,22 @@ pub unsafe fn k_rows32<const TY: u32, const KB: usize>(m: Matrix<TY>, q: usize, 
     let mut a = [[_mm256_setzero_ps(); 2]; 32];
     let mut off = [0f32; 32];
     let mut s = Scales::new();
-    let (ext, books) = (m.ext, books_for(TY));
+    let (ext, mut picks) = (m.ext, Picks::new(TY));
     let all = m.n / (KB * 32);
     let step = tile(all, q) * 2;
     for c in (0..KB).step_by(2) {
         let at = place_in(all, q, c, KB);
         if c + 2 < KB { for l in 0..first_of(TY) { _mm_prefetch::<_MM_HINT_T0>(m.m.add((at + step) * first_of(TY) + l * 64) as _); } }
         scales_of(&m, q, c, KB, at, 32, &mut s);
+        if is_tight(TY) { picks.find(m.m.add(at * 8), (ext as *const u8).add(at * 2), 64); }
         let xp = x.add(c * 32);
         let t = &sums[c * 2..c * 2 + 4];
         let x = |i: usize| _mm256_loadu_ps(xp.add(i * 8));
         let one = |v: &f32| _mm256_broadcast_ss(v);
         for r in 0..32 {
             let (i, j) = (r * 2, r * 2 + 1);
-            let u = k_block::<TY>(books, m.m, ext, at + i);
-            let w = k_block::<TY>(books, m.m, ext, at + j);
+            let u = k_block::<TY>(&picks, i, m.m, ext, at + i);
+            let w = k_block::<TY>(&picks, j, m.m, ext, at + j);
             for h in 0..2 {
                 if by16(TY) {
                     let mut b = _mm256_fmadd_ps(_mm256_mul_ps(u[h], x(h)), one(&s.a[i]), a[r][h]);
@@ -200,7 +211,7 @@ pub unsafe fn k_rows32<const TY: u32, const KB: usize>(m: Matrix<TY>, q: usize, 
 pub unsafe fn k_gemm<const TY: u32, const KB: usize>(m: Matrix<TY>, x: &[*const f32], rows: usize, y: &[*mut f32]) {
     let mut piece = Piece([0.0; NR * 64]);
     let mut s = Scales::new();
-    let (ext, books) = (m.ext, books_for(TY));
+    let (ext, mut picks) = (m.ext, Picks::new(TY));
     let all = m.n / (KB * 32);
     for q in (0..rows).step_by(NR) {
         let step = tile(all, q) * 2;
@@ -209,9 +220,10 @@ pub unsafe fn k_gemm<const TY: u32, const KB: usize>(m: Matrix<TY>, x: &[*const 
             let at = place_in(all, q, c, KB);
             if c + 2 < KB { for l in 0..(NR * first_of(TY)).div_ceil(32) { _mm_prefetch::<_MM_HINT_T0>(m.m.add((at + step) * first_of(TY) + l * 64) as _); } }
             scales_of(&m, q, c, KB, at, NR, &mut s);
+            if is_tight(TY) { picks.find(m.m.add(at * 8), (ext as *const u8).add(at * 2), (NR * 2).next_multiple_of(4)); }
             let pp = piece.0.as_mut_ptr();
             for b in 0..NR * 2 {
-                let v = k_block::<TY>(books, m.m, ext, at + b);
+                let v = k_block::<TY>(&picks, b, m.m, ext, at + b);
                 for i in 0..4 {
                     let (f, l) = if i < 2 { (&s.a[b], &s.la[b]) } else { (&s.b[b], &s.lb[b]) };
                     _mm256_store_ps(pp.add(b * 32 + i * 8), _mm256_fmsub_ps(v[i], _mm256_broadcast_ss(f), _mm256_broadcast_ss(l)));

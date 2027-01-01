@@ -58,7 +58,7 @@ const LENT: usize = 1 << 24; // slot numbers from here on lie in the buffers of 
 
 #[repr(C)] struct Mail { seq: AtomicU32, n_cold: u32, batch: u32, ids: [u32; KX], wts: [f32; KX], slots: [i32; KX], lat: [f32; XI] }
 /// So many experts are named for the next layer: ten, or as many as a token takes.
-const LOOK: usize = if KX > 10 { KX } else { 10 };
+const LOOK: usize = if KX > 10 { 2 * KX } else { 10 };
 /// The best for the next layer, and how far above the line each one lies: see d_look.
 #[repr(C)] struct Hint { seq: AtomicU32, ids: [u32; LOOK], above: [f32; LOOK] }
 #[repr(C)] struct Out { seq: AtomicU32, token: u32, overflow: u32, max_logit: f32 }
