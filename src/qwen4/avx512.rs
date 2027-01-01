@@ -123,12 +123,12 @@ pub unsafe fn sums(x: *const f32, out: &mut [f32]) { for (i, s) in out.iter_mut(
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 unsafe fn k_block<const TY: u32>(picks: &Picks, b: usize, low: *const u8, ext: *const u32, k: usize) -> (__m512, __m512) {
     if is_tight(TY) {
-        let minus = low.add(k * 8 + 4) as *const u16; // a bit per weight
-        let half = |h: usize| {
-            let v = _mm512_insertf32x8::<1>(_mm512_castps256_ps512(_mm256_load_ps(picks.entry(b, h * 2))), _mm256_load_ps(picks.entry(b, h * 2 + 1)));
-            _mm512_mask_xor_ps(v, minus.add(h).read_unaligned(), v, _mm512_set1_ps(-0.0))
+        let (e, minus) = (picks.entries(b), (low.add(k * 8 + 4) as *const u32).read_unaligned()); // a bit per weight says which are negative
+        let half = |e: *const f32, f: *const f32, minus: u32| {
+            let v = _mm512_insertf32x8::<1>(_mm512_castps256_ps512(_mm256_load_ps(e)), _mm256_load_ps(f));
+            _mm512_mask_xor_ps(v, minus as u16, v, _mm512_set1_ps(-0.0))
         };
-        return (half(0), half(1));
+        return (half(e[0], e[1], minus), half(e[2], e[3], minus >> 16));
     }
     let v = _mm_loadu_si128(low.add(k * 16) as _);
     if !matches!(TY, Q8_0 | Q5_K | Q5_1 | Q5_0 | Q6_K) { // no upper bits: the look-up uses the lower four
@@ -179,10 +179,10 @@ pub unsafe fn k_rows32<const TY: u32, const KB: usize>(m: Matrix<TY>, q: usize, 
             let (l0, h0) = k_block::<TY>(&picks, i, m.m, ext, at + i);
             let (l1, h1) = k_block::<TY>(&picks, j, m.m, ext, at + j);
             if by16(TY) {
-                a[r] = _mm512_fmadd_ps(_mm512_mul_ps(l0, v[0]), _mm512_set1_ps(s.a[i]), a[r]);
-                a[r] = _mm512_fmadd_ps(_mm512_mul_ps(h0, v[1]), _mm512_set1_ps(s.b[i]), a[r]);
-                a[r] = _mm512_fmadd_ps(_mm512_mul_ps(l1, v[2]), _mm512_set1_ps(s.a[j]), a[r]);
-                a[r] = _mm512_fmadd_ps(_mm512_mul_ps(h1, v[3]), _mm512_set1_ps(s.b[j]), a[r]);
+                let sum = _mm512_fmadd_ps(_mm512_mul_ps(l0, v[0]), _mm512_set1_ps(s.a[i]), a[r]);
+                let sum = _mm512_fmadd_ps(_mm512_mul_ps(h0, v[1]), _mm512_set1_ps(s.b[i]), sum);
+                let sum = _mm512_fmadd_ps(_mm512_mul_ps(l1, v[2]), _mm512_set1_ps(s.a[j]), sum);
+                a[r] = _mm512_fmadd_ps(_mm512_mul_ps(h1, v[3]), _mm512_set1_ps(s.b[j]), sum);
             } else {
                 let d = _mm512_fmadd_ps(h0, v[1], _mm512_mul_ps(l0, v[0]));
                 let e = _mm512_fmadd_ps(h1, v[3], _mm512_mul_ps(l1, v[2]));

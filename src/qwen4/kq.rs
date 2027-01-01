@@ -518,9 +518,10 @@ pub unsafe fn put(from: u32, ty: u32, b: &[u8], to: [*mut u8; 4], sup: usize, at
 const fn book_at(ty: u32) -> usize { match ty { IQ2_XXS => 0, IQ2_XS => crate::qwen4::grids::XS_AT, _ => crate::qwen4::grids::S_AT } }
 /// For the tight formats: their codebook as floats, eight per entry and eight times the numbers without scale and sign, and which entries the
 /// blocks of a piece want. All of these are worked out at once: one by one they took half of the time.
-#[repr(align(64))] pub struct Picks { pub ids: [u16; 256], pub book: *const f32 }
+#[repr(align(64))] pub struct Picks { /// how many bytes from the beginning of the book each entry is
+    at: [u16; 256], book: *const u8 }
 impl Picks {
-    pub fn new(ty: u32) -> Picks { Picks { ids: [0; 256], book: if is_tight(ty) { floats_of(ty).0.as_ptr() } else { std::ptr::null() } } }
+    pub fn new(ty: u32) -> Picks { Picks { at: [0; 256], book: if is_tight(ty) { floats_of(ty).0.as_ptr() as _ } else { std::ptr::null() } } }
     /// For `blocks` blocks (a multiple of 4, at most 64) from `first` and `second` on, where these blocks are in the matrix' first two parts.
     #[inline] #[target_feature(enable = "avx2")]
     pub unsafe fn find(&mut self, first: *const u8, second: *const u8, blocks: usize) {
@@ -530,11 +531,11 @@ impl Picks {
             let l = _mm256_shuffle_epi8(_mm256_loadu_si256(first.add(k * 8) as _), low);
             let h = _mm256_shuffle_epi8(_mm256_set1_epi64x((second.add(k * 2) as *const i64).read_unaligned()), high);
             let h = _mm256_and_si256(_mm256_mullo_epi16(h, _mm256_set1_epi64x(0x0004_0010_0040_0100)), _mm256_set1_epi16(0x300));
-            _mm256_store_si256(self.ids.as_mut_ptr().add(k * 4) as _, _mm256_or_si256(l, h));
+            _mm256_store_si256(self.at.as_mut_ptr().add(k * 4) as _, _mm256_slli_epi16::<5>(_mm256_or_si256(l, h)));
         }
     }
-    /// Entry `l` of the four that block `b` of the piece wants.
-    #[inline(always)] pub unsafe fn entry(&self, b: usize, l: usize) -> *const f32 { self.book.add(*self.ids.get_unchecked(b * 4 + l) as usize * 8) }
+    /// The four entries that block `b` of the piece wants.
+    #[inline(always)] pub unsafe fn entries(&self, b: usize) -> [*const f32; 4] { let at = *(self.at.as_ptr() as *const u64).add(b); [0, 16, 32, 48].map(|s| self.book.add((at >> s) as u16 as usize) as _) }
 }
 #[repr(align(64))] struct Floats([f32; 8192]);
 fn floats_of(ty: u32) -> &'static Floats {
@@ -988,6 +989,33 @@ pub mod tests {
                 assert!(one == other, "type {ty}, stored");
             }
         }
+    }
+    /// Nanoseconds per 32 weights of one thread, from the nearest caches and from RAM: `cargo test --release hy4::kq::tests::pace_of_rows -- --ignored --nocapture`
+    #[test] #[ignore] fn pace_of_rows() {
+        fn one<const TY: u32>(name: &str) {
+            const ROWS: usize = 1536;
+            const KB: usize = 48;
+            let n = ROWS * KB * 32;
+            let each = size(TY, n).next_multiple_of(4096);
+            let many = 64usize;
+            let mut b = vec![0u8; each * many + 64];
+            let mut seed = 5u32;
+            for x in b.iter_mut() { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); *x = (seed >> 24) as u8; }
+            let at = b.as_ptr().align_offset(64);
+            let x: Vec<f32> = (0..KB * 32).map(|i| (i * 7919 % 2001) as f32 / 1000.0 - 1.0).collect();
+            let t = unsafe { super::sums::<96>(x.as_ptr()) };
+            let mut out = [0f32; 32];
+            let matrix = |i: usize| { let m = b.as_ptr().wrapping_add(at + i % many * each); Matrix::<TY> { m, n, ext: m.wrapping_add(ext_of(TY, n)) as _ } };
+            let mut run = |near: bool| (0..5).map(|k| {
+                let t0 = std::time::Instant::now();
+                let times = if near { 40 } else { 48 };
+                for i in 0..times { for q in (0..if near { 64 } else { ROWS }).step_by(32) { unsafe { rows32::<TY, KB>(matrix(if near { 0 } else { k * 13 + i }), q, x.as_ptr(), &t, &mut out) }; } }
+                t0.elapsed().as_secs_f64() * 1e9 / (times * if near { 64 } else { ROWS } * KB) as f64
+            }).fold(f64::MAX, f64::min);
+            println!("{name:8} near {:.2} ns, far {:.2} ns  ({:.2} bits)", run(true), run(false), size(TY, n) as f64 * 8.0 / n as f64);
+            std::hint::black_box(out);
+        }
+        one::<IQ2_T>("IQ2_S"); one::<IQ2_XXS>("IQ2_XXS"); one::<IQ3_XXS>("IQ3_XXS"); one::<IQ3_S>("IQ3_S"); one::<Q4_K>("Q4_K");
     }
     /// `cargo test pace_of_the_formats -- --ignored --nocapture`
     #[test] #[ignore] fn pace_of_the_formats() {

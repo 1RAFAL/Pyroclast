@@ -10,9 +10,9 @@ pub const M: usize = 1536;
 /// Its experts have silu where Gemma's have gelu.
 pub const GELU: bool = false;
 /// Pieces of an expert's second half on the processor, as in Qwen4.
-pub const PIECES: usize = 16;
+pub const PIECES: usize = 48;
 /// Pieces of an expert's first half on the processor, as in Qwen4.
-pub const FIRST: usize = 16;
+pub const FIRST: usize = 48;
 /// Routed SwiGLU clamps gate from above at 10 and up to [-10, 10].
 pub const CLAMP: bool = true;
 /// Measured on this PC from `PYROCLAST_PACE=1` (Hy4.1 flash): one expert from RAM with one token takes 128 us,

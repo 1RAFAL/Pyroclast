@@ -136,10 +136,11 @@ pub unsafe fn sums(x: *const f32, out: &mut [f32]) { for (i, s) in out.iter_mut(
 #[target_feature(enable = "avx2,fma")]
 unsafe fn k_block<const TY: u32>(picks: &Picks, b: usize, low: *const u8, ext: *const u32, k: usize) -> [__m256; 4] {
     if is_tight(TY) {
+        let e = picks.entries(b);
         let to_top = _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0); // a bit per weight says which are negative: it becomes the sign
         return [0, 1, 2, 3].map(|l| {
             let minus = _mm256_sllv_epi32(_mm256_set1_epi8(*low.add(k * 8 + 4 + l) as i8), to_top);
-            _mm256_xor_ps(_mm256_load_ps(picks.entry(b, l)), _mm256_and_ps(_mm256_castsi256_ps(minus), _mm256_set1_ps(-0.0)))
+            _mm256_xor_ps(_mm256_load_ps(e[l]), _mm256_and_ps(_mm256_castsi256_ps(minus), _mm256_set1_ps(-0.0)))
         });
     }
     let v = _mm256_broadcastsi128_si256(_mm_loadu_si128(low.add(k * 16) as _));
