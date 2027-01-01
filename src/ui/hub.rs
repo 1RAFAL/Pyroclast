@@ -436,7 +436,7 @@ fn here(dir: &Path, kind: Kind, role: Role) -> bool {
     let up = dir.parent().unwrap_or(dir);
     let is = |n: &str| if role == Role::Eyes { (n.starts_with("mmproj-") || n.ends_with("-mmproj.gguf")) && n.ends_with(".gguf") } else { gguf::is_draft(n) };
     let good = |g: &Gguf| if role == Role::Eyes { crate::picture::Kind::of(g) == Some(reader(kind)) && g.int("clip.vision.projection_dim").is_none_or(|n| n == wide) } else { draft_of(kind, g) };
-    [dir, up].iter().any(|d| std::fs::read_dir(d).into_iter().flatten().flatten().any(|e| is(&e.file_name().to_string_lossy()) && Gguf::open(&e.path()).is_ok_and(|g| good(&g)))) || gguf::draft_near(dir, |n| is(n), good).is_some()
+    [dir, up].iter().any(|d| std::fs::read_dir(d).into_iter().flatten().flatten().any(|e| is(&e.file_name().to_string_lossy()) && Gguf::open(&e.path()).is_ok_and(|g| good(&g)))) || gguf::draft_near(dir, |n| is(n), |g, _| good(g)).is_some()
 }
 fn reader(k: Kind) -> crate::picture::Kind { match k { Kind::NemoChonk => crate::picture::Kind::Nemo, Kind::Muse => crate::picture::Kind::Muse, Kind::DeepSeek => crate::picture::Kind::Deep, Kind::Gemma26 | Kind::Gemma31 => crate::picture::Kind::Gemma, _ => crate::picture::Kind::Qwen } }
 /// Whether a file is a draft model for this family.
