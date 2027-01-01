@@ -86,7 +86,7 @@ kernels! {
     d_q8_glu p_q8_glu p_q8_glu_up_wmma p_q8_glu_wmma d_routed_up d_routed_down d_f32_rows p_f32_rows p_f32_rows_wmma d_gate_mul
     d_absorb_q p_absorb_q p_absorb_q_wmma d_mla_kv d_attn_swa d_attn_swa_ref p_attn_swa p_attn_swa_wmma p_attn_swa_long d_attn_sparse p_attn_sparse p_attn_sparse_wmma p_attn_v_wmma
     d_indexer_store p_indexer_store d_indexer_pool d_pool_norm d_indexer_weights p_indexer_weights d_indexer_score d_indexer_topk
-    d_put4 d_embed p_embed d_engram_norm d_engram_kv d_engram_delta d_head_bf16 p_head_bf16 p_kv_store
+    d_put3 d_put4 d_embed p_embed d_engram_norm d_engram_kv d_engram_delta d_head_bf16 p_head_bf16 p_kv_store
     d_route_shared d_route_share d_look d_experts_shared1 d_experts_shared2 d_merge_shared
     p_route_shared p_groups_s1 p_groups_s2 p_groups_s1_wmma p_groups_s1_any_wmma p_groups_s2_wmma p_groups_s2_any_wmma p_merge_shared
     d_embed_any p_any p_any_glu d_head_any p_head_any
@@ -171,6 +171,10 @@ impl Scratch {
         // Buffers whose lifetimes do not overlap share one allocation: ffn_io holds attn_out, ffn_out, shared_out, pic_buf and eng_norm; ffn_mid uses part; expert_mid and part use the attention buffers.
         // Attention-half buffers hold a slice of `a` tokens (ASLICE at most); the FFN half and Engram keep chunk-sized buffers.
         let ffn_io = g(get, n * H);
+        let (embed_ids, valid, tail, chunk_pos, chunk_start, eng_rows) = if init {
+            let i = get(IN_ROWS + VT * self.near);
+            (i, i + IN_VALID as Ptr, i + IN_TAIL as Ptr, i + IN_POS as Ptr, i + IN_START as Ptr, i + IN_ROWS as Ptr)
+        } else { (g(get, n), g(get, n * ENGRAM_COLS), g(get, n * KPOOL), g(get, n * 3), g(get, n), get(n * self.near)) };
         // expert_mid holds the first expert kernel's rows as f16 (the second rounded them to f16 on load anyway): half a word each.
         let attn_region = g(get, (a * (HEADS_SWA * KEY_LEN + HEADS_SWA * VAL_MLA)).max(n * KX * (M / 2 + LATENT)));
         let qcur = attn_region;
@@ -188,10 +192,10 @@ impl Scratch {
             ffn_mid: part, ffn_out: ffn_io, shared_mid: g(get, n * M),
             latf, lat_out: g(get, n * LATENT), routed_full: g(get, n * H), shared_out: ffn_io,
             route_logits: g(get, n * EXPERTS), route, cur_h: g(get, n * H),
-            eng_norm: ffn_io, eng_kv: g(get, n * 5 * H), valid: g(get, n * 16), eng_rows: get(n * self.near), embed_ids: g(get, n),
+            eng_norm: ffn_io, eng_kv: g(get, n * 5 * H), valid, eng_rows, embed_ids,
             idx_ik_raw: g(get, a * INDEXER_KEY), idx_ik: g(get, a * INDEXER_KEY), idx_q: g(get, a * INDEXER_HEADS * INDEXER_KEY), idx_w: g(get, a * INDEXER_HEADS),
             pool_raw, pool_cells, pool_mask, pool_pos,
-            tail: g(get, n * 4), scores: g(get, maxp * a), selected: g(get, a * TOP_K), kv_chunk: get(a * KEY_LEN * 2), chunk_pos: g(get, n * 3), chunk_start: g(get, n),
+            tail, scores: g(get, maxp * a), selected: g(get, a * TOP_K), kv_chunk: get(a * KEY_LEN * 2), chunk_pos, chunk_start,
             pic_buf: ffn_io, swa_work,
             expert_mid, expert_out, part,
             snap, dl_h, dl_xn, dl_qr_raw, dl_qr, dl_qraw, dl_qcur, dl_kvraw, dl_kvchunk, dl_attn_lat, dl_gate, dl_attn_out, dl_mid, dl_ffn_out, dl_out, dl_fusion, dl_fused, dl_cnorm, dl_corr_mid, dl_corr_low, dl_delta, dl_embed, dl_ids, dl_prev_tok, dl_toks, dl_conf, n_hid, near: self.near,
@@ -218,11 +222,19 @@ impl Scratch {
         at
     }
 }
+/// What a pass of a few tokens gets from the processor lies together, so that one copy brings it: the token ids, which rows of the word table
+/// count, the cells of the last pool, positions, where windows begin, and the rows themselves, which come a little later.
+const IN_VALID: usize = VT * 4;
+const IN_TAIL: usize = IN_VALID + VT * ENGRAM_COLS * 4;
+const IN_POS: usize = IN_TAIL + VT * KPOOL * 4;
+const IN_START: usize = IN_POS + VT * 12;
+const IN_ROWS: usize = (IN_START + VT * 4).next_multiple_of(1024);
 /// Rows of the Engram table for the next pass or chunk, fetched while the GPU works on the current one.
 const NEAR: usize = 32; // passes whose rows may be queued at once
 struct Asked { pos: usize, n: usize, job: std::thread::JoinHandle<Arc<Fetched>> }
 struct Near {
-    ring: usize,                         // page-locked: rows of the last NEAR token passes
+    ring: usize,                         // page-locked: the inputs of the last NEAR token passes, see IN_ROWS
+    each: usize,                         // bytes of one of them
     big: [usize; 2],                     // page-locked: rows of two prompt chunks, in turns
     asked: [Option<Asked>; 2],           // what is on its way into them
     turn: usize,
@@ -237,8 +249,9 @@ impl Near {
     fn new(m: &Model, chunk: usize) -> Near {
         let slots = chunk.max(VT);
         let bytes = m.rows.row() * ROWS_PER_TOKEN;
-        let (ring, b0, b1) = (hip::host_alloc(NEAR * VT * bytes, true) as usize, hip::host_alloc(slots * bytes, true) as usize, hip::host_alloc(slots * bytes, true) as usize);
-        Near { ring, big: [b0, b1], asked: [None, None], turn: 0, soon: Vec::new(), now: RefCell::new(vec![]), next: Vec::new(), was: Vec::new(), pending: None }
+        let each = (IN_ROWS + VT * bytes).next_multiple_of(4096);
+        let (ring, b0, b1) = (hip::host_alloc(NEAR * each, true) as usize, hip::host_alloc(slots * bytes, true) as usize, hip::host_alloc(slots * bytes, true) as usize);
+        Near { ring, each, big: [b0, b1], asked: [None, None], turn: 0, soon: Vec::new(), now: RefCell::new(vec![]), next: Vec::new(), was: Vec::new(), pending: None }
     }
 }
 impl Drop for Near {
@@ -319,19 +332,23 @@ impl Engine {
         }
         at
     }
-    /// Waits for the rows of a token pass and puts them in its ring slot.
-    fn near_pass(&self, nears: &[NearWords], n: usize) -> Ptr {
+    /// The page-locked place for the inputs of the token pass that is being queued.
+    fn inputs(&self) -> usize { self.near.ring + (self.step as usize % NEAR) * self.near.each }
+    /// Waits for the rows of a token pass and sends them to the card.
+    fn near_pass(&self, nears: &[NearWords], n: usize) {
         assert!(n <= VT);
-        let bytes = self.m.rows.row() * ROWS_PER_TOKEN;
-        let to = self.near.ring + (self.step as usize % NEAR) * VT * bytes;
+        let bytes = self.sc.near;
+        let to = self.inputs() + IN_ROWS;
         for i in 0..n {
             let b = &self.near.soon.iter().find(|x| x.0 == nears[i]).expect("rows asked for in now").1;
             let own = b.own();
             assert_eq!(own.len(), bytes);
             unsafe { std::ptr::copy_nonoverlapping(own.as_ptr(), (to + i * bytes) as *mut u8, bytes) };
         }
-        to as Ptr
+        self.to_card(self.sc.eng_rows, to, n * bytes);
     }
+    /// Copies page-locked RAM to the card with a kernel, which does not hold up the queue as the driver's own copies do; whole KiB.
+    fn to_card(&self, dst: Ptr, src: usize, n: usize) { #[repr(C)] #[derive(Clone, Copy)] struct Cp { dst: Ptr, src: Ptr } self.main.launch(self.k.d_copy, (groups(n, 4096), 1), 256, &Cp { dst, src: p(src as *mut u8) }); }
     fn complete(&self) -> bool { true }
     fn inside(&self, _: usize) -> Option<(usize, Ptr)> { None }
     fn tokens_after(&self, t: usize) -> usize { t }
@@ -1031,13 +1048,12 @@ impl Engine {
         out
     }
     fn update_pool_pos(&self, pos_info: &[[i32; 3]], pos0: usize) {
-        for (i, p) in pos_info.iter().enumerate() {
-            let abs = pos0 + i;
-            if abs % KPOOL == 0 {
-                let group = abs / KPOOL;
-                self.main.copy_h2d(self.sc.pool_pos + (group * 3 * 4) as Ptr, p.as_ptr() as _, 12);
-            }
-        }
+        let first = pos0.next_multiple_of(KPOOL);
+        let new: Vec<[i32; 3]> = pos_info.iter().skip(first - pos0).step_by(KPOOL).copied().collect();
+        let to = self.sc.pool_pos + (first / KPOOL * 12) as Ptr;
+        if pos_info.len() > VT { self.main.copy_h2d(to, new.as_ptr() as _, new.len() * 12); return; }
+        #[repr(C)] #[derive(Clone, Copy)] struct Put3 { y: Ptr, v: [i32; 3] }
+        for (i, &v) in new.iter().enumerate() { self.main.launch(self.k.d_put3, (1, 1), 1, &Put3 { y: to + (i * 12) as Ptr, v }); }
     }
     /// Where the latent keys of a layer begin in the chat's first block; layer BLOCKS is the guesser that some files have.
     fn kv_base(&self, layer: usize) -> Ptr { self.kv_end - KV_BLOCK as Ptr + (layer * KV_POS * KV_BYTES) as Ptr }
@@ -1340,15 +1356,22 @@ impl Engine {
         }
         let row_bytes = model.rows.row();
         let near_bytes = row_bytes * ROWS_PER_TOKEN;
+        /// Puts numbers at their place among the inputs of a token pass.
+        fn put<T: Copy>(to: usize, v: &[T]) { unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), to as *mut T, v.len()) }; }
         // One Engram row-id pass per chunk: a chunk reuses the ids its predecessor computed for its prefetch, else computes them here.
         let reuse = if decode { None } else { self.near.pending.take().filter(|p| p.0 == toks).map(|p| (p.1, p.2)) };
         let (eng_ids, valids) = match reuse { Some(x) => x, None => many_ids(&model.table, &nears) };
         let flat_valid: Vec<f32> = valids.iter().flat_map(|v| v.iter().copied()).collect();
         let next = if decode { None } else { Some(std::mem::take(&mut self.near.next)) };
         if !decode { self.near_chunk_ids(toks, pos0, &eng_ids); }
+        let ids: Vec<u32> = toks.iter().map(|&t| if t >> 31 == 0 { t } else { 0 }).collect();
+        if decode {
+            let to = self.inputs();
+            put(to, &ids); put(to + IN_VALID, &flat_valid); put(to + IN_TAIL, &tails); put(to + IN_POS, &pos_host); put(to + IN_START, &start_host);
+            self.to_card(sc.embed_ids, to, IN_ROWS);
+        }
         if model.embed_fmt == 0 {
-            let ids: Vec<u32> = toks.iter().map(|&t| if t >> 31 == 0 { t } else { 0 }).collect();
-            s.copy_h2d(sc.embed_ids, ids.as_ptr() as _, n * 4);
+            if !decode { s.copy_h2d(sc.embed_ids, ids.as_ptr() as _, n * 4); }
             s.launch(k.p_embed, (n as u32, 1), 128, &PEmbedArgs { table: model.embed_dev, ids: sc.embed_ids, y: sc.st, t: n as i32 });
         } else {
             for i in 0..n {
@@ -1374,19 +1397,21 @@ impl Engine {
             s.copy_h2d(sc.pic_buf, rows.as_ptr() as _, rows.len() * 4);
             s.launch(k.d_put4, ((to - from) as u32, 1), 256, &Put4Args { x: sc.pic_buf, st: sc.st + ((from - pos0) * 4 * H * 4) as Ptr, t: (to - from) as i32 });
         }
-        s.copy_h2d(sc.valid, flat_valid.as_ptr() as _, n * 16 * 4);
-        s.copy_h2d(sc.tail, tails.as_ptr() as _, n * 16);
-        s.copy_h2d(sc.chunk_pos, pos_host.as_ptr() as _, n * 3 * 4);
-        s.copy_h2d(sc.chunk_start, start_host.as_ptr() as _, n * 4);
+        if !decode {
+            s.copy_h2d(sc.valid, flat_valid.as_ptr() as _, n * 16 * 4);
+            s.copy_h2d(sc.tail, tails.as_ptr() as _, n * 16);
+            s.copy_h2d(sc.chunk_pos, pos_host.as_ptr() as _, n * 3 * 4);
+            s.copy_h2d(sc.chunk_start, start_host.as_ptr() as _, n * 4);
+        }
         let engram_kind = model.table_ty as i32;
         for b in 0..BLOCKS {
+            if decode { self.hand_over(b); }
             let blk = &model.blocks[b];
             let sparse = model::is_sparse(b);
             let heads = model::head_count(b);
             let turns = if sparse { sc.turns_sparse } else { sc.turns_swa };
             if b == model::ENGRAM_LAYERS[0] {
-                let at = if decode { self.near_pass(&nears, n) } else { self.near_ready(pos0, toks, next_eng.take()) };
-                s.copy_h2d(sc.eng_rows, at as *const u8, n * near_bytes);
+                if decode { self.near_pass(&nears, n); } else { let at = self.near_ready(pos0, toks, next_eng.take()); s.copy_h2d(sc.eng_rows, at as *const u8, n * near_bytes); }
             }
             if let Some(eng) = &blk.engram {
                 let mi = model::engram_index(b).unwrap();
@@ -1486,6 +1511,7 @@ impl Engine {
                     }
                     self.stamp("indexer: projections");
                     let max_sel = (spos + sn - 1) / KPOOL;
+                    let cells = if decode { sc.snap + (sidx * VT * TOP_K * 4) as Ptr } else { sc.selected }; // a guesser needs them after the pass
                     let max_pool = sc.ctx.div_ceil(KPOOL).max(1) + 1;
                     let old = {
                         let filled = &self.chats[self.cur].own.pool_filled;
@@ -1498,20 +1524,19 @@ impl Engine {
                     if max_sel > 0 {
                         s.launch(k.d_indexer_score, ((max_sel as u32).div_ceil(8), sn as u32), 256, &IdxScoreArgs { q: sc.idx_q, keys: self.pool_base(sidx), w: sc.idx_w, mask: sc.pool_mask, out: sc.scores, n: max_sel as i32, pos0: spos as i32, t: sn as i32, stride: max_pool as i32 });
                     }
-                    s.launch(k.d_indexer_topk, (1, sn as u32), 256, &TopkArgs { scores: sc.scores, pools: sc.pool_cells, tail: sc.tail + (t0 * 4 * 4) as Ptr, out: sc.selected, n: max_sel as i32, pos0: spos as i32, t: sn as i32, stride: max_pool as i32 });
-                    if decode { s.copy_d2d(sc.snap + (sidx * VT * TOP_K * 4) as Ptr, sc.selected, n * TOP_K * 4); }
+                    s.launch(k.d_indexer_topk, (1, sn as u32), 256, &TopkArgs { scores: sc.scores, pools: sc.pool_cells, tail: sc.tail + (t0 * 4 * 4) as Ptr, out: cells, n: max_sel as i32, pos0: spos as i32, t: sn as i32, stride: max_pool as i32 });
                     let total = (sn * KEY_LEN) as u32;
                     s.launch(k.p_kv_store, (total.div_ceil(256), 1), 256, &PKvStoreArgs { src: sc.kv_chunk, dst: sbase, pos0: spos as i32, n: sn as i32, slots: 0 });
                     if att.v_b.fmt == 0 {
                         if decode && sn == 1 {
-                            s.launch(k.d_attn_sparse, (HEADS_SPARSE as u32, 1), 256, &AttnSparseArgs { q: sc.qcur, cache: sbase, cells: sc.selected, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, n_cells: TOP_K as i32 });
+                            s.launch(k.d_attn_sparse, (HEADS_SPARSE as u32, 1), 256, &AttnSparseArgs { q: sc.qcur, cache: sbase, cells, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, n_cells: TOP_K as i32 });
                         } else {
-                            let args = PAttnSparseArgs { q: sc.qcur, cache: sbase, cells: sc.selected, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, n_cells: TOP_K as i32, pos0: spos as i32, t: sn as i32 };
+                            let args = PAttnSparseArgs { q: sc.qcur, cache: sbase, cells, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, n_cells: TOP_K as i32, pos0: spos as i32, t: sn as i32 };
                             s.launch(k.p_attn_sparse_wmma, ((HEADS_SPARSE / 4) as u32, sn as u32), 256, &args);
                             s.launch(k.p_attn_v_wmma, (HEADS_SPARSE as u32, sn.div_ceil(128) as u32), 256, &VProjArgs { lat: sc.qcur, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, heads: HEADS_SPARSE as i32, t: sn as i32 });
                         }
                     } else {
-                        s.launch(k.p_attn_sparse_any, (HEADS_SPARSE as u32, sn as u32), 256, &PAttnSparseAnyArgs { q: sc.qcur, cache: sbase, cells: sc.selected, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, n_cells: TOP_K as i32, t: sn as i32, vfmt: att.v_b.fmt });
+                        s.launch(k.p_attn_sparse_any, (HEADS_SPARSE as u32, sn as u32), 256, &PAttnSparseAnyArgs { q: sc.qcur, cache: sbase, cells, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, n_cells: TOP_K as i32, t: sn as i32, vfmt: att.v_b.fmt });
                     }
                 }
                 self.stamp(if sparse { "attention: sparse layers" } else { "attention: window layers" });

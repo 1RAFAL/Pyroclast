@@ -181,7 +181,8 @@ fn uniform(seed: u64, pos: usize) -> f32 {
     (((x ^ (x >> 31)) >> 40) as f32 + 0.5) / 16777216.0
 }
 /// Shared with the service thread that computes cold experts for decode.
-pub struct Timeline { pub gap: [f64; MOE], pub reply: [f64; MOE], pub cold: [u32; MOE], pub helped: u64, pub n: u32, pub launch: f64, pub launches: u32, pub worst: Vec<(f64, u32, usize, f64)> }
+pub struct Timeline { pub gap: [f64; MOE], pub reply: [f64; MOE], pub cold: [u32; MOE], pub helped: u64, /// of the experts that the processor calculated, those that the look at the next layer had named
+    pub known: u64, pub n: u32, pub launch: f64, pub launches: u32, pub worst: Vec<(f64, u32, usize, f64)> }
 /// How the GPU helps the CPU with experts that are not in VRAM (d_route_share): where it finds them in RAM, and what one costs, in us.
 #[allow(dead_code)] #[derive(Clone, Copy, Default)] struct Share { ram: Ptr, cpu: f32, gpu: f32, begin: f32 }
 const FROM_RAM: i32 = 1 << 30; // in an expert's slot number: the GPU reads it from RAM, at this place
@@ -688,7 +689,7 @@ impl Engine {
         for i in 0..PARTS * STAGE { cache.slots[i] = -2; cache.stage[i / STAGE].push(i as u32); }
         let svc = Arc::new(Service {
             fetch: Arc::default(), lost: AtomicBool::new(false),
-            line: Mutex::new(Timeline { gap: [0.0; MOE], reply: [0.0; MOE], cold: [0; MOE], helped: 0, n: 0, launch: 0.0, launches: 0, worst: vec![] }),
+            line: Mutex::new(Timeline { gap: [0.0; MOE], reply: [0.0; MOE], cold: [0; MOE], helped: 0, known: 0, n: 0, launch: 0.0, launches: 0, worst: vec![] }),
             target: AtomicU32::new(0), reset: Mutex::new(None), done: AtomicU32::new(0), guess: AtomicU64::new(0), memory: AtomicU32::new(opt.memory.to_bits()), on: AtomicBool::new(false),
             cache: Mutex::new((cache, Stats::default())),
         });
@@ -1535,14 +1536,18 @@ let ms = (t0.elapsed().as_secs_f32() * 1000.0).min(SLOW);
             while ahead < 1 + if repeats.is_some() || self.step_by_step() { 0 } else { AHEAD as usize } && got + ahead < max && !(hold && ahead > 0) {
                 let pos = self.tokens.len() + ahead;
                 self.fit_kv(pos + 1);
-                self.swap_in(sent, seen, true);
+                let idle = self.step_by_step(); // the card waits for this pass
+                if !idle { self.swap_in(sent, seen, true); }
                 let u = uniform(pos);
                 if let Some(r) = &mut repeats { self.penalize(r, &[]); }
                 let t = Instant::now();
                 self.now(&[input]);
+                self.eager = idle;
                 self.pass(self.sc.token, pos, 1, Some((sp, &[u])), false);
+                self.eager = false;
                 { let mut l = self.svc.line.lock().unwrap(); l.launch += t.elapsed().as_secs_f64(); l.launches += 1; }
                 sent += 1;
+                if idle { self.swap_in(sent, seen, true); }
                 ahead += 1;
             }
             let step = self.step - ahead as u64;
@@ -1698,6 +1703,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         for i in 0..MOE { println!("  block {:2} {:6.0} {:6.0} {:5.2}", moe[i], l.gap[i] * 1e6 / n, l.reply[i] * 1e6 / n, l.cold[i] as f64 / n); }
         println!("  slow moments (token, layer, reply ms, gap ms): {:?}", l.worst.iter().take(40).map(|w| (w.1, w.2, (w.0 * 1e3) as i32, (w.3 * 1e3) as i32)).collect::<Vec<_>>());
         println!("  the GPU read {:.2} experts per layer from RAM, the CPU {:.2}", l.helped as f64 / n / MOE as f64, l.cold.iter().map(|&c| c as f64).sum::<f64>() / n / MOE as f64);
+        if HINT > 0 { println!("  {:.0}% of what the processor calculated had been named ahead", l.known as f64 * 100.0 / l.cold.iter().map(|&c| c as f64).sum::<f64>().max(1.0)); }
         println!("  total {:.0} us", l.gap.iter().sum::<f64>() * 1e6 / n);
     }
 
@@ -1715,7 +1721,9 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
             let mut guessed = 0u64;
             let mut last = Instant::now();
             let mut mark = last; // up to here the time is in `st.time`
-            let mut all_helped = 0u64;
+            let (mut all_helped, mut known) = (0u64, 0u64);
+            let mut ready = [(0usize, 0usize); WARM]; // experts of the coming layer that are in the processor's caches
+            let mut n_ready = 0;
             // how many experts of the next layer the processor's caches are filled with while the GPU calculates attention: two thirds of them at most
             let warm = if HINT > 0 { WARM.min(cpu::cache_bytes(pool.two).map_or(4, |c| c * 2 / 3 / m.store.sizes.mean().max(1))) } else { 0 };
             let (mut gap, mut reply, mut colds) = ([0f64; MOE], [0f64; MOE], [0u32; MOE]);
@@ -1752,6 +1760,8 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
                 }
                 st.bytes[2] += (batch * XI * 4) as u64;
                 let (mut asked, mut drive) = (None, std::time::Duration::ZERO); // when the CPU began, and how long it waited for the SSD
+                known += cold[..nc].iter().filter(|c| ready[..n_ready].iter().any(|r| r.0 == c.0)).count() as u64;
+                n_ready = 0;
                 if nc > 0 {
                     let t0 = Instant::now();
                     asked = Some(t0);
@@ -1880,6 +1890,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
                     for i in 0..MOE { l.gap[i] += gap[i]; l.reply[i] += reply[i]; l.cold[i] += colds[i]; }
                     l.n += 1;
                     l.helped += std::mem::take(&mut all_helped);
+                    l.known += std::mem::take(&mut known);
                     let n = l.n;
                     for i in 0..MOE { if reply[i] > 2e-3 || (gap[i] > 4e-3 && i > 0) { l.worst.push((reply[i], n, i, gap[i])); } }
                 }
@@ -1893,6 +1904,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
                     let next = unsafe { &*((mails + (mi + 1) * VT * MAIL) as *const Mail) };
                     let (each, taken) = (maths::PARTS + maths::PIECES, [AtomicU32::new(0), AtomicU32::new(0)]);
                     let two = pool.two;
+                    (ready, n_ready) = (list, k);
                     let (list, m) = (&list, &m);
                     pool.run(k * each, &|mut j| {
                         if (next.seq.load(Acquire).wrapping_sub(want + 1) as i32) >= 0 { return; }

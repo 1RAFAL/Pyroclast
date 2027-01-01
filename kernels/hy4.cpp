@@ -2279,6 +2279,8 @@ KERNEL WG(256) void d_indexer_topk(TopkArgs a) {
 }
 
 // ================================================================ token embedding and small engine helpers
+struct Put3Args { i32* y; i32 v[3]; };
+KERNEL WG(1) void d_put3(Put3Args a) { a.y[0] = a.v[0]; a.y[1] = a.v[1]; a.y[2] = a.v[2]; }
 // Q8_0 token table row [H] into all four residual streams.
 struct EmbedArgs { const u8* table; f32* y; u32 row; };
 KERNEL WG(128) void d_embed(EmbedArgs a) {
