@@ -30,7 +30,7 @@ impl RowJob {
 #[repr(C)] #[derive(Clone, Copy, Default)] struct HcHalf { func: Ptr, scale: Ptr, base: Ptr, norm: Ptr }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct FrontLayer {
-    up: RowJob, first: [RowJob; 6], second: [RowJob; 4], output: RowJob, third: [RowJob; 3], down: RowJob,
+    up: RowJob, first: [RowJob; 6], second: [RowJob; 4], output: RowJob, third: [RowJob; 4], down: RowJob,
     attn: HcHalf, ffn: HcHalf,
     before_norm: Ptr, post_norm: Ptr, q_norm: Ptr, kv_norm: Ptr, k_norm: Ptr, ape: Ptr, pool_norm: Ptr, sinks: Ptr, expert_bias: Ptr,
     kw: Ptr, ks: Ptr, vw: Ptr, vs: Ptr, turns: Ptr,
@@ -51,7 +51,7 @@ struct FrontArgs {
 }
 /// The layers of a launch.
 #[repr(C)] #[derive(Clone, Copy)] struct FrontList { n: u32, pad: u32, a: [FrontArgs; FRONT_MOST] }
-const _: () = assert!(std::mem::size_of::<RowJob>() == 88 && std::mem::size_of::<FrontLayer>() == 1912 && std::mem::size_of::<FrontArgs>() == 280 && VT >= 7); // as in hy4crew.h
+const _: () = assert!(std::mem::size_of::<RowJob>() == 88 && std::mem::size_of::<FrontLayer>() == 2000 && std::mem::size_of::<FrontArgs>() == 280 && VT >= 7); // as in hy4crew.h
 /// What a launch does: the end of the layer before; this layer's attention and the input of its second half; its routing and shared expert;
 /// the experts that are on the card, in the formats of any.h.
 /// Tokens in a block of the guesser when it goes this way, see hy4guess.h.
@@ -112,7 +112,7 @@ impl Engine {
         let mut f = self.front_jobs(b);
         let long = f.output.k / 4096;
         for (j, parts) in [(&mut f.up, 2), (&mut f.output, long.max(1)), (&mut f.down, 1)] { *j = j.portioned(parts); }
-        for (j, parts) in f.first.iter_mut().zip([3, 3, 3, 1, 1, 1]).chain(f.second.iter_mut().zip([1; 4])).chain(f.third.iter_mut().zip([3, 3, 1])) { *j = j.portioned(parts); }
+        for (j, parts) in f.first.iter_mut().zip([3, 3, 3, 1, 1, 1]).chain(f.second.iter_mut().zip([1; 4])).chain(f.third.iter_mut().zip([3, 3, 3, 1])) { *j = j.portioned(parts); }
         f
     }
     fn front_jobs(&self, b: usize) -> FrontLayer {
@@ -158,7 +158,7 @@ impl Engine {
         }
         if let Some(q) = moe(b) {
             let mi = b - 1;
-            f.third[2] = RowJob { w2: q.shared_up.w, s2: q.shared_up.s, kind: ROW_GLU, ..job(&q.shared_gate, sc.xn, sc.shared_mid, H, M) };
+            f.third[3] = RowJob { w2: q.shared_up.w, s2: q.shared_up.s, kind: ROW_GLU, ..job(&q.shared_gate, sc.xn, sc.shared_mid, H, M) };
             f.third[1] = RowJob { kind: ROW_COUNT | ROW_INPUT, ..job(&q.routed_down, sc.xn, f.lat_parts, H, LATENT) };
             f.third[0] = RowJob { w: q.router, x: sc.xn, y: f.logits_parts, scale: 1.0, k: H as i32, rows: EXPERTS as i32, kind: ROW_F32 | ROW_COUNT, ..RowJob::default() };
             f.down = job(&q.shared_down, sc.shared_mid, sc.shared_out, M, H);
@@ -168,8 +168,9 @@ impl Engine {
                 // the look at this layer's experts, and what the one at the layer before was off by
                 let ((bias, was), (next, now)) = (self.foreseen(mi - 1), self.foreseen(mi));
                 (f.bias, f.was, f.next, f.now) = (bias, if mi > 1 { was } else { 0 }, next, now);
-                f.first[0] = RowJob { x: sc.cur_h, y: f.now_parts, ..f.third[0] };
             }
+            // the look at the next layer's
+            if let Some(next) = moe(b + 1) { f.third[2] = RowJob { w: next.router, x: sc.cur_h, y: f.now_parts, ..f.third[0] }; }
         }
         f
     }
@@ -192,7 +193,7 @@ impl Engine {
             (f.first[1], f.first[2], f.first[5]) = (job(&l.q_a, sc.dl_xn, sc.dl_qr_raw, H, QR, 3), job(&l.kv_a, sc.dl_xn, sc.dl_kvraw, H, KEY_LEN, 3), job(&l.gate, sc.dl_xn, sc.dl_gate, H, wide, 1));
             f.second[0] = job(&l.q_b, sc.dl_qr, sc.dl_qraw, QR, HEADS_SPARSE * KEY_MLA, 1);
             f.output = job(&l.output, sc.dl_attn_lat, sc.dl_attn_out, wide, H, (wide / 4096) as i32);
-            f.third[2] = RowJob { w2: l.ffn_up.w, s2: l.ffn_up.s, kind: ROW_GLU, ..job(&l.ffn_gate, sc.dl_xn, sc.dl_mid, H, draft::FFN, 1) }.portioned(1);
+            f.third[3] = RowJob { w2: l.ffn_up.w, s2: l.ffn_up.s, kind: ROW_GLU, ..job(&l.ffn_gate, sc.dl_xn, sc.dl_mid, H, draft::FFN, 1) }.portioned(1);
             f.down = job(&l.ffn_down, sc.dl_mid, sc.dl_ffn_out, draft::FFN, H, 1);
             f
         }).collect();
@@ -233,9 +234,11 @@ impl Engine {
         if b >= 2 {
             let mi = b - 2;
             (a.cpu, a.flag, a.before) = (self.replies as Ptr + (mi * VT * XO * 4) as Ptr, self.reply_flags as Ptr + (mi * 64) as Ptr, seq_of(self.step, mi));
-            if b < BLOCKS && todo & ATTENTION != 0 { a.hint = mail(mi) + HINT as Ptr; }
         }
-        if todo & ROUTING != 0 { (a.mail, a.seq) = (mail(b - 1), seq_of(self.step, b - 1)); }
+        if todo & ROUTING != 0 {
+            (a.mail, a.seq) = (mail(b - 1), seq_of(self.step, b - 1));
+            if b + 1 < BLOCKS { a.hint = a.mail + HINT as Ptr; }
+        }
         if let (Some(h), true) = (stamps(), todo != 0) {
             // the kernel writes the clock at every meeting: as if each step between two were a launch
             let mut l = STAMPED.lock().unwrap();

@@ -93,7 +93,7 @@ template <int T> DEV bool guess_layer(u64 args, u32* room, bool* on, int g, int 
             case G_GATE: if (part == groups) matrices(f.first + 5, 1, me, waves); else if (g < part) matrices(f.first + 5, 1, -1, (groups - part) * 32); break;
             case G_GATED: for (int i = g * CREW + l; i < T * HEADS_SPARSE * VAL_MLA; i += groups * CREW) f.lat[i] *= sigmoid(f.gate[i]); break;
             case G_OUTPUT: matrices(&f.output, 1, me, waves); break;
-            case G_GLU: matrices(f.third + 2, 1, me, waves); break;
+            case G_GLU: matrices(f.third + 3, 1, me, waves); break;
             case G_DOWN: matrices(&f.down, 1, me, waves); break;
             default: break;
         }

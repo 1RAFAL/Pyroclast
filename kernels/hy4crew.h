@@ -10,7 +10,7 @@
 // Every wait ends by the card's clock, and then the streams become NaN, which ends the answer with an error: a card that waits for two seconds
 // makes Windows restart its driver.
 #pragma once
-#define LAYER_BYTES 1912
+#define LAYER_BYTES 2000
 #define ARGS_BYTES 280
 
 constexpr int CREW = 1024, CREW_RING = 64, CREW_WORDS = 256, FRONT_MOST = 12, MOST_TOKENS = 4;
@@ -38,7 +38,7 @@ struct RowJob { const u8* w; const u8* s; const u8* w2; const u8* s2; const f32*
 struct HcHalf { const f32* fn; const f32* scale; const f32* base; const f32* norm; };
 // What does not change from token to token. graph.rs fills it in; the order of the fields is the same there.
 struct FrontLayer {
-    RowJob up, first[6], second[4], output, third[3], down;
+    RowJob up, first[6], second[4], output, third[4], down;
     HcHalf attn, ffn;
     const f32 *before_norm, *post_norm, *q_norm, *kv_norm, *k_norm, *ape, *pool_norm, *sinks, *expert_bias;
     const u8 *kw, *ks, *vw, *vs;
@@ -506,11 +506,12 @@ template <int N> DEV void best_of(f32 (&key)[EXPERTS / 32], u32& id, f32& value,
         for (int j = 0; j < EXPERTS / 32; ++j) if (i == (u32)(lane + j * 32)) key[j] = -__builtin_inff();
     }
 }
-// The guess at this layer's experts (d_look), by one wave. Named are only those that the card does not have: there is room for 32 names, and about three
-// in four of the likeliest are here.
+// The guess at the next layer's experts (d_look), by one wave: what its router says to the streams as they are before this layer's experts, and how far
+// that is usually off. So early, because the processor then has the whole time between two letters to get them out of its RAM. Named are only those that
+// the card does not have: there is room for 32 names, and about three in four of the likeliest are here.
 DEV void front_look(const FrontArgs& a, int t) {
     const int lane = here() & 31;
-    const FrontLayer& f = layer_of(a);
+    const FrontLayer& f = (&layer_of(a))[1];
     constexpr int N = EXPERTS / 32;
     const f32* parts = f.now_parts + (i64)t * EXPERTS * PARTS;
     f32* now = f.now + (i64)t * EXPERTS;
@@ -534,7 +535,7 @@ DEV void front_look(const FrontArgs& a, int t) {
     const f32 above = (value - line) / __builtin_sqrtf(var + 1e-20f);
     hint->ids[lane] = id; hint->above[lane] = above;
     __builtin_amdgcn_fence(__ATOMIC_SEQ_CST, "");
-    if (lane == 0) host_store(&hint->seq, a.before);
+    if (lane == 0) host_store(&hint->seq, a.seq);
 }
 // An expert's matrices, 1536 x 1536 each, in portions of 32 rows x PART columns. Every wave has the weights of the next 64 columns on their way while
 // it calculates, because all waves begin at the same moment: otherwise all would wait for the memory, and then the memory for all.
@@ -858,30 +859,28 @@ template <int T> DEV bool front_layer(u64 args, u32* room, bool* on, int g, int 
         const int l = here(), n = some ? part : groups, me = (l >> 5) * n + g, waves = n * 32;      // few jobs still lie on all parts of the card
         u32* const taken = mine + MEET_TAKEN + step;
         if (some && g >= part) {
-            if (a.hint && g - part < T && l < 32 && wait_for(mine + MEET_ROWS, f.first[0].portions, mine + MEET_QUIT, from)) for (int t = g - part; t < T; t += groups - part) front_look(a, t);
             rows_ahead<T, AHEAD>(a, f.first + 5, 1, (l >> 5) * (groups - part) + g - part, (groups - part) * 32, mine + MEET_TAKEN + GATE, nullptr, [](bool) {});
             step = GATE - 1;
             continue;
         }
         const auto matrices = [&](const RowJob* jobs, int count) INLINE {
-            rows_ahead<T, AHEAD>(a, jobs, count, me, waves, taken, mine + (step == THIRD ? MEET_LAST : MEET_ROWS), [&](bool input) {
+            rows_ahead<T, AHEAD>(a, jobs, count, me, waves, taken, mine + MEET_LAST, [&](bool input) {
                 u32 here_yet = 0;
-                if (step != THIRD && part != groups) return;
 #pragma unroll 1
-                for (int t = 0; t < T; ++t) { if (step != THIRD) front_look(a, t); else if (input) front_input(a, t); else front_route<T>(a, t, here_yet); }
-                if (step == THIRD) front_letter<T>(a);
+                for (int t = 0; t < T; ++t) { if (input) front_input(a, t); else front_route<T>(a, t, here_yet); }
+                front_letter<T>(a);
             });
         };
         switch (step) {
             case MERGE: for (int t = g; t < T; t += groups) front_merge(a, t, on, from); break;
             case UP: matrices(&f.up, 1); break;
             case MIX: case MIX_BACK: {
-                const bool first = step == MIX, go = a.todo & 2, add = !first || (a.todo & 1), look = first && go && a.hint;
+                const bool first = step == MIX, go = a.todo & 2, add = !first || (a.todo & 1), look = !first && a.hint;
                 const int segs = first ? f.up.segs : f.output.segs;
 #pragma unroll 1
                 for (int t = g; t < T; t += groups)
                     streams(*(StreamLds*)room, f.st + (i64)t * WIDE, add ? (first ? f.routed : f.attn_out) + (i64)t * H * segs : nullptr, segs, first ? f.before_norm : f.post_norm, (first ? f.mix2 : f.mix1) + t * 8 + 4,
-                        go ? first ? &f.attn : &f.ffn : nullptr, f.xn + (i64)t * H, (first ? f.mix1 : f.mix2) + t * 8, look ? &f.ffn : nullptr, f.xl + (i64)t * H);
+                        go ? first ? &f.attn : &f.ffn : nullptr, f.xn + (i64)t * H, (first ? f.mix1 : f.mix2) + t * 8, look ? &(&f)[1].ffn : nullptr, f.xl + (i64)t * H);
                 if (!first && a.todo & 8 && g == groups - 1) for (int i = l; i < 2 * T * KX * TILES; i += CREW) f.tiles[i] = 0;
                 break;
             }
@@ -940,7 +939,10 @@ template <int T> DEV bool front_layer(u64 args, u32* room, bool* on, int g, int 
                 // The shared expert keeps the memory busy, the chosen ones the threads: half of the waves begin with this, half with that.
 #pragma unroll 1
                 for (int i = 0; i < 2; ++i) {
-                    if ((me & 1) == i) rows_ahead<T, AHEAD>(a, first ? f.third + 2 : &f.down, 1, -1, 0, taken, nullptr, [](bool) {});
+                    if ((me & 1) == i) rows_ahead<T, AHEAD>(a, first ? f.third + 2 : &f.down, first ? 2 : 1, -1, 0, taken, mine + MEET_ROWS, [&](bool) INLINE {
+#pragma unroll 1
+                        for (int t = 0; t < T; ++t) front_look(a, t);
+                    });
                     else experts(-1, 0);
                 }
                 break;
