@@ -237,12 +237,16 @@ const IN_START: usize = IN_POS + VT * 12;
 const IN_ROWS: usize = (IN_START + VT * 4).next_multiple_of(1024);
 /// Rows of the Engram table for the next pass or chunk, fetched while the GPU works on the current one.
 const NEAR: usize = 32; // passes whose rows may be queued at once
-struct Asked { pos: usize, n: usize, job: std::thread::JoinHandle<Arc<Fetched>> }
+/// The rows of a prompt chunk come in the order in which the layers with a table need them, one module after the other: the card waits for the
+/// first quarter only, and the others arrive while it calculates.
+type Modules = [Arc<Fetched>; ENGRAM_MODULES];
+struct Asked { pos: usize, n: usize, job: std::thread::JoinHandle<Modules> }
 struct Near {
     ring: usize,                         // page-locked: the inputs of the last NEAR token passes, see IN_ROWS
     each: usize,                         // bytes of one of them
     big: [usize; 2],                     // page-locked: rows of two prompt chunks, in turns
     asked: [Option<Asked>; 2],           // what is on its way into them
+    here: Option<(Modules, usize)>,      // the rows of the chunk that is being read, and where they arrive
     turn: usize,
     soon: Vec<(NearWords, Arc<Fetched>)>, // token triples whose rows are cached or on their way
     now: RefCell<Vec<u32>>,              // the token ids of the next pass
@@ -258,7 +262,7 @@ impl Near {
         let bytes = m.rows.row() * ROWS_PER_TOKEN;
         let each = (IN_ROWS + VT * bytes).next_multiple_of(4096);
         let (ring, b0, b1) = (hip::host_alloc(NEAR * each, true) as usize, hip::host_alloc(slots * bytes, true) as usize, hip::host_alloc(slots * bytes, true) as usize);
-        Near { ring, each, big: [b0, b1], asked: [None, None], turn: 0, soon: Vec::new(), now: RefCell::new(vec![]), next: Vec::new(), was: Vec::new(), pending: None, crew: Crew::default() }
+        Near { ring, each, big: [b0, b1], asked: [None, None], here: None, turn: 0, soon: Vec::new(), now: RefCell::new(vec![]), next: Vec::new(), was: Vec::new(), pending: None, crew: Crew::default() }
     }
 }
 impl Drop for Near {
@@ -316,9 +320,12 @@ impl Engine {
         if n == 0 { return; }
         self.near.turn ^= 1;
         let i = self.near.turn;
-        if let Some(a) = self.near.asked[i].take() { let b = a.job.join().expect("row fetch thread panicked"); b.wait(); }
+        if let Some(a) = self.near.asked[i].take() { for b in &a.job.join().expect("row fetch thread panicked") { b.wait(); } }
         let (m, to, flat) = (self.m.clone(), self.near.big[i], ids.to_vec());
-        let job = std::thread::spawn(move || m.rows.fetch(&flat, Some(to as *mut u8)));
+        let job = std::thread::spawn(move || std::array::from_fn(|module| {
+            let own: Vec<u32> = flat.chunks_exact(ROWS_PER_TOKEN).flat_map(|t| &t[module * ENGRAM_COLS..(module + 1) * ENGRAM_COLS]).copied().collect();
+            m.rows.fetch(&own, Some((to + module * n * ENGRAM_COLS * m.rows.row()) as *mut u8))
+        }));
         self.near.asked[i] = Some(Asked { pos, n, job });
         self.near.was = toks.to_vec();
     }
@@ -328,16 +335,27 @@ impl Engine {
         if self.near.asked[i].as_ref().is_some_and(|a| a.pos == pos && a.n >= toks.len()) && self.near.was == toks { return; }
         self.near_ask_ids(pos, toks, ids);
     }
-    /// Waits for the rows of the prompt chunk `toks`, and asks for those of the next one (its tokens, row ids and valid flags).
-    fn near_ready(&mut self, pos: usize, toks: &[u32], next: Option<(Vec<u32>, Vec<u32>, Vec<[f32; ENGRAM_COLS]>)>) -> Ptr {
+    /// Takes over the rows of the prompt chunk `toks`, which may still be on their way, and asks for those of the next one (its tokens, row ids and
+    /// valid flags).
+    fn near_begin(&mut self, pos: usize, toks: &[u32], next: Option<(Vec<u32>, Vec<u32>, Vec<[f32; ENGRAM_COLS]>)>) {
         let i = self.near.turn;
-        if let Some(a) = self.near.asked[i].take() { let b = a.job.join().expect("row fetch thread panicked"); b.wait(); }
-        let at = self.near.big[i] as Ptr;
+        let a = self.near.asked[i].take().expect("rows asked for before the chunk");
+        assert_eq!(a.n, toks.len());
+        self.near.here = Some((a.job.join().expect("row fetch thread panicked"), self.near.big[i]));
         if let Some((toks_next, ids, valids)) = next {
             self.near_ask_ids(pos + toks.len(), &toks_next, &ids);
             self.near.pending = Some((toks_next, ids, valids));
         }
-        at
+    }
+    /// Waits for a module's rows of a chunk of `n` tokens and sends them to the card; where they are there.
+    fn near_module(&self, module: usize, n: usize) -> Ptr {
+        let (all, from) = self.near.here.as_ref().expect("the chunk's rows were asked for");
+        let bytes = n * ENGRAM_COLS * self.m.rows.row();
+        self.flush(); // the card goes on meanwhile
+        all[module].wait();
+        let to = self.sc.eng_rows + (module * bytes) as Ptr;
+        self.main.copy_h2d(to, (from + module * bytes) as *const u8, bytes);
+        to
     }
     /// The page-locked place for the inputs of the token pass that is being queued.
     fn inputs(&self) -> usize { self.near.ring + (self.step as usize % NEAR) * self.near.each }
@@ -1425,12 +1443,13 @@ impl Engine {
             let heads = model::head_count(b);
             let turns = if sparse { sc.turns_sparse } else { sc.turns_swa };
             if b == model::ENGRAM_LAYERS[0] {
-                if decode { self.near_pass(&nears, n); } else { let at = self.near_ready(pos0, toks, next_eng.take()); s.copy_h2d(sc.eng_rows, at as *const u8, n * near_bytes); }
+                if decode { self.near_pass(&nears, n); } else { self.near_begin(pos0, toks, next_eng.take()); }
             }
             if let Some(eng) = &blk.engram {
                 let mi = model::engram_index(b).unwrap();
-                let rows_ptr = sc.eng_rows + (mi * ENGRAM_COLS * row_bytes) as Ptr;
-                s.launch(k.d_engram_norm, (n as u32, 1), 256, &EngramNormArgs { rows: rows_ptr, norm: eng.lookup_norm, valid: sc.valid, y: sc.eng_norm, t: n as i32, row_stride: near_bytes as i32, row_bytes: row_bytes as i32, kind: engram_kind });
+                // a token pass has all modules of a token together, a chunk all tokens of a module
+                let (rows_ptr, row_stride) = if decode { (sc.eng_rows + (mi * ENGRAM_COLS * row_bytes) as Ptr, near_bytes) } else { (self.near_module(mi, n), ENGRAM_COLS * row_bytes) };
+                s.launch(k.d_engram_norm, (n as u32, 1), 256, &EngramNormArgs { rows: rows_ptr, norm: eng.lookup_norm, valid: sc.valid, y: sc.eng_norm, t: n as i32, row_stride: row_stride as i32, row_bytes: row_bytes as i32, kind: engram_kind });
                 proj(&eng.kv, sc.eng_norm, sc.eng_kv, eng.kv_b, eng.kv.k, eng.kv.n, n);
                 s.launch(k.d_engram_delta, (n as u32, 1), 256, &EngramDeltaArgs { st: sc.st, kv: sc.eng_kv, gate: eng.gate, pre_gamma: eng.pre_gamma, hc_scale: eng.hc_scale, valid: sc.valid, t: n as i32 });
                 self.stamp("engram");
