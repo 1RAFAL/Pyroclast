@@ -175,9 +175,15 @@ DEV void window_wide(const PAttnSwaArgs& a) {
     });
 }
 // Each group stays on one half of a WGP, whose part of the local memory is the nearer one: 20% faster here (an RX 7900 XTX), slower in the other
-// kernels. With up to 96 registers there is a group on both halves.
-#ifndef WIDE_KERNEL
-#define WIDE_KERNEL KERNEL WG(1024) __attribute__((target("cumode"), amdgpu_num_vgpr(96)))
+// kernels. With up to 96 registers there is a group on both halves. Chips with 1024 registers per SIMD instead of 1536 have too few for that: there a
+// group gets the whole WGP.
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1151__) || defined(__GFX12__)
+#define WIDE_MODE __attribute__((target("cumode"), amdgpu_num_vgpr(96)))
+#else
+#define WIDE_MODE __attribute__((amdgpu_num_vgpr(128)))
 #endif
-WIDE_KERNEL void p_attn_sparse_wide(PAttnSparseArgs a) { sparse_wide(a); }
-WIDE_KERNEL void p_attn_swa_wide(PAttnSwaArgs a) { window_wide(a); }
+#ifndef WIDE_KERNEL
+#define WIDE_KERNEL KERNEL WG(1024)
+#endif
+WIDE_KERNEL WIDE_MODE void p_attn_sparse_wide(PAttnSparseArgs a) { sparse_wide(a); }
+WIDE_KERNEL WIDE_MODE void p_attn_swa_wide(PAttnSwaArgs a) { window_wide(a); }
