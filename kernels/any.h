@@ -186,8 +186,14 @@ DEV constexpr int any_extra(int f) { return f == A_Q5K || f == A_Q50 || f == A_Q
 #else
 DEV constexpr int any_extra(int f) { return f == A_Q5K || f == A_Q50 ? 4 : f == A_Q6K ? 8 : f == A_Q80 ? 16 : 0; } // any_more as a constant
 #endif
+// Where the tight formats' codebooks are: in the card's memory, or a copy of them that a kernel has made in LDS.
+#ifdef TIGHT
+struct AnyBook { __attribute__((device, always_inline)) u32 operator()(u32 i) const { return GRID2[i]; } };
+#else
+struct AnyBook {};
+#endif
 // The first 16 bytes of block `at` of a matrix of n weights. Tight: four entries of the codebook, 2 bits per weight, and the signs.
-template <int F> DEV u32x4 any_low(const u8* w, i64 n, i64 at) {
+template <int F, class Book = AnyBook> DEV u32x4 any_low(const u8* w, i64 n, i64 at, Book book = {}) {
 #ifdef TIGHT
     if constexpr (any_tight(F)) {
         const u32x2 v = ((const u32x2*)w)[at];
@@ -195,7 +201,7 @@ template <int F> DEV u32x4 any_low(const u8* w, i64 n, i64 at) {
         constexpr u32 BOOK = F == A_IQ2XXS ? 0u : F == A_IQ2XS ? 256u : 768u; // as in grids::eight()
         u32 e[4];
 #pragma unroll
-        for (int l = 0; l < 4; ++l) e[l] = GRID2[BOOK + ((v.x >> l * 8 & 255u) | (high << (8 - 2 * l) & 0x300u))];
+        for (int l = 0; l < 4; ++l) e[l] = book(BOOK + ((v.x >> l * 8 & 255u) | (high << (8 - 2 * l) & 0x300u)));
         return {e[0] | e[1] << 16, e[2] | e[3] << 16, v.y, 0};
     } else
 #endif
@@ -379,10 +385,10 @@ template <int F, int R0, int C> DEV void any_add(const u32x4 (&v)[4], const u32x
         acc[r] += any_sum<F>(d, xs, any_ks<F>(sc[r], sup[r]));
     }
 }
-template <int FA, int FB, int K, int NW, i64 N, int ROWS, bool TWO> DEV void tile_rows(const u8* a, const u8* b, const f32* x, int r0, int first, f32 (&part)[NW][64]) {
+template <int FA, int FB, int K, int NW, i64 N, int ROWS, bool TWO, class Book> DEV void tile_rows(const u8* a, const u8* b, const f32* x, int r0, int first, f32 (&part)[NW][64], int l, int wave, Book book) {
     constexpr int STEPS = K / 64 / NW, PER = TWO ? ROWS / 2 : ROWS;
     static_assert(STEPS * 64 <= 256);
-    const int l = tid(), wave = l >> 5, sub = l & 1, row = (l & 31) >> 1;
+    const int sub = l & 1, row = (l & 31) >> 1;
     const int tile = (r0 >> 8) * 256 * K + (r0 & 255) * 64, high = (int)any_tile(N / K, r0);
     f16x2 sup[4]; f32 acc[4] = {0, 0, 0, 0};
 #pragma unroll
@@ -398,7 +404,7 @@ template <int FA, int FB, int K, int NW, i64 N, int ROWS, bool TWO> DEV void til
         u32x4 v[4], up[4]; u32 sc[4]; f32x4 xv[8];
 #pragma unroll
         for (int r = 0; r < ROWS; ++r)
-            if constexpr (any_tight(FA) || any_tight(FB)) v[r] = r < PER ? any_low<FA>(a, N, at + r % PER * 32) : any_low<FB>(b, N, at + r % PER * 32);
+            if constexpr (any_tight(FA) || any_tight(FB)) v[r] = r < PER ? any_low<FA>(a, N, at + r % PER * 32, book) : any_low<FB>(b, N, at + r % PER * 32, book);
             else v[r] = ((const u32x4*)(r < PER ? a : b))[at + r % PER * 32];
         any_more_of<FA, 0, PER, N>(a, at, up, sc);
         if constexpr (TWO) any_more_of<FB, PER, PER, N>(b, at, up, sc);
@@ -415,9 +421,9 @@ template <int FA, int FB, int K, int NW, i64 N, int ROWS, bool TWO> DEV void til
 }
 #ifdef ANY_WIDE
 // `tile_rows` for bf16.
-template <int K, int NW, int ROWS, bool TWO> DEV void tile_wide(const u8* a, const u8* b, i64 rows, const f32* x, int r0, int first, f32 (&part)[NW][64]) {
+template <int K, int NW, int ROWS, bool TWO> DEV void tile_wide(const u8* a, const u8* b, i64 rows, const f32* x, int r0, int first, f32 (&part)[NW][64], int l, int wave) {
     constexpr int STEPS = K / 64 / NW, PER = TWO ? ROWS / 2 : ROWS;
-    const int l = tid(), wave = l >> 5, sub = l & 1, row = (l & 31) >> 1;
+    const int sub = l & 1, row = (l & 31) >> 1;
     const int tile = (r0 >> 8) * 256 * K + (r0 & 255) * 64, high = any_tile(rows, r0);
     f32 acc[4] = {0, 0, 0, 0};
 #pragma unroll 1
@@ -442,22 +448,26 @@ template <int K, int NW, int ROWS, bool TWO> DEV void tile_wide(const u8* a, con
 // Gate and up of one format are read side by side, and so are the pairs below, which are all that a hundred files had. Any other pair:
 // one after the other, with the same results.
 #define ANY_PAIRS(M) M(A_Q6K, A_Q80) M(A_Q4K, A_Q6K) M(A_Q5K, A_Q80) M(A_Q4K, A_Q5K) M(A_IQ4XS, A_Q5K)
-#define ANY_TWO(A, B) case A | B << 5: tile_rows<A, B, K, NW, N, 4, true>(a.w, b.w, x, r0, 0, part); break;
-// Then fin(sum) with the results sum(row).
-template <int K, int NW, i64 N, bool TWO, class Fin> DEV void tile_any(AnyM a, AnyM b, const f32* x, int r0, Fin fin) {
-    LDS f32 part[NW][64];
+#define ANY_TWO(A, B) case A | B << 5: tile_rows<A, B, K, NW, N, 4, true>(a.w, b.w, x, r0, 0, part, l, wave, book); break;
+// `l`: the thread's number, `wave`: which of the NW parts of the columns it calculates.
+template <int K, int NW, i64 N, bool TWO, class Book = AnyBook> DEV void tile_part(AnyM a, AnyM b, const f32* x, int r0, f32 (&part)[NW][64], int l, int wave, Book book = {}) {
 #ifdef ANY_WIDE
-    if (a.f == A_BF16) tile_wide<K, NW, 4, TWO>(a.w, b.w, N / K, x, r0, 0, part);
+    if (a.f == A_BF16) tile_wide<K, NW, 4, TWO>(a.w, b.w, N / K, x, r0, 0, part, l, wave);
     else
 #endif
-    if constexpr (!TWO) any_pick(a.f, [&](auto F) { tile_rows<decltype(F)::f, decltype(F)::f, K, NW, N, 4, false>(a.w, a.w, x, r0, 0, part); });
-    else if (a.f == b.f) any_pick(a.f, [&](auto F) { tile_rows<decltype(F)::f, decltype(F)::f, K, NW, N, 4, true>(a.w, b.w, x, r0, 0, part); });
+    if constexpr (!TWO) any_pick(a.f, [&](auto F) { tile_rows<decltype(F)::f, decltype(F)::f, K, NW, N, 4, false>(a.w, a.w, x, r0, 0, part, l, wave, book); });
+    else if (a.f == b.f) any_pick(a.f, [&](auto F) { tile_rows<decltype(F)::f, decltype(F)::f, K, NW, N, 4, true>(a.w, b.w, x, r0, 0, part, l, wave, book); });
     else switch (a.f | b.f << 5) {
         ANY_PAIRS(ANY_TWO)
         default:
 #pragma unroll 1
-            for (int i = 0; i < 2; ++i) any_pick(i ? b.f : a.f, [&](auto F) { tile_rows<decltype(F)::f, decltype(F)::f, K, NW, N, 2, false>(i ? b.w : a.w, 0, x, r0, i * 2, part); });
+            for (int i = 0; i < 2; ++i) any_pick(i ? b.f : a.f, [&](auto F) { tile_rows<decltype(F)::f, decltype(F)::f, K, NW, N, 2, false>(i ? b.w : a.w, 0, x, r0, i * 2, part, l, wave, book); });
     }
+}
+// The whole tile, by a group of NW waves. Then fin(sum) with the results sum(row).
+template <int K, int NW, i64 N, bool TWO, class Fin> DEV void tile_any(AnyM a, AnyM b, const f32* x, int r0, Fin fin) {
+    LDS f32 part[NW][64];
+    tile_part<K, NW, N, TWO>(a, b, x, r0, part, tid(), tid() >> 5);
     barrier();
     fin([&](int r) {
         f32 v = 0;

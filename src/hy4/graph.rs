@@ -90,7 +90,7 @@ kernels! {
     d_embed_any p_any p_any_glu d_head_any p_head_any
     p_absorb_q_any p_attn_swa_any p_attn_swa_long_any p_attn_sparse_any
     d_experts_shared1_any d_experts_shared2_any p_groups_s1_any p_groups_s2_any
-    d_front p_dfly_attn p_dfly_attn_any d_draft_embed d_dfly_fuse d_dfly_take d_dfly_conf
+    d_front d_front_b p_dfly_attn p_dfly_attn_any d_draft_embed d_dfly_fuse d_dfly_take d_dfly_conf
 }
 
 struct Batched;
@@ -126,6 +126,8 @@ struct Scratch {
     front: Ptr, meet: Ptr,
     /// Where d_front puts the experts that it brings, and how large they can be.
     haul: Ptr, largest: usize,
+    /// What each wave gave for a tile of an expert, then how many waves are done with each.
+    expert_sums: Ptr,
     /// Bytes of a token's rows of the word table.
     near: usize,
 }
@@ -202,7 +204,7 @@ impl Scratch {
             expert_mid, expert_out, part,
             snap, dl_h, dl_xn, dl_qr_raw, dl_qr, dl_qraw, dl_qcur, dl_kvraw, dl_kvchunk, dl_attn_lat, dl_gate, dl_attn_out, dl_mid, dl_ffn_out, dl_out, dl_fusion, dl_fused, dl_cnorm, dl_corr_mid, dl_corr_low, dl_delta, dl_embed, dl_ids, dl_prev_tok, dl_toks, dl_conf, n_hid, near: self.near,
             front: if init { get((BLOCKS + 1) * std::mem::size_of::<FrontLayer>()) } else { self.front }, meet: if init { get(CREW_RING * CREW_WORDS * 4) } else { self.meet },
-            haul: if init { get(HAULS * self.largest) } else { self.haul }, largest: self.largest,
+            haul: if init { get(HAULS * self.largest) } else { self.haul }, expert_sums: if init { get(EXPERT_SUMS + KX * XM / 32 * 2 * 4) } else { self.expert_sums }, largest: self.largest,
             ..Scratch::default()
         };
         if init {
@@ -1418,7 +1420,7 @@ impl Engine {
             if decode { self.hand_over(b); }
             let blk = &model.blocks[b];
             let sparse = model::is_sparse(b);
-            let mut todo = ATTENTION | if matches!(blk.ffn, Ffn::Moe(_)) { ROUTING } else { 0 } | if b > model::MOE_START { END } else { 0 };
+            let mut todo = ATTENTION | if matches!(blk.ffn, Ffn::Moe(_)) { ROUTING | if model::Model::is_any_kind(model.kinds[b - 1]) { EXPERTS_TOO } else { 0 } } else { 0 } | if b > model::MOE_START { END } else { 0 };
             if let (Some(t), true) = (&front, blk.engram.is_some() && todo & END != 0) { self.front(b, END, t, -1); todo &= !END; }
             let heads = model::head_count(b);
             let turns = if sparse { sc.turns_sparse } else { sc.turns_swa };
@@ -1608,14 +1610,15 @@ impl Engine {
                             proj(&moe.shared_down, sc.shared_mid, sc.shared_out, 0, M, H, n);
                             self.stamp("shared expert");
                         }
-                        if any {
+                        if any && front.is_some() {
+                        } else if any {
                             s.launch(k.d_experts_shared1_any, ((M / 32) as u32, (n * KX) as u32), 192, &ExpertsShared1Args { arena: self.arena, ram, hauled: sc.haul, route: sc.route, x: sc.latf, mid: sc.expert_mid, kind });
                             s.launch(k.d_experts_shared2_any, ((LATENT / 64) as u32, (n * KX) as u32), 192, &ExpertsShared2Args { arena: self.arena, ram, hauled: sc.haul, route: sc.route, mid: sc.expert_mid, y: sc.expert_out, kind });
                         } else {
                             s.launch(k.d_experts_shared1, ((M / 32) as u32, (n * KX) as u32), 192, &ExpertsShared1Args { arena: self.arena, ram, hauled: sc.haul, route: sc.route, x: sc.latf, mid: sc.expert_mid, kind });
                             s.launch(k.d_experts_shared2, ((LATENT / 64) as u32, (n * KX) as u32), 192, &ExpertsShared2Args { arena: self.arena, ram, hauled: sc.haul, route: sc.route, mid: sc.expert_mid, y: sc.expert_out, kind });
                         }
-                        self.stamp("experts in VRAM");
+                        if !any || front.is_none() { self.stamp("experts in VRAM"); }
                         let cpu = self.replies as Ptr + (mi * VT * XO * 4) as Ptr;
                         let flag = self.reply_flags as Ptr + (mi * 64) as Ptr;
                         if front.is_some() { continue; } // the next launch goes on from here
