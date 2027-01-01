@@ -902,11 +902,11 @@ fn attention(l: &mut Lab) {
     for pos in [0usize, 510, 511, 512] {
         let n = (pos + 1).min(SWA);
         let start = pos + 1 - n;
-        l.run("d_attn_swa", (HEADS_SWA, 1), 256, &AttnSwaArgs { q: pq, ring: pcache, sinks: psinks, vw: pv, vs: pv + v_total as Ptr, out: pout, work: pwork, pos: pos as i32, start: start as i32 });
+        l.run("d_attn_swa", (HEADS_SWA, 1), 1024, &AttnSwaArgs { q: pq, ring: pcache, sinks: psinks, vw: pv, vs: pv + v_total as Ptr, out: pout, work: pwork, pos: pos as i32, start: start as i32 });
         let got = l.get::<f32>(pout, HEADS_SWA * VAL_MLA);
         l.run("d_attn_swa_ref", (HEADS_SWA, 1), 256, &AttnSwaArgs { q: pq, ring: pcache, sinks: psinks, vw: pv, vs: pv + v_total as Ptr, out: pout2, work: pwork, pos: pos as i32, start: start as i32 });
         let old = l.get::<f32>(pout2, HEADS_SWA * VAL_MLA);
-        l.same_bits(&format!("d_attn_swa pos {pos} equals d_attn_swa_ref bit for bit"), &got, &old);
+        l.near(&format!("d_attn_swa pos {pos} against d_attn_swa_ref"), &got, &old.iter().map(|&x| x as f64).collect::<Vec<_>>(), 2e-6);
         let mut keys = Vec::with_capacity(n);
         let mut vals = Vec::with_capacity(n);
         for i in 0..n {
@@ -936,13 +936,13 @@ fn attention(l: &mut Lab) {
     let sv_total = HEADS_SPARSE * VAL_MLA * KVR;
     let psv = l.up(&sv_slot);
     let psout = l.room(HEADS_SPARSE * VAL_MLA * 4);
-    l.run("d_attn_sparse", (HEADS_SPARSE, 1), 256, &AttnSparseArgs { q: pqs, cache: psparse, cells: pcells, sinks: pssinks, vw: psv, vs: psv + sv_total as Ptr, out: psout, n_cells: TOP_K as i32 });
+    l.run("d_attn_sparse", (HEADS_SPARSE, 1), 1024, &AttnSparseArgs { q: pqs, cache: psparse, cells: pcells, sinks: pssinks, vw: psv, vs: psv + sv_total as Ptr, out: psout, n_cells: TOP_K as i32 });
     let got_s = l.get::<f32>(psout, HEADS_SPARSE * VAL_MLA);
     // sentinels between the selected cells
     let mut mixed = vec![u32::MAX; TOP_K];
     for (i, &c) in [5u32, 0, 7, 2].iter().enumerate() { mixed[i * 5 + (i % 3)] = c; }
     let pmixed = l.up(&mixed);
-    l.run("d_attn_sparse", (HEADS_SPARSE, 1), 256, &AttnSparseArgs { q: pqs, cache: psparse, cells: pmixed, sinks: pssinks, vw: psv, vs: psv + sv_total as Ptr, out: psout, n_cells: TOP_K as i32 });
+    l.run("d_attn_sparse", (HEADS_SPARSE, 1), 1024, &AttnSparseArgs { q: pqs, cache: psparse, cells: pmixed, sinks: pssinks, vw: psv, vs: psv + sv_total as Ptr, out: psout, n_cells: TOP_K as i32 });
     let got_m = l.get::<f32>(psout, HEADS_SPARSE * VAL_MLA);
     let (mut mkeys, mut mvals) = (Vec::new(), Vec::new());
     for &cell in mixed.iter().filter(|&&c| c != u32::MAX) {
@@ -959,7 +959,7 @@ fn attention(l: &mut Lab) {
         l.s.launch(l.m.get(name), (grid.0 as u32, grid.1 as u32), 256, args);
         l.s.sync();
         let t0 = std::time::Instant::now();
-        for _ in 0..300 { l.s.launch(l.m.get(name), (grid.0 as u32, grid.1 as u32), 256, args); }
+        for _ in 0..300 { l.s.launch(l.m.get(name), (grid.0 as u32, grid.1 as u32), if name == "d_attn_swa_ref" { 256 } else { 1024 }, args); }
         l.s.sync();
         let us = t0.elapsed().as_secs_f64() * 1e6 / 300.0;
         println!("  {name:20} {us:7.1} us per launch, {:5.0} GB/s of rows", bytes as f64 / us / 1000.0);
@@ -1931,10 +1931,10 @@ fn pace(l: &mut Lab) {
     let cells = l.up(&(0..TOP_K as u32).map(|c| c * 2).collect::<Vec<u32>>());
     let (q, sinks, vb) = (l.nums(HEADS_SPARSE * KEY_LEN, 1.0), l.nums(HEADS_SPARSE, 0.7), tiled_q8_make(l, HEADS_SPARSE, VAL_MLA, KVR));
     let (pq, psi, pv, po) = (l.up(&q), l.up(&sinks), l.up(&vb), l.room(HEADS_SPARSE * VAL_MLA * 4));
-    each(l, "d_attn_sparse", (HEADS_SPARSE as u32, 1), 256, &AttnSparseArgs { q: pq, cache, cells, sinks: psi, vw: pv, vs: pv + (HEADS_SPARSE * VAL_MLA * KVR) as Ptr, out: po, n_cells: TOP_K as i32 });
+    each(l, "d_attn_sparse", (HEADS_SPARSE as u32, 1), 1024, &AttnSparseArgs { q: pq, cache, cells, sinks: psi, vw: pv, vs: pv + (HEADS_SPARSE * VAL_MLA * KVR) as Ptr, out: po, n_cells: TOP_K as i32 });
     let (wq, wsi, wv) = (l.nums(HEADS_SWA * KEY_LEN, 1.0), l.nums(HEADS_SWA, 0.7), tiled_q8_make(l, HEADS_SWA, VAL_MLA, KVR));
     let (pwq, pws, pwv, pwo) = (l.up(&wq), l.up(&wsi), l.up(&wv), l.room(HEADS_SWA * VAL_MLA * 4));
-    each(l, "d_attn_swa", (HEADS_SWA as u32, 1), 256, &AttnSwaArgs { q: pwq, ring: cache, sinks: pws, vw: pwv, vs: pwv + (HEADS_SWA * VAL_MLA * KVR) as Ptr, out: pwo, work: 0, pos: 2000, start: 2001 - SWA as i32 });
+    each(l, "d_attn_swa", (HEADS_SWA as u32, 1), 1024, &AttnSwaArgs { q: pwq, ring: cache, sinks: pws, vw: pwv, vs: pwv + (HEADS_SWA * VAL_MLA * KVR) as Ptr, out: pwo, work: 0, pos: 2000, start: 2001 - SWA as i32 });
     // the largest matrix of a layer, 53 MB: 59 microseconds at the 900 GB/s that the memory of an RX 7900 XTX gives at best
     #[repr(C)] #[derive(Clone, Copy)] struct Q8 { w: Ptr, s: Ptr, x: Ptr, y: Ptr, k: i32, rows: i32, scale: f32, bias: Ptr }
     let big = q8_make(l, HEADS_SWA * VAL_MLA, H);
@@ -1988,7 +1988,7 @@ fn guessing(l: &mut Lab) {
     for (i, &c) in [5u32, 0, 7, 2, 6].iter().enumerate() { cells[i * 5 + i % 3] = c; } // 6 and 7 do not count
     let (q, sinks, vb) = (l.nums(T * HEADS_SPARSE * KEY_LEN, 1.0), l.nums(HEADS_SPARSE, 0.7), tiled_q8_make(l, HEADS_SPARSE, VAL_MLA, KVR));
     let (pq, ps, pv, pr, pc, po) = (l.up(&q), l.up(&sinks), l.up(&vb), l.up(&rows), l.up(&cells), l.room(T * HEADS_SPARSE * VAL_MLA * 4));
-    l.run("p_dfly_attn", (HEADS_SPARSE, T), 256, &DFlyAttnArgs { q: pq, cache: pr, cells: pc, sinks: ps, vw: pv, vs: pv + (HEADS_SPARSE * VAL_MLA * KVR) as Ptr, out: po, n_hist: TOP_K as i32, pos: pos as i32, t: T as i32, vfmt: 0 });
+    l.run("p_dfly_attn", (HEADS_SPARSE, T), 1024, &DFlyAttnArgs { q: pq, cache: pr, cells: pc, sinks: ps, vw: pv, vs: pv + (HEADS_SPARSE * VAL_MLA * KVR) as Ptr, out: po, n_hist: TOP_K as i32, pos: pos as i32, t: T as i32, vfmt: 0 });
     let got = l.get::<f32>(po, T * HEADS_SPARSE * VAL_MLA);
     let want: Vec<f64> = (0..T).flat_map(|t| {
         let keys: Vec<Vec<f64>> = cells.iter().map(|&c| c as usize).filter(|&c| c < pos).chain(pos..=pos + t).map(|c| rows[c * KEY_LEN..(c + 1) * KEY_LEN].iter().map(|&b| f16_to_f32(b) as f64).collect()).collect();

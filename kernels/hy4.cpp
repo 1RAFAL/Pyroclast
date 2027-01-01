@@ -1965,98 +1965,111 @@ KERNEL WG(256) void d_attn_swa_ref(AttnSwaArgs a) {
     }
 }
 
-// One head of latent attention: `lat` becomes the mean of the values of n rows of the cache, weighted by how well their keys fit the query `ql`,
-// with a sink. cell(i) names the row, or NO_CELL. All memory that a step needs is asked for at once: a loop that waits for every row takes
-// several times as long. The sums run over the rows in their order, so the bits do not depend on how many are asked for together.
+// One head of latent attention in a workgroup of 1024 threads: `lat` becomes the mean of the values of n rows of the cache, weighted by how well
+// their keys fit the query `qh`, with a sink; then come the head's rows of attn_v_b. cell(i) names the row, or NO_CELL. Nearly all the time goes
+// by with waiting for memory, so 32 waves ask for different rows, a thread takes eight numbers of a row at once, and many rows are under way.
 constexpr u32 NO_CELL = 0xFFFFFFFFu;
-template <class C> DEV void mla_look(const f32* ql, f32* logits, f32* lat, f32* red, const u8* cache, int n, f32 sink, C cell) {
+constexpr int TEAM = 1024, WAVES = TEAM / 32, PARTIES = TEAM / (KVR / 8); // a party of 64 threads adds up every 16th row
+template <int CELLS> struct HeadLds { f32 logits[CELLS], part[PARTIES][KVR], lat[KVR], red[WAVES]; };
+template <int CELLS, class C> DEV void mla_head(HeadLds<CELLS>& s, const f32* qh, const u8* cache, int n, f32 sink, const u8* vw, const u8* vs, u32 vfmt, f32* out, C cell) {
     const int l = tid(), lane = l & 31, wave = l >> 5;
-    const auto row = [&](u32 c) { return (const f16*)kv_row(cache, c == NO_CELL ? 0 : c); };
-    constexpr int KEYS = 4, VALS = 8, STEPS = KEY_LEN / 32;
+    const auto row = [&](u32 c) { return kv_row(cache, c == NO_CELL ? 0 : c); };
+    constexpr int KEYS = 4, VALS = 8;
+    static_assert(KVR == 512 && KEY_LEN == KVR + 64);
+    f32 q[18];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) { q[j] = qh[lane * 8 + j]; q[8 + j] = qh[256 + lane * 8 + j]; }
+    q[16] = qh[KVR + lane * 2]; q[17] = qh[KVR + lane * 2 + 1];
 #pragma unroll 1
-    for (int i = wave; i < n; i += 8 * KEYS) {
+    for (int i = wave; i < n; i += WAVES * KEYS) {
         u32 at[KEYS];
-        f32 key[KEYS][STEPS];
-#pragma unroll
-        for (int j = 0; j < KEYS; ++j) at[j] = i + j * 8 < n ? cell(i + j * 8) : NO_CELL;
-#pragma unroll
-        for (int j = 0; j < KEYS; ++j)
-#pragma unroll
-            for (int k = 0; k < STEPS; ++k) key[j][k] = (f32)row(at[j])[lane + k * 32];
+        f16x8 k0[KEYS], k1[KEYS];
+        f16x2 k2[KEYS];
 #pragma unroll
         for (int j = 0; j < KEYS; ++j) {
-            f32 acc = 0;
+            at[j] = i + j * WAVES < n ? cell(i + j * WAVES) : NO_CELL;
+            const f16* r = row(at[j]);
+            k0[j] = ((const f16x8*)r)[lane]; k1[j] = ((const f16x8*)r)[32 + lane]; k2[j] = ((const f16x2*)(r + KVR))[lane];
+        }
 #pragma unroll
-            for (int k = 0; k < STEPS; ++k) acc = __builtin_fmaf(ql[lane + k * 32], key[j][k], acc);
+        for (int j = 0; j < KEYS; ++j) {
+            f32 acc = q[16] * (f32)k2[j].x + q[17] * (f32)k2[j].y;
+#pragma unroll
+            for (int c = 0; c < 8; ++c) acc = __builtin_fmaf(q[8 + c], (f32)k1[j][c], __builtin_fmaf(q[c], (f32)k0[j][c], acc));
             acc = lane_sum<32>(acc) * KQ_SCALE;
-            if (lane == 0 && i + j * 8 < n) logits[i + j * 8] = at[j] == NO_CELL ? -__builtin_inff() : acc;
+            if (lane == 0 && i + j * WAVES < n) s.logits[i + j * WAVES] = at[j] == NO_CELL ? -__builtin_inff() : acc;
         }
     }
     barrier();
     f32 mx = -__builtin_inff();
-    for (int i = l; i < n; i += 256) { const f32 v = logits[i]; if (v > mx) mx = v; }
-    mx = block_max(mx, red, lane, wave);
-    if (sink > mx) mx = sink;
-    f32 ss = 0;
-    for (int i = l; i < n; i += 256) { const f32 w = __ocml_exp_f32(logits[i] - mx); logits[i] = w; ss += w; }
-    ss = block_sum(ss, red, lane, wave) + __ocml_exp_f32(sink - mx);
+    for (int i = l; i < n; i += TEAM) { const f32 v = s.logits[i]; if (v > mx) mx = v; }
+    mx = warp_max(mx);
+    if (lane == 0) s.red[wave] = mx;
     barrier();
-    const f32 invz = 1.0f / ss;
-    f32 acc0 = 0, acc1 = 0;
+    mx = sink;
+#pragma unroll
+    for (int i = 0; i < WAVES; ++i) { const f32 v = s.red[i]; if (v > mx) mx = v; }
+    barrier();
+    f32 sum = 0;
+    for (int i = l; i < n; i += TEAM) { const f32 w = __ocml_exp_f32(s.logits[i] - mx); s.logits[i] = w; sum += w; }
+    sum = lane_sum<32>(sum);
+    if (lane == 0) s.red[wave] = sum;
+    barrier();
+    sum = __ocml_exp_f32(sink - mx);
+#pragma unroll
+    for (int i = 0; i < WAVES; ++i) sum += s.red[i];
+    const f32 inv = 1.0f / sum;
+    const int piece = l & 63, party = l >> 6;
+    f32 acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll 1
-    for (int i = 0; i < n; i += VALS) {
-        u32 at[VALS];
-        f32 r0[VALS], r1[VALS], w[VALS];
+    for (int i = party; i < n; i += PARTIES * VALS) {
+        f16x8 v[VALS];
+        f32 w[VALS];
 #pragma unroll
-        for (int j = 0; j < VALS; ++j) { const bool in = i + j < n; at[j] = in ? cell(i + j) : NO_CELL; w[j] = in ? logits[i + j] * invz : 0.0f; }
+        for (int j = 0; j < VALS; ++j) {
+            const int at = i + j * PARTIES;
+            const bool in = at < n;
+            w[j] = in ? s.logits[at] * inv : 0.0f; // 0 where there is no cell
+            v[j] = ((const f16x8*)row(in ? cell(at) : NO_CELL))[piece];
+        }
 #pragma unroll
-        for (int j = 0; j < VALS; ++j) { const f16* r = row(at[j]); r0[j] = (f32)r[l]; r1[j] = (f32)r[l + 256]; }
+        for (int j = 0; j < VALS; ++j)
 #pragma unroll
-        for (int j = 0; j < VALS; ++j) if (at[j] != NO_CELL) { acc0 = __builtin_fmaf(w[j], r0[j], acc0); acc1 = __builtin_fmaf(w[j], r1[j], acc1); }
+            for (int c = 0; c < 8; ++c) acc[c] = __builtin_fmaf(w[j], (f32)v[j][c], acc[c]);
     }
-    lat[l] = acc0;
-    lat[l + 256] = acc1;
+#pragma unroll
+    for (int c = 0; c < 8; ++c) s.part[party][piece * 8 + c] = acc[c];
     barrier();
+    if (l < KVR) {
+        f32 v = 0;
+#pragma unroll
+        for (int i = 0; i < PARTIES; ++i) v += s.part[i][l];
+        s.lat[l] = v;
+    }
+    barrier();
+    for (int r = wave; r < VAL_MLA; r += WAVES) {
+        const f32 v = tiled_row_fmt(vw, vs, r, KVR, s.lat, lane, vfmt);
+        if (lane == 0) out[r] = v;
+    }
 }
-// Window attention: the last rows of the chat, one workgroup per head. The same bits as `d_attn_swa_ref`.
-KERNEL WG(256) void d_attn_swa(AttnSwaArgs a) {
-    LDS f32 ql[KEY_LEN];
-    LDS f32 logits[SWA_WINDOW];
-    LDS f32 lat[KVR];
-    LDS f32 red[8];
-    const int l = tid(), lane = l & 31, wave = l >> 5, head = gid();
-    const int n = a.pos - a.start + 1;
+// Window attention: the last rows of the chat.
+KERNEL WG(1024) void d_attn_swa(AttnSwaArgs a) {
+    LDS HeadLds<SWA_WINDOW> s;
+    const int head = gid(), n = a.pos - a.start + 1;
     if (head >= HEADS_SWA || n > SWA_WINDOW) return;
-    const f32* qh = a.q + (i64)head * KEY_LEN;
-    for (int i = l; i < KEY_LEN; i += 256) ql[i] = qh[i];
-    barrier();
-    mla_look(ql, logits, lat, red, a.ring, n, a.sinks[head], [&](int i) { return (u32)(a.start + i); });
-    const u8* vw = a.vw + (i64)head * VAL_MLA * KVR;
-    const u8* vs = a.vs + (i64)head * (VAL_MLA * KVR / 16);
-    for (int row = wave; row < VAL_MLA; row += 8) {
-        const f32 v = tiled_q8_row(vw, vs, row, KVR, lat, lane);
-        if (lane == 0) a.out[(i64)head * VAL_MLA + row] = v;
-    }
+    mla_head(s, a.q + (i64)head * KEY_LEN, a.ring, n, a.sinks[head], a.vw + (i64)head * VAL_MLA * KVR, a.vs + (i64)head * (VAL_MLA * KVR / 16), 0, a.out + (i64)head * VAL_MLA, [&](int i) { return (u32)(a.start + i); });
 }
 
 // Sparse attention: 32 heads, selected cells (u32; 0xFFFFFFFF skips), sparse f16 cache [ctx][576], sinks and attn_v_b.
 struct AttnSparseArgs { const f32* q; const u8* cache; const u32* cells; const f32* sinks; const u8* vw; const u8* vs; f32* out; i32 n_cells; };
-KERNEL WG(256) void d_attn_sparse(AttnSparseArgs a) {
-    LDS f32 ql[KEY_LEN];
-    LDS f32 logits[TOP_K_CELLS];
-    LDS f32 lat[KVR];
-    LDS f32 red[8];
-    const int l = tid(), lane = l & 31, wave = l >> 5, head = gid();
-    const f32* qh = a.q + (i64)head * KEY_LEN;
-    for (int i = l; i < KEY_LEN; i += 256) ql[i] = qh[i];
+KERNEL WG(1024) void d_attn_sparse(AttnSparseArgs a) {
+    LDS HeadLds<TOP_K_CELLS> s;
+    LDS u32 cells[TOP_K_CELLS];
+    const int head = gid();
+    if (head >= HEADS_SPARSE) return;
+    for (int i = tid(); i < a.n_cells; i += TEAM) cells[i] = a.cells[i];
     barrier();
-    mla_look(ql, logits, lat, red, a.cache, a.n_cells, a.sinks[head], [&](int i) { return a.cells[i]; });
-    const u8* vw = a.vw + (i64)head * VAL_MLA * KVR;
-    const u8* vs = a.vs + (i64)head * (VAL_MLA * KVR / 16);
-    for (int row = wave; row < VAL_MLA; row += 8) {
-        const f32 v = tiled_q8_row(vw, vs, row, KVR, lat, lane);
-        if (lane == 0) a.out[(i64)head * VAL_MLA + row] = v;
-    }
+    mla_head(s, a.q + (i64)head * KEY_LEN, a.cache, a.n_cells, a.sinks[head], a.vw + (i64)head * VAL_MLA * KVR, a.vs + (i64)head * (VAL_MLA * KVR / 16), 0, a.out + (i64)head * VAL_MLA, [&](int i) { return cells[i]; });
 }
 
 // ================================================================ pooled lightning indexer
@@ -3868,51 +3881,23 @@ KERNEL WG(128) void d_draft_embed(DraftEmbedArgs a) {
 // block's own rows, which lie at positions pos..pos+t in the same target cache.
 constexpr int DFLY_CELLS = TOP_K_CELLS + 16;
 struct DFlyAttnArgs { const f32* q; const u8* cache; const u32* cells; const f32* sinks; const u8* vw; const u8* vs; f32* out; i32 n_hist, pos, T; u32 vfmt; };
-KERNEL WG(256) void p_dfly_attn(DFlyAttnArgs a) {
-    LDS f32 ql[KEY_LEN];
-    LDS f32 logits[DFLY_CELLS];
-    LDS f32 lat[KVR];
-    LDS f32 red[8];
-    const int l = tid(), lane = l & 31, wave = l >> 5, head = gid(), t = gidy();
+DEV void dfly_attn(const DFlyAttnArgs& a, HeadLds<DFLY_CELLS>& s, u32* cells, const u8* vw, const u8* vs, u32 vfmt) {
+    const int head = gid(), t = gidy(), nh = a.n_hist < TOP_K_CELLS ? a.n_hist : TOP_K_CELLS, n = nh + t + 1;
     if (head >= HEADS_SPARSE || t >= a.T) return;
-    const f32* qh = a.q + ((i64)t * HEADS_SPARSE + head) * KEY_LEN;
-    for (int i = l; i < KEY_LEN; i += 256) ql[i] = qh[i];
+    for (int i = tid(); i < n; i += TEAM) { const u32 c = i < nh ? a.cells[i] : (u32)(a.pos + (i - nh)); cells[i] = i < nh && c >= (u32)a.pos ? NO_CELL : c; }
     barrier();
-    const int nh = a.n_hist < TOP_K_CELLS ? a.n_hist : TOP_K_CELLS;
-    mla_look(ql, logits, lat, red, a.cache, nh + t + 1, a.sinks[head], [&](int i) {
-        if (i >= nh) return (u32)(a.pos + (i - nh));
-        const u32 c = a.cells[i];
-        return c >= (u32)a.pos ? NO_CELL : c;
-    });
-    const u8* vw = a.vw + (i64)head * VAL_MLA * KVR;
-    const u8* vs = a.vs + (i64)head * (VAL_MLA * KVR / 16);
-    for (int row = wave; row < VAL_MLA; row += 8) {
-        const f32 v = tiled_row_fmt(vw, vs, row, KVR, lat, lane, 0);
-        if (lane == 0) a.out[((i64)t * HEADS_SPARSE + head) * VAL_MLA + row] = v;
-    }
+    mla_head(s, a.q + ((i64)t * HEADS_SPARSE + head) * KEY_LEN, a.cache, n, a.sinks[head], vw, vs, vfmt, a.out + ((i64)t * HEADS_SPARSE + head) * VAL_MLA, [&](int i) { return cells[i]; });
+}
+KERNEL WG(1024) void p_dfly_attn(DFlyAttnArgs a) {
+    LDS HeadLds<DFLY_CELLS> s;
+    LDS u32 cells[DFLY_CELLS];
+    dfly_attn(a, s, cells, a.vw + (i64)gid() * VAL_MLA * KVR, a.vs + (i64)gid() * (VAL_MLA * KVR / 16), 0);
 }
 // The same for raw BF16/F16 tiled attn_v_b.
-KERNEL WG(256) void p_dfly_attn_any(DFlyAttnArgs a) {
-    LDS f32 ql[KEY_LEN];
-    LDS f32 logits[DFLY_CELLS];
-    LDS f32 lat[KVR];
-    LDS f32 red[8];
-    const int l = tid(), lane = l & 31, wave = l >> 5, head = gid(), t = gidy();
-    if (head >= HEADS_SPARSE || t >= a.T) return;
-    const f32* qh = a.q + ((i64)t * HEADS_SPARSE + head) * KEY_LEN;
-    for (int i = l; i < KEY_LEN; i += 256) ql[i] = qh[i];
-    barrier();
-    const int nh = a.n_hist < TOP_K_CELLS ? a.n_hist : TOP_K_CELLS;
-    mla_look(ql, logits, lat, red, a.cache, nh + t + 1, a.sinks[head], [&](int i) {
-        if (i >= nh) return (u32)(a.pos + (i - nh));
-        const u32 c = a.cells[i];
-        return c >= (u32)a.pos ? NO_CELL : c;
-    });
-    const u8* vw = a.vw + (i64)head * VAL_MLA * KVR * tiled_bytes(a.vfmt);
-    for (int row = wave; row < VAL_MLA; row += 8) {
-        const f32 v = tiled_row_fmt(vw, 0, row, KVR, lat, lane, a.vfmt);
-        if (lane == 0) a.out[((i64)t * HEADS_SPARSE + head) * VAL_MLA + row] = v;
-    }
+KERNEL WG(1024) void p_dfly_attn_any(DFlyAttnArgs a) {
+    LDS HeadLds<DFLY_CELLS> s;
+    LDS u32 cells[DFLY_CELLS];
+    dfly_attn(a, s, cells, a.vw + (i64)gid() * VAL_MLA * KVR * tiled_bytes(a.vfmt), 0, a.vfmt);
 }
 // Adds gate*fused to slot 0 and gate1/gate2*fused to slots 1 and 2 of the draft block.
 struct DFlyFuseArgs { f32* h; const f32* fused; const f32* gate; const f32* gate1; const f32* gate2; i32 q; };

@@ -469,7 +469,7 @@ impl Engine {
         t("kv_store SWA", 30.0, 0, &|| s.launch(k.p_kv_store, (KEY_LEN.div_ceil(256) as u32, 1), 256, &PKvStoreArgs { src: sc.kv_chunk, dst: swa_base, pos0: at as i32, n: 1, slots: 0 }));
         t("kv_store sparse", 12.0, 0, &|| s.launch(k.p_kv_store, (KEY_LEN.div_ceil(256) as u32, 1), 256, &PKvStoreArgs { src: sc.kv_chunk, dst: spa_base, pos0: at as i32, n: 1, slots: 0 }));
         t("attention SWA", 30.0, sw.v_b.bytes(), &|| if sw.v_b.fmt == 0 {
-            s.launch(k.d_attn_swa, (HEADS_SWA as u32, 1), 256, &AttnSwaArgs { q: sc.qcur, ring: swa_base, sinks: sw.sinks, vw: sw.v_b.w, vs: sw.v_b.s, out: sc.attn_lat, work: sc.swa_work, pos: at as i32, start: (at + 1).saturating_sub(SWA) as i32 });
+            s.launch(k.d_attn_swa, (HEADS_SWA as u32, 1), 1024, &AttnSwaArgs { q: sc.qcur, ring: swa_base, sinks: sw.sinks, vw: sw.v_b.w, vs: sw.v_b.s, out: sc.attn_lat, work: sc.swa_work, pos: at as i32, start: (at + 1).saturating_sub(SWA) as i32 });
         } else {
             s.launch(k.p_attn_swa_any, ((HEADS_SWA / 2) as u32, 1), 256, &PAttnSwaAnyArgs { q: sc.qcur, ring: swa_base, fresh: sc.kv_chunk, sinks: sw.sinks, vw: sw.v_b.w, vs: sw.v_b.s, out: sc.attn_lat, work: sc.swa_work, starts: sc.chunk_start, pos0: at as i32, t: 1, vfmt: sw.v_b.fmt });
         });
@@ -485,7 +485,7 @@ impl Engine {
         t("idx score", 12.0, 0, &|| s.launch(k.d_indexer_score, ((max_sel as u32).div_ceil(8), 1), 256, &IdxScoreArgs { q: sc.idx_q, keys: pool_keys, w: sc.idx_w, mask: sc.pool_mask, out: sc.scores, n: max_sel as i32, pos0: at as i32, t: 1, stride: max_pool as i32 }));
         t("idx topk", 12.0, 0, &|| s.launch(k.d_indexer_topk, (1, 1), 256, &TopkArgs { scores: sc.scores, pools: sc.pool_cells, tail: sc.tail, out: sc.selected, n: max_sel as i32, pos0: at as i32, t: 1, stride: max_pool as i32 }));
         t("attention sparse", 12.0, att.v_b.bytes(), &|| if att.v_b.fmt == 0 {
-            s.launch(k.d_attn_sparse, (HEADS_SPARSE as u32, 1), 256, &AttnSparseArgs { q: sc.qcur, cache: spa_base, cells: sc.selected, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, n_cells: TOP_K as i32 });
+            s.launch(k.d_attn_sparse, (HEADS_SPARSE as u32, 1), 1024, &AttnSparseArgs { q: sc.qcur, cache: spa_base, cells: sc.selected, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, n_cells: TOP_K as i32 });
         } else {
             s.launch(k.p_attn_sparse_any, (HEADS_SPARSE as u32, 1), 256, &PAttnSparseAnyArgs { q: sc.qcur, cache: spa_base, cells: sc.selected, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, n_cells: TOP_K as i32, t: 1, vfmt: att.v_b.fmt });
         });
@@ -814,8 +814,8 @@ impl Engine {
             let total = (q * KEY_LEN) as u32;
             s.launch(k.p_kv_store, (total.div_ceil(256), 1), 256, &PKvStoreArgs { src: sc.dl_kvchunk, dst: target_cache[i], pos0: pos as i32, n: q as i32, slots: 0 });
             let aa = DFlyAttnArgs { q: sc.dl_qcur, cache: target_cache[i], cells: target_hist[i], sinks: ly.sinks, vw: ly.v_b.w, vs: ly.v_b.s, out: sc.dl_attn_lat, n_hist: TOP_K as i32, pos: pos as i32, t: q as i32, vfmt: ly.v_b.fmt };
-            if ly.v_b.fmt == 0 { s.launch(k.p_dfly_attn, (HEADS_SPARSE as u32, q as u32), 256, &aa); }
-            else { s.launch(k.p_dfly_attn_any, (HEADS_SPARSE as u32, q as u32), 256, &aa); }
+            if ly.v_b.fmt == 0 { s.launch(k.p_dfly_attn, (HEADS_SPARSE as u32, q as u32), 1024, &aa); }
+            else { s.launch(k.p_dfly_attn_any, (HEADS_SPARSE as u32, q as u32), 1024, &aa); }
             proj(&ly.gate, sc.dl_xn, sc.dl_gate, H, HEADS_SPARSE * VAL_MLA, q);
             let flat = q * HEADS_SPARSE * VAL_MLA;
             s.launch(k.d_gate_mul, (flat.div_ceil(256) as u32, 1), 256, &GateArgs { a: sc.dl_attn_lat, g: sc.dl_gate, n: flat as i32 });
@@ -1208,7 +1208,7 @@ impl Engine {
         let tail = [b0, (b0 + 1).min(p), (b0 + 2).min(p), (b0 + 3).min(p)];
         s.copy_h2d(sc.tail, tail.as_ptr() as _, 16);
         s.launch(k.d_indexer_topk, (1, 1), 256, &TopkArgs { scores: sc.scores, pools: sc.pool_cells, tail: sc.tail, out: sc.selected, n: max_sel as i32, pos0: pos as i32, t: 1, stride: max_pool as i32 });
-        s.launch(k.d_attn_sparse, (HEADS_SPARSE as u32, 1), 256, &AttnSparseArgs { q: sc.dl_qcur, cache: self.kv_base(BLOCKS), cells: sc.selected, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.dl_attn_lat, n_cells: TOP_K as i32 });
+        s.launch(k.d_attn_sparse, (HEADS_SPARSE as u32, 1), 1024, &AttnSparseArgs { q: sc.dl_qcur, cache: self.kv_base(BLOCKS), cells: sc.selected, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.dl_attn_lat, n_cells: TOP_K as i32 });
         proj(&att.gate, sc.dl_xn, sc.dl_gate, H, HEADS_SPARSE * VAL_MLA);
         s.launch(k.d_gate_mul, ((HEADS_SPARSE * VAL_MLA).div_ceil(256) as u32, 1), 256, &GateArgs { a: sc.dl_attn_lat, g: sc.dl_gate, n: (HEADS_SPARSE * VAL_MLA) as i32 });
         proj(&att.output, sc.dl_attn_lat, sc.dl_attn_out, HEADS_SPARSE * VAL_MLA, H);
@@ -1477,7 +1477,7 @@ impl Engine {
                         else if decode && sn == 1 {
                             s.launch(k.p_kv_store, (total.div_ceil(256), 1), 256, &PKvStoreArgs { src: sc.kv_chunk, dst: base, pos0: spos as i32, n: sn as i32, slots: 0 });
                             stored = true;
-                            s.launch(k.d_attn_swa, (HEADS_SWA as u32, 1), 256, &AttnSwaArgs { q: sc.qcur, ring: base, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, work: sc.swa_work, pos: spos as i32, start: starts[t0] });
+                            s.launch(k.d_attn_swa, (HEADS_SWA as u32, 1), 1024, &AttnSwaArgs { q: sc.qcur, ring: base, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, work: sc.swa_work, pos: spos as i32, start: starts[t0] });
                         } else {
                             s.launch(k.p_attn_swa_wmma, ((HEADS_SWA / 8) as u32, sn as u32), 256, &args);
                             s.launch(k.p_attn_v_wmma, (HEADS_SWA as u32, sn.div_ceil(128) as u32), 256, &VProjArgs { lat: sc.qcur, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, heads: HEADS_SWA as i32, t: sn as i32 });
@@ -1527,7 +1527,7 @@ impl Engine {
                     s.launch(k.p_kv_store, (total.div_ceil(256), 1), 256, &PKvStoreArgs { src: sc.kv_chunk, dst: sbase, pos0: spos as i32, n: sn as i32, slots: 0 });
                     if att.v_b.fmt == 0 {
                         if decode && sn == 1 {
-                            s.launch(k.d_attn_sparse, (HEADS_SPARSE as u32, 1), 256, &AttnSparseArgs { q: sc.qcur, cache: sbase, cells, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, n_cells: TOP_K as i32 });
+                            s.launch(k.d_attn_sparse, (HEADS_SPARSE as u32, 1), 1024, &AttnSparseArgs { q: sc.qcur, cache: sbase, cells, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, n_cells: TOP_K as i32 });
                         } else {
                             let args = PAttnSparseArgs { q: sc.qcur, cache: sbase, cells, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, n_cells: TOP_K as i32, pos0: spos as i32, t: sn as i32 };
                             s.launch(k.p_attn_sparse_wmma, ((HEADS_SPARSE / 4) as u32, sn as u32), 256, &args);
