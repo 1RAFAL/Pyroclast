@@ -7,6 +7,7 @@
 // The weights are exp(score - top), and `top` is only known at the end. So each portion uses the highest score so far, and when that rises, what
 // has been added up is scaled down to it.
 #pragma once
+#define CONSTANT __attribute__((address_space(4)))
 constexpr int GROUP = 1024, PORTION = 256;                      // threads; cells at a time: a tile of 16 cells x 16 heads for each of the 32 waves
 template <int HEADS> struct WideLds {
     f16 q[HEADS][KEY_LEN];
@@ -188,3 +189,36 @@ DEV void window_wide(const PAttnSwaArgs& a) {
 #endif
 WIDE_KERNEL WIDE_MODE void p_attn_sparse_wide(PAttnSparseArgs a) { sparse_wide(a); }
 WIDE_KERNEL WIDE_MODE void p_attn_swa_wide(PAttnSwaArgs a) { window_wide(a); }
+
+// How well the pools of four positions before token y fit it: for each of 16 heads the product of query and key, if it is above 0, times the head's
+// weight. Pools x * 256 on, 32 per wave, one per lane: so no sums across lanes are needed, and a number of the query is the same for all of them and
+// comes through the scalar cache, once for the whole group.
+DEV void index_wide(const IdxScoreArgs& a) {
+    const int l = tid(), lane = l & 31, t = gidy(), p0 = gid() * 256 + (int)__builtin_amdgcn_readfirstlane(l >> 5) * 32, p = p0 + lane;
+    if (t >= a.T) return;
+    const int most = (a.pos0 + t) / KPOOL, n = a.n < most ? a.n : most;
+    if (p0 >= n) return;
+    const CONSTANT f32* q = (const CONSTANT f32*)(u64)(a.q + (i64)t * INDEXER_HEADS * INDEXER_KEY);
+    const CONSTANT f32* w = (const CONSTANT f32*)(u64)(a.w + (i64)t * INDEXER_HEADS);
+    const f32* key = pool_key(a.keys, p0) + lane * INDEXER_KEY;
+    f32x4 d[INDEXER_HEADS] = {};                                 // four sums each, which rounds less than one
+    constexpr int SOME = 16;
+#pragma unroll 1
+    for (int i = 0; i < INDEXER_KEY; i += SOME) {
+        f32x4 k[SOME / 4];
+#pragma unroll
+        for (int c = 0; c < SOME / 4; ++c) k[c] = ((const f32x4*)(key + i))[c];
+#pragma unroll
+        for (int h = 0; h < INDEXER_HEADS; ++h)
+#pragma unroll
+            for (int c = 0; c < SOME; ++c) d[h][c & 3] = __builtin_fmaf(q[h * INDEXER_KEY + i + c], k[c >> 2][c & 3], d[h][c & 3]);
+    }
+    f32 s = 0;
+#pragma unroll
+    for (int h = 0; h < INDEXER_HEADS; ++h) { const f32 v = (d[h].x + d[h].y) + (d[h].z + d[h].w); s += (v > 0.0f ? v : 0.0f) * w[h]; }
+    if (p < n) a.out[(i64)t * a.stride + p] = a.mask ? s + a.mask[p] : s;
+}
+#ifndef INDEX_KERNEL
+#define INDEX_KERNEL KERNEL WG(256)
+#endif
+INDEX_KERNEL void p_indexer_score(IdxScoreArgs a) { index_wide(a); }

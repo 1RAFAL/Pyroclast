@@ -74,7 +74,6 @@ struct FrontList { u32 n, pad; FrontArgs a[FRONT_MOST]; };
 
 // Settings and the layer's table do not change during a launch, so they come through the scalar cache. And they are read again in every step:
 // what the compiler loads only once it keeps, and then there are no registers left for the work.
-#define CONSTANT __attribute__((address_space(4)))
 template <class T> DEV const T& fresh(u64 at) { __asm__ volatile("" : "+s"(at)); return *(const T*)(const CONSTANT T*)at; }
 DEV const FrontLayer& layer_of(const FrontArgs& a) { return *(const FrontLayer*)(const CONSTANT FrontLayer*)(u64)a.f; }
 

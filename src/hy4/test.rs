@@ -1152,6 +1152,12 @@ fn indexer(l: &mut Lab) {
     let mut scored_ok = got_score[2].is_infinite() && got_score[2].is_sign_negative() && want_score[2].is_infinite() && want_score[2].is_sign_negative();
     scored_ok &= off(&got_fin, &want_fin) < 2e-5;
     l.told("d_indexer_score: lightning score and mask", scored_ok, format!("off by {:.1e}, masked pool {}", off(&got_fin, &want_fin), got_score[2]));
+    let pwide = l.room(np * 4);
+    l.run("p_indexer_score", (np.div_ceil(256), 1), 256, &IdxScoreArgs { q: pqi, keys: pki, w: pwi, mask: pmi, out: pwide, n: np as i32, pos0: (np * KPOOL) as i32, t: 1, stride: np as i32 });
+    let (wide, one) = (l.get::<f32>(pwide, np), l.get::<f32>(pscore, np));
+    let same = wide.iter().zip(&one).all(|(a, b)| a == b || (a - b).abs() <= 2e-5 * (1.0 + b.abs()));
+    l.told("p_indexer_score: 32 pools at once against one", same, format!("{np} pools"));
+    hip::free(pwide);
     for p in [pqr, pqb, piq, pproj, pwcur, pw, pqi, pki, pwi, pmi, pscore] { hip::free(p); }
 }
 

@@ -85,7 +85,7 @@ kernels! {
     d_rms_norm d_q8 p_q8 p_q8_wmma d_rope p_rope d_add d_ihc_pre d_ihc_post d_ihc_head d_sandwich p_sandwich
     d_q8_glu p_q8_glu p_q8_glu_up_wmma p_q8_glu_wmma d_routed_up d_routed_down d_f32_rows p_f32_rows p_f32_rows_wmma d_gate_mul
     d_absorb_q p_absorb_q p_absorb_q_wmma d_mla_kv d_attn_swa d_attn_swa_ref p_attn_swa p_attn_swa_wide p_attn_swa_long d_attn_sparse p_attn_sparse p_attn_sparse_wide p_attn_v_wmma
-    d_indexer_store p_indexer_store d_indexer_pool d_pool_norm d_indexer_weights p_indexer_weights d_indexer_score d_indexer_topk
+    d_indexer_store p_indexer_store d_indexer_pool d_pool_norm d_indexer_weights p_indexer_weights d_indexer_score p_indexer_score d_indexer_topk
     d_put3 d_put4 d_embed p_embed d_engram_norm d_engram_kv d_engram_delta d_head_bf16 p_head_bf16 p_kv_store
     d_route_shared d_route_share d_look d_experts_shared1 d_experts_shared2 d_merge_shared
     p_route_shared p_groups_s1 p_groups_s2 p_groups_s1_wmma p_groups_s1_any_wmma p_groups_s2_wmma p_groups_s2_any_wmma p_merge_shared
@@ -698,7 +698,7 @@ impl Engine {
         t("indexer pool", 12 * slices, &|| s.launch(k.d_indexer_pool, ((pool_add as u32).div_ceil(8), 1), 256, &IdxPoolArgs { cache: idx_base, cells: sc.pool_cells, ape: ix.comp_ape, out: sc.pool_raw, n: pool_add as i32 }));
         t("indexer pool norm", 12 * slices, &|| s.launch(k.d_pool_norm, ((pool_add as u32).div_ceil(8), 1), 256, &PoolNormArgs { x: sc.pool_raw, w: ix.comp_norm, y: self.pool_base(0), n: pool_add as i32 }));
         t("indexer pool rope", 12 * slices, &|| s.launch(k.d_rope, (pool_add as u32, 1), 32, &RopeArgs { x: self.pool_base(0), turns: turns_s, pos: sc.pool_pos, p0: 0, p1: 0, p2: 0, n: pool_add as i32, stride: INDEXER_KEY as i32, off: (INDEXER_KEY - ROT) as i32, mrope }));
-        t("indexer score", 12 * slices, &|| s.launch(k.d_indexer_score, ((max_sel as u32).div_ceil(8), sn as u32), 256, &IdxScoreArgs { q: sc.idx_q, keys: self.pool_base(0), w: sc.idx_w, mask: sc.pool_mask, out: sc.scores, n: max_sel as i32, pos0: at as i32, t: sn as i32, stride: max_pool as i32 }));
+        t("indexer score", 12 * slices, &|| s.launch(k.p_indexer_score, ((max_sel as u32).div_ceil(256), sn as u32), 256, &IdxScoreArgs { q: sc.idx_q, keys: self.pool_base(0), w: sc.idx_w, mask: sc.pool_mask, out: sc.scores, n: max_sel as i32, pos0: at as i32, t: sn as i32, stride: max_pool as i32 }));
         t("indexer topk", 12 * slices, &|| s.launch(k.d_indexer_topk, (1, sn as u32), 256, &TopkArgs { scores: sc.scores, pools: sc.pool_cells, tail: sc.tail, out: sc.selected, n: max_sel as i32, pos0: at as i32, t: sn as i32, stride: max_pool as i32 }));
         t("kv_store sparse", 12 * slices, &|| s.launch(k.p_kv_store, (((sn * KEY_LEN) as u32).div_ceil(256), 1), 256, &PKvStoreArgs { src: sc.kv_chunk, dst: spa_base, pos0: at as i32, n: sn as i32, slots: 0 }));
         t("attention sparse (QK + latent)", 12 * slices, &|| if att.v_b.fmt == 0 {
@@ -1566,7 +1566,7 @@ impl Engine {
                     };
                     self.fill_pools(sidx, ix, old, max_sel, mrope);
                     if max_sel > 0 {
-                        s.launch(k.d_indexer_score, ((max_sel as u32).div_ceil(8), sn as u32), 256, &IdxScoreArgs { q: sc.idx_q, keys: self.pool_base(sidx), w: sc.idx_w, mask: sc.pool_mask, out: sc.scores, n: max_sel as i32, pos0: spos as i32, t: sn as i32, stride: max_pool as i32 });
+                        s.launch(k.p_indexer_score, ((max_sel as u32).div_ceil(256), sn as u32), 256, &IdxScoreArgs { q: sc.idx_q, keys: self.pool_base(sidx), w: sc.idx_w, mask: sc.pool_mask, out: sc.scores, n: max_sel as i32, pos0: spos as i32, t: sn as i32, stride: max_pool as i32 });
                     }
                     s.launch(k.d_indexer_topk, (1, sn as u32), 256, &TopkArgs { scores: sc.scores, pools: sc.pool_cells, tail: sc.tail + (t0 * 4 * 4) as Ptr, out: cells, n: max_sel as i32, pos0: spos as i32, t: sn as i32, stride: max_pool as i32 });
                     let total = (sn * KEY_LEN) as u32;
