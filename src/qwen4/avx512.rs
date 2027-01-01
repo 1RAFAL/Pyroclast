@@ -5,6 +5,7 @@ use super::kq::{ask, by16, first_of, fours, is_tight, less, look, scales_of, Mat
 use super::nv::UE;
 use crate::gguf::{Q5_0, Q5_1, Q5_K, Q6_K, Q8_0};
 use std::arch::x86_64::*;
+#[path = "tight.rs"] pub mod tight;
 
 /// x / (1 + e^-z)
 #[inline]
@@ -210,7 +211,7 @@ pub unsafe fn k_gemm<const TY: u32, const KB: usize>(m: Matrix<TY>, x: &[*const 
     let mut piece = Piece([0.0; 16 * 64]);
     let pp = piece.0.as_mut_ptr();
     let mut s = Scales::new();
-    let (ext, mut picks) = (m.ext, Picks::new(TY));
+    let (ext, mut picks, fast) = (m.ext, Picks::new(TY), is_tight(TY) && tight::here());
     let all = m.n / (KB * 32);
     for q in (0..rows).step_by(16) {
         let step = tile(all, q) * 2;
@@ -219,9 +220,9 @@ pub unsafe fn k_gemm<const TY: u32, const KB: usize>(m: Matrix<TY>, x: &[*const 
             let at = place_in(all, q, c, KB);
             if c + 2 < KB { for l in 0..first_of(TY) / 2 { _mm_prefetch::<_MM_HINT_T0>(m.m.add((at + step) * first_of(TY) + l * 64) as _); } }
             scales_of(&m, q, c, KB, at, 16, &mut s);
-            if is_tight(TY) { picks.find::<TY>(m.m, m.n, at, 32); }
+            if fast { tight::numbers::<TY>(&m, at, 32, pp); } else if is_tight(TY) { picks.find::<TY>(m.m, m.n, at, 32); }
             for b in 0..32 {
-                let (lo, hi) = k_block::<TY>(&picks, b, m.m, ext, at + b);
+                let (lo, hi) = if fast { (_mm512_load_ps(pp.add(b * 32)), _mm512_load_ps(pp.add(b * 32 + 16))) } else { k_block::<TY>(&picks, b, m.m, ext, at + b) };
                 _mm512_store_ps(pp.add(b * 32), _mm512_fmsub_ps(lo, _mm512_set1_ps(s.a[b]), _mm512_set1_ps(s.la[b])));
                 _mm512_store_ps(pp.add(b * 32 + 16), _mm512_fmsub_ps(hi, _mm512_set1_ps(s.b[b]), _mm512_set1_ps(s.lb[b])));
             }

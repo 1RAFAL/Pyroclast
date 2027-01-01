@@ -536,7 +536,7 @@ pub unsafe fn put(from: u32, ty: u32, b: &[u8], to: [*mut u8; 4], sup: usize, at
     }
 }
 /// Where the codebook of a tight format begins in grids::eight(), or in grids::four().
-const fn book_at(ty: u32) -> usize { use crate::qwen4::grids::*; match ty { IQ2_XXS | IQ3_T => 0, IQ2_XS => XS_AT, IQ3_U => X3_AT, _ => S_AT } }
+pub const fn book_at(ty: u32) -> usize { use crate::qwen4::grids::*; match ty { IQ2_XXS | IQ3_T => 0, IQ2_XS => XS_AT, IQ3_U => X3_AT, _ => S_AT } }
 /// For the tight formats: their codebook as floats, without scale, sign and `part`, and which entries the blocks of a piece want. All of these
 /// are worked out at once: one by one they took half of the time.
 #[repr(align(64))] pub struct Picks { /// how many bytes from the beginning of the book each entry is
@@ -779,7 +779,7 @@ pub const AHEAD: usize = 2;
     if fours(TY) { for l in 0..4 { _mm_prefetch::<_MM_HINT_T0>(m.m.add(ext_of(TY, m.n) + at * 4 + l * 64) as _); } }
 }
 /// 32 rows from row `q` on, times x. `sums`: the sums of x over every 16 columns.
-pub unsafe fn rows32<const TY: u32, const KB: usize>(m: Matrix<TY>, q: usize, x: *const f32, sums: &[f32], out: &mut [f32; 32]) { if wide() { avx512::k_rows32::<TY, KB>(m, q, x, sums, out) } else { avx2::k_rows32::<TY, KB>(m, q, x, sums, out) } }
+pub unsafe fn rows32<const TY: u32, const KB: usize>(m: Matrix<TY>, q: usize, x: *const f32, sums: &[f32], out: &mut [f32; 32]) { if wide() { if is_tight(TY) && avx512::tight::here() { avx512::tight::rows32::<TY, KB>(m, q, x, out) } else { avx512::k_rows32::<TY, KB>(m, q, x, sums, out) } } else { avx2::k_rows32::<TY, KB>(m, q, x, sums, out) } }
 /// Y[t][r] = W[r] . X[t] for up to 32 tokens.
 pub unsafe fn gemm<const TY: u32, const KB: usize>(m: Matrix<TY>, x: &[*const f32], rows: usize, y: &[*mut f32]) { if wide() { avx512::k_gemm::<TY, KB>(m, x, rows, y) } else { avx2::k_gemm::<TY, KB>(m, x, rows, y) } }
 /// The sums of x over every 16 columns.
