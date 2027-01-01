@@ -45,7 +45,7 @@ const USAGE: &str = "Pyroclast - NemoChonk Nano 95B, Qwen4 35B-A3B, Muse Glimmer
   pyroclast serve [--port 8083,8082] [--park 8]                      OpenAI-compatible server (--park: GiB of RAM for conversations set aside)
                  [--slots 1]                                        chats at once; more requests than that wait in line
                   [--turns reading|even|writing]                     with --slots, who comes first while a long prompt is read
-                  [--keep-chats GIB]                                 long chats stay on the SSD, in the folder saved-chats, and outlast a restart
+                  [--keep-chats GIB] [--keep-idle SEC]               long chats stay on the SSD, in the folder saved-chats, and outlast a restart (idle default 10 s)
                   [--learn on|off]                                   with experts on the SSD: note which ones the chats use, for the next start
                   [--slot-save-path DIR]                             POST /slots/0?action=save|restore with {\"filename\":\"chat1.bin\"}
                   [--tailscale on|off]                               discover this machine's Tailscale Serve name (default off)
@@ -876,19 +876,34 @@ fn serve(a: &Args) -> Result<(), String> {
     std::panic::set_hook(Box::new(move |i| { old(i); if !std::thread::current().name().is_some_and(|n| n.starts_with("http")) { std::process::exit(3); } }));
     let turns = server::Turns::parse(a.str("turns").unwrap_or("reading"))?;
     let (keep, files) = (a.num("keep-chats", 0.0f64)?, a.str("slot-save-path").map(PathBuf::from));
+    let idle = keep_idle(a)?;
     match a.str("learn").unwrap_or("on") { "on" => habit::ON.store(true, std::sync::atomic::Ordering::Relaxed), "off" => {} x => return Err(format!("--learn {x}: it is on or off")) }
     let (mut e, tk) = load(a)?;
-    let x = server::Extras { turns, progress, files: files.is_some(), keeper: keep::Keeper::open(&mut *e, keep, files)? };
+    let x = server::Extras { turns, progress, files: files.is_some(), keeper: keep::Keeper::open(&mut *e, keep, files, idle)? };
     println!("listening on http://127.0.0.1:{}/v1", ports[0]);
     let eyes = eyes_file(a).filter(|f| match picture::usable(f, picture::Kind::for_model(tk.family), e.width()) { Ok(()) => true, Err(x) => { eprintln!("  no pictures: {x}"); false } });
     s.run(e, tk, eyes, x);
     Ok(())
 }
 
+fn keep_idle(a: &Args) -> Result<std::time::Duration, String> {
+    let secs: f64 = a.num("keep-idle", keep::IDLE.as_secs_f64())?;
+    std::time::Duration::try_from_secs_f64(secs).ok().filter(|d| !d.is_zero()).ok_or_else(|| "--keep-idle must be a number of seconds above 0".into())
+}
+
 fn progress_interval(a: &Args) -> Result<Option<std::time::Duration>, String> {
     let secs: f64 = a.num("progress", 0.0)?;
     if secs == 0.0 { return Ok(None); }
     std::time::Duration::try_from_secs_f64(secs).ok().filter(|d| !d.is_zero()).map(Some).ok_or_else(|| "--progress must be a number of seconds, or 0".into())
+}
+
+#[test]
+fn validate_keep_idle() {
+    let parse = |s: &str| keep_idle(&Args::parse(s.split_whitespace().map(str::to_owned))?);
+    assert_eq!(parse("").unwrap(), std::time::Duration::from_secs(10));
+    assert_eq!(parse("--keep-idle 2").unwrap(), std::time::Duration::from_secs(2));
+    assert_eq!(parse("--keep-idle 0.5").unwrap(), std::time::Duration::from_millis(500));
+    for v in ["0", "-1", "NaN", "inf", "1e300", "bad"] { assert!(parse(&format!("--keep-idle {v}")).is_err()); }
 }
 
 #[test]

@@ -254,6 +254,7 @@ For `pyroclast serve`, `chat` and the other commands. Most of them are also on t
 | `--card` | all there is | use no more graphics memory than a card with this many GiB has |
 | `--park` | 8 | GiB of RAM for keeping other chats ready (0 = off) |
 | `--keep-chats` | 0 (off) | GiB on the SSD for long chats, so that they need not be read again after a restart. [More](#chats-that-outlast-a-restart) |
+| `--keep-idle` | 10 | seconds without work before a chat is saved to the SSD, with `--keep-chats` |
 | `--slot-save-path` | off | a folder for chats that a program saves and restores by request. [More](#chats-that-outlast-a-restart) |
 | `--ram` | what is free | GiB of RAM Pyroclast may use. If the experts do not fit, some are kept in graphics memory only, and the rarest on the SSD |
 | `--learn` | on | only with experts on the SSD: `serve` counts which experts your chats use, and the next start has those in memory first. The first answer after a start came 1 to 15% faster. The folder `expert-use` beside the program holds these counts and no words; delete it to start afresh. `off`: neither counts nor looks |
@@ -346,7 +347,7 @@ questions on different topics:
 
 Pyroclast remembers what it has read of a chat only while it runs. After a restart a long chat has to be read again, which can take a minute. Two ways around that:
 
-- **By itself:** choose **Chats kept on the SSD** in the settings, or start with `--keep-chats 32` for up to 32 GiB. Once Pyroclast has had nothing to do for ten seconds, it writes chats of more than 8,192 tokens to the
+- **By itself:** choose **Chats kept on the SSD** in the settings, or start with `--keep-chats 32` for up to 32 GiB. Once Pyroclast has had nothing to do for ten seconds (change this with `--keep-idle SEC`), it writes chats of more than 8,192 tokens to the
   folder `saved-chats`, and later those that have grown by an eighth. If a request goes on with one of them, it comes back, whichever program asks. When the room is used up, the chats that were not used for longest go.
 - **By request,** as with llama.cpp and Strata: start with `--slot-save-path FOLDER`, then
 

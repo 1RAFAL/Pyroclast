@@ -296,7 +296,7 @@ impl Server {
         loop {
             self.files(e, k, &[]);
             match self.jobs.recv_timeout(Duration::from_millis(100)) { Ok(j) => return Some(j), Err(RecvTimeoutError::Timeout) => {} Err(_) => return None }
-            if !more || since.elapsed() < crate::keep::IDLE { continue; }
+            if !more || since.elapsed() < k.idle_after() { continue; }
             let mut come = None;
             more = k.idle(e, &mut || { if come.is_none() { come = self.jobs.try_recv().ok(); } come.is_some() || !self.shared.asks.lock().unwrap().is_empty() });
             if come.is_some() { return come; }
