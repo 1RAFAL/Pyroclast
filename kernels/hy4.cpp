@@ -950,8 +950,12 @@ KERNEL WG(256) void d_merge_shared(MergeSharedArgs a) {
     const int i = gid() * 256 + tid(), t = gidy();
     const RouteS* r = (const RouteS*)(a.route + (i64)t * ROUTE);
     if (r->n_cold != 0 && a.flag) {
-        if (tid() == 0) while ((i32)(host_load(a.flag) - a.seq) < 0) __builtin_amdgcn_s_sleep(1);
+        // Each look takes about a microsecond over PCIe. If the processor does not answer within a second or so, the numbers become NaN, which
+        // ends the answer with an error: a card that waits for two seconds makes Windows restart its driver, which can take the PC down.
+        LDS bool late;
+        if (tid() == 0) { int looks = 0; while ((i32)(host_load(a.flag) - a.seq) < 0 && ++looks < 1 << 20) __builtin_amdgcn_s_sleep(1); late = looks >= 1 << 20; }
         barrier();
+        if (late) { if (i < LAT) a.y[(i64)t * LAT + i] = __builtin_nanf(""); return; }
     }
     if (i >= LAT) return;
     f32 acc = r->n_cold != 0 && a.cpu ? a.cpu[(i64)t * XI + i] : 0.0f;
@@ -1444,13 +1448,16 @@ DEV void tile_rows_multi(const u8* a, const u8* b, XAt xat, int r0, int first, f
 #pragma unroll
     for (int t = 0; t < TOK; ++t) { accbuf[t][0][l] = 0; accbuf[t][1][l] = 0; accbuf[t][2][l] = 0; accbuf[t][3][l] = 0; }
 #pragma unroll
-    for (int r = 0; r < ROWS; ++r) sup[r] = ((const f16x2*)((r < PER ? a : b) + N / 2 + N / 16))[(r0 + r % PER * 16 + row) * (K / 256) + (wave * STEPS * 64 >> 8)];
+    for (int r = 0; r < ROWS; ++r) {
+        const int s = (r0 + r % PER * 16 + row) * (K / 256) + (wave * STEPS * 64 >> 8);
+        sup[r] = r < PER ? any_two<FA>(a + any_sc_at<FA>(N) + N / 16, s) : any_two<FB>(b + any_sc_at<FB>(N) + N / 16, s);
+    }
 #pragma unroll 1
     for (int st = wave * STEPS; st < (wave + 1) * STEPS; ++st) {
         const int at = (tile + st * high * 64) / 32 + row * 2 + sub;
         u32x4 v[4], up[4]; u32 sc[4];
 #pragma unroll
-        for (int r = 0; r < ROWS; ++r) v[r] = ((const u32x4*)(r < PER ? a : b))[at + r % PER * 32];
+        for (int r = 0; r < ROWS; ++r) v[r] = r < PER ? any_low<FA>(a, N, at + r % PER * 32) : any_low<FB>(b, N, at + r % PER * 32);
         any_more_of<FA, 0, PER, N>(a, at, up, sc);
         if constexpr (TWO) any_more_of<FB, PER, PER, N>(b, at, up, sc);
 #pragma unroll 1

@@ -5,13 +5,13 @@
 // The format is looked up once, before a loop (`any_pick`), and the loop is compiled for each format, with the arithmetic of the kernels
 // that know only a few formats. Looked up for every block instead, the branches between the loads cost 5 to 14% of a writing step.
 #pragma once
-#if defined(NEXT) && defined(MORE)
-#define TIGHT                                              // Flash-Next's experts in IQ2_S lie as tight as in the file: A_IQ2T
+#if (defined(NEXT) && defined(MORE)) || defined(TIGHT_ALL)
+#define TIGHT                                              // Flash-Next's experts in IQ2_S lie as tight as in the file: A_IQ2T; with TIGHT_ALL (Hy4) those in IQ2_XXS and IQ2_XS too
 #include "grids.h"
 #endif
 
 // The formats by their numbers in GGUF files. Those from A_Q41 on are only for words and tables, or for the Qwen models (MORE).
-enum { A_Q40 = 2, A_Q50 = 6, A_Q80 = 8, A_Q2K = 10, A_Q3K = 11, A_Q4K = 12, A_Q5K = 13, A_Q6K = 14, A_IQ3S = 21, A_IQ4XS = 23, A_F16 = 1, A_Q41 = 3, A_Q51 = 7, A_IQ4NL = 20, A_BF16 = 30, A_IQ3XXS = 18, A_IQ2S = 22, A_IQ2T = 24 };
+enum { A_Q40 = 2, A_Q50 = 6, A_Q80 = 8, A_Q2K = 10, A_Q3K = 11, A_Q4K = 12, A_Q5K = 13, A_Q6K = 14, A_IQ3S = 21, A_IQ4XS = 23, A_F16 = 1, A_Q41 = 3, A_Q51 = 7, A_IQ4NL = 20, A_BF16 = 30, A_IQ3XXS = 18, A_IQ2S = 22, A_IQ2T = 24, A_IQ2XXS = 16, A_IQ2XS = 17 };
 // any_adds: formats with an f16 per 32 weights that is added; these lie where the others have two per 256. any_looks: 4 bits pick one of
 // 16 numbers, sizes and signs of an i-quant (LOOK in kq.rs).
 #ifdef MORE
@@ -23,7 +23,11 @@ DEV constexpr bool any_looks(int) { return false; }
 #endif
 // IQ2_T in src/qwen4/kq.rs: per 32 weights 8 bytes with the low bytes of four indices and the signs, then 2 bytes with the upper bits of the
 // indices and two scales, then an f16 per 256. Only experts have it, and what it gives is what A_IQ2S gives, to the last bit.
+#ifdef TIGHT_ALL
+DEV constexpr bool any_tight(int f) { return f == A_IQ2T || f == A_IQ2XXS || f == A_IQ2XS; }
+#else
 DEV constexpr bool any_tight(int f) { return f == A_IQ2T; }
+#endif
 template <int F> DEV constexpr i64 any_sc_at(i64 n) { return any_tight(F) ? n / 4 : n / 2; }
 // Without MORE some lines below are as they were before MORE: NemoChonk's kernels stay the same, instruction for instruction.
 #ifdef MORE
@@ -37,7 +41,7 @@ DEV int any_more(int f) { return f == A_Q5K || f == A_Q50 || (any_adds(f) && f =
 DEV int any_more(int f) { return f == A_Q5K || f == A_Q50 ? 4 : f == A_Q6K ? 8 : f == A_Q80 ? 16 : 0; } // bytes of upper bits per 32 weights
 #endif
 #ifdef TIGHT
-DEV i64 any_size(int f, i64 n) { return f == A_IQ2T ? n / 4 + n / 16 + n / 128 : f == A_F16 || f == A_BF16 ? n * 2 : n / 2 + n / 16 + any_third(f, n) + n / 32 * any_more(f); }
+DEV i64 any_size(int f, i64 n) { return any_tight(f) ? n / 4 + n / 16 + n / 128 : f == A_F16 || f == A_BF16 ? n * 2 : n / 2 + n / 16 + any_third(f, n) + n / 32 * any_more(f); }
 #elif defined(MORE)
 DEV i64 any_size(int f, i64 n) { return f == A_F16 || f == A_BF16 ? n * 2 : n / 2 + n / 16 + any_third(f, n) + n / 32 * any_more(f); }
 #else
@@ -157,6 +161,12 @@ template <bool WIDE = false, class Run> DEV void any_pick(int f, Run run) {
 #ifdef TIGHT
     if constexpr (!WIDE) { if (f == A_IQ2T) { run(AnyF<A_IQ2T>{}); return; } } // the others are no expert's
 #endif
+#ifdef TIGHT_ALL
+    if constexpr (!WIDE) {
+        if (f == A_IQ2XXS) { run(AnyF<A_IQ2XXS>{}); return; }
+        if (f == A_IQ2XS) { run(AnyF<A_IQ2XS>{}); return; }
+    }
+#endif
     switch (f) {
         ANY_ONE(A_Q40) ANY_ONE(A_Q50) ANY_ONE(A_Q80) ANY_ONE(A_Q2K) ANY_ONE(A_Q3K) ANY_ONE(A_Q5K) ANY_ONE(A_Q6K) ANY_ONE(A_IQ3S) ANY_ONE(A_IQ4XS)
 #ifdef MORE
@@ -182,9 +192,10 @@ template <int F> DEV u32x4 any_low(const u8* w, i64 n, i64 at) {
     if constexpr (any_tight(F)) {
         const u32x2 v = ((const u32x2*)w)[at];
         const u32 high = ((const u16*)(w + n / 4))[at];
+        constexpr u32 BOOK = F == A_IQ2XXS ? 0u : F == A_IQ2XS ? 256u : 768u; // as in grids::eight()
         u32 e[4];
 #pragma unroll
-        for (int l = 0; l < 4; ++l) e[l] = GRID2[768u + ((v.x >> l * 8 & 255u) | (high << (8 - 2 * l) & 0x300u))];
+        for (int l = 0; l < 4; ++l) e[l] = GRID2[BOOK + ((v.x >> l * 8 & 255u) | (high << (8 - 2 * l) & 0x300u))];
         return {e[0] | e[1] << 16, e[2] | e[3] << 16, v.y, 0};
     } else
 #endif
@@ -224,7 +235,7 @@ template <int F> DEV KScale any_ks(u32 sc, f16x2 d) {
     else if constexpr (any_adds(F)) { k.a0 = k.a1 = (f32)__builtin_bit_cast(f16, (u16)sc); k.c0 = k.c1 = -(f32)__builtin_bit_cast(f16, (u16)(sc >> 16)); }
     else if constexpr (F == A_IQ4NL) { k.a0 = k.a1 = (f32)__builtin_bit_cast(f16, (u16)sc); k.c0 = k.c1 = 128.0f * k.a0; }
     else if constexpr (F == A_IQ3XXS) { k.a0 = k.a1 = (f32)d.x * 0.25f * (f32)(sc & 255); k.c0 = k.c1 = 128.0f * k.a0; }
-    else if constexpr (F == A_IQ2S || F == A_IQ2T) { const f32 x = (f32)d.x * 0.125f; k.a0 = x * (f32)(sc & 255); k.a1 = x * (f32)(sc >> 8 & 255); k.c0 = 128.0f * k.a0; k.c1 = 128.0f * k.a1; }
+    else if constexpr (F == A_IQ2S || any_tight(F)) { const f32 x = (f32)d.x * 0.125f; k.a0 = x * (f32)(sc & 255); k.a1 = x * (f32)(sc >> 8 & 255); k.c0 = 128.0f * k.a0; k.c1 = 128.0f * k.a1; }
     else return kq_scale<F == A_Q40 ? 40 : F == A_IQ3S ? 3 : any_bits(F)>(sc, d);
     return k;
 }
@@ -232,7 +243,7 @@ template <int F> DEV KScale any_ks(u32 sc, f16x2 d) {
 // rounded on its own depends on how many tokens a kernel has, and a guessed token must get the bits it would get alone.
 template <int F> DEV f32 any_sum(const f32 (&d)[2], const f32 (&xs)[2], const KScale& k) {
     if constexpr (F == A_Q80) return (d[0] + d[1]) * k.a0;
-    else if constexpr (F == A_Q6K || F == A_Q3K || F == A_IQ2S || F == A_IQ2T) { constexpr f32 less = F == A_Q6K ? 32.0f : F == A_Q3K ? 4.0f : 128.0f; return __builtin_fmaf(__builtin_fmaf(-less, xs[0], d[0]), k.a0, __builtin_fmaf(-less, xs[1], d[1]) * k.a1); }
+    else if constexpr (F == A_Q6K || F == A_Q3K || F == A_IQ2S || any_tight(F)) { constexpr f32 less = F == A_Q6K ? 32.0f : F == A_Q3K ? 4.0f : 128.0f; return __builtin_fmaf(__builtin_fmaf(-less, xs[0], d[0]), k.a0, __builtin_fmaf(-less, xs[1], d[1]) * k.a1); }
     else if constexpr (F == A_Q2K) return __builtin_fmaf(d[0], k.a0, d[1] * k.a1) - __builtin_fmaf(xs[0], k.c0, xs[1] * k.c1);
     else return __builtin_fmaf(d[0] + d[1], k.a0, -((xs[0] + xs[1]) * k.c0));
 }

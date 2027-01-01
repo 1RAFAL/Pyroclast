@@ -2,7 +2,7 @@
 // at a time instead of sixteen, so the results are the same to the last bit: change both together.
 use super::experts::{place, place_in, tile, TILE};
 use super::iq;
-use super::kq::{books_for, by16, first_of, less, look, scales_of, tight_block, Matrix, Scales, IQ2_T, LOOK};
+use super::kq::{books_for, by16, first_of, is_tight, less, look, scales_of, tight_block, Matrix, Scales, LOOK};
 use super::nv::UE;
 use crate::cpu::sum16;
 use crate::gguf::{Q5_0, Q5_1, Q5_K, Q6_K, Q8_0};
@@ -135,7 +135,7 @@ pub unsafe fn sums(x: *const f32, out: &mut [f32]) { for (i, s) in out.iter_mut(
 #[inline]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn k_block<const TY: u32>(books: &[u64; 1024], low: *const u8, ext: *const u32, k: usize) -> [__m256; 4] {
-    if TY == IQ2_T {
+    if is_tight(TY) {
         let q = tight_block(books, low, ext as _, k);
         let (a, b) = (_mm256_castsi256_si128(q), _mm256_extracti128_si256::<1>(q));
         return [a, _mm_unpackhi_epi64(a, a), b, _mm_unpackhi_epi64(b, b)].map(|v| _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v)));

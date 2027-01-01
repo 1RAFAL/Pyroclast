@@ -1645,23 +1645,25 @@ fn prompt_parity(l: &mut Lab) {
 
 fn any_experts(l: &mut Lab) {
     println!("Format-agnostic experts");
-    use super::{any, maths};
-    use crate::gguf::{IQ4_XS, Q2_K, Q3_K, Q4_K};
-    for types in [[Q2_K, Q2_K, Q2_K], [Q2_K, Q2_K, Q3_K], [Q3_K, Q3_K, Q3_K], [Q3_K, Q3_K, IQ4_XS], [Q3_K, Q3_K, Q4_K], [Q3_K, Q3_K, Q2_K], [IQ4_XS, IQ4_XS, Q3_K], [IQ4_XS, IQ4_XS, IQ4_XS]] {
-        let kind = any::kind(types).unwrap();
+    use super::{any, iq, maths};
+    use crate::gguf::{IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_NL, IQ4_XS, Q2_K, Q3_K, Q4_K, Q8_0};
+    for types in [[Q2_K, Q2_K, Q2_K], [Q2_K, Q2_K, Q3_K], [Q3_K, Q3_K, Q3_K], [Q3_K, Q3_K, IQ4_XS], [Q3_K, Q3_K, Q4_K], [Q3_K, Q3_K, Q2_K], [IQ4_XS, IQ4_XS, Q3_K], [IQ4_XS, IQ4_XS, IQ4_XS],
+        [IQ2_S, IQ2_S, IQ3_S], [IQ2_XXS, IQ2_XXS, IQ2_S], [IQ2_S, IQ2_S, IQ3_XXS], [IQ2_XXS, IQ2_XXS, IQ3_XXS], [IQ2_XS, IQ2_XS, IQ2_XXS], [IQ2_XXS, IQ2_S, IQ2_XS], [IQ3_XXS, IQ3_XXS, IQ4_NL], [IQ2_XS, Q4_K, Q8_0]] {
+        let held = types.map(any::expert_own);
+        let kind = any::kind(held).unwrap();
         let mut slot = vec![0u8; any::used(kind)];
         for which in 0..3 {
             let ty = types[which];
             let nb = (LAT * XM) / 256;
             for i in 0..nb {
                 let mut raw: Vec<u8> = (0..kq::bytes(ty)).map(|_| l.next() as u8).collect();
-                for at in kq::halves_at(ty) {
+                for at in if iq::form(ty).is_some() { vec![0] } else { kq::halves_at(ty) } {
                     let h = f32_to_f16(0.0005 + (l.next() % 100) as f32 * 0.00002);
                     raw[at..at + 2].copy_from_slice(&h.to_le_bytes());
                 }
                 let pos = i * 256;
                 let to = any::parts_of(slot.as_mut_ptr(), kind, which);
-                unsafe { kq::store(ty, &kq::read(ty, &raw), to, pos / 256, |j| any::seat(which, pos + j * 32)) };
+                unsafe { kq::put(ty, held[which], &raw, to, pos / 256, |j| any::seat(which, pos + j * 32)) };
             }
         }
         let x = l.nums(LAT, 4.0);

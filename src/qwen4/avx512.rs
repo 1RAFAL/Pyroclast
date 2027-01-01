@@ -1,7 +1,7 @@
 // The experts' maths with AVX-512. avx2.rs does the same sums in the same order: change both together.
 use super::experts::{place, place_in, tile, TILE};
 use super::iq;
-use super::kq::{books_for, by16, first_of, less, look, scales_of, tight_block, Matrix, Scales, FOUR, IQ2_T};
+use super::kq::{books_for, by16, first_of, is_tight, less, look, scales_of, tight_block, Matrix, Scales, FOUR};
 use super::nv::UE;
 use crate::gguf::{Q5_0, Q5_1, Q5_K, Q6_K, Q8_0};
 use std::arch::x86_64::*;
@@ -122,7 +122,7 @@ pub unsafe fn sums(x: *const f32, out: &mut [f32]) { for (i, s) in out.iter_mut(
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 unsafe fn k_block<const TY: u32>(books: &[u64; 1024], low: *const u8, ext: *const u32, k: usize) -> (__m512, __m512) {
-    if TY == IQ2_T {
+    if is_tight(TY) {
         let q = tight_block(books, low, ext as _, k);
         return (_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_castsi256_si128(q))), _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_extracti128_si256::<1>(q))));
     }

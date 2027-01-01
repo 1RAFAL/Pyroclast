@@ -25,14 +25,17 @@ pub const fn held(ty: u32) -> u32 { if ty == Q2_0 { Q4_0 } else { ty } }
 pub fn fits(ty: u32) -> bool { LIST.contains(&held(ty)) }
 /// The same for ALL.
 pub const fn own(ty: u32) -> u32 { match ty { IQ1_S | IQ1_M | IQ2_XXS | IQ2_XS => IQ2_S, _ => held(ty) } }
-/// What an expert's matrix is held in: Flash-Next's in IQ2_S as they are in the file, or they would take 1.8 times the RAM, VRAM and PCIe.
-pub const fn expert_own(ty: u32) -> u32 { if super::sizes::NEXT && ty == IQ2_S { IQ2_T } else { own(ty) } }
+/// What an expert's matrix is held in: Flash-Next's and Hy4's with 2 bits about as tight as in the file, or they would take 1.8 times the
+/// RAM, VRAM and PCIe.
+pub fn expert_own(ty: u32) -> u32 { if !super::sizes::TIGHT.contains(&ty) { own(ty) } else if ty == IQ2_S { IQ2_T } else { ty } }
+/// Whether this model's experts may be held in this tight format.
+fn tight_here(ty: u32) -> bool { super::sizes::TIGHT.contains(&if ty == IQ2_T { IQ2_S } else { ty }) }
 pub fn takes(ty: u32) -> bool { ALL.contains(&own(ty)) }
 /// Bytes of a matrix of n weights. Shared experts may have 16 bits per number too: then it lies as in the file.
 pub const fn size(ty: u32, n: usize) -> usize { if matches!(ty, F16 | BF16) { n * 2 } else { kq::size(ty, n) } }
 
 /// The number of an expert whose gate, up and down have these formats: their numbers in GGUF files, 5 bits each.
-pub fn kind(t: [u32; 3]) -> Option<usize> { (t.iter().all(|t| ALL.contains(t) || super::sizes::NEXT && *t == IQ2_T) && (WHOLE || short(t[2]))).then(|| (t[0] | t[1] << 5 | t[2] << 10) as usize) }
+pub fn kind(t: [u32; 3]) -> Option<usize> { (t.iter().all(|t| ALL.contains(t) && !kq::is_tight(*t) || kq::is_tight(*t) && tight_here(*t)) && (WHOLE || short(t[2]))).then(|| (t[0] | t[1] << 5 | t[2] << 10) as usize) }
 /// Its formats: gate, up, down.
 pub const fn types(kind: usize) -> [u32; 3] { [kind as u32 & 31, kind as u32 >> 5 & 31, kind as u32 >> 10] }
 /// Where one of its matrices begins: 0 gate, 1 up, 2 down.
@@ -56,7 +59,7 @@ pub fn ranges(kind: usize, which: usize, from: usize, rows: usize, f: impl Fn(us
     let (kb, all) = if which < 2 { (H / 32, M) } else { (M / 32, H) };
     let (bits, first) = (kq::upper(ty, N) * 32 / N, kq::first_of(ty));
     // where the two bytes per block and the f16 of every 256 weights are, and how many bytes of these
-    let (second, third, each) = if ty == IQ2_T { (kq::tight2_at(N), kq::tight3_at(N), 2) } else { (kq::sc_at(N), kq::sup_at(N), 4) };
+    let (second, third, each) = if kq::is_tight(ty) { (kq::tight2_at(N), kq::tight3_at(N), 2) } else { (kq::sc_at(N), kq::sup_at(N), 4) };
     for q in (from..from + rows).step_by(32) {
         for c in (0..kb).step_by(2) {
             let at = place_in(all, q, c, kb);
@@ -93,6 +96,7 @@ macro_rules! with { ($f:ident, $ty:expr, $kb:expr, $p:expr, $($a:expr),*) => { m
     IQ3_S => $f::<IQ3_S, { $kb }>(matrix($p), $($a),*), Q3_K => $f::<Q3_K, { $kb }>(matrix($p), $($a),*), Q2_K => $f::<Q2_K, { $kb }>(matrix($p), $($a),*),
     Q4_1 => $f::<Q4_1, { $kb }>(matrix($p), $($a),*), Q5_1 => $f::<Q5_1, { $kb }>(matrix($p), $($a),*), IQ4_NL => $f::<IQ4_NL, { $kb }>(matrix($p), $($a),*),
     IQ3_XXS => $f::<IQ3_XXS, { $kb }>(matrix($p), $($a),*), IQ2_S => $f::<IQ2_S, { $kb }>(matrix($p), $($a),*), IQ2_T => $f::<IQ2_T, { $kb }>(matrix($p), $($a),*),
+    IQ2_XXS => $f::<IQ2_XXS, { $kb }>(matrix($p), $($a),*), IQ2_XS => $f::<IQ2_XS, { $kb }>(matrix($p), $($a),*),
     _ => $f::<Q5_0, { $kb }>(matrix($p), $($a),*),
 } } }
 pub unsafe fn layer1(e: *const u8, kind: usize, x: *const f32, r0: usize, r1: usize, mid: *mut f32) {
@@ -128,7 +132,8 @@ pub fn some() -> Vec<usize> {
     let (n, last) = (ALL.len(), ALL.into_iter().filter(|&t| WHOLE || short(t)).collect::<Vec<_>>());
     let pairs = [(Q6_K, Q8_0), (Q4_K, Q6_K), (Q5_K, Q8_0), (Q4_K, Q5_K), (IQ4_XS, Q5_K)];
     (0..n).map(|i| [ALL[i], ALL[(i + 3) % n], last[(i + 7) % last.len()]]).chain(ALL.map(|t| [t, t, if WHOLE { Q6_K } else { Q5_1 }])).chain(pairs.map(|(g, u)| [g, u, Q8_0]))
-        .chain([[IQ2_T, IQ2_T, IQ4_NL], [IQ2_T, Q4_K, Q8_0], [Q6_K, IQ2_T, IQ4_NL]].into_iter().filter(|_| super::sizes::NEXT)).map(|t| kind(t).unwrap()).collect()
+        .chain([[IQ2_T, IQ2_T, IQ4_NL], [IQ2_T, Q4_K, Q8_0], [Q6_K, IQ2_T, IQ4_NL]].into_iter().filter(|_| super::sizes::NEXT))
+        .chain([[IQ2_XXS, IQ2_XXS, IQ2_T], [IQ2_T, IQ2_T, IQ3_XXS], [IQ2_XS, IQ2_XS, IQ2_XXS], [IQ2_XXS, IQ2_T, IQ2_XS], [IQ2_XXS, IQ2_XXS, IQ3_S]].into_iter().filter(|_| tight_here(IQ2_XXS))).map(|t| kind(t).unwrap()).collect()
 }
 
 #[cfg(test)]
@@ -139,7 +144,7 @@ mod tests {
             let Some(k) = kind([a, b, c]) else { assert!(!WHOLE && !short(c)); continue };
             assert!(types(k) == [a, b, c] && k < 1 << 16 && k >= kq::KINDS.len());
         } } }
-        assert_eq!(kind([Q4_K, Q4_K, crate::gguf::IQ2_XS]), None);
+        assert_eq!(kind([Q4_K, Q4_K, IQ2_XS]).is_some(), tight_here(IQ2_XS));
     }
     /// Never a byte outside of the matrix, and all of its bytes but those that a format leaves empty.
     #[test] fn ranges_stay_inside() {

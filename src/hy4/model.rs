@@ -219,7 +219,7 @@ fn mat_ok(ty: u32) -> bool { matches!(ty, gguf::BF16 | gguf::F16) || any::LIST.c
 /// A dense matrix format that can be stored in the shared `any.rs` layout (the fast Q8_0 layout is handled separately).
 fn any_mat_ok(ty: u32) -> bool { any::LIST.contains(&ty) }
 /// A routed-expert format the generic expert kernels accept.
-fn expert_ok(ty: u32) -> bool { any::LIST.contains(&ty) }
+fn expert_ok(ty: u32) -> bool { any::takes(ty) }
 /// The old fixed Hy4 expert table only knows Q4_K, Q5_K, Q6_K and IQ4_XS.
 fn legacy_kind(g: &Gguf, b: usize) -> Option<usize> {
     let n = |s: &str| format!("blk.{b}.{s}");
@@ -818,7 +818,7 @@ fn plan(l: &mut Loader, with_nextn: bool) -> Result<Plan, String> {
             let up_ty = l.g.tensor(&n("ffn_up_exps.weight"))?.ty;
             let down_ty = l.g.tensor(&down_name)?.ty;
             let kind: u16 = if expert_any {
-                let k = any::kind([gate_ty, up_ty, down_ty])
+                let k = any::kind([gate_ty, up_ty, down_ty].map(any::expert_own))
                     .ok_or_else(|| format!("{down_name}: routed expert types {gate_ty}/{up_ty}/{down_ty} are not supported"))?;
                 if !expert_ok(gate_ty) || !expert_ok(up_ty) || !expert_ok(down_ty) { return Err(format!("{down_name}: routed expert type is not supported")); }
                 k as u16
@@ -1089,9 +1089,8 @@ fn run(g: &Gguf, j: &Job, buf: &mut Aligned, stage: *mut u8, s: &Stream, store: 
                 for (i, x) in d.chunks_exact(t.bytes_of(256)).enumerate() {
                     let (e, pos) = (e0 + i * 256 / n, i * 256 % n);
                     let id = (b - MOE_START) * EXPERTS + e;
-                    let block = kq::read(ty, x);
                     let to = any::parts_of(store.load_to(id), k, *which);
-                    unsafe { kq::store(ty, &block, to, pos / 256, |j| any::seat(*which, pos + j * 32)) };
+                    unsafe { kq::put(t.ty, ty, x, to, pos / 256, |j| any::seat(*which, pos + j * 32)) };
                 }
             } else {
                 for (i, x) in d.chunks_exact(t.bytes_of(256)).enumerate() {
@@ -1376,7 +1375,7 @@ mod tests {
         assert!(Model::check(&g).is_err());
         // unsupported down type
         let mut g = valid();
-        g.tensors.get_mut("blk.1.ffn_down_exps.weight").unwrap().ty = gguf::IQ2_XXS;
+        g.tensors.get_mut("blk.1.ffn_down_exps.weight").unwrap().ty = gguf::F32;
         assert!(Model::check(&g).is_err());
         // missing nextn tensor
         let mut g = valid();
