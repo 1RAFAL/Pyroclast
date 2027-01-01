@@ -92,7 +92,7 @@ kernels! {
     d_embed_any p_any p_any_glu d_head_any p_head_any
     p_absorb_q_any p_attn_swa_any p_attn_swa_long_any p_attn_sparse_any
     d_experts_shared1_any d_experts_shared2_any p_groups_s1_any p_groups_s2_any
-    d_front d_front_b p_dfly_attn p_dfly_attn_any d_draft_embed d_dfly_fuse d_dfly_take d_dfly_conf
+    d_front d_front_2 d_front_4 p_dfly_attn p_dfly_attn_any d_draft_embed d_dfly_fuse d_dfly_take d_dfly_conf
 }
 
 struct Batched;
@@ -204,7 +204,7 @@ impl Scratch {
             expert_mid, expert_out, part,
             snap, dl_h, dl_xn, dl_qr_raw, dl_qr, dl_qraw, dl_qcur, dl_kvraw, dl_kvchunk, dl_attn_lat, dl_gate, dl_attn_out, dl_mid, dl_ffn_out, dl_out, dl_fusion, dl_fused, dl_cnorm, dl_corr_mid, dl_corr_low, dl_delta, dl_embed, dl_ids, dl_prev_tok, dl_toks, dl_conf, n_hid, near: self.near,
             front: if init { get((BLOCKS + 1) * std::mem::size_of::<FrontLayer>()) } else { self.front }, meet: if init { get(CREW_RING * CREW_WORDS * 4) } else { self.meet },
-            expert_sums: if init { get(EXPERT_SUMS + KX * XM / 32 * 2 * 4) } else { self.expert_sums },
+            expert_sums: if init { get(EXPERT_SUMS + MOST_TOKENS * KX * XM / 32 * 2 * 4) } else { self.expert_sums },
             ..Scratch::default()
         };
         if init {
@@ -1086,6 +1086,13 @@ impl Engine {
     fn idx_base(&self, i: usize) -> Ptr { self.kv_base(BLOCKS + 1) + (i * KV_POS * IDX_BYTES) as Ptr }
     fn pool_base(&self, i: usize) -> Ptr { self.idx_base(SPARSE_LAYERS + 1) + (i * POOL_POS * POOL_BYTES) as Ptr }
     /// Makes the pooled keys `from` to `to` - 1 of sparse layer number `i`, a block at a time.
+    /// Which pools of sparse layer `i` a pass of `n` tokens from `pos` on has to make: from one to before another. A pool with a row of its own, or with
+    /// one of a pass before whose guess was wrong, is made anew.
+    fn new_pools(&self, i: usize, pos: usize, n: usize) -> (usize, usize) {
+        let all = (pos + n - 1) / KPOOL;
+        let had = std::mem::replace(&mut self.chats[self.cur].own.pool_filled.borrow_mut()[i], all);
+        (had.min(pos / KPOOL), all)
+    }
     fn fill_pools(&self, i: usize, ix: &model::Indexer, from: usize, to: usize, mrope: i32) {
         let (k, s, sc) = (self.k, self.main, &self.sc);
         let mut at = from;
@@ -1343,10 +1350,13 @@ impl Engine {
         let starts = self.swa_starts(&pos_hist, &posv, pos0);
         self.update_pool_pos(&posv, pos0);
         let model = self.m.clone();
-        let front = (decode && n == 1 && pos0 + 1 - starts[0] as usize <= model::SWA && self.front_ready()).then(|| {
-            let b0 = pos0 / KPOOL * KPOOL;
-            let tail = [b0, b0 + 1, b0 + 2, b0 + 3].map(|c| c.min(pos0) as u32);
-            Front { pos: pos0, start: starts[0], place: posv[0], tail, mrope: (model.rope_sections || !self.pictures.is_empty()) as i32 }
+        let front = (decode && matches!(n, 1 | 2 | MOST_TOKENS) && starts.iter().enumerate().all(|(i, &from)| pos0 + i + 1 - from as usize <= model::SWA) && self.front_ready()).then(|| {
+            let mut t = Front { n, pos: pos0, mrope: (model.rope_sections || !self.pictures.is_empty()) as i32, ..Front::default() };
+            for i in 0..n {
+                let b0 = (pos0 + i) / KPOOL * KPOOL;
+                (t.start[i], t.place[i], t.tail[i]) = (starts[i], posv[i], [b0, b0 + 1, b0 + 2, b0 + 3].map(|c| c.min(pos0 + i) as u32));
+            }
+            t
         });
         let sc = self.sc;
         let (s, k) = (self.main, self.k);
@@ -1354,6 +1364,8 @@ impl Engine {
             if m.fmt == 0 {
                 if t == 1 {
                     s.launch(k.d_q8, (rows.div_ceil(8) as u32, 1), 256, &Q8Args { w: m.w, s: m.s, x, y, k: width as i32, rows: rows as i32, scale: 1.0, bias });
+                } else if t <= VT {
+                    s.launch(k.p_q8, (rows.div_ceil(32) as u32, t.div_ceil(8) as u32), 256, &P8Args { w: m.w, s: m.s, x, y, bias, k: width as i32, rows: rows as i32, t: t as i32, scale: 1.0 });
                 } else {
                     s.launch(k.p_q8_wmma, (t.div_ceil(128) as u32, rows.div_ceil(128) as u32), 128, &P8Args { w: m.w, s: m.s, x, y, bias, k: width as i32, rows: rows as i32, t: t as i32, scale: 1.0 });
                 }
@@ -1365,6 +1377,8 @@ impl Engine {
             if g.fmt == 0 && u.fmt == 0 {
                 if t == 1 {
                     s.launch(k.d_q8_glu, (rows.div_ceil(8) as u32, 1), 256, &Q8GluArgs { gw: g.w, gs: g.s, uw: u.w, us: u.s, x, mid, k: width as i32, rows: rows as i32 });
+                } else if t <= VT {
+                    s.launch(k.p_q8_glu, (rows.div_ceil(8) as u32, 1), 256, &P8GluArgs { gw: g.w, gs: g.s, uw: u.w, us: u.s, x, mid, k: width as i32, rows: rows as i32, t: t as i32 });
                 } else {
                     s.launch(k.p_q8_glu_wmma, (t.div_ceil(128) as u32, rows.div_ceil(128) as u32), 256, &P8GluArgs { gw: g.w, gs: g.s, uw: u.w, us: u.s, x, mid, k: width as i32, rows: rows as i32, t: t as i32 });
                 }
@@ -1439,7 +1453,7 @@ impl Engine {
             let blk = &model.blocks[b];
             let sparse = model::is_sparse(b);
             let mut todo = ATTENTION | if matches!(blk.ffn, Ffn::Moe(_)) { ROUTING | if model::Model::is_any_kind(model.kinds[b - 1]) { EXPERTS_TOO } else { 0 } } else { 0 } | if b > model::MOE_START { END } else { 0 };
-            if let (Some(t), true) = (&front, blk.engram.is_some() && todo & END != 0) { self.front(b, END, t, -1); self.front_go(); todo &= !END; }
+            if let (Some(t), true) = (&front, blk.engram.is_some() && todo & END != 0) { self.front(b, END, t, (0, 0)); self.front_go(n); todo &= !END; }
             let heads = model::head_count(b);
             let turns = if sparse { sc.turns_sparse } else { sc.turns_swa };
             if b == model::ENGRAM_LAYERS[0] {
@@ -1458,15 +1472,20 @@ impl Engine {
             let att = &blk.attn;
             let vdim = heads * VAL_MLA;
             if let Some(t) = &front {
-                let mut new_pool = -1;
+                let mut pools = (0, 0);
                 if let (true, Some(ix)) = (sparse, att.indexer.as_ref()) {
-                    let (i, all) = (sparse_index(b).unwrap(), pos0 / KPOOL);
-                    let had = std::mem::replace(&mut self.chats[self.cur].own.pool_filled.borrow_mut()[i], all);
-                    let had = if all < had { 0 } else { had };
-                    if all == had + 1 { new_pool = had as i32; } else { self.front_go(); self.fill_pools(i, ix, had, all, mrope); }
+                    let i = sparse_index(b).unwrap();
+                    let (from, to) = self.new_pools(i, pos0, n);
+                    pools = (from, to - from);
+                    if pools.1 > if n == 1 { 1 } else { 2 } {
+                        let whole = pos0 / KPOOL; // the rows of these are all there already
+                        self.front_go(n);
+                        self.fill_pools(i, ix, from, whole, mrope);
+                        pools = (whole, to - whole);
+                    }
                 }
-                self.front(b, todo, t, new_pool);
-                if todo & ROUTING == 0 { self.front_go(); }
+                self.front(b, todo, t, pools);
+                if todo & ROUTING == 0 { self.front_go(n); }
             }
             // The attention half runs in slices of ASLICE tokens; the buffers of that half are sized for one slice.
             let asl = if decode { n } else { n.min(ASLICE) };
@@ -1483,6 +1502,8 @@ impl Engine {
                     if m.fmt == 0 {
                         if decode && sn == 1 {
                             s.launch(k.d_q8, (rows.div_ceil(8) as u32, 1), 256, &Q8Args { w: m.w, s: m.s, x, y, k: width as i32, rows: rows as i32, scale: 1.0, bias });
+                        } else if sn <= VT {
+                            s.launch(k.p_q8, (rows.div_ceil(32) as u32, sn.div_ceil(8) as u32), 256, &P8Args { w: m.w, s: m.s, x, y, bias, k: width as i32, rows: rows as i32, t: sn as i32, scale: 1.0 });
                         } else {
                             s.launch(k.p_q8_wmma, (sn.div_ceil(128) as u32, rows.div_ceil(128) as u32), 128, &P8Args { w: m.w, s: m.s, x, y, bias, k: width as i32, rows: rows as i32, t: sn as i32, scale: 1.0 });
                         }
@@ -1502,6 +1523,8 @@ impl Engine {
                 if att.k_b.fmt == 0 {
                     if decode && sn == 1 {
                         s.launch(k.d_absorb_q, ((heads * (KVR / 8)) as u32, 1), 256, &AbsorbArgs { qraw: sc.qraw, qcur: sc.qcur, kw: att.k_b.w, ks: att.k_b.s, heads: heads as i32 });
+                    } else if sn <= VT {
+                        s.launch(k.p_absorb_q, ((heads * (KVR / 8)) as u32, sn.div_ceil(4) as u32), 256, &PAbsorbArgs { qraw: sc.qraw, qcur: sc.qcur, kw: att.k_b.w, ks: att.k_b.s, heads: heads as i32, t: sn as i32 });
                     } else {
                         s.launch(k.p_absorb_q_wmma, ((heads * (KVR / 256)) as u32, sn.div_ceil(128) as u32), 256, &PAbsorbArgs { qraw: sc.qraw, qcur: sc.qcur, kw: att.k_b.w, ks: att.k_b.s, heads: heads as i32, t: sn as i32 });
                     }
@@ -1557,13 +1580,7 @@ impl Engine {
                     let max_sel = (spos + sn - 1) / KPOOL;
                     let cells = if decode { sc.snap + (sidx * VT * TOP_K * 4) as Ptr } else { sc.selected }; // a guesser needs them after the pass
                     let max_pool = sc.ctx.div_ceil(KPOOL).max(1) + 1;
-                    let old = {
-                        let filled = &self.chats[self.cur].own.pool_filled;
-                        let mut filled = filled.borrow_mut();
-                        let old = if max_sel < filled[sidx] { 0 } else { filled[sidx] };
-                        filled[sidx] = max_sel;
-                        old
-                    };
+                    let (old, _) = self.new_pools(sidx, spos, sn);
                     self.fill_pools(sidx, ix, old, max_sel, mrope);
                     if max_sel > 0 {
                         s.launch(k.p_indexer_score, ((max_sel as u32).div_ceil(256), sn as u32), 256, &IdxScoreArgs { q: sc.idx_q, keys: self.pool_base(sidx), w: sc.idx_w, mask: sc.pool_mask, out: sc.scores, n: max_sel as i32, pos0: spos as i32, t: sn as i32, stride: max_pool as i32 });
@@ -1667,7 +1684,7 @@ impl Engine {
             self.stamp("ffn end");
             if decode && b > 0 && front.is_none() { self.foresee(b - 1, n, seq_of(self.step, b - 1)); self.stamp("look ahead"); }
         }
-        if let Some(t) = &front { self.front(BLOCKS, END, t, -1); self.front_go(); }
+        if let Some(t) = &front { self.front(BLOCKS, END, t, (0, 0)); self.front_go(n); }
         if decode {
             let hm = &model.head_hc;
             s.launch(k.d_ihc_head, (n as u32, 1), 256, &IhcHeadArgs { h: sc.st, f: hm.func, scale: hm.scale, base: hm.base, y: sc.cur_h, n: H as i32, t: n as i32 });

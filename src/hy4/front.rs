@@ -1,5 +1,5 @@
-// One launch for all that a layer does for one token besides its routed experts: see kernels/hy4crew.h, whose structures these are.
-// It is for passes of a single token with matrices in Q8_0; `eval_batch` does everything else step by step.
+// One launch for all that a layer does for one, two or four tokens: see kernels/hy4crew.h, whose structures these are.
+// It is for matrices in Q8_0; `eval_batch` does everything else step by step.
 
 const CREW_RING: usize = 64;
 /// Layers in one launch, as in hy4crew.h. The card does nothing else meanwhile, not even what the screen shows: about half a millisecond per layer.
@@ -9,10 +9,11 @@ const ROW_GLU: i32 = 2;
 const ROW_INDEX: i32 = 4;
 const ROW_COUNT: i32 = 8;
 const ROW_INPUT: i32 = 16;
-const CREW_WORDS: usize = 128;
-/// So many experts at most come over PCIe while a layer's matrices are read.
+const CREW_WORDS: usize = 256;
+/// Tokens that a pass may have to go this way, at most.
+const MOST_TOKENS: usize = 4;
 /// Bytes for what the waves give for the parts of the experts' tiles: of 32 rows, for two matrices and 12 parts of the columns.
-const EXPERT_SUMS: usize = KX * XM / 32 * 2 * 12 * 32 * 4;
+const EXPERT_SUMS: usize = MOST_TOKENS * KX * XM / 32 * 2 * 12 * 32 * 4;
 #[repr(C)] #[derive(Clone, Copy, Default)] struct RowJob { w: Ptr, s: Ptr, w2: Ptr, s2: Ptr, x: Ptr, y: Ptr, add: Ptr, scale: f32, k: i32, rows: i32, kind: i32, each: i32, segs: i32, portions: i32, cols: i32 }
 impl RowJob {
     /// How the matrix is dealt out: `each` rows at a time, and of these one of `segs` parts of the columns. Small portions, so that all waves
@@ -44,13 +45,13 @@ struct FrontLayer {
 struct FrontArgs {
     f: Ptr, meet: Ptr, clock: Ptr, kv: Ptr, idx: Ptr, pool: Ptr, cpu: Ptr, flag: Ptr, mail: Ptr, hint: Ptr,
     turn: u32, todo: u32, seq: u32, before: u32,
-    pos: i32, start: i32, p: [i32; 3], mrope: i32, new_pool: i32,
-    tail: [u32; 4], cpu_us: f32, gpu_us: f32, begin_us: f32,
+    pos: i32, start: [i32; MOST_TOKENS], p: [[i32; 3]; MOST_TOKENS], mrope: i32, new_pool: i32, new_pools: i32, stride: i32,
+    tail: [[u32; 4]; MOST_TOKENS], cpu_us: f32, gpu_us: f32, begin_us: f32,
     arena: Ptr, ram: Ptr, lost: Ptr,
 }
 /// The layers of a launch.
 #[repr(C)] #[derive(Clone, Copy)] struct FrontList { n: u32, pad: u32, a: [FrontArgs; FRONT_MOST] }
-const _: () = assert!(std::mem::size_of::<RowJob>() == 88 && std::mem::size_of::<FrontLayer>() == 1912 && std::mem::size_of::<FrontArgs>() == 176 && VT >= 7); // as in hy4crew.h
+const _: () = assert!(std::mem::size_of::<RowJob>() == 88 && std::mem::size_of::<FrontLayer>() == 1912 && std::mem::size_of::<FrontArgs>() == 280 && VT >= 7); // as in hy4crew.h
 /// What a launch does: the end of the layer before; this layer's attention and the input of its second half; its routing and shared expert;
 /// the experts that are on the card, in the formats of any.h.
 const END: u32 = 1;
@@ -58,20 +59,11 @@ const ATTENTION: u32 = 2;
 const ROUTING: u32 = 4;
 const EXPERTS_TOO: u32 = 8;
 /// What the launches of one pass have in common.
-#[derive(Clone, Copy)] struct Front { pos: usize, start: i32, place: [i32; 3], tail: [u32; 4], mrope: i32 }
+#[derive(Clone, Copy, Default)] struct Front { n: usize, pos: usize, start: [i32; MOST_TOKENS], place: [[i32; 3]; MOST_TOKENS], tail: [[u32; 4]; MOST_TOKENS], mrope: i32 }
 /// How many workgroups to launch (None: not tried yet, 0: the model's matrices are not for this), the buffers that the layers' table is for, and the
 /// layers that wait for their launch.
 #[derive(Default)] struct Crew { groups: Cell<Option<u32>>, turn: Cell<u32>, made: RefCell<Option<Scratch>>, list: RefCell<Vec<FrontArgs>> }
 
-fn ab() -> bool { static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *ON.get_or_init(|| std::env::var_os("PYROCLAST_AB").is_some()) }
-fn other(s: &'static str) -> &'static str {
-    static NAMES: Mutex<Vec<(&'static str, &'static str)>> = Mutex::new(vec![]);
-    let mut l = NAMES.lock().unwrap();
-    if let Some(x) = l.iter().find(|x| x.0 == s) { return x.1; }
-    let n: &'static str = Box::leak(format!("B {s}").into_boxed_str());
-    l.push((s, n));
-    n
-}
 impl Engine {
     /// Whether a pass of one token may go this way. Brings the table of the layers up to date.
     fn front_ready(&self) -> bool {
@@ -99,8 +91,8 @@ impl Engine {
             self.main.zero(self.sc.meet, CREW_RING * CREW_WORDS * 4);
             let most = (0..3).map(|_| {
                 let at = self.sc.meet + ((crew.turn.get() as usize * CREW_WORDS + 5) * 4) as Ptr;
-                self.front(0, 0, &Front { pos: 0, start: 0, place: [0; 3], tail: [0; 4], mrope: 0 }, -1);
-                self.front_go();
+                self.front(0, 0, &Front { n: 1, ..Front::default() }, (0, 0));
+                self.front_go(1);
                 let mut n = 0u32;
                 self.main.copy_d2h(&mut n as *mut u32 as _, at, 4);
                 self.main.sync();
@@ -128,8 +120,8 @@ impl Engine {
             turns: sc.turns_swa, st: sc.st, xn: sc.xn, xl: sc.cur_h, mix1: sc.mix1, mix2: sc.mix2, lat_out: sc.lat_out, routed: sc.routed_full, expert_out: sc.expert_out,
             qr_raw: sc.qr_raw, qr: sc.qr, qraw: sc.qraw, qcur: sc.qcur, kvraw: sc.kvraw, lat: sc.attn_lat, gate: sc.gate_logits, attn_out: sc.attn_out,
             ik_raw: sc.idx_ik_raw, ik: sc.idx_ik, iq: sc.idx_q, iw: sc.idx_w, scores: sc.scores, logits: sc.route_logits, latf: sc.latf,
-            // these buffers have room for the tokens of a longer pass: behind the first one's place lie the parts
-            logits_parts: sc.route_logits + (EXPERTS * 4) as Ptr, now_parts: sc.route_logits + (4 * EXPERTS * 4) as Ptr, lat_parts: sc.latf + (LATENT * 4) as Ptr,
+            // these buffers have room for the tokens of a longer pass: behind the first ones' places lie the parts
+            logits_parts: sc.route_logits + (MOST_TOKENS * EXPERTS * 4) as Ptr, now_parts: sc.cur, lat_parts: sc.latf + (MOST_TOKENS * LATENT * 4) as Ptr,
             route: sc.route, mid: sc.expert_mid, sums: sc.expert_sums, tiles: sc.expert_sums + EXPERT_SUMS as Ptr, pools: sc.pool_cells, mask: sc.pool_mask, pool_pos: sc.pool_pos, ..FrontLayer::default()
         };
         if let Some(q) = b.checked_sub(1).and_then(moe) {
@@ -178,8 +170,9 @@ impl Engine {
         }
         f
     }
-    /// Layer `b` joins the next launch: call `front_go` before anything else is queued. `new_pool`: the indexer's pool that the token before has made complete, or -1.
-    fn front(&self, b: usize, todo: u32, t: &Front, new_pool: i32) {
+    /// Layer `b` joins the next launch: call `front_go` before anything else is queued. `pools`: the first of the indexer's pools that have become
+    /// complete, and how many they are.
+    fn front(&self, b: usize, todo: u32, t: &Front, pools: (usize, usize)) {
         let (sc, crew) = (&self.sc, &self.near.crew);
         let turn = crew.turn.get();
         crew.turn.set((turn + 1) % CREW_RING as u32);
@@ -189,7 +182,7 @@ impl Engine {
         let mut a = FrontArgs {
             f: sc.front + (b * std::mem::size_of::<FrontLayer>()) as Ptr, meet: sc.meet, turn, todo,
             kv: self.kv_base(b.min(BLOCKS - 1)), idx: self.idx_base(i), pool: self.pool_base(i),
-            pos: t.pos as i32, start: t.start, p: t.place, mrope: t.mrope, new_pool, tail: t.tail,
+            pos: t.pos as i32, start: t.start, p: t.place, mrope: t.mrope, new_pool: pools.0 as i32, new_pools: pools.1 as i32, stride: (sc.ctx.div_ceil(KPOOL).max(1) + 1) as i32, tail: t.tail,
             cpu_us: share.cpu, gpu_us: share.gpu, begin_us: share.begin, arena: self.arena, ram: share.ram, lost: self.lost_flag(), ..FrontArgs::default()
         };
         if b >= 2 {
@@ -212,25 +205,21 @@ impl Engine {
                 l.extend([if sparse { "attention: sparse layers" } else { "attention: window layers" }, "the rest of the gate", "gated", "output"]);
             }
             if todo & ROUTING != 0 { l.extend(["streams", "router, routed down", "shared expert, experts: gate, up", "shared expert, experts: down"]); } else { l.push("streams"); }
-            if ab() && self.step % 2 == 1 { for x in &mut l[first..] { *x = other(x); } }
             }
         }
         let full = { let mut l = crew.list.borrow_mut(); l.push(a); l.len() == FRONT_MOST };
-        if full { self.front_go(); }
+        if full { self.front_go(t.n); }
     }
-    /// Launches what `front` has collected.
-    fn front_go(&self) {
+    /// Launches what `front` has collected for the `n` tokens of this pass.
+    fn front_go(&self, n: usize) {
         let crew = &self.near.crew;
         let mut l = crew.list.borrow_mut();
         if l.is_empty() { return; }
         let mut all = FrontList { n: l.len() as u32, pad: 0, a: [FrontArgs::default(); FRONT_MOST] };
         all.a[..l.len()].copy_from_slice(&l);
         l.clear();
-        let odd = ab() && self.step % 2 == 1;
-        static DEV_CO: std::sync::OnceLock<Option<(Module, Kernel, Kernel)>> = std::sync::OnceLock::new();
-        let dev = DEV_CO.get_or_init(|| std::env::var("CREW_CO").ok().map(|p| { let m = Module::load(&std::fs::read(p).unwrap()).unwrap(); let (a, b) = (m.get("d_front"), m.get("d_front_b")); (m, a, b) }));
-        let (ka, kb) = dev.as_ref().map_or((self.k.d_front, self.k.d_front_b), |d| (d.1, d.2));
-        self.main.launch(if odd { kb } else { ka }, (crew.groups.get().unwrap_or(1), 1), 1024, &all);
+        let kernel = match n { 1 => self.k.d_front, 2 => self.k.d_front_2, _ => self.k.d_front_4 };
+        self.main.launch(kernel, (crew.groups.get().unwrap_or(1), 1), 1024, &all);
         if self.eager { self.flush(); }
     }
 }
