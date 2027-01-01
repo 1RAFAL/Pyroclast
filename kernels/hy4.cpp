@@ -191,11 +191,21 @@ DEV f32 iq4nl_n(u32 c) {
     const u32 q = c & 15;
     return (f32)(i32)(i8)((q < 8 ? 0xF6EADDCFBFAD9881ull : 0x7159453526190D01ull) >> ((q & 7) * 8));
 }
+// Number i of a row of the table, whose format has the number `kind` in GGUF files.
+enum { T_MXFP4 = 39, T_F8 = 43 };
 DEV f32 engram_val(const u8* r, int i, i32 kind) {
-    if (!kind) return e4m3(r[i]);
+    if (kind == T_F8) return e4m3(r[i]);
     const int b = i / 32, j = i - b * 32;
-    const u8 q = r[b * 18 + 2 + (j & 15)];
-    return (f32)*(const f16*)(r + b * 18) * iq4nl_n(j & 16 ? q >> 4 : q & 15);
+    if (kind == A_IQ4NL) {
+        const u8 q = r[b * 18 + 2 + (j & 15)];
+        return (f32)*(const f16*)(r + b * 18) * iq4nl_n(j & 16 ? q >> 4 : q & 15);
+    }
+    if (kind == T_MXFP4) { // half of 2^(e - 127) times 0, 1, 2, 3, 4, 6, 8, 12 and their negatives
+        const u32 e = r[b * 17], two = r[b * 17 + 1 + (j & 15)], q = j & 16 ? two >> 4 : two & 15u;
+        const f32 v = (f32)(u32)(0x0C08060403020100ull >> ((q & 7) * 8) & 255u) * (e > 1 ? as_f32((e - 1) << 23) : 0.0f);
+        return q & 8 ? -v : v;
+    }
+    return any_table(r, kind, i & ~3)[i & 3];
 }
 // The layer's 16 columns x 96 rows, decoded, RMS-normalized per head (eps 1.1920929e-7), scaled by lookup_norm and valid.
 // kind 0: F8 (96 bytes per column); kind 1: IQ4_NL (54 bytes per column, 3 blocks of 32).
@@ -1724,11 +1734,15 @@ DEV f32 tiled_q8_row(const u8* w, const u8* s, int row, int k, const f32* x, int
     return lane_sum<32>(acc);
 }
 // The same order for tiled matrices held as raw BF16/F16 values per head.
+// T_F32: what a file has in another format than 8 or 16 bits and what those cannot hold exactly.
+static constexpr int T_F32 = 255;
+DEV constexpr i64 tiled_bytes(int fmt) { return fmt == T_F32 ? 4 : 2; }
 DEV f32 tiled_row_fmt(const u8* w, const u8* s, int row, int k, const f32* x, int lane, int fmt) {
     if (!fmt) return tiled_q8_row(w, s, row, k, x, lane);
-    const u8* rp = w + (i64)row * k * 2;
+    const u8* rp = w + (i64)row * k * tiled_bytes(fmt);
     f32 acc = 0;
-    if (fmt == A_F16) { const f16* p = (const f16*)rp; for (int i = lane; i < k; i += 32) acc += (f32)p[i] * x[i]; }
+    if (fmt == T_F32) { const f32* p = (const f32*)rp; for (int i = lane; i < k; i += 32) acc += p[i] * x[i]; }
+    else if (fmt == A_F16) { const f16* p = (const f16*)rp; for (int i = lane; i < k; i += 32) acc += (f32)p[i] * x[i]; }
     else { const u16* p = (const u16*)rp; for (int i = lane; i < k; i += 32) acc += as_f32((u32)p[i] << 16) * x[i]; }
     return lane_sum<32>(acc);
 }
@@ -3503,7 +3517,7 @@ KERNEL WG(256) void p_absorb_q_any(PAbsorbAnyArgs a) {
     if (head >= a.heads || t >= a.T) return;
     const int row = rg * 8 + wave;
     const f32* qr = a.qraw + ((i64)t * a.heads + head) * KEY_MLA;
-    const u8* kw = a.kw + (i64)head * KVR * NOPE * 2;
+    const u8* kw = a.kw + (i64)head * KVR * NOPE * tiled_bytes(a.kfmt);
     const f32 v = tiled_row_fmt(kw, 0, row, NOPE, qr, lane, a.kfmt);
     if (lane == 0) a.qcur[((i64)t * a.heads + head) * KEY_LEN + row] = v;
     if (rg == 0 && l < ROT) a.qcur[((i64)t * a.heads + head) * KEY_LEN + KVR + l] = qr[NOPE + l];
@@ -3562,7 +3576,7 @@ KERNEL WG(256) void p_attn_swa_any(PAttnSwaAnyArgs a) {
             lat[d] = acc;
         }
         barrier();
-        const u8* vw = a.vw + (i64)h * VAL_MLA * KVR * 2;
+        const u8* vw = a.vw + (i64)h * VAL_MLA * KVR * tiled_bytes(a.vfmt);
         for (int row = wave; row < VAL_MLA; row += 8) {
             const f32 v = tiled_row_fmt(vw, 0, row, KVR, lat, lane, a.vfmt);
             if (lane == 0) a.out[((i64)t * HEADS_SWA + h) * VAL_MLA + row] = v;
@@ -3619,7 +3633,7 @@ KERNEL WG(256) void p_attn_swa_long_any(PAttnSwaAnyArgs a) {
             lat[d] = acc;
         }
         barrier();
-        const u8* vw = a.vw + (i64)head * VAL_MLA * KVR * 2;
+        const u8* vw = a.vw + (i64)head * VAL_MLA * KVR * tiled_bytes(a.vfmt);
         for (int row = wave; row < VAL_MLA; row += 8) {
             const f32 v = tiled_row_fmt(vw, 0, row, KVR, lat, lane, a.vfmt);
             if (lane == 0) a.out[((i64)t * HEADS_SWA + head) * VAL_MLA + row] = v;
@@ -3672,7 +3686,7 @@ KERNEL WG(256) void p_attn_sparse_any(PAttnSparseAnyArgs a) {
         lat[d] = acc;
     }
     barrier();
-    const u8* vw = a.vw + (i64)head * VAL_MLA * KVR * 2;
+    const u8* vw = a.vw + (i64)head * VAL_MLA * KVR * tiled_bytes(a.vfmt);
     for (int row = wave; row < VAL_MLA; row += 8) {
         const f32 v = tiled_row_fmt(vw, 0, row, KVR, lat, lane, a.vfmt);
         if (lane == 0) a.out[((i64)t * HEADS_SPARSE + head) * VAL_MLA + row] = v;
@@ -3891,7 +3905,7 @@ KERNEL WG(256) void p_dfly_attn_any(DFlyAttnArgs a) {
         lat[d] = acc;
     }
     barrier();
-    const u8* vw = a.vw + (i64)head * VAL_MLA * KVR * 2;
+    const u8* vw = a.vw + (i64)head * VAL_MLA * KVR * tiled_bytes(a.vfmt);
     for (int row = wave; row < VAL_MLA; row += 8) {
         const f32 v = tiled_row_fmt(vw, 0, row, KVR, lat, lane, a.vfmt);
         if (lane == 0) a.out[((i64)t * HEADS_SPARSE + head) * VAL_MLA + row] = v;

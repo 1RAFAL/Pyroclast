@@ -115,9 +115,11 @@ struct Scratch {
     dl_fusion: Ptr, dl_fused: Ptr, dl_cnorm: Ptr, dl_corr_mid: Ptr, dl_corr_low: Ptr, dl_delta: Ptr, dl_embed: Ptr,
     dl_ids: Ptr, dl_prev_tok: Ptr, dl_toks: Ptr, dl_conf: Ptr,
     n_sparse: Ptr, n_indexer: Ptr, n_pool_keys: Ptr, n_hid: Ptr, nextn: bool,
+    /// Bytes of a token's rows of the word table.
+    near: usize,
 }
 impl Scratch {
-    fn fixed(_: &mut Vram, m: &Model) -> Scratch { Scratch { nextn: matches!(m.draft, Some(draft::Drafter::Nextn(_))), ..Scratch::default() } }
+    fn fixed(_: &mut Vram, m: &Model) -> Scratch { Scratch { nextn: matches!(m.draft, Some(draft::Drafter::Nextn(_))), near: m.rows.row() * ROWS_PER_TOKEN, ..Scratch::default() } }
     fn sized(self, get: &mut dyn FnMut(usize) -> Ptr, c: usize, ctx: usize) -> Scratch {
         let init = ctx != 0;
         let n = if init { VT } else { c.max(1) };
@@ -181,13 +183,13 @@ impl Scratch {
             ffn_mid: part, ffn_out: ffn_io, shared_mid: g(get, n * M),
             latf, lat_out: g(get, n * LATENT), routed_full: g(get, n * H), shared_out: ffn_io,
             route_logits: g(get, n * EXPERTS), route, cur_h: g(get, n * H),
-            eng_norm: ffn_io, eng_kv: g(get, n * 5 * H), valid: g(get, n * 16), eng_rows: get(n * NEAR_BYTES), embed_ids: g(get, n),
+            eng_norm: ffn_io, eng_kv: g(get, n * 5 * H), valid: g(get, n * 16), eng_rows: get(n * self.near), embed_ids: g(get, n),
             idx_ik_raw: g(get, a * INDEXER_KEY), idx_ik: g(get, a * INDEXER_KEY), idx_q: g(get, a * INDEXER_HEADS * INDEXER_KEY), idx_w: g(get, a * INDEXER_HEADS),
             pool_raw, pool_norm, pool_keys, pool_cells, pool_mask, pool_pos,
             tail: g(get, n * 4), scores: g(get, maxp * a), selected: g(get, a * TOP_K), kv_chunk: get(a * KEY_LEN * 2), chunk_pos: g(get, n * 3), chunk_start: g(get, n),
             pic_buf: ffn_io, swa_work,
             expert_mid, expert_out, part,
-            snap, dl_h, dl_xn, dl_qr_raw, dl_qr, dl_qraw, dl_qcur, dl_kvraw, dl_kvchunk, dl_attn_lat, dl_gate, dl_attn_out, dl_mid, dl_ffn_out, dl_out, dl_fusion, dl_fused, dl_cnorm, dl_corr_mid, dl_corr_low, dl_delta, dl_embed, dl_ids, dl_prev_tok, dl_toks, dl_conf, n_pool_keys, n_hid, nextn: self.nextn,
+            snap, dl_h, dl_xn, dl_qr_raw, dl_qr, dl_qraw, dl_qcur, dl_kvraw, dl_kvchunk, dl_attn_lat, dl_gate, dl_attn_out, dl_mid, dl_ffn_out, dl_out, dl_fusion, dl_fused, dl_cnorm, dl_corr_mid, dl_corr_low, dl_delta, dl_embed, dl_ids, dl_prev_tok, dl_toks, dl_conf, n_pool_keys, n_hid, nextn: self.nextn, near: self.near,
             ..Scratch::default()
         };
         if init {
@@ -399,7 +401,7 @@ impl Engine {
         let ram = share.map_or(0, |h| h.ram);
         let row_bytes = m.rows.row();
         let near_bytes = row_bytes * ROWS_PER_TOKEN;
-        let engram_kind = if m.table_ty == gguf::IQ4_NL { 1 } else { 0 };
+        let engram_kind = m.table_ty as i32;
         { let pos = vec![0i32; VT * 3]; s.copy_h2d(sc.chunk_pos, pos.as_ptr() as _, pos.len() * 4); let z = vec![0f32; VT * 16]; s.copy_h2d(sc.valid, z.as_ptr() as _, z.len() * 4); s.zero(sc.lat, VT * LATENT * 4); s.zero(sc.xn, VT * H * 4); s.zero(sc.latf, VT * LATENT * 4); s.sync(); }
         let mut total = 0.0f64;
         let mut t = |name: &str, per_token: f64, bytes: usize, f: &dyn Fn()| {
@@ -544,7 +546,7 @@ impl Engine {
         let (turns_s, turns_w) = (sc.turns_sparse, sc.turns_swa);
         let row_bytes = m.rows.row();
         let near_bytes = row_bytes * ROWS_PER_TOKEN;
-        let engram_kind = if m.table_ty == gguf::IQ4_NL { 1 } else { 0 };
+        let engram_kind = m.table_ty as i32;
         let pos_host: Vec<i32> = (0..n).flat_map(|i| { let p = (at + i) as i32; [p, p, p] }).collect();
         let start_host: Vec<i32> = (0..n).map(|i| (at + i + 1).saturating_sub(SWA) as i32).collect();
         let mut tails = Vec::with_capacity(n * 4);
@@ -1381,7 +1383,7 @@ impl Engine {
         s.copy_h2d(sc.tail, tails.as_ptr() as _, n * 16);
         s.copy_h2d(sc.chunk_pos, pos_host.as_ptr() as _, n * 3 * 4);
         s.copy_h2d(sc.chunk_start, start_host.as_ptr() as _, n * 4);
-        let engram_kind = if model.table_ty == gguf::IQ4_NL { 1 } else { 0 };
+        let engram_kind = model.table_ty as i32;
         for b in 0..BLOCKS {
             let blk = &model.blocks[b];
             let sparse = model::is_sparse(b);

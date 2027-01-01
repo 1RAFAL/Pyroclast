@@ -244,7 +244,7 @@ pub fn judge(mut g: Gguf) -> Verdict {
 fn word_table(g: &mut Gguf) -> Result<(), &'static str> {
     if crate::table_fits(g) { return Ok(()); }
     let there = g.tensors.contains_key("per_layer_token_embd.weight");
-    match gguf::table_near(&g.dir) {
+    match gguf::table_near(&g.dir, crate::table_kinds(g)) {
         Some(p) => crate::other_table(g, &p.to_string_lossy()).map_err(|_| "Its word table for the layers cannot be read."),
         None if there => Ok(()), // `formats` says what is wrong with it
         None => Err("Its word table for the layers is missing. That is a file with \"engram\" or \"ngram\" in its name, and it belongs beside the model."),

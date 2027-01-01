@@ -35,7 +35,7 @@
 use super::experts::{glu, pair_row, H, M, PIECES};
 use super::{avx2, avx512, iq};
 use crate::cpu::wide;
-use crate::gguf::{f16_to_f32, IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_NL, IQ4_XS, Q2_0, Q2_K, Q3_K, Q4_0, Q4_1, Q4_K, Q5_0, Q5_1, Q5_K, Q6_K, Q8_0};
+use crate::gguf::{f16_to_f32, IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_NL, IQ4_XS, Q1_0, Q2_0, Q2_K, Q3_K, Q4_0, Q4_1, Q4_K, Q5_0, Q5_1, Q5_K, Q6_K, Q8_0};
 use std::arch::x86_64::*;
 
 /// IQ2_S as tight as in the file. No GGUF file has this number for a matrix (it means whole numbers there).
@@ -136,7 +136,7 @@ const FOURS: [u16; 512] = [
 
 /// 256 weights as the file has them: q, {scale, low} of every 32 (or the 16 scales), the two f16; Q5_1: what is added, an f16 per 32.
 pub struct Block { pub q: [u8; 256], pub sc: [[u8; 2]; 8], pub sup: [u8; 4], pub low: [[u8; 2]; 8] }
-pub fn bytes(ty: u32) -> usize { match ty { Q2_0 => 72, Q2_K => 84, Q3_K => 110, Q5_0 => 176, Q8_0 => 272, Q4_0 | IQ4_NL => 144, Q5_1 => 192, Q4_1 => 160, IQ1_S => 50, IQ1_M | IQ2_XXS | IQ2_XS | IQ2_S | IQ3_XXS => iq::bytes(ty), IQ2_T => iq::bytes(IQ2_S), IQ3_S => 110, IQ4_XS => 136, Q4_K => 144, Q5_K => 176, Q6_K => 210, _ => unreachable!() } }
+pub fn bytes(ty: u32) -> usize { match ty { Q1_0 => 36, Q2_0 => 72, Q2_K => 84, Q3_K => 110, Q5_0 => 176, Q8_0 => 272, Q4_0 | IQ4_NL => 144, Q5_1 => 192, Q4_1 => 160, IQ1_S => 50, IQ1_M | IQ2_XXS | IQ2_XS | IQ2_S | IQ3_XXS => iq::bytes(ty), IQ2_T => iq::bytes(IQ2_S), IQ3_S => 110, IQ4_XS => 136, Q4_K => 144, Q5_K => 176, Q6_K => 210, _ => unreachable!() } }
 /// IQ1_S has the codebook and the numbers of IQ1_M. After the f16 come the low bytes of all indices; then per 32 weights three more bits
 /// for each of the four, 3 bits of scale, and whether an eighth is taken off or added.
 fn one_s(b: &[u8]) -> iq::Block {
@@ -171,7 +171,7 @@ fn looked(ty: u32, b: &[u8]) -> Block {
     r
 }
 pub fn read(ty: u32, b: &[u8]) -> Block {
-    if ty == Q2_0 { return read_slowly(ty, b); }
+    if matches!(ty, Q1_0 | Q2_0) { return read_slowly(ty, b); }
     assert!(b.len() >= bytes(ty));
     if matches!(ty, IQ1_S | IQ1_M | IQ2_XXS | IQ2_XS | IQ2_S | IQ3_XXS) { return unsafe { looked_fast(ty, b) }; }
     unsafe { read_fast(ty, b) }
@@ -304,6 +304,10 @@ static FOURS_APART: [u32; 512] = { let (mut t, mut i) = ([0; 512], 0); while i <
 pub fn read_slowly(ty: u32, b: &[u8]) -> Block {
     if matches!(ty, IQ1_S | IQ1_M | IQ2_XXS | IQ2_XS | IQ2_S | IQ3_XXS) { return looked(ty, b); }
     let mut r = Block { q: [0; 256], sc: [[0; 2]; 8], sup: [0; 4], low: [[0; 2]; 8] };
+    if ty == Q1_0 { // plus or minus the f16: as in Q4_0, 9 or 7 with 8 taken off
+        for c in 0..8 { let x = &b[c / 4 * 18..]; r.sc[c] = [x[0], x[1]]; for i in 0..32 { r.q[c * 32 + i] = 7 + 2 * (x[2 + c % 4 * 4 + i / 8] >> (i % 8) & 1); } }
+        return r;
+    }
     if ty == Q4_1 {
         for (c, x) in b.chunks_exact(20).enumerate() {
             (r.sc[c], r.low[c]) = ([x[0], x[1]], [x[2], x[3]]);
@@ -403,7 +407,7 @@ pub fn values(ty: u32, b: &[u8]) -> Vec<f32> {
     let half = |i: usize| f16_to_f32(u16::from_le_bytes([k.sup[i], k.sup[i + 1]]));
     let (d, l) = (half(0), if matches!(ty, Q4_K | Q5_K | Q2_K) { half(2) } else { 0.0 });
     if adds(ty) { return (0..256).map(|i| f16_to_f32(u16::from_le_bytes(k.sc[i / 32])) * k.q[i] as f32 + f16_to_f32(u16::from_le_bytes(k.low[i / 32]))).collect(); }
-    if matches!(ty, Q8_0 | Q4_0 | Q2_0) { return (0..256).map(|i| f16_to_f32(u16::from_le_bytes(k.sc[i / 32])) * if ty == Q8_0 { k.q[i] as i8 as f32 } else { k.q[i] as f32 - 8.0 }).collect(); }
+    if matches!(ty, Q8_0 | Q4_0 | Q2_0 | Q1_0) { return (0..256).map(|i| f16_to_f32(u16::from_le_bytes(k.sc[i / 32])) * if ty == Q8_0 { k.q[i] as i8 as f32 } else { k.q[i] as f32 - 8.0 }).collect(); }
     if ty == Q5_0 || ty == IQ4_NL { return (0..256).map(|i| f16_to_f32(u16::from_le_bytes(k.sc[i / 32])) * if ty == Q5_0 { k.q[i] as f32 - 16.0 } else { STEPS[k.q[i] as usize] as f32 }).collect(); }
     if matches!(ty, IQ1_S | IQ1_M | IQ2_XXS | IQ2_XS | IQ2_S | IQ3_XXS) {
         let ty = if ty == IQ3_XXS { ty } else { IQ2_S };

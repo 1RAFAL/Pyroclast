@@ -127,7 +127,7 @@ fn model_dir(a: &Args) -> Result<PathBuf, String> {
         "gemma-26b-8bit" => ("gemma-4-26B-A4B-it-GGUF", "gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf"),
         "gemma-31b-qat" => ("gemma-4-31B-it-qat-GGUF", "gemma-4-31B-it-qat-UD-Q4_K_XL.gguf"),
         "gemma-31b" => ("gemma-4-31B-it-GGUF", "gemma-4-31B-it-Q4_K_S.gguf"),
-        "hy4" => ("Hy4.1-flash-GSQ-RCO-GGUF", "Hy4.1-flash-GSQ-RCO-Q3_K_S.gguf"),
+        "hy4" => ("Hy4.1-flash-GGUF", "Hy4.1-flash-IQ2_M-00001-of-00002.gguf"),
         m => return gguf::folder_of_model(m.into()),
     };
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -262,12 +262,14 @@ fn gemma_draft(a: &Args, g: &gguf::Gguf, wide: usize) -> Option<PathBuf> {
 /// Says so if a draft model lies in another folder than the model's, `dir`.
 fn borrowed(dir: &std::path::Path, file: Option<PathBuf>) -> Option<PathBuf> { if let Some(f) = file.as_ref().filter(|f| f.parent() != Some(dir)) { eprintln!("  this model came without a draft model: guessing ahead with {}", f.display()); } file }
 
-/// Whether a model has a word table for the layers in a format that its kernels take. Only the Qwen models and DeepSeek can use them all.
-fn table_fits(g: &gguf::Gguf) -> bool {
-    let deepseek = matches!(g.meta.get("general.architecture"), Some(gguf::Value::Str(s)) if s == b"deepseek41");
-    let qwen = matches!(g.meta.get("general.architecture"), Some(gguf::Value::Str(s)) if s == b"qwen4exp");
-    g.tensor("per_layer_token_embd.weight").is_ok_and(|t| gguf::is_table(t.ty) || (qwen || deepseek) && gguf::is_more_table(t.ty) || deepseek && gguf::is_k_table(t.ty))
+/// The formats that a model's kernels take its word table for the layers in.
+fn table_kinds(g: &gguf::Gguf) -> impl Fn(u32) -> bool + use<> {
+    let of = |name: &[u8]| matches!(g.meta.get("general.architecture"), Some(gguf::Value::Str(s)) if s == name);
+    let (deepseek, qwen, hy4) = (of(b"deepseek41"), of(b"qwen4exp"), of(b"hy_v4_flash"));
+    move |ty| gguf::is_table(ty) || (qwen || deepseek) && gguf::is_more_table(ty) || deepseek && gguf::is_k_table(ty) || hy4 && gguf::is_hy4_table(ty)
 }
+/// Whether a model has such a table.
+fn table_fits(g: &gguf::Gguf) -> bool { g.tensor("per_layer_token_embd.weight").is_ok_and(|t| table_kinds(g)(t.ty)) }
 
 fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     let t0 = Instant::now();
@@ -312,7 +314,7 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
         if !qwen && !deepseek && !hy4 { return Err("--ple is only for Qwen4, DeepSeek and Hy4 models".into()); }
         other_table(&mut g, file)?;
     } else if (qwen || deepseek || hy4) && !table_fits(&g) {
-        if let Some(p) = gguf::table_near(&g.dir) { eprintln!("  the word table for the layers comes from {}", p.display()); other_table(&mut g, &p.to_string_lossy())?; }
+        if let Some(p) = gguf::table_near(&g.dir, table_kinds(&g)) { eprintln!("  the word table for the layers comes from {}", p.display()); other_table(&mut g, &p.to_string_lossy())?; }
     }
     // Windows moves VRAM to system RAM when programs together ask for too much, and everything crawls from then on.
     // The driver takes another 1 GiB for itself (see --vram 1); 1 GiB more stays free.
@@ -621,7 +623,7 @@ fn plain(a: &Args) -> Result<(), String> {
     let ids: Vec<u32> = std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?.split([',', '\n', '\r', ' ']).filter(|x| !x.is_empty()).map(|x| x.parse().map_err(|_| format!("bad id {x}"))).collect::<Result<_, _>>()?;
     let out = a.str("out").ok_or("--out FILE is needed")?;
     let mut g = gguf::Gguf::open(&model_dir(a)?)?;
-    if let Some(p) = gguf::table_near(&g.dir) { other_table(&mut g, &p.to_string_lossy())?; }
+    if let Some(p) = gguf::table_near(&g.dir, table_kinds(&g)) { other_table(&mut g, &p.to_string_lossy())?; }
     let rows = deepseek::whole::run(&g, &ids, a.num("layers", 40)?)?;
     std::fs::write(out, rows.concat().iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).map_err(|e| format!("{out}: {e}"))
 }

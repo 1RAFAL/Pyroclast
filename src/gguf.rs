@@ -198,22 +198,25 @@ fn ple_only(path: &Path) -> bool {
 pub fn is_table(ty: u32) -> bool { matches!(ty, IQ4_NL | Q8_0 | BF16 | F8) }
 /// Those that Qwen4 35B-A3B and Qwen3.8-Flash-Next can use besides, see qwen4/any.rs.
 pub fn is_more_table(ty: u32) -> bool { matches!(ty, Q4_0 | Q4_1 | Q5_0 | Q5_1 | F16) }
+/// What Hy4.1 Flash's can be in besides.
+pub fn is_hy4_table(ty: u32) -> bool { ty == MXFP4 || is_more_table(ty) }
 /// Those that only DeepSeek's can have: its rows are read one by one and have 256 numbers.
 pub fn is_k_table(ty: u32) -> bool { matches!(ty, Q2_K | Q3_K | Q4_K | Q5_K | Q6_K) }
 /// Whether a file is called an n-gram table: some makers write engram, others ngram, which is in both.
 pub fn is_table_name(name: &str) -> bool { name.to_lowercase().contains("ngram") }
 /// A separate n-gram table for a model that has none, or one in a format that cannot be used: a file with such a name (*.gguf or
 /// *.gguf_file) in the model's folder, in a folder engram or ngram there, or the same one folder up.
-pub fn table_near(dir: &Path) -> Option<PathBuf> {
+/// `fits`: whether the model can use a format.
+pub fn table_near(dir: &Path, fits: impl Fn(u32) -> bool) -> Option<PathBuf> {
     let up = dir.parent().unwrap_or(dir);
     for d in [dir.to_path_buf(), dir.join("engram"), dir.join("ngram"), up.to_path_buf(), up.join("engram"), up.join("ngram")] {
         let Ok(list) = std::fs::read_dir(d) else { continue };
         let mut all: Vec<PathBuf> = list.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| { let n = name_of(p).to_lowercase(); n.ends_with(".gguf") || n.ends_with(".gguf_file") }).collect();
         all.sort();
         let mut v: Vec<PathBuf> = all.iter().filter(|p| is_table_name(&name_of(p).to_lowercase())).cloned().collect();
-        if let Some(p) = v.drain(..).find(|p| open_one(p).is_ok_and(|(_, _, t)| t.iter().any(|t| t.name == "per_layer_token_embd.weight" && is_table(t.ty)))) { return Some(p); }
+        if let Some(p) = v.drain(..).find(|p| open_one(p).is_ok_and(|(_, _, t)| t.iter().any(|t| t.name == "per_layer_token_embd.weight" && fits(t.ty)))) { return Some(p); }
         // Some split releases keep the Engram table alone in a -00002-of-0000N shard with no "engram" in its name.
-        if let Some(p) = all.into_iter().find(|p| open_one(p).is_ok_and(|(_, _, t)| t.len() == 1 && t[0].name == "per_layer_token_embd.weight" && is_table(t[0].ty))) { return Some(p); }
+        if let Some(p) = all.into_iter().find(|p| open_one(p).is_ok_and(|(_, _, t)| t.len() == 1 && t[0].name == "per_layer_token_embd.weight" && fits(t[0].ty))) { return Some(p); }
     }
     None
 }

@@ -257,7 +257,7 @@ fn engram(l: &mut Lab) {
     valid[3] = 0.0; valid[15] = 1.0;
     for c in 0..16 { valid[16 + c] = 0.0; }
     let (prows, pnorm, pvalid, py) = (l.up(&rows), l.up(&norm), l.up(&valid), l.room(T * E_DIM * 4));
-    l.run("d_engram_norm", (T, 1), 256, &EngramNormArgs { rows: prows, norm: pnorm, valid: pvalid, y: py, t: T as i32, row_stride: E_DIM as i32, row_bytes: ENGRAM_ROW as i32, kind: 0 });
+    l.run("d_engram_norm", (T, 1), 256, &EngramNormArgs { rows: prows, norm: pnorm, valid: pvalid, y: py, t: T as i32, row_stride: E_DIM as i32, row_bytes: ENGRAM_ROW as i32, kind: crate::gguf::F8 as i32 });
     let got = l.get::<f32>(py, T * E_DIM);
     let mut want = vec![0f64; T * E_DIM];
     for t in 0..T {
@@ -285,7 +285,7 @@ fn engram(l: &mut Lab) {
     }
     let pqrows = l.up(&qrows);
     let py2 = l.room(T * E_DIM * 4);
-    l.run("d_engram_norm", (T, 1), 256, &EngramNormArgs { rows: pqrows, norm: pnorm, valid: pvalid, y: py2, t: T as i32, row_stride: row_stride as i32, row_bytes: IQ4_ROW as i32, kind: 1 });
+    l.run("d_engram_norm", (T, 1), 256, &EngramNormArgs { rows: pqrows, norm: pnorm, valid: pvalid, y: py2, t: T as i32, row_stride: row_stride as i32, row_bytes: IQ4_ROW as i32, kind: crate::gguf::IQ4_NL as i32 });
     let got2 = l.get::<f32>(py2, T * E_DIM);
     let mut want2 = vec![0f64; T * E_DIM];
     for t in 0..T {

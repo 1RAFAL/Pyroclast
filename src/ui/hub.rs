@@ -70,8 +70,8 @@ const OFFERS: [Offer; 16] = [
     Offer { id: "flash-next", file: "Qwen3.8-Flash-Next-UD-Q4_K_XL", kind: Kind::FlashNext, title: "Qwen3.8-Flash-Next", quant: "UD-Q4_K_XL", bits: 4, about: "Much larger than Qwen4 35B. Made and tested with 96 GB of RAM.",
         take: &[t("unsloth/Qwen3.8-Flash-Next-GGUF", "UD-Q4_K_XL/*.gguf", "Qwen3.8-Flash-Next-UD-Q4_K_XL-GGUF", Role::Model), t("unsloth/Qwen3.8-Flash-Next-GGUF", "MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf", "Qwen3.8-Flash-Next-UD-Q4_K_XL-GGUF", Role::Draft),
             t("unsloth/Qwen3.8-Flash-Next-GGUF", "mmproj-BF16.gguf", "Qwen3.8-Flash-Next-UD-Q4_K_XL-GGUF", Role::Eyes)] },
-    Offer { id: "hy4", file: "Hy4.1-flash-GSQ-RCO-Q3_K_S", kind: Kind::Hy4, title: "Hy4.1 Flash", quant: "GSQ-RCO-Q3_K_S", bits: 3, about: "Tencent's mixture of experts, four times as large as Qwen4 35B. Made and tested with 96 GB of RAM or more. New, and not tuned as far as the others yet.",
-        take: &[t(HY4, "Hy4.1-flash-GSQ-RCO-Q3_K_S.gguf", "Hy4.1-flash-GSQ-RCO-GGUF", Role::Model), HY4_TABLE, t(HY4, "dfly-Hy4.1-flash-Q8_0.gguf", "Hy4.1-flash-GSQ-RCO-GGUF", Role::Draft), t(HY4, "mmproj-Hy4.1-flash-Q8_0.gguf", "Hy4.1-flash-GSQ-RCO-GGUF", Role::Eyes)] },
+    Offer { id: "hy4", file: "Hy4.1-flash-IQ2_M", kind: Kind::Hy4, title: "Hy4.1 Flash", quant: "IQ2_M", bits: 2, about: "Tencent's mixture of experts, four times as large as Qwen4 35B. Made and tested with 96 GB of RAM or more. New, and not tuned as far as the others yet.",
+        take: &[t("Xylolabs/Hy4.1-flash-GGUF", "Hy4.1-flash-IQ2_M-*.gguf", "Hy4.1-flash-GGUF", Role::Model), t(HY4, "dfly-Hy4.1-flash-Q8_0.gguf", "Hy4.1-flash-GGUF", Role::Draft), t(HY4, "mmproj-Hy4.1-flash-Q8_0.gguf", "Hy4.1-flash-GGUF", Role::Eyes)] },
     Offer { id: "deepseek", file: "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS", kind: Kind::DeepSeek, title: "DeepSeek V4.1 Flash", quant: "GSQ-RCO-IQ2_XXS", bits: 2, about: "The largest one by far, and slower than the others. Made and tested with 96 GB of RAM and a fast SSD.",
         take: &[t("ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF", "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-*.gguf", "DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF", Role::Model), t("ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF", "*-Engram-IQ4_NL.gguf", "DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF", Role::Table),
             t("ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF", "dspark-*-MXFP4.gguf", "DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF", Role::Draft), t("ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF", "mmproj-*-BF16.gguf", "DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF", Role::Eyes)] },
@@ -79,7 +79,7 @@ const OFFERS: [Offer; 16] = [
 const NEMO_DRAFT: Take = t("unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF", "mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf", "NemoChonk-MTP", Role::Draft);
 const NEMO_EYES: Take = t("AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF", "mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf", "NemoChonk-llama", Role::Eyes);
 /// ISTA-DASLab's own table has 118 GiB; this one is the same in 4 bits.
-const HY4_TABLE: Take = t("Xylolabs/Hy4.1-flash-GGUF", "engram/Hy4.1-flash-engram-IQ4_NL.gguf_file", "Hy4.1-flash-GSQ-RCO-GGUF", Role::Table);
+const HY4_TABLE: Take = t("Xylolabs/Hy4.1-flash-GGUF", "engram/Hy4.1-flash-engram-IQ4_NL.gguf_file", "", Role::Table);
 /// What a finetune takes from the model it was made from, if it came without: (draft model, picture reader, word table).
 fn family(k: Kind) -> [Option<Take>; 3] {
     match k {
@@ -275,7 +275,7 @@ impl Hub {
     pub fn offers(card: f64, ram: f64) -> String {
         const SIZES: [(&str, u64, u64, u64); 16] = [("qwen4-4bit", 36_239_364_384, 0, 37_142_186_528), ("qwen4-3bit", 30_881_001_760, 0, 31_783_823_904), ("qwen4", 62_290_657_568, 2_006_805_984, 65_200_285_696), ("qwen4-unbound", 35_505_197_504, 0, 36_408_019_424),
             ("nemochonk", 53_382_543_904, 3_530_492_736, 60_288_515_360), ("muse-3bit", 12_627_774_976, 1_883_980_192, 16_176_048_928), ("muse-int4", 15_686_273_440, 1_883_980_192, 19_234_547_392), ("muse", 20_137_128_224, 1_573_620_736, 25_563_535_680),
-            ("flash-next", 111_334_654_778, 2_786_568_256, 115_028_765_978), ("deepseek", 249_400_979_751, 8_506_280_032, 258_879_467_879), ("hy4", 104_307_581_920, 910_535_456, 106_002_641_216),
+            ("flash-next", 111_334_654_778, 2_786_568_256, 115_028_765_978), ("deepseek", 249_400_979_751, 8_506_280_032, 258_879_467_879), ("hy4", 91_901_371_424, 910_535_456, 93_596_430_720),
             ("gemma-26b-qat", 14_249_047_104, 251_939_328, 15_695_814_688), ("gemma-26b", 16_947_541_728, 461_766_816, 18_604_136_800), ("gemma-26b-8bit", 27_636_232_928, 461_766_816, 29_292_828_000), ("gemma-31b-qat", 17_287_670_048, 279_955_968, 18_768_352_512), ("gemma-31b", 17_399_835_584, 514_687_104, 19_115_249_184)];
         let list: Vec<String> = OFFERS.iter().map(|o| {
             let (_, main, draft, all) = SIZES.iter().find(|s| s.0 == o.id).unwrap();

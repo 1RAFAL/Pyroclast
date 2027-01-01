@@ -6,7 +6,7 @@
 // Gemma's may have 16 bits per number too (BF16): then the blocks of 32 lie in the same order, as they are.
 use super::experts::{glu, place_in, H, M, PIECES};
 use super::kq::{self, ext_of, gemm, rows32, sums, Matrix, IQ2_T};
-use crate::gguf::{BF16, F16, IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_NL, IQ4_XS, Q2_0, Q2_K, Q3_K, Q4_0, Q4_1, Q4_K, Q5_0, Q5_1, Q5_K, Q6_K, Q8_0};
+use crate::gguf::{BF16, F16, IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_NL, IQ4_XS, Q1_0, Q2_0, Q2_K, Q3_K, Q4_0, Q4_1, Q4_K, Q5_0, Q5_1, Q5_K, Q6_K, Q8_0};
 
 /// The formats that NemoChonk's kernels of this kind know too (src/nemochonk/any.rs).
 pub const LIST: [u32; 10] = [Q4_K, Q5_K, Q6_K, Q8_0, Q4_0, IQ4_XS, IQ3_S, Q3_K, Q2_K, Q5_0];
@@ -20,7 +20,7 @@ const WHOLE: bool = M % 256 == 0;
 pub const ROUGH: u32 = if WHOLE { Q5_K } else { Q5_1 };
 
 /// The format of LIST that a matrix is held in: its own, or one that has the same numbers.
-pub const fn held(ty: u32) -> u32 { if ty == Q2_0 { Q4_0 } else { ty } }
+pub const fn held(ty: u32) -> u32 { if matches!(ty, Q2_0 | Q1_0) { Q4_0 } else { ty } }
 /// Whether a matrix can be held as it is.
 pub fn fits(ty: u32) -> bool { LIST.contains(&held(ty)) }
 /// The same for ALL.
@@ -172,6 +172,14 @@ mod tests {
             let q = m[i / 32 * 16 + i % 16] >> (i % 32 / 16 * 4) & 15; // as the kernels read it
             assert!(v == want && (q as f32 - 8.0) * (0.5 + (i / 64) as f32) == want, "{i}: {v} {q} {want}");
         }
+    }
+    #[test] fn one_bit_fits_in_four() {
+        let b: Vec<u8> = (0..2).flat_map(|b| crate::gguf::f32_to_f16(0.5 + b as f32).to_le_bytes().into_iter().chain((0..16).map(move |i| (i * 37 + b * 11) as u8))).collect();
+        let want: Vec<f32> = (0..256).map(|i| (0.5 + (i / 128) as f32) * if b[i / 128 * 18 + 2 + i % 128 / 8] >> (i % 8) & 1 != 0 { 1.0 } else { -1.0 }).collect();
+        assert_eq!(kq::values(Q1_0, &b), want);
+        let mut m = vec![0u8; kq::size(Q4_0, 256)];
+        unsafe { kq::store(held(Q1_0), &kq::read(Q1_0, &b), kq::parts(m.as_mut_ptr(), 256), 0, |c| c) };
+        for (i, want) in want.into_iter().enumerate() { assert_eq!(((m[i / 32 * 16 + i % 16] >> (i % 32 / 16 * 4) & 15) as f32 - 8.0) * (0.5 + (i / 128) as f32), want, "{i}"); }
     }
     #[test] fn experts_with_sixteen_bits() {
         let kind = (BF16 | BF16 << 5 | BF16 << 10) as usize;

@@ -153,8 +153,8 @@ impl Dfly {
         let corr_up = l.mat("dfly_correction_up.weight", 2 * H, H)?;
         let corr_down = l.mat("dfly_correction_down.weight", H, RANK)?;
         let corr_out = l.mat("dfly_correction_out.weight", RANK, model::VOCAB)?;
-        let conf_w = l.floats_any("dfly_confidence.weight", H + RANK)?;
-        let conf_b = l.floats_any("dfly_confidence.bias", 1)?;
+        let conf_w = l.floats("dfly_confidence.weight", H + RANK)?;
+        let conf_b = l.floats("dfly_confidence.bias", 1)?;
         let norm = l.floats("output_norm.weight", H)?;
         let jobs = std::mem::take(&mut l.jobs);
         model::run_all(g, jobs, threads.max(1), &Store::none(), &[], std::ptr::null_mut(), false)?;
@@ -176,42 +176,42 @@ pub(crate) fn check_nextn(g: &Gguf) -> Result<(), String> {
     let vdim = heads * VAL_MLA;
     let bf = gguf::BF16;
     let f32 = gguf::F32;
-    model::want(g, &n("attn_norm.weight"), f32, &[H], 0)?;
-    model::want(g, &n("attn_q_a.weight"), bf, &[H, QR], 0)?;
-    model::want(g, &n("attn_q_a_norm.weight"), f32, &[QR], 0)?;
-    model::want(g, &n("attn_q_b.weight"), bf, &[QR, qdim], 0)?;
-    model::want(g, &n("attn_kv_a_mqa.weight"), bf, &[H, KEY_LEN], 0)?;
-    model::want(g, &n("attn_kv_a_norm.weight"), f32, &[KVR], 0)?;
-    model::want(g, &n("attn_k_b.weight"), bf, &[NOPE, KVR, heads], 0)?;
-    model::want(g, &n("attn_v_b.weight"), bf, &[KVR, VAL_MLA, heads], 0)?;
-    model::want(g, &n("attn_gate.weight"), bf, &[H, vdim], 0)?;
-    model::want(g, &n("attn_output.weight"), bf, &[vdim, H], 0)?;
-    model::want(g, &n("attn_sinks.weight"), f32, &[heads], 0)?;
-    model::want(g, &n("post_attention_norm.weight"), f32, &[H], 0)?;
-    model::want(g, &n("ffn_norm.weight"), f32, &[H], 0)?;
-    model::want(g, &n("ffn_gate_inp.weight"), f32, &[H, EXPERTS], 0)?;
-    model::want(g, &format!("blk.{b}.exp_probs_b.bias"), f32, &[EXPERTS], 0)?;
-    model::want(g, &n("ffn_routed_down.weight"), bf, &[H, LATENT], 0)?;
-    model::want(g, &n("ffn_routed_up.weight"), bf, &[LATENT, H], 0)?;
-    model::want(g, &n("ffn_gate_shexp.weight"), bf, &[H, M], 0)?;
-    model::want(g, &n("ffn_up_shexp.weight"), bf, &[H, M], 0)?;
-    model::want(g, &n("ffn_down_shexp.weight"), bf, &[M, H], 0)?;
-    model::want(g, &n("ffn_gate_exps.weight"), bf, &[LATENT, M, EXPERTS], 0)?;
-    model::want(g, &n("ffn_up_exps.weight"), bf, &[LATENT, M, EXPERTS], 0)?;
-    model::want(g, &n("ffn_down_exps.weight"), bf, &[M, LATENT, EXPERTS], 0)?;
-    model::want(g, &n("post_ffw_norm.weight"), f32, &[H], 0)?;
-    model::want(g, &n("indexer.attn_k.weight"), bf, &[H, INDEXER_KEY], 0)?;
-    model::want(g, &n("indexer.attn_q_b.weight"), bf, &[QR, INDEXER_HEADS * INDEXER_KEY], 0)?;
-    model::want(g, &n("indexer.k_norm.weight"), f32, &[INDEXER_KEY], 0)?;
-    model::want(g, &n("indexer.proj.weight"), bf, &[H, INDEXER_HEADS], 0)?;
-    model::want(g, &n("indexer_compressor_ape.weight"), f32, &[INDEXER_KEY, KPOOL], 0)?;
-    model::want(g, &n("indexer_compressor_gate.weight"), bf, &[INDEXER_KEY, INDEXER_KEY], 0)?;
-    model::want(g, &n("indexer_compressor_norm.weight"), f32, &[INDEXER_KEY], 0)?;
-    model::want(g, &n("indexer_compressor_value.weight"), bf, &[INDEXER_KEY, INDEXER_KEY], 0)?;
-    model::want(g, "blk.42.nextn.eh_proj.weight", bf, &[2 * H, H], 0)?;
-    model::want(g, "blk.42.nextn.enorm.weight", f32, &[H], 0)?;
-    model::want(g, "blk.42.nextn.hnorm.weight", f32, &[H], 0)?;
-    model::want(g, "blk.42.nextn.shared_head_norm.weight", f32, &[H], 0)?;
+    model::want(g, &n("attn_norm.weight"), f32, &[H])?;
+    model::want(g, &n("attn_q_a.weight"), bf, &[H, QR])?;
+    model::want(g, &n("attn_q_a_norm.weight"), f32, &[QR])?;
+    model::want(g, &n("attn_q_b.weight"), bf, &[QR, qdim])?;
+    model::want(g, &n("attn_kv_a_mqa.weight"), bf, &[H, KEY_LEN])?;
+    model::want(g, &n("attn_kv_a_norm.weight"), f32, &[KVR])?;
+    model::want(g, &n("attn_k_b.weight"), bf, &[NOPE, KVR, heads])?;
+    model::want(g, &n("attn_v_b.weight"), bf, &[KVR, VAL_MLA, heads])?;
+    model::want(g, &n("attn_gate.weight"), bf, &[H, vdim])?;
+    model::want(g, &n("attn_output.weight"), bf, &[vdim, H])?;
+    model::want(g, &n("attn_sinks.weight"), f32, &[heads])?;
+    model::want(g, &n("post_attention_norm.weight"), f32, &[H])?;
+    model::want(g, &n("ffn_norm.weight"), f32, &[H])?;
+    model::want(g, &n("ffn_gate_inp.weight"), f32, &[H, EXPERTS])?;
+    model::want(g, &format!("blk.{b}.exp_probs_b.bias"), f32, &[EXPERTS])?;
+    model::want(g, &n("ffn_routed_down.weight"), bf, &[H, LATENT])?;
+    model::want(g, &n("ffn_routed_up.weight"), bf, &[LATENT, H])?;
+    model::want(g, &n("ffn_gate_shexp.weight"), bf, &[H, M])?;
+    model::want(g, &n("ffn_up_shexp.weight"), bf, &[H, M])?;
+    model::want(g, &n("ffn_down_shexp.weight"), bf, &[M, H])?;
+    model::want(g, &n("ffn_gate_exps.weight"), bf, &[LATENT, M, EXPERTS])?;
+    model::want(g, &n("ffn_up_exps.weight"), bf, &[LATENT, M, EXPERTS])?;
+    model::want(g, &n("ffn_down_exps.weight"), bf, &[M, LATENT, EXPERTS])?;
+    model::want(g, &n("post_ffw_norm.weight"), f32, &[H])?;
+    model::want(g, &n("indexer.attn_k.weight"), bf, &[H, INDEXER_KEY])?;
+    model::want(g, &n("indexer.attn_q_b.weight"), bf, &[QR, INDEXER_HEADS * INDEXER_KEY])?;
+    model::want(g, &n("indexer.k_norm.weight"), f32, &[INDEXER_KEY])?;
+    model::want(g, &n("indexer.proj.weight"), bf, &[H, INDEXER_HEADS])?;
+    model::want(g, &n("indexer_compressor_ape.weight"), f32, &[INDEXER_KEY, KPOOL])?;
+    model::want(g, &n("indexer_compressor_gate.weight"), bf, &[INDEXER_KEY, INDEXER_KEY])?;
+    model::want(g, &n("indexer_compressor_norm.weight"), f32, &[INDEXER_KEY])?;
+    model::want(g, &n("indexer_compressor_value.weight"), bf, &[INDEXER_KEY, INDEXER_KEY])?;
+    model::want(g, "blk.42.nextn.eh_proj.weight", bf, &[2 * H, H])?;
+    model::want(g, "blk.42.nextn.enorm.weight", f32, &[H])?;
+    model::want(g, "blk.42.nextn.hnorm.weight", f32, &[H])?;
+    model::want(g, "blk.42.nextn.shared_head_norm.weight", f32, &[H])?;
     Ok(())
 }
 
@@ -226,7 +226,7 @@ pub(crate) fn load_nextn(l: &mut Loader, kinds: &mut Vec<u16>) -> Result<Nextn, 
         attn_k: l.q8_bf16(&n("indexer.attn_k.weight"), H, INDEXER_KEY, H, 0)?,
         attn_q_b: l.q8_bf16(&n("indexer.attn_q_b.weight"), QR, INDEXER_HEADS * INDEXER_KEY, QR, 0)?,
         k_norm: l.floats(&n("indexer.k_norm.weight"), INDEXER_KEY)?,
-        proj: l.floats_any(&n("indexer.proj.weight"), H * INDEXER_HEADS)?,
+        proj: l.floats(&n("indexer.proj.weight"), H * INDEXER_HEADS)?,
         comp_ape: l.floats(&n("indexer_compressor_ape.weight"), INDEXER_KEY * KPOOL)?,
         comp_gate: l.q8_bf16(&n("indexer_compressor_gate.weight"), INDEXER_KEY, INDEXER_KEY, INDEXER_KEY, 0)?,
         comp_gate_f32: 0,
