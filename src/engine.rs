@@ -260,7 +260,7 @@ const PENALIZED: usize = 1 << 16; // most tokens the penalties can cover
 pub(crate) struct Repeats { p: Penalty, usual: std::ops::Range<u32>, text: Vec<u32>, near: HashMap<u32, u32>, said: HashMap<u32, u32> }
 impl Repeats {
     pub(crate) fn new(p: Penalty, usual: std::ops::Range<u32>, text: Vec<u32>) -> Option<Repeats> {
-        if p.repeat == 1.0 && p.frequency == 0.0 && p.presence == 0.0 { return None; }
+        if p.repeat == 1.0 && p.frequency == 0.0 && p.presence == 0.0 && p.bias.all().is_empty() { return None; }
         let mut r = Repeats { p, usual, near: HashMap::new(), said: HashMap::new(), text };
         for i in r.text.len().saturating_sub(p.window)..r.text.len() { *r.near.entry(r.text[i]).or_insert(0) += 1; }
         Some(r)
@@ -282,10 +282,12 @@ impl Repeats {
     pub(crate) fn list(&self, out: &mut [[u32; 2]]) -> usize {
         let usual = |t: u32| self.usual.contains(&t);
         let less = |n: u32| self.p.frequency * n as f32 + self.p.presence;
-        let said = self.said.iter().filter(|x| usual(*x.0)).map(|(&t, &n)| [t | if self.p.repeat != 1.0 && self.near.contains_key(&t) { 1 << 31 } else { 0 }, less(n).to_bits()]);
-        let near = self.near.keys().filter(|t| self.p.repeat != 1.0 && usual(**t) && !self.said.contains_key(t)).map(|&t| [t | 1 << 31, 0]);
+        let said = self.said.iter().filter(|x| usual(*x.0)).map(|(&t, &n)| [t | if self.p.repeat != 1.0 && self.near.contains_key(&t) { 1 << 31 } else { 0 }, (less(n) - self.p.bias.of(t)).to_bits()]);
+        let near = self.near.keys().filter(|t| self.p.repeat != 1.0 && usual(**t) && !self.said.contains_key(t)).map(|&t| [t | 1 << 31, match self.p.bias.of(t) { 0.0 => 0, b => (-b).to_bits() }]);
+        // what `logit_bias` names and the two lists above do not have
+        let rest = self.p.bias.all().iter().filter(|e| usual(e.0) && !self.said.contains_key(&e.0) && !(self.p.repeat != 1.0 && self.near.contains_key(&e.0))).map(|&(t, b)| [t, (-b).to_bits()]);
         let mut n = 0;
-        for (o, e) in out.iter_mut().zip(said.chain(near)) { *o = e; n += 1; }
+        for (o, e) in out.iter_mut().zip(said.chain(near).chain(rest)) { *o = e; n += 1; }
         n
     }
 }
@@ -3473,7 +3475,7 @@ mod tests {
         assert!(c.idlest().is_none()); // never the one that has no copy in RAM
     }
     #[test] fn penalties_follow_the_text() {
-        let p = Penalty { repeat: 1.2, window: 3, frequency: 0.5, presence: 0.25 };
+        let p = Penalty { repeat: 1.2, window: 3, frequency: 0.5, presence: 0.25, ..Default::default() };
         assert!(Repeats::new(Penalty::default(), 1000..9000, vec![5000]).is_none());
         let mut r = Repeats::new(p, 1000..9000, vec![5000, 5001, 5002, 4]).unwrap();
         let near = |t: u32| t | 1 << 31;
@@ -3485,6 +3487,24 @@ mod tests {
         assert_eq!(lists(&r), vec![[6000, 1.25f32.to_bits()], [near(5002), 0.75f32.to_bits()], [near(7000), 0.75f32.to_bits()], [near(7001), 0.75f32.to_bits()]]);
         for _ in 0..5 { r.pop(); }
         assert_eq!(lists(&r), start);
+    }
+    #[test] fn logit_bias_counts_once_per_token() {
+        let mut bias = crate::run::Bias::default();
+        assert!(bias.set(5000, -4.0) && bias.set(5001, -4.0) && bias.set(4, -4.0));
+        // alone: from the first token on, the same however often a word is said, and never for a control token
+        let mut r = Repeats::new(Penalty { bias, ..Default::default() }, 1000..9000, vec![5001]).unwrap();
+        let both = vec![[5000, 4f32.to_bits()], [5001, 4f32.to_bits()]];
+        assert_eq!(lists(&r), both);
+        r.push(5000); r.push(5000);
+        assert_eq!(lists(&r), both);
+        r.pop(); r.pop();
+        assert_eq!(lists(&r), both);
+        // together with the penalties: one entry with both
+        let mut r = Repeats::new(Penalty { repeat: 1.2, window: 3, frequency: 0.5, presence: 0.0, bias }, 1000..9000, vec![5001]).unwrap();
+        r.push(5000);
+        assert_eq!(lists(&r), vec![[5000 | 1 << 31, 4.5f32.to_bits()], [5001 | 1 << 31, 4f32.to_bits()]]);
+        for t in 0..70 { bias.set(6000 + t, 1.0); }
+        assert_eq!(bias.all().len(), crate::run::Bias::MOST);
     }
     #[test] fn no_finite_score_does_not_panic() {
         for l in [[f32::NAN; 8], [f32::NEG_INFINITY; 8]] { assert_eq!(pick(&l, &Sampling { temp: 0.7, top_p: 0.95, min_p: 0.0, top_k: 0, seed: 0, penalty: Penalty::default() }, 0.5), 0); }

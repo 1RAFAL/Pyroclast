@@ -397,6 +397,7 @@ Clients reading the stream line by line should ignore lines starting with `:`. T
 | `frequency_penalty`, `presence_penalty` | over the answer so far |
 | `repeat_penalty` with `repeat_last_n` | as in llama.cpp, over the last 64 tokens |
 | `repetition_penalty` | as in vLLM, over everything |
+| `logit_bias` | makes single tokens more or less likely from the first word on, thoughts included: `{"1234": -4}`, the number of a token and -100 to 100, added to its score. At most 64 tokens; control tokens such as the end of the answer are left alone. The numbers differ from model to model |
 
 Muse Glimmer also takes `medium` and `xhigh` as `reasoning_effort`; without it, it thinks at `xhigh`, as its own template does.
 
