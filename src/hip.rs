@@ -160,7 +160,8 @@ type Code = (&'static str, &'static [u8], &'static [u8], &'static [u8], &'static
 static CODES: &[Code] = include!(concat!(env!("OUT_DIR"), "/codes.rs"));
 
 /// `siblings`: how many graphics units HIP sees, with this one.
-pub struct Gpu { index: i32, siblings: i32, pub name: String, pub chip: String, pub total: usize, pub integrated: bool, pub luid: u64, pub pci: String }
+pub struct Gpu { index: i32, siblings: i32, /// compute units
+    pub units: u32, pub name: String, pub chip: String, pub total: usize, pub integrated: bool, pub luid: u64, pub pci: String }
 static GPU: OnceLock<Gpu> = OnceLock::new();
 /// The graphics card in use.
 pub fn gpu() -> &'static Gpu { GPU.get().expect("hip::init was not called") }
@@ -181,7 +182,7 @@ impl Gpu {
             let b = unsafe { std::slice::from_raw_parts(p.as_ptr() as *const u8, 4096) };
             let text = |at: usize| b[at..at + 256].iter().take_while(|&&c| c != 0).map(|&c| c as char).collect::<String>();
             let chip = text(1160).split(':').next().unwrap().to_string(); // without ":xnack-" and the like
-            Some(Gpu { index, siblings: n, name: text(0), chip, total: p[36] as usize, integrated: b[396..400] != [0; 4], luid: p[34], pci: pci_of(index) })
+            Some(Gpu { index, siblings: n, units: u32::from_le_bytes(b[388..392].try_into().unwrap()), name: text(0), chip, total: p[36] as usize, integrated: b[396..400] != [0; 4], luid: p[34], pci: pci_of(index) })
         }).collect()
     }
     fn codes(&self) -> Option<&'static Code> { CODES.iter().find(|c| c.0 == self.chip) }
@@ -511,7 +512,7 @@ impl Module {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn g(index: i32, chip: &str, gib: usize, integrated: bool) -> Gpu { Gpu { index, siblings: 1, name: format!("card {index}"), chip: chip.into(), total: gib << 30, integrated, luid: 0, pci: String::new() } }
+    fn g(index: i32, chip: &str, gib: usize, integrated: bool) -> Gpu { Gpu { index, siblings: 1, units: 48, name: format!("card {index}"), chip: chip.into(), total: gib << 30, integrated, luid: 0, pci: String::new() } }
     #[test] fn picks_the_right_card() {
         // every chip of a full build, so that a build with PYROCLAST_CHIPS passes too
         let built = |c: &str| ["gfx103", "gfx11", "gfx12"].iter().any(|p| c.starts_with(p)) && c != "gfx1036";

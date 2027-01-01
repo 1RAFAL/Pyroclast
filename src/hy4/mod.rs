@@ -11,6 +11,7 @@ pub mod test;
 pub mod engine {
     include!("../engine.rs");
     include!("graph.rs");
+    include!("front.rs");
 }
 // Qwen4's expert math compiles once more for Hy4's sizes (H=M=1536, clamped routed GLU).
 #[path = "../qwen4/any.rs"] pub mod any;

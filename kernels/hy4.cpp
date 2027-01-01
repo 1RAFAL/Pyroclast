@@ -872,7 +872,11 @@ static constexpr i32 XI = LAT;
 static constexpr i32 XO = LAT;
 static constexpr u32 MAIL = 8192;
 static constexpr u32 ROUTE = 4 + KX * 12;
-static constexpr i32 FROM_RAM = 1 << 30;
+static constexpr i32 FROM_RAM = 1 << 30, HAULED = 1 << 29;
+// Where the expert with this slot number lies: in the card's cache, in the computer's memory, or where d_front has brought it for this token.
+template <class A> DEV const u8* expert_weights(const A& a, i32 slot) {
+    return (slot & FROM_RAM ? a.ram : slot & HAULED ? a.hauled : a.arena) + (i64)(slot & ~(FROM_RAM | HAULED)) * 4096;
+}
 struct RouteS { u32 n_cold; u32 ids[KX]; f32 wts[KX]; i32 slots[KX]; };
 struct MailH { volatile u32 seq; u32 n_cold; u32 batch; u32 ids[KX]; f32 wts[KX]; i32 slots[KX]; f32 lat[XI]; };
 struct RouteSharedArgs { const f32* logits; const f32* bias; const f32* x; const i32* table; u8* route; u8* mail; u32 seq, batch; };
@@ -994,13 +998,13 @@ KERNEL WG(32) void d_look(LookArgs a) {
     barrier();
     if (lane == 0) host_store(&hint->seq, a.seq);
 }
-struct ExpertsShared1Args { const u8* arena; const u8* ram; const u8* route; const f32* x; f32* mid; i32 kind; };
+struct ExpertsShared1Args { const u8* arena; const u8* ram; const u8* hauled; const u8* route; const f32* x; f32* mid; i32 kind; };
 KERNEL WG(192) void d_experts_shared1(ExpertsShared1Args a) {
     const int y = gidy(), k = y % KX, t = y / KX, grp = gid(), l = tid();
     const RouteS* route = (const RouteS*)(a.route + (i64)t * ROUTE);
     const i32 slot = route->slots[k];
     if (slot < 0) return;
-    const u8* w = (slot & FROM_RAM ? a.ram : a.arena) + (i64)(slot & ~FROM_RAM) * 4096;
+    const u8* w = expert_weights(a, slot);
     w += up_offset(a.kind);
     const f32* x = a.x + (i64)t * LAT;
     f32* mid = a.mid + (i64)(t * KX + k) * XM;
@@ -1014,13 +1018,13 @@ KERNEL WG(192) void d_experts_shared1(ExpertsShared1Args a) {
     };
     tile_any<LAT, X1>(w, x, grp * 64, a.kind >> 8, out);
 }
-struct ExpertsShared2Args { const u8* arena; const u8* ram; const u8* route; const f32* mid; f32* y; i32 kind; };
+struct ExpertsShared2Args { const u8* arena; const u8* ram; const u8* hauled; const u8* route; const f32* mid; f32* y; i32 kind; };
 KERNEL WG(192) void d_experts_shared2(ExpertsShared2Args a) {
     const int y = gidy(), k = y % KX, t = y / KX, grp = gid(), l = tid();
     const RouteS* route = (const RouteS*)(a.route + (i64)t * ROUTE);
     const i32 slot = route->slots[k];
     if (slot < 0) return;
-    const u8* w = (slot & FROM_RAM ? a.ram : a.arena) + (i64)(slot & ~FROM_RAM) * 4096;
+    const u8* w = expert_weights(a, slot);
     const f32* mid = a.mid + (i64)(t * KX + k) * XM;
     f32* out = a.y + (i64)(t * KX + k) * LAT;
     const auto fin = [&](auto sum) { if (l < 64) out[grp * 64 + l] = sum(l); };
@@ -1033,7 +1037,7 @@ KERNEL WG(192) void d_experts_shared1_any(ExpertsShared1Args a) {
     const RouteS* route = (const RouteS*)(a.route + (i64)t * ROUTE);
     const i32 slot = route->slots[k];
     if (slot < 0) return;
-    const u8* w = (slot & FROM_RAM ? a.ram : a.arena) + (i64)(slot & ~FROM_RAM) * 4096;
+    const u8* w = expert_weights(a, slot);
     const f32* x = a.x + (i64)t * LAT;
     f32* mid = a.mid + (i64)(t * KX + k) * XM;
     const auto out = [&](auto sum) {
@@ -1051,7 +1055,7 @@ KERNEL WG(192) void d_experts_shared2_any(ExpertsShared2Args a) {
     const RouteS* route = (const RouteS*)(a.route + (i64)t * ROUTE);
     const i32 slot = route->slots[k];
     if (slot < 0) return;
-    const u8* w = (slot & FROM_RAM ? a.ram : a.arena) + (i64)(slot & ~FROM_RAM) * 4096;
+    const u8* w = expert_weights(a, slot);
     const f32* mid = a.mid + (i64)(t * KX + k) * XM;
     f32* out = a.y + (i64)(t * KX + k) * LAT;
     const auto fin = [&](auto sum) { if (l < 64) out[grp * 64 + l] = sum(l); };
@@ -1965,14 +1969,50 @@ KERNEL WG(256) void d_attn_swa_ref(AttnSwaArgs a) {
     }
 }
 
+// Eight rows per wave, G times, of a matrix in tiles of 256 rows: a lane has 16 columns of a row. x(c): columns 4c to 4c + 3.
+template <int K, int G, class X> DEV void tiled_rows(const u8* w, const u8* s, int row0, X x, f32 (&out)[G]) {
+    constexpr int KB = K / 32, PAIRS = K / 64, STEP = 3 + (K > 256);
+    const int lane = tid() & 31, part = lane & 3;
+    const f16* sc = (const f16*)s;
+#pragma unroll
+    for (int g = 0; g < G; ++g) out[g] = 0;
+#pragma unroll 1
+    for (int p0 = 0; p0 < PAIRS; p0 += STEP) {
+        u32x4 q[STEP][G];
+        f32 f[STEP][G];
+        f32x4 v[STEP][4];
+#pragma unroll
+        for (int i = 0; i < STEP; ++i) {
+#pragma unroll
+            for (int g = 0; g < G; ++g) {
+                const int row = row0 + g * 8, b = (row >> 8) * 256 * KB + (p0 + i) * 512 + (row & 255) * 2;
+                q[i][g] = ((const u32x4*)(w + b * 32))[lane];
+                f[i][g] = (f32)sc[b + (lane >> 1)];
+            }
+#pragma unroll
+            for (int c = 0; c < 4; ++c) v[i][c] = x((p0 + i) * 16 + part * 4 + c);
+        }
+#pragma unroll
+        for (int i = 0; i < STEP; ++i)
+#pragma unroll
+            for (int g = 0; g < G; ++g) {
+                const f32 d = (dot4_q8(q[i][g].x, v[i][0]) + dot4_q8(q[i][g].y, v[i][1])) + (dot4_q8(q[i][g].z, v[i][2]) + dot4_q8(q[i][g].w, v[i][3]));
+                out[g] = __builtin_fmaf(d, f[i][g], out[g]);
+            }
+    }
+#pragma unroll
+    for (int g = 0; g < G; ++g) out[g] = lane_sum<4>(out[g]);
+}
+
 // One head of latent attention in a workgroup of 1024 threads: `lat` becomes the mean of the values of n rows of the cache, weighted by how well
 // their keys fit the query `qh`, with a sink; then come the head's rows of attn_v_b. cell(i) names the row, or NO_CELL. Nearly all the time goes
 // by with waiting for memory, so 32 waves ask for different rows, a thread takes eight numbers of a row at once, and many rows are under way.
 constexpr u32 NO_CELL = 0xFFFFFFFFu;
-constexpr int TEAM = 1024, WAVES = TEAM / 32, PARTIES = TEAM / (KVR / 8); // a party of 64 threads adds up every 16th row
-template <int CELLS> struct HeadLds { f32 logits[CELLS], part[PARTIES][KVR], lat[KVR], red[WAVES]; };
-template <int CELLS, class C> DEV void mla_head(HeadLds<CELLS>& s, const f32* qh, const u8* cache, int n, f32 sink, const u8* vw, const u8* vs, u32 vfmt, f32* out, C cell) {
-    const int l = tid(), lane = l & 31, wave = l >> 5;
+// TEAM threads of a workgroup, of which several may do this side by side. Without `out` nothing is written; `gate`: what the output is gated by.
+template <int TEAM, int CELLS> struct HeadLds { f32x4 lat[KVR / 4]; f32 logits[CELLS], part[TEAM / 64][KVR], red[TEAM / 32]; };
+template <int TEAM, int CELLS, class C> DEV void mla_head(HeadLds<TEAM, CELLS>& s, const f32* qh, const u8* cache, int n, f32 sink, const u8* vw, const u8* vs, u32 vfmt, f32* out, const f32* gate, C cell) {
+    constexpr int WAVES = TEAM / 32, PARTIES = TEAM / (KVR / 8);  // a party of 64 threads adds up every PARTIES-th row
+    const int l = tid() % TEAM, lane = l & 31, wave = l >> 5;
     const auto row = [&](u32 c) { return kv_row(cache, c == NO_CELL ? 0 : c); };
     constexpr int KEYS = 4, VALS = 8;
     static_assert(KVR == 512 && KEY_LEN == KVR + 64);
@@ -2044,32 +2084,41 @@ template <int CELLS, class C> DEV void mla_head(HeadLds<CELLS>& s, const f32* qh
         f32 v = 0;
 #pragma unroll
         for (int i = 0; i < PARTIES; ++i) v += s.part[i][l];
-        s.lat[l] = v;
+        ((f32*)s.lat)[l] = v;
     }
     barrier();
+    const auto put = [&](int r, f32 v) { if (out) out[r] = gate ? v * sigmoid(gate[r]) : v; };
+    if (!vfmt) {
+        constexpr int G = VAL_MLA / 8 / WAVES;
+        f32 v[G];
+        tiled_rows<KVR, G>(vw, vs, wave * 8 * G, [&](int c) { return s.lat[c]; }, v);
+#pragma unroll
+        for (int g = 0; g < G; ++g) if ((lane & 3) == 0) put((wave * G + g) * 8 + (lane >> 2), v[g]);
+        return;
+    }
     for (int r = wave; r < VAL_MLA; r += WAVES) {
-        const f32 v = tiled_row_fmt(vw, vs, r, KVR, s.lat, lane, vfmt);
-        if (lane == 0) out[r] = v;
+        const f32 v = tiled_row_fmt(vw, vs, r, KVR, (const f32*)s.lat, lane, vfmt);
+        if (lane == 0) put(r, v);
     }
 }
 // Window attention: the last rows of the chat.
 KERNEL WG(1024) void d_attn_swa(AttnSwaArgs a) {
-    LDS HeadLds<SWA_WINDOW> s;
+    LDS HeadLds<1024, SWA_WINDOW> s;
     const int head = gid(), n = a.pos - a.start + 1;
     if (head >= HEADS_SWA || n > SWA_WINDOW) return;
-    mla_head(s, a.q + (i64)head * KEY_LEN, a.ring, n, a.sinks[head], a.vw + (i64)head * VAL_MLA * KVR, a.vs + (i64)head * (VAL_MLA * KVR / 16), 0, a.out + (i64)head * VAL_MLA, [&](int i) { return (u32)(a.start + i); });
+    mla_head<1024>(s, a.q + (i64)head * KEY_LEN, a.ring, n, a.sinks[head], a.vw + (i64)head * VAL_MLA * KVR, a.vs + (i64)head * (VAL_MLA * KVR / 16), 0, a.out + (i64)head * VAL_MLA, nullptr, [&](int i) { return (u32)(a.start + i); });
 }
 
 // Sparse attention: 32 heads, selected cells (u32; 0xFFFFFFFF skips), sparse f16 cache [ctx][576], sinks and attn_v_b.
 struct AttnSparseArgs { const f32* q; const u8* cache; const u32* cells; const f32* sinks; const u8* vw; const u8* vs; f32* out; i32 n_cells; };
 KERNEL WG(1024) void d_attn_sparse(AttnSparseArgs a) {
-    LDS HeadLds<TOP_K_CELLS> s;
+    LDS HeadLds<1024, TOP_K_CELLS> s;
     LDS u32 cells[TOP_K_CELLS];
     const int head = gid();
     if (head >= HEADS_SPARSE) return;
-    for (int i = tid(); i < a.n_cells; i += TEAM) cells[i] = a.cells[i];
+    for (int i = tid(); i < a.n_cells; i += 1024) cells[i] = a.cells[i];
     barrier();
-    mla_head(s, a.q + (i64)head * KEY_LEN, a.cache, a.n_cells, a.sinks[head], a.vw + (i64)head * VAL_MLA * KVR, a.vs + (i64)head * (VAL_MLA * KVR / 16), 0, a.out + (i64)head * VAL_MLA, [&](int i) { return cells[i]; });
+    mla_head<1024>(s, a.q + (i64)head * KEY_LEN, a.cache, a.n_cells, a.sinks[head], a.vw + (i64)head * VAL_MLA * KVR, a.vs + (i64)head * (VAL_MLA * KVR / 16), 0, a.out + (i64)head * VAL_MLA, nullptr, [&](int i) { return cells[i]; });
 }
 
 // ================================================================ pooled lightning indexer
@@ -2189,32 +2238,24 @@ DEV u32 score_key(f32 f) {
 // Select the top 511 pools by score (ties to the lower pool index), expand to cells, append the deduplicated tail pool.
 // Scores <= -inf are masked: they become sentinel cells 0xffffffff, and unused pool slots are sentinels too.
 struct TopkArgs { const f32* scores; const u32* pools; const u32* tail; u32* out; i32 n, pos0, T, stride; };
-KERNEL WG(256) void d_indexer_topk(TopkArgs a) {
-    LDS u32 hb[2048];
-    LDS u32 sel[2];
-    LDS u32 c[256][2];
-    LDS u32 selp[512];
-    const int l = tid(), t = gidy();
-    if (t >= a.T) return;
-    const int vis = (a.pos0 + t) / KPOOL;
-    const int n = a.n < vis ? a.n : vis;
-    const f32* scores = a.scores + (i64)t * a.stride;
-    const u32* tail = a.tail + (i64)t * 4;
-    u32* out = a.out + (i64)t * TOP_K_CELLS;
+struct PickLds { u32 hb[2048], sel[2], c[32][2], selp[512]; };
+template <int TEAM> DEV void pick_pools(PickLds& s_, const f32* scores, const u32* pools, const u32* tail, int n, u32* out) {
+    u32 (&hb)[2048] = s_.hb; u32 (&sel)[2] = s_.sel; u32 (&c)[32][2] = s_.c; u32 (&selp)[512] = s_.selp;
+    const int l = tid();
     constexpr int N = 511;
     if (n <= N) {
-        for (int i = l; i < N; i += 256) {
+        for (int i = l; i < N; i += TEAM) {
             if (i < n) { const u32 k = score_key(scores[i]); selp[i] = k ? (u32)i : 0xFFFFFFFFu; }
             else selp[i] = 0xFFFFFFFFu;
         }
     } else {
-        const int run = ((n + 255) / 256 + 15) & ~15;
+        const int run = ((n + TEAM - 1) / TEAM + 15) & ~15;
         const int i0 = l * run, i1 = i0 + run < n ? i0 + run : n;
         u32 pre = 0, rem = N;
 #pragma unroll 1
         for (int level = 0; level < 3; ++level) {
 #pragma unroll
-            for (int i = l; i < 2048; i += 256) hb[i] = 0;
+            for (int i = l; i < 2048; i += TEAM) hb[i] = 0;
             barrier();
             const int sh = level == 0 ? 21 : level == 1 ? 10 : 0;
             const u32 mask = level == 0 ? 0u : ~0u << (level == 1 ? 21 : 10);
@@ -2262,7 +2303,7 @@ KERNEL WG(256) void d_indexer_topk(TopkArgs a) {
         barrier();
         u32 g = gp, e = ep;
 #pragma unroll
-        for (int w = 0; w < 8; ++w) if (w < (l >> 5)) { g += c[w][0]; e += c[w][1]; }
+        for (int w = 0; w < TEAM / 32; ++w) if (w < (l >> 5)) { g += c[w][0]; e += c[w][1]; }
         if (gt | eq)
 #pragma unroll 1
             for (int i = i0; i < i1; ++i) {
@@ -2275,11 +2316,11 @@ KERNEL WG(256) void d_indexer_topk(TopkArgs a) {
             }
     }
     barrier();
-    for (int s = l; s < N; s += 256) {
+    for (int s = l; s < N; s += TEAM) {
         const u32 p = selp[s];
         u32* o = out + (i64)s * 4;
         if (p == 0xFFFFFFFFu) { o[0] = o[1] = o[2] = o[3] = 0xFFFFFFFFu; }
-        else { const u32* pc = a.pools + (i64)p * 4; o[0] = pc[0]; o[1] = pc[1]; o[2] = pc[2]; o[3] = pc[3]; }
+        else { const u32* pc = pools + (i64)p * 4; o[0] = pc[0]; o[1] = pc[1]; o[2] = pc[2]; o[3] = pc[3]; }
     }
     if (l == 0) {
         u32 uniq[4];
@@ -2292,6 +2333,11 @@ KERNEL WG(256) void d_indexer_topk(TopkArgs a) {
         }
         for (int j = 0; j < 4; ++j) out[N * 4 + j] = j < cnt ? uniq[j] : 0xFFFFFFFFu;
     }
+}
+KERNEL WG(256) void d_indexer_topk(TopkArgs a) {
+    LDS PickLds s;
+    const int t = gidy(), vis = (a.pos0 + t) / KPOOL;
+    if (t < a.T) pick_pools<256>(s, a.scores + (i64)t * a.stride, a.pools, a.tail + (i64)t * 4, a.n < vis ? a.n : vis, a.out + (i64)t * TOP_K_CELLS);
 }
 
 // ================================================================ token embedding and small engine helpers
@@ -3881,21 +3927,21 @@ KERNEL WG(128) void d_draft_embed(DraftEmbedArgs a) {
 // block's own rows, which lie at positions pos..pos+t in the same target cache.
 constexpr int DFLY_CELLS = TOP_K_CELLS + 16;
 struct DFlyAttnArgs { const f32* q; const u8* cache; const u32* cells; const f32* sinks; const u8* vw; const u8* vs; f32* out; i32 n_hist, pos, T; u32 vfmt; };
-DEV void dfly_attn(const DFlyAttnArgs& a, HeadLds<DFLY_CELLS>& s, u32* cells, const u8* vw, const u8* vs, u32 vfmt) {
+DEV void dfly_attn(const DFlyAttnArgs& a, HeadLds<1024, DFLY_CELLS>& s, u32* cells, const u8* vw, const u8* vs, u32 vfmt) {
     const int head = gid(), t = gidy(), nh = a.n_hist < TOP_K_CELLS ? a.n_hist : TOP_K_CELLS, n = nh + t + 1;
     if (head >= HEADS_SPARSE || t >= a.T) return;
-    for (int i = tid(); i < n; i += TEAM) { const u32 c = i < nh ? a.cells[i] : (u32)(a.pos + (i - nh)); cells[i] = i < nh && c >= (u32)a.pos ? NO_CELL : c; }
+    for (int i = tid(); i < n; i += 1024) { const u32 c = i < nh ? a.cells[i] : (u32)(a.pos + (i - nh)); cells[i] = i < nh && c >= (u32)a.pos ? NO_CELL : c; }
     barrier();
-    mla_head(s, a.q + ((i64)t * HEADS_SPARSE + head) * KEY_LEN, a.cache, n, a.sinks[head], vw, vs, vfmt, a.out + ((i64)t * HEADS_SPARSE + head) * VAL_MLA, [&](int i) { return cells[i]; });
+    mla_head<1024>(s, a.q + ((i64)t * HEADS_SPARSE + head) * KEY_LEN, a.cache, n, a.sinks[head], vw, vs, vfmt, a.out + ((i64)t * HEADS_SPARSE + head) * VAL_MLA, nullptr, [&](int i) { return cells[i]; });
 }
 KERNEL WG(1024) void p_dfly_attn(DFlyAttnArgs a) {
-    LDS HeadLds<DFLY_CELLS> s;
+    LDS HeadLds<1024, DFLY_CELLS> s;
     LDS u32 cells[DFLY_CELLS];
     dfly_attn(a, s, cells, a.vw + (i64)gid() * VAL_MLA * KVR, a.vs + (i64)gid() * (VAL_MLA * KVR / 16), 0);
 }
 // The same for raw BF16/F16 tiled attn_v_b.
 KERNEL WG(1024) void p_dfly_attn_any(DFlyAttnArgs a) {
-    LDS HeadLds<DFLY_CELLS> s;
+    LDS HeadLds<1024, DFLY_CELLS> s;
     LDS u32 cells[DFLY_CELLS];
     dfly_attn(a, s, cells, a.vw + (i64)gid() * VAL_MLA * KVR * tiled_bytes(a.vfmt), 0, a.vfmt);
 }
@@ -4075,3 +4121,5 @@ KERNEL WG(256) void d_put4(Put4Args a) {
         st[i] = v; st[H + i] = v; st[2 * H + i] = v; st[3 * H + i] = v;
     }
 }
+
+#include "hy4crew.h"

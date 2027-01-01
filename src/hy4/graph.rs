@@ -90,14 +90,14 @@ kernels! {
     d_embed_any p_any p_any_glu d_head_any p_head_any
     p_absorb_q_any p_attn_swa_any p_attn_swa_long_any p_attn_sparse_any
     d_experts_shared1_any d_experts_shared2_any p_groups_s1_any p_groups_s2_any
-    p_dfly_attn p_dfly_attn_any d_draft_embed d_dfly_fuse d_dfly_take d_dfly_conf
+    d_front p_dfly_attn p_dfly_attn_any d_draft_embed d_dfly_fuse d_dfly_take d_dfly_conf
 }
 
 struct Batched;
 impl Batched { fn new(_: &Module) -> Batched { Batched } }
 
 /// VRAM scratch. All buffers and the per-chat context caches live in Vram from startup.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 struct Scratch {
     // shared engine fields
     hist: Ptr, meta: Ptr, cnt: Ptr, red: Ptr, vocab: Ptr, token: Ptr, list: Ptr, groups: Ptr, tasks: Ptr, xa: Ptr, lat: Ptr,
@@ -122,11 +122,15 @@ struct Scratch {
     dl_fusion: Ptr, dl_fused: Ptr, dl_cnorm: Ptr, dl_corr_mid: Ptr, dl_corr_low: Ptr, dl_delta: Ptr, dl_embed: Ptr,
     dl_ids: Ptr, dl_prev_tok: Ptr, dl_toks: Ptr, dl_conf: Ptr,
     n_hid: Ptr,
+    /// The layers' table for the merged launches, and where their threads meet, see front.rs.
+    front: Ptr, meet: Ptr,
+    /// Where d_front puts the experts that it brings, and how large they can be.
+    haul: Ptr, largest: usize,
     /// Bytes of a token's rows of the word table.
     near: usize,
 }
 impl Scratch {
-    fn fixed(_: &mut Vram, m: &Model) -> Scratch { Scratch { near: m.rows.row() * ROWS_PER_TOKEN, ..Scratch::default() } }
+    fn fixed(_: &mut Vram, m: &Model) -> Scratch { Scratch { near: m.rows.row() * ROWS_PER_TOKEN, largest: { let s = m.places(); (0..s.classes()).map(|c| s.of_class(c as u8)).max().unwrap_or(0) }, ..Scratch::default() } }
     fn sized(self, get: &mut dyn FnMut(usize) -> Ptr, c: usize, ctx: usize) -> Scratch {
         let init = ctx != 0;
         let n = if init { VT } else { c.max(1) };
@@ -197,6 +201,8 @@ impl Scratch {
             pic_buf: ffn_io, swa_work,
             expert_mid, expert_out, part,
             snap, dl_h, dl_xn, dl_qr_raw, dl_qr, dl_qraw, dl_qcur, dl_kvraw, dl_kvchunk, dl_attn_lat, dl_gate, dl_attn_out, dl_mid, dl_ffn_out, dl_out, dl_fusion, dl_fused, dl_cnorm, dl_corr_mid, dl_corr_low, dl_delta, dl_embed, dl_ids, dl_prev_tok, dl_toks, dl_conf, n_hid, near: self.near,
+            front: if init { get((BLOCKS + 1) * std::mem::size_of::<FrontLayer>()) } else { self.front }, meet: if init { get(CREW_RING * CREW_WORDS * 4) } else { self.meet },
+            haul: if init { get(HAULS * self.largest) } else { self.haul }, largest: self.largest,
             ..Scratch::default()
         };
         if init {
@@ -241,6 +247,7 @@ struct Near {
     next: Vec<u32>,                      // the tokens after the chunk that comes
     was: Vec<u32>,                       // the tokens the chunk rows on their way are for
     pending: Option<(Vec<u32>, Vec<u32>, Vec<[f32; ENGRAM_COLS]>)>, // next chunk's tokens, row ids and valid flags
+    crew: Crew,
 }
 unsafe impl Send for Near {}
 impl Near {
@@ -249,7 +256,7 @@ impl Near {
         let bytes = m.rows.row() * ROWS_PER_TOKEN;
         let each = (IN_ROWS + VT * bytes).next_multiple_of(4096);
         let (ring, b0, b1) = (hip::host_alloc(NEAR * each, true) as usize, hip::host_alloc(slots * bytes, true) as usize, hip::host_alloc(slots * bytes, true) as usize);
-        Near { ring, each, big: [b0, b1], asked: [None, None], turn: 0, soon: Vec::new(), now: RefCell::new(vec![]), next: Vec::new(), was: Vec::new(), pending: None }
+        Near { ring, each, big: [b0, b1], asked: [None, None], turn: 0, soon: Vec::new(), now: RefCell::new(vec![]), next: Vec::new(), was: Vec::new(), pending: None, crew: Crew::default() }
     }
 }
 impl Drop for Near {
@@ -509,14 +516,14 @@ impl Engine {
         t("shared glu (d_q8_glu)", 41.0, moe.shared_gate.bytes() + moe.shared_up.bytes(), &|| s.launch(k.d_q8_glu, (M.div_ceil(8) as u32, 1), 256, &Q8GluArgs { gw: moe.shared_gate.w, gs: moe.shared_gate.s, uw: moe.shared_up.w, us: moe.shared_up.s, x: sc.xn, mid: sc.shared_mid, k: H as i32, rows: M as i32 }));
         t("shared down (d_q8)", 41.0, moe.shared_down.bytes(), &|| s.launch(k.d_q8, (H.div_ceil(8) as u32, 1), 256, &Q8Args { w: moe.shared_down.w, s: moe.shared_down.s, x: sc.shared_mid, y: sc.shared_out, k: M as i32, rows: H as i32, scale: 1.0, bias: 0 }));
         t("experts 1 (d_experts_shared1)", 41.0, 0, &|| if any {
-            s.launch(k.d_experts_shared1_any, ((M / 32) as u32, KX as u32), 192, &ExpertsShared1Args { arena: self.arena, ram, route: sc.route, x: sc.latf, mid: sc.expert_mid, kind });
+            s.launch(k.d_experts_shared1_any, ((M / 32) as u32, KX as u32), 192, &ExpertsShared1Args { arena: self.arena, ram, hauled: sc.haul, route: sc.route, x: sc.latf, mid: sc.expert_mid, kind });
         } else {
-            s.launch(k.d_experts_shared1, ((M / 32) as u32, KX as u32), 192, &ExpertsShared1Args { arena: self.arena, ram, route: sc.route, x: sc.latf, mid: sc.expert_mid, kind });
+            s.launch(k.d_experts_shared1, ((M / 32) as u32, KX as u32), 192, &ExpertsShared1Args { arena: self.arena, ram, hauled: sc.haul, route: sc.route, x: sc.latf, mid: sc.expert_mid, kind });
         });
         t("experts 2 (d_experts_shared2)", 41.0, 0, &|| if any {
-            s.launch(k.d_experts_shared2_any, ((LATENT / 64) as u32, KX as u32), 192, &ExpertsShared2Args { arena: self.arena, ram, route: sc.route, mid: sc.expert_mid, y: sc.expert_out, kind });
+            s.launch(k.d_experts_shared2_any, ((LATENT / 64) as u32, KX as u32), 192, &ExpertsShared2Args { arena: self.arena, ram, hauled: sc.haul, route: sc.route, mid: sc.expert_mid, y: sc.expert_out, kind });
         } else {
-            s.launch(k.d_experts_shared2, ((LATENT / 64) as u32, KX as u32), 192, &ExpertsShared2Args { arena: self.arena, ram, route: sc.route, mid: sc.expert_mid, y: sc.expert_out, kind });
+            s.launch(k.d_experts_shared2, ((LATENT / 64) as u32, KX as u32), 192, &ExpertsShared2Args { arena: self.arena, ram, hauled: sc.haul, route: sc.route, mid: sc.expert_mid, y: sc.expert_out, kind });
         });
         t("merge_shared", 41.0, 0, &|| s.launch(k.d_merge_shared, (LATENT.div_ceil(256) as u32, 1), 256, &MergeSharedArgs { route: sc.route, gpu: sc.expert_out, cpu: 0, flag: 0, y: sc.lat_out, seq: 0, batch: 1 }));
         t("routed_up (d_q8)", 41.0, moe.routed_up.bytes(), &|| s.launch(k.d_q8, (H.div_ceil(8) as u32, 1), 256, &Q8Args { w: moe.routed_up.w, s: moe.routed_up.s, x: sc.lat_out, y: sc.routed_full, k: LATENT as i32, rows: H as i32, scale: 1.0, bias: 0 }));
@@ -920,8 +927,8 @@ impl Engine {
 #[repr(C)] #[derive(Clone, Copy)] struct Put4Args { x: Ptr, st: Ptr, t: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct RouteSharedArgs { logits: Ptr, bias: Ptr, x: Ptr, table: Ptr, route: Ptr, mail: Ptr, seq: u32, batch: u32 }
 #[repr(C)] #[derive(Clone, Copy)] struct RouteShareArgs { logits: Ptr, bias: Ptr, x: Ptr, table: Ptr, route: Ptr, mail: Ptr, seq: u32, batch: u32, cpu: f32, gpu: f32, begin: f32 }
-#[repr(C)] #[derive(Clone, Copy)] struct ExpertsShared1Args { arena: Ptr, ram: Ptr, route: Ptr, x: Ptr, mid: Ptr, kind: i32 }
-#[repr(C)] #[derive(Clone, Copy)] struct ExpertsShared2Args { arena: Ptr, ram: Ptr, route: Ptr, mid: Ptr, y: Ptr, kind: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct ExpertsShared1Args { arena: Ptr, ram: Ptr, hauled: Ptr, route: Ptr, x: Ptr, mid: Ptr, kind: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct ExpertsShared2Args { arena: Ptr, ram: Ptr, hauled: Ptr, route: Ptr, mid: Ptr, y: Ptr, kind: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct MergeSharedArgs { route: Ptr, gpu: Ptr, cpu: Ptr, flag: Ptr, y: Ptr, seq: u32, batch: u32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PRouteSArgs { logits: Ptr, bias: Ptr, ids: Ptr, wts: Ptr }
 #[repr(C)] #[derive(Clone, Copy)] struct PGroupsS1Args { groups: Ptr, tasks: Ptr, x: Ptr, mid: Ptr, kind: i32 }
@@ -1316,6 +1323,11 @@ impl Engine {
         let starts = self.swa_starts(&pos_hist, &posv, pos0);
         self.update_pool_pos(&posv, pos0);
         let model = self.m.clone();
+        let front = (decode && n == 1 && pos0 + 1 - starts[0] as usize <= model::SWA && self.front_ready()).then(|| {
+            let b0 = pos0 / KPOOL * KPOOL;
+            let tail = [b0, b0 + 1, b0 + 2, b0 + 3].map(|c| c.min(pos0) as u32);
+            Front { pos: pos0, start: starts[0], place: posv[0], tail, mrope: (model.rope_sections || !self.pictures.is_empty()) as i32 }
+        });
         let sc = self.sc;
         let (s, k) = (self.main, self.k);
         let proj = |m: &model::Mat, x: Ptr, y: Ptr, bias: Ptr, width: usize, rows: usize, t: usize| {
@@ -1406,6 +1418,8 @@ impl Engine {
             if decode { self.hand_over(b); }
             let blk = &model.blocks[b];
             let sparse = model::is_sparse(b);
+            let mut todo = ATTENTION | if matches!(blk.ffn, Ffn::Moe(_)) { ROUTING } else { 0 } | if b > model::MOE_START { END } else { 0 };
+            if let (Some(t), true) = (&front, blk.engram.is_some() && todo & END != 0) { self.front(b, END, t, -1); todo &= !END; }
             let heads = model::head_count(b);
             let turns = if sparse { sc.turns_sparse } else { sc.turns_swa };
             if b == model::ENGRAM_LAYERS[0] {
@@ -1422,9 +1436,19 @@ impl Engine {
             let hc = &blk.hc_attn;
             let att = &blk.attn;
             let vdim = heads * VAL_MLA;
+            if let Some(t) = &front {
+                let mut new_pool = -1;
+                if let (true, Some(ix)) = (sparse, att.indexer.as_ref()) {
+                    let (i, all) = (sparse_index(b).unwrap(), pos0 / KPOOL);
+                    let had = std::mem::replace(&mut self.chats[self.cur].own.pool_filled.borrow_mut()[i], all);
+                    let had = if all < had { 0 } else { had };
+                    if all == had + 1 { new_pool = had as i32; } else { self.fill_pools(i, ix, had, all, mrope); }
+                }
+                self.front(b, todo, t, new_pool);
+            }
             // The attention half runs in slices of ASLICE tokens; the buffers of that half are sized for one slice.
             let asl = if decode { n } else { n.min(ASLICE) };
-            for t0 in (0..n).step_by(asl) {
+            for t0 in (0..if front.is_some() { 0 } else { n }).step_by(asl) {
                 let sn = asl.min(n - t0);
                 let spos = pos0 + t0;
                 let st_s = sc.st + (t0 * 4 * H * 4) as Ptr;
@@ -1546,8 +1570,10 @@ impl Engine {
                 self.stamp("attention: gate, output, streams");
             }
             let hf = &blk.hc_ffn;
-            s.launch(k.d_ihc_pre, (n as u32, 1), 256, &IhcPreArgs { h: sc.st, f: hf.func, scale: hf.scale, base: hf.base, cur: sc.cur2, mix: sc.mix2, n: H as i32, t: n as i32 });
-            s.launch(k.d_rms_norm, (n as u32, 1), 256, &RmsArgs { x: sc.cur2, w: blk.ffn_norm, y: sc.xn, n: H as i32, rows: n as i32, eps: NORM_EPS as f32 });
+            if front.is_none() {
+                s.launch(k.d_ihc_pre, (n as u32, 1), 256, &IhcPreArgs { h: sc.st, f: hf.func, scale: hf.scale, base: hf.base, cur: sc.cur2, mix: sc.mix2, n: H as i32, t: n as i32 });
+                s.launch(k.d_rms_norm, (n as u32, 1), 256, &RmsArgs { x: sc.cur2, w: blk.ffn_norm, y: sc.xn, n: H as i32, rows: n as i32, eps: NORM_EPS as f32 });
+            }
             let ffn_src;
             match &blk.ffn {
                 Ffn::Dense { gate, up, down } => {
@@ -1557,38 +1583,42 @@ impl Engine {
                     self.stamp("dense ffn");
                 }
                 Ffn::Moe(moe) => {
-                    if n == 1 {
+                    if front.is_some() {
+                    } else if n == 1 {
                         s.launch(k.d_f32_rows, ((EXPERTS / 8) as u32, 1), 256, &F32RowsArgs { w: moe.router, x: sc.xn, y: sc.route_logits, k: H as i32, rows: EXPERTS as i32 });
                     } else {
                         s.launch(k.p_f32_rows_wmma, (n.div_ceil(128) as u32, (EXPERTS as usize).div_ceil(128) as u32), 128, &PF32Args { w: moe.router, x: sc.xn, y: sc.route_logits, k: H as i32, rows: EXPERTS as i32, t: n as i32 });
                     }
-                    proj(&moe.routed_down, sc.xn, sc.latf, 0, H, LATENT, n);
+                    if front.is_none() { proj(&moe.routed_down, sc.xn, sc.latf, 0, H, LATENT, n); }
                     let mi = b - 1;
                     let kind = model::Model::kernel_kind(model.kinds[mi]);
                     let any = model::Model::is_any_kind(model.kinds[mi]);
                     if decode {
                         let seq = seq_of(self.step, mi);
                         let mail = self.mails as Ptr + (mi * VT * MAIL) as Ptr;
-                        if let Some(h) = self.share {
-                            s.launch(k.d_route_share, (n as u32, 1), 32, &RouteShareArgs { logits: sc.route_logits, bias: moe.bias, x: sc.latf, table: self.table + (mi * EXPERTS * 4) as Ptr, route: sc.route, mail, seq, batch: n as u32, cpu: h.cpu, gpu: h.gpu, begin: h.begin });
-                        } else {
-                            s.launch(k.d_route_shared, (n as u32, 1), 32, &RouteSharedArgs { logits: sc.route_logits, bias: moe.bias, x: sc.latf, table: self.table + (mi * EXPERTS * 4) as Ptr, route: sc.route, mail, seq, batch: n as u32 });
-                        }
-                        self.stamp("router, route");
                         let ram = self.share.map_or(0, |h| h.ram);
-                        glu(&moe.shared_gate, &moe.shared_up, sc.xn, sc.shared_mid, H, M, n);
-                        proj(&moe.shared_down, sc.shared_mid, sc.shared_out, 0, M, H, n);
-                        self.stamp("shared expert");
+                        if front.is_none() {
+                            if let Some(h) = self.share {
+                                s.launch(k.d_route_share, (n as u32, 1), 32, &RouteShareArgs { logits: sc.route_logits, bias: moe.bias, x: sc.latf, table: self.table + (mi * EXPERTS * 4) as Ptr, route: sc.route, mail, seq, batch: n as u32, cpu: h.cpu, gpu: h.gpu, begin: h.begin });
+                            } else {
+                                s.launch(k.d_route_shared, (n as u32, 1), 32, &RouteSharedArgs { logits: sc.route_logits, bias: moe.bias, x: sc.latf, table: self.table + (mi * EXPERTS * 4) as Ptr, route: sc.route, mail, seq, batch: n as u32 });
+                            }
+                            self.stamp("router, route");
+                            glu(&moe.shared_gate, &moe.shared_up, sc.xn, sc.shared_mid, H, M, n);
+                            proj(&moe.shared_down, sc.shared_mid, sc.shared_out, 0, M, H, n);
+                            self.stamp("shared expert");
+                        }
                         if any {
-                            s.launch(k.d_experts_shared1_any, ((M / 32) as u32, (n * KX) as u32), 192, &ExpertsShared1Args { arena: self.arena, ram, route: sc.route, x: sc.latf, mid: sc.expert_mid, kind });
-                            s.launch(k.d_experts_shared2_any, ((LATENT / 64) as u32, (n * KX) as u32), 192, &ExpertsShared2Args { arena: self.arena, ram, route: sc.route, mid: sc.expert_mid, y: sc.expert_out, kind });
+                            s.launch(k.d_experts_shared1_any, ((M / 32) as u32, (n * KX) as u32), 192, &ExpertsShared1Args { arena: self.arena, ram, hauled: sc.haul, route: sc.route, x: sc.latf, mid: sc.expert_mid, kind });
+                            s.launch(k.d_experts_shared2_any, ((LATENT / 64) as u32, (n * KX) as u32), 192, &ExpertsShared2Args { arena: self.arena, ram, hauled: sc.haul, route: sc.route, mid: sc.expert_mid, y: sc.expert_out, kind });
                         } else {
-                            s.launch(k.d_experts_shared1, ((M / 32) as u32, (n * KX) as u32), 192, &ExpertsShared1Args { arena: self.arena, ram, route: sc.route, x: sc.latf, mid: sc.expert_mid, kind });
-                            s.launch(k.d_experts_shared2, ((LATENT / 64) as u32, (n * KX) as u32), 192, &ExpertsShared2Args { arena: self.arena, ram, route: sc.route, mid: sc.expert_mid, y: sc.expert_out, kind });
+                            s.launch(k.d_experts_shared1, ((M / 32) as u32, (n * KX) as u32), 192, &ExpertsShared1Args { arena: self.arena, ram, hauled: sc.haul, route: sc.route, x: sc.latf, mid: sc.expert_mid, kind });
+                            s.launch(k.d_experts_shared2, ((LATENT / 64) as u32, (n * KX) as u32), 192, &ExpertsShared2Args { arena: self.arena, ram, hauled: sc.haul, route: sc.route, mid: sc.expert_mid, y: sc.expert_out, kind });
                         }
                         self.stamp("experts in VRAM");
                         let cpu = self.replies as Ptr + (mi * VT * XO * 4) as Ptr;
                         let flag = self.reply_flags as Ptr + (mi * 64) as Ptr;
+                        if front.is_some() { continue; } // the next launch goes on from here
                         s.launch(k.d_merge_shared, (LATENT.div_ceil(256) as u32, n as u32), 256, &MergeSharedArgs { route: sc.route, gpu: sc.expert_out, cpu, flag, y: sc.lat_out, seq, batch: n as u32 });
                         self.stamp("waiting for the CPU's experts");
                     } else {
@@ -1612,8 +1642,9 @@ impl Engine {
             }
             s.launch(k.p_sandwich, (n as u32, 1), 256, &PSandwichArgs { x: ffn_src, w: blk.post_ffw_norm, st: sc.st, mix: sc.mix2, n: H as i32, t: n as i32 });
             self.stamp("ffn end");
-            if decode && b > 0 { self.foresee(b - 1, n, seq_of(self.step, b - 1)); self.stamp("look ahead"); }
+            if decode && b > 0 && front.is_none() { self.foresee(b - 1, n, seq_of(self.step, b - 1)); self.stamp("look ahead"); }
         }
+        if let Some(t) = &front { self.front(BLOCKS, END, t, -1); }
         if decode {
             let hm = &model.head_hc;
             s.launch(k.d_ihc_head, (n as u32, 1), 256, &IhcHeadArgs { h: sc.st, f: hm.func, scale: hm.scale, base: hm.base, y: sc.cur_h, n: H as i32, t: n as i32 });
