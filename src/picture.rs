@@ -522,7 +522,9 @@ impl Places {
 // ---------------------------------------------------------------- the picture reader
 #[repr(C)] #[derive(Clone, Copy)] struct Norm { x: Ptr, w: Ptr, y: Ptr, n: i32, eps: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Mul { w: Ptr, x: Ptr, add: Ptr, y: Ptr, t: i32, k: i32, n: i32, gelu: i32 }
-#[repr(C)] #[derive(Clone, Copy)] struct MulQ8 { w: Ptr, s: Ptr, x: Ptr, add: Ptr, y: Ptr, t: i32, k: i32, n: i32, gelu: i32 }
+#[repr(C)] #[derive(Clone, Copy)] pub struct MulQ8 { pub w: Ptr, pub s: Ptr, pub x: Ptr, pub add: Ptr, pub y: Ptr, pub t: i32, pub k: i32, pub n: i32, pub gelu: i32 }
+#[repr(C)] #[derive(Clone, Copy)] struct MulAdd { m: Mul, bias: Ptr } // these two as Muse's kernels want them (EYES_BIAS)
+#[repr(C)] #[derive(Clone, Copy)] pub struct MulQ8Beside { pub m: MulQ8, pub bias: Ptr, pub ystride: i32, pub ycol: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Split { x: Ptr, rot: Ptr, y: Ptr, n: i32, np: i32, gw: i32, v: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Look { q: Ptr, k: Ptr, v: Ptr, s: Ptr, p: Ptr, z: Ptr, part: Ptr, o: Ptr, n: i32, np: i32, q0: i32, cnt: i32, parts: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Gated { a: Ptr, b: Ptr, y: Ptr }
@@ -544,7 +546,7 @@ impl Form {
     const fn bytes(self, k: usize, r: usize) -> usize { match self { Form::Bf16 => k * r * 2, Form::Q8 => k * r + k * r / 16 } }
 }
 /// From Q8_0 blocks (an f16 scale, then 32 bytes) of `r` rows of `k` columns: the bytes, then the scales by blocks of 32 columns.
-fn unpack_q8(d: &[u8], k: usize, r: usize, to: &mut [u8]) {
+pub fn unpack_q8(d: &[u8], k: usize, r: usize, to: &mut [u8]) {
     let (w, s) = to.split_at_mut(k * r);
     for (row, blocks) in d.chunks_exact(k / 32 * 34).enumerate() {
         for (b, x) in blocks.chunks_exact(34).enumerate() {
@@ -576,7 +578,8 @@ pub fn usable(file: &Path, kind: Kind, width: usize) -> Result<(), String> {
     if g.int("clip.vision.projection_dim").is_some_and(|x| x as usize != width) { return Err(format!("{} belongs to a model of another size", file.display())); }
     let quant: &[u32] = match kind { Kind::Muse => &[gguf::Q8_0, gguf::Q4_1], Kind::Nemo => &[gguf::Q8_0], _ => &[] };
     match g.tensors.values().find(|t| t.dims.len() > 1 && ![gguf::BF16, gguf::F16, gguf::F32].contains(&t.ty) && !quant.contains(&t.ty)) {
-        Some(t) => Err(format!("{}: {} is quantized; pictures need the BF16 or the F16 file{}", file.display(), t.name, if kind == Kind::Nemo { ", or Q8_0" } else { "" })),
+        Some(t) => Err(format!("{}: {} is quantized; pictures need the BF16 or the F16 file{}", file.display(), t.name, if quant.contains(&gguf::Q8_0) { ", or Q8_0" } else { "" })),
+        None if kind == Kind::Muse => crate::muse::eyes::check(&g).map_err(|e| format!("{}: {e}", file.display())),
         None => Ok(()),
     }
 }
@@ -754,8 +757,17 @@ impl Eyes {
 
 /// `pyroclast eyes-test`: NemoChonk's products with weights from a Q8_0 file (v_gemm_q8, after `unpack_q8`) against the same in f64,
 /// on made-up numbers; beside them v_gemm with those weights rounded to bf16, which is what the file's weights would lose that way.
+/// Then the same for Muse's, whose products also add something and lie side by side.
 pub fn eyes_test() -> Result<(), String> {
-    let module = Module::load(hip::gpu().nemochonk())?;
+    let (nemo, muse) = (Module::load(hip::gpu().nemochonk()), Module::load(hip::gpu().muse()));
+    if let (Err(e), Err(_)) = (&nemo, &muse) { return Err(e.clone()); }
+    for (name, m) in [("NemoChonk", nemo), ("Muse Glimmer", muse)] {
+        match m { Ok(m) => { println!("{name}"); eyes_test_of(&m, name != "NemoChonk")? } Err(e) => println!("{name}: left out, {e}") }
+    }
+    println!("eyes-test: PASS");
+    Ok(())
+}
+fn eyes_test_of(module: &Module, beside: bool) -> Result<(), String> {
     let (q8, bf) = (module.get("v_gemm_q8"), module.get("v_gemm"));
     let s = Stream::new();
     let mut seed = 0x2545_F491_4F6C_DD1Du64;
@@ -775,17 +787,27 @@ pub fn eyes_test() -> Result<(), String> {
         let mut packed = vec![0u8; Form::Q8.bytes(k, n)];
         unpack_q8(&file, k, n, &mut packed);
         let rounded: Vec<u16> = (0..n * k).map(|i| { let v = weight(i / k, i % k).to_bits(); ((v + 0x7FFF + (v >> 16 & 1)) >> 16) as u16 }).collect();
-        let (dx, dq, db, dy) = (up(x.as_ptr() as _, x.len() * 4), up(packed.as_ptr(), packed.len()), up(rounded.as_ptr() as _, rounded.len() * 2), hip::malloc(t * n * 4));
+        let (dx, dq, db) = (up(x.as_ptr() as _, x.len() * 4), up(packed.as_ptr(), packed.len()), up(rounded.as_ptr() as _, rounded.len() * 2));
+        // Muse: a row of results has room for three matrices, and this one is the second
+        let (wide, col) = if beside { (3 * n, n) } else { (n, 0) };
+        let add: Vec<f32> = (0..n).map(|_| if beside { rnd() * 50.0 } else { 0.0 }).collect();
+        let (da, dy) = (up(add.as_ptr() as _, n * 4), hip::malloc(t * wide * 4));
         let g = (t.div_ceil(128) as u32, n.div_ceil(128) as u32);
-        let run = |f: &dyn Fn()| { s.zero(dy, t * n * 4); f(); s.sync(); let mut y = vec![0f32; t * n]; s.copy_d2h(y.as_mut_ptr() as _, dy, y.len() * 4); s.sync(); y };
-        let yq = run(&|| s.launch(q8, g, 256, &MulQ8 { w: dq, s: dq + (k * n) as Ptr, x: dx, add: 0, y: dy, t: t as i32, k: k as i32, n: n as i32, gelu: 0 }));
-        let yb = run(&|| s.launch(bf, g, 256, &Mul { w: db, x: dx, add: 0, y: dy, t: t as i32, k: k as i32, n: n as i32, gelu: 0 }));
+        let run = |f: &dyn Fn(), wide: usize| { s.zero(dy, t * wide * 4); f(); s.sync(); let mut y = vec![0f32; t * wide]; s.copy_d2h(y.as_mut_ptr() as _, dy, y.len() * 4); s.sync(); y };
+        let (t_, k_, n_) = (t as i32, k as i32, n as i32);
+        let all = run(&|| {
+            let m = MulQ8 { w: dq, s: dq + (k * n) as Ptr, x: dx, add: 0, y: dy, t: t_, k: k_, n: n_, gelu: 0 };
+            if beside { s.launch(q8, g, 256, &MulQ8Beside { m, bias: da, ystride: wide as i32, ycol: col as i32 }) } else { s.launch(q8, g, 256, &m) }
+        }, wide);
+        if all.iter().enumerate().any(|(i, &v)| !(col..col + n).contains(&(i % wide)) && v != 0.0) { bad.push(format!("{t} x {k} x {n} writes beside its place")); }
+        let yq: Vec<f32> = all.chunks(wide).flat_map(|row| &row[col..col + n]).copied().collect();
+        let yb = run(&|| { let m = Mul { w: db, x: dx, add: 0, y: dy, t: t_, k: k_, n: n_, gelu: 0 }; if beside { s.launch(bf, g, 256, &MulAdd { m, bias: da }) } else { s.launch(bf, g, 256, &m) } }, n);
         let product = |w: &dyn Fn(usize) -> f64| {
             let w64: Vec<f64> = (0..n * k).map(w).collect();
             let mut want = vec![0f64; t * n];
             std::thread::scope(|sc| for (i, row) in want.chunks_mut(n).enumerate() {
-                let (x, w64) = (&x[i * k..][..k], &w64);
-                sc.spawn(move || for (r, o) in row.iter_mut().enumerate() { *o = x.iter().zip(&w64[r * k..][..k]).map(|(&a, &b)| a as f64 * b).sum(); });
+                let (x, w64, add) = (&x[i * k..][..k], &w64, &add);
+                sc.spawn(move || for (r, o) in row.iter_mut().enumerate() { *o = x.iter().zip(&w64[r * k..][..k]).map(|(&a, &b)| a as f64 * b).sum::<f64>() + add[r] as f64; });
             });
             want
         };
@@ -796,11 +818,9 @@ pub fn eyes_test() -> Result<(), String> {
         // what the inputs lose, split into two bf16 numbers, is the same for both kernels
         println!("{t} patches x {k} x {n} rows, off by at most (of the mean size of a result): Q8_0 as it is {eq:.2e} | weights rounded to bf16 {eb:.2e}, from their own product {own:.2e}");
         if !(eq < 2.0 * own && eq * 50.0 < eb) { bad.push(format!("{t} x {k} x {n}")); }
-        for p in [dx, dq, db, dy] { hip::free(p); }
+        for p in [dx, dq, db, da, dy] { hip::free(p); }
     }
-    if !bad.is_empty() { return Err(format!("eyes-test: FAIL ({})", bad.join(", "))); }
-    println!("eyes-test: PASS");
-    Ok(())
+    if bad.is_empty() { Ok(()) } else { Err(format!("eyes-test: FAIL ({})", bad.join(", "))) }
 }
 
 /// `pyroclast see FILE`: the picture reader alone, without the language model.
