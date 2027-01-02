@@ -2677,9 +2677,12 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         let mut want: Vec<usize> = (lay..lay + EXPERTS).filter(|&e| c.table[e] == -1 && self.m.store.has(e)).collect();
         want.sort_by(|&a, &b| c.score(b).total_cmp(&c.score(a)));
         want.truncate(c.ahead.len());
+        // One hardware queue: `ahead_ready` only once the layer's kernels are queued (in `experts`), see `early_from_ram`.
+        let late = hip::one_queue() && !self.m.store.on_ssd;
+        if late { self.flush(); }
         self.copy.wait_event(self.ahead_done.last());
         for (&e, &s) in want.iter().zip(&c.ahead) { self.bring(e, self.slot(s as usize)); }
-        self.ahead_ready.record(&self.copy);
+        if !late { self.ahead_ready.record(&self.copy); }
         if self.m.store.on_ssd { let f = &mut self.from_ssd; for &e in &want { f.read[e] = f.pass + 1; } }
         self.coming = want;
     }
@@ -2938,6 +2941,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         self.stamp("experts in VRAM");
         self.flush();
         if !coming.is_empty() {
+            if hip::one_queue() && !self.m.store.on_ssd { self.ahead_ready.record(&copy); } // see fetch_ahead
             main.wait_event(self.ahead_ready.last());
             for b in w.batches.iter().filter(|b| b.part == Some(usize::MAX)) { go(b); }
             self.flush();
