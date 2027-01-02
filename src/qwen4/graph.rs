@@ -38,46 +38,12 @@ const LOGITS: usize = 262144; // floats per row of logits; those past the vocabu
 const IMG: u32 = crate::tok::qwen::IMG;
 fn code() -> &'static [u8] { if NEXT { hip::gpu().qwen4f() } else { hip::gpu().qwen4() } }
 const AHEAD_TOKENS: usize = if NEXT { usize::MAX } else { 40 }; // of a prompt for every expert that is fetched ahead: the GPU is busy with them in other parts of a layer for as long as the transfer takes; Qwen3.8-Flash-Next has slots of several sizes: there early_from_ram does it
-/// Reads what part `j` of an expert needs into the caches: of `maths::PARTS` in the first layer, then of `maths::PIECES` in the second.
-fn touch(m: &Model, e: usize, p: usize, j: usize) {
-    use super::kq::{ext_at, sc_at, sup_at, tight_at, up_at, upper, KINDS, N1, N2};
-    let kind = m.kinds[e / EXPERTS] as usize;
-    let read = |at: usize, n: usize| for i in (at..at + n).step_by(64) { unsafe { std::ptr::read_volatile((p + i) as *const u8) }; };
-    if m.sort == super::kq::Sort::Any {
-        use super::any;
-        let piece = |which: usize, from: usize, rows: usize| any::ranges(kind, which, from, rows, read);
-        if j < maths::PARTS { for which in 0..2 { piece(which, j * (XM / maths::PARTS), XM / maths::PARTS); } } else { piece(2, (j - maths::PARTS) * (H / maths::PIECES), H / maths::PIECES); }
-        return;
-    }
-    if j < maths::PARTS {
-        let (rows, kb, base) = (2 * XM / maths::PARTS, H / 32, up_at(kind));
-        let q = j * rows;
-        let bits = upper(KINDS[kind].0, N1) * 32 / N1; // bytes per block of 32 weights
-        for c in (0..kb).step_by(2) {
-            let at = super::experts::place(q, c, kb);
-            read(base + at * 16, rows * 32);
-            read(base + sc_at(N1) + at * 2, rows * 4);
-            if bits > 0 { read(base + ext_at(N1) + at * bits, rows * 2 * bits); }
-        }
-        read(base + sup_at(N1) + q * (kb / 8) * 4, rows * (kb / 8) * 4);
-        return;
-    }
-    let (rows, kb, ty) = (H / maths::PIECES, XM / 32, KINDS[kind].1);
-    let q = (j - maths::PARTS) * rows;
-    let bits = upper(ty, N2) * 32 / N2;
-    for q in (q..q + rows).step_by(32) {
-        for c in (0..kb).step_by(2) {
-            let at = super::experts::place(q, c, kb);
-            read(at * 16, 32 * 32);
-            read(sc_at(N2) + at * 2, 32 * 4);
-            if ty == crate::gguf::Q5_1 { read(sup_at(N2) + at * 2, 32 * 4); }
-            if bits > 0 { read(tight_at(ty, N2) + at * bits, 64 * bits); }
-        }
-    }
-}
+fn touch(m: &Model, e: usize, p: usize, j: usize) { maths::touch(m.weights(e).kind, p, j) }
 const WARM: usize = if NEXT { 8 } else { 0 }; // of them come into the processor's caches ahead of time, at most
 /// What an expert from RAM costs the processor while writing, as a share of what `time_cpu` finds: more than half of them are in its caches by then.
 const WARMED: f32 = if NEXT { 0.43 } else { 1.0 };
+/// Microseconds from the choice of a token's experts until the card can take one over PCIe.
+const BEGIN: f32 = 12.0;
 const TURNS: bool = false; // the threads calculate one expert after the other
 /// Behind the table of experts: for every layer how much its router's values usually differ from the guess, the guessed values of two
 /// layers in turns.
@@ -87,6 +53,8 @@ const SSD_CHUNK: usize = 8192; // the longest chunk of a prompt if some experts 
 const LONG_CHUNK: usize = 32768; // of a long prompt, if there is room: reads faster
 const MAX_PARTS: usize = if NEXT { 20 } else { PARTS }; // of the staging ring while a prompt is read: few experts are missing per layer of the 35B, more parts only take slots away
 const FULL_PARTS: usize = if NEXT { 0 } else { 12 }; // the same for a chunk that leaves the CPU out, see `gpu_only`
+const RING_DIV: usize = 128; // tokens per extra staging-ring part, see `lent`
+fn prompt_c(t: usize, chunk: usize) -> usize { t.next_multiple_of(SUB).min(chunk) }
 const ABATCH: usize = 128; // prompt tokens per attention batch
 const FA_SPLIT: u32 = 8; // parts of the keys of a prompt token, each its own workgroups; kernels know this number too
 const N_FLASH: u32 = 2 * NA.div_ceil(16) * FA_SPLIT; // a workgroup takes up to eight query heads of one key head
@@ -135,6 +103,7 @@ const CONV: usize = GCONV * 3 * 4;
 const SSM: usize = HV * 128 * 128 * 4;
 const PAST: usize = GDNS * (CONV + SSM); // where the nine tokens the n-gram convolution looks back on begin
 const STATE: usize = PAST + 9 * WIDE * 4;
+const LAT_F32: bool = false;
 
 #[repr(C)] #[derive(Clone, Copy)] struct Mul { w: Ptr, s: Ptr, x: Ptr, y: Ptr, rows: i32, scale: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct MulK { w: Ptr, x: Ptr, y: Ptr, rows: i32, n: i32, fmt: i32 }
@@ -1096,7 +1065,7 @@ fn any_test() -> Result<(), String> {
         let e = unsafe { slot.as_mut_ptr().add(size) };
         let w: Vec<Vec<f32>> = (0..3).map(|which| fill(t[which], any::N, any::parts_of(e, kind, which), &|i| any::seat(which, i))).collect();
         // the shared expert: whole rows
-        let ts = if i < kinds.len() { any::types(kinds[(i + 4) % kinds.len()]).map(|t| if t == kq::IQ2_T { crate::gguf::IQ2_S } else { t }) /* only experts that come and go are tight */ } else { [[F16; 3], [BF16; 3], [Q8_0, BF16, F16]][i - kinds.len()] };
+        let ts = if i < kinds.len() { any::types(kinds[(i + 4) % kinds.len()]).map(kq::in_file) /* only experts that come and go are tight */ } else { [[F16; 3], [BF16; 3], [Q8_0, BF16, F16]][i - kinds.len()] };
         let first = any::size(ts[0], any::N);
         let mut sh1 = vec![0u8; first + any::size(ts[1], any::N)];
         let mut sh2 = vec![0u8; any::size(ts[2], any::N)];
@@ -1952,7 +1921,7 @@ impl Own { fn new(v: &mut Vram) -> Own { Own { dkv: v.get((KV_POS + SEEN) * 1024
 
 impl Scratch {
     /// The buffers whose size is always the same.
-    fn fixed(v: &mut Vram) -> Scratch {
+    fn fixed(v: &mut Vram, _m: &Model) -> Scratch {
         Scratch {
             route: v.get(2048), sy: v.get(VT * XM * 4), ey: v.get(VT * KX * XM * 4), sg: v.get(256), hist: v.get(ABATCH * 2048 * 4), meta: v.get(ABATCH * 16), cnt: v.get(ABATCH * 1024),
             red: v.get(VT * 2048), vocab: v.get(VT * LOGITS * 4), token: v.get(256), past: v.get((1 << 20) * 4 + 4096), place: v.get((LONG_CHUNK + 8) * 8),
@@ -2188,7 +2157,7 @@ impl Engine {
     /// Where a pass leaves what the draft head wants to see of the model: the four streams after the last block.
     fn for_draft(&self) -> Ptr { self.sc.st }
     /// Whether one pass can serve several chats, see `Rows` in engine.rs. With a rounded chat memory they take turns.
-    fn shares(&self) -> bool { self.sk.is_none() && self.opt.kv == Kv::F16 }
+    fn shares(&self) -> usize { if self.sk.is_none() && self.opt.kv == Kv::F16 { self.widest() } else { 0 } }
     /// Where the rows of every chat begin, and how many there are, with their first position.
     fn each(r: &Rows) -> impl Iterator<Item = (usize, usize, usize)> + '_ { (0..r.chats()).map(|c| (r.first[c], r.first[c + 1] - r.first[c], r.pos[r.first[c]])) }
     /// An attention for the rows of several chats, up to its result in sc.o.
@@ -2553,6 +2522,12 @@ impl Engine {
     }
     /// Tokens of a chunk from position `now` on, at most `t`: only Gemma must not cut a picture.
     fn uncut(&self, _: usize, t: usize) -> usize { t }
+    /// For checks: makes the chat's state hold no numbers, so that the next pass has none.
+    fn poison(&mut self) {
+        let bad = vec![f32::NAN; STATE / 4];
+        self.main.copy_h2d(self.state[self.ring], bad.as_ptr() as _, STATE);
+        self.main.sync();
+    }
     /// After a chunk of the prompt: the draft head sees its last pairs, as far as it looks back. Only their keys and values count.
     fn prompt_pairs(&mut self, ids: &[u32], at: usize, t: usize) {
         let m = self.m.clone();

@@ -1,5 +1,6 @@
-// Products with the weights of a Q8_0 file as they are, for the picture readers of NemoChonk and Muse. Included after eyes.h.
+// Products with the weights of a Q8_0 file as they are, for the picture readers of NemoChonk, Muse and Hy4.1.
 #pragma once
+#include "eyes.h"
 // v_gemm for a reader in Q8_0: the weights as whole numbers, which bf16 holds exactly, and their scales, one per 32 columns of a row,
 // as they lie in the file: [K / 32][N]. Each block of 32 columns is summed on its own and times its scales outside the matrix unit, so
 // the products are those of the file's weights, nothing rounded but the sums in f32. The inputs are split in two as in v_gemm; both

@@ -146,7 +146,8 @@ fn open_part_with(path: &Path, whole: Option<u64>, cached: bool) -> Result<(File
         let name = String::from_utf8_lossy(&r.str()?).into_owned();
         let nd = r.u32()?;
         let mut dims = (0..nd).map(|_| r.u64().map(|x| x as usize)).collect::<Result<Vec<_>, _>>()?;
-        while dims.len() > 2 && dims.last() == Some(&1) { dims.pop(); } // some programs always write four sizes: [128, 160003584, 1, 1]
+        // Some programs always write four sizes: [128, 160003584, 1, 1], [4, 1, 1, 1]. Keep a genuine 2D [4, 1] as it is.
+        if dims.len() > 2 { while dims.len() > 1 && dims.last() == Some(&1) { dims.pop(); } }
         let (ty, off) = (r.u32()?, r.u64()?);
         tensors.push(Tensor { name, ty, dims, file: 0, off });
     }
@@ -204,25 +205,31 @@ pub fn format_name(ty: u32) -> String {
 pub fn is_table(ty: u32) -> bool { matches!(ty, IQ4_NL | Q8_0 | BF16 | F8) }
 /// Those that Qwen4 35B-A3B and Qwen3.8-Flash-Next can use besides, see qwen4/any.rs.
 pub fn is_more_table(ty: u32) -> bool { matches!(ty, Q4_0 | Q4_1 | Q5_0 | Q5_1 | F16) }
+/// What Hy4.1 Flash's can be in besides.
+pub fn is_hy4_table(ty: u32) -> bool { ty == MXFP4 || is_more_table(ty) }
 /// Those that only DeepSeek's can have: its rows are read one by one and have 256 numbers.
 pub fn is_k_table(ty: u32) -> bool { matches!(ty, Q2_K | Q3_K | Q4_K | Q5_K | Q6_K) }
 /// Whether a file is called an n-gram table: some makers write engram, others ngram, which is in both.
 pub fn is_table_name(name: &str) -> bool { name.to_lowercase().contains("ngram") }
 /// A separate n-gram table for a model that has none, or one in a format that cannot be used: a file with such a name (*.gguf or
 /// *.gguf_file) in the model's folder, in a folder engram or ngram there, or the same one folder up.
-pub fn table_near(dir: &Path) -> Option<PathBuf> {
+/// `fits`: whether the model can use a format.
+pub fn table_near(dir: &Path, fits: impl Fn(u32) -> bool) -> Option<PathBuf> {
     let up = dir.parent().unwrap_or(dir);
     for d in [dir.to_path_buf(), dir.join("engram"), dir.join("ngram"), up.to_path_buf(), up.join("engram"), up.join("ngram")] {
         let Ok(list) = std::fs::read_dir(d) else { continue };
-        let mut v: Vec<PathBuf> = list.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| { let n = name_of(p).to_lowercase(); is_table_name(&n) && (n.ends_with(".gguf") || n.ends_with(".gguf_file")) }).collect();
-        v.sort();
-        if let Some(p) = v.into_iter().find(|p| open_one(p).is_ok_and(|(_, _, t)| t.iter().any(|t| t.name == "per_layer_token_embd.weight" && is_table(t.ty)))) { return Some(p); }
+        let mut all: Vec<PathBuf> = list.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| { let n = name_of(p).to_lowercase(); n.ends_with(".gguf") || n.ends_with(".gguf_file") }).collect();
+        all.sort();
+        let mut v: Vec<PathBuf> = all.iter().filter(|p| is_table_name(&name_of(p).to_lowercase())).cloned().collect();
+        if let Some(p) = v.drain(..).find(|p| open_one(p).is_ok_and(|(_, _, t)| t.iter().any(|t| t.name == "per_layer_token_embd.weight" && fits(t.ty)))) { return Some(p); }
+        // Some split releases keep the Engram table alone in a -00002-of-0000N shard with no "engram" in its name.
+        if let Some(p) = all.into_iter().find(|p| open_one(p).is_ok_and(|(_, _, t)| t.len() == 1 && t[0].name == "per_layer_token_embd.weight" && fits(t[0].ty))) { return Some(p); }
     }
     None
 }
 
 /// Files that lie beside a model without being part of it: draft models and picture readers.
-pub fn is_draft(name: &str) -> bool { let n = name.to_lowercase(); n.starts_with("mtp") || n.starts_with("dspark") || n.starts_with("dflash") || n.ends_with("-dflash.gguf") }
+pub fn is_draft(name: &str) -> bool { let n = name.to_lowercase(); n.starts_with("mtp") || n.starts_with("dspark") || n.starts_with("dflash") || n.starts_with("dfly") || n.ends_with("-dflash.gguf") || n.ends_with("-dfly.gguf") || n.split_once("-dfly").is_some_and(|x| x.1.starts_with(|c: char| c.is_ascii_digit())) }
 pub fn is_companion(name: &str) -> bool { is_draft(name) || name.to_lowercase().contains("mmproj") }
 /// A LoRA or other adapter file, not a model or a model shard.
 fn is_adapter(path: &Path) -> bool {
@@ -516,7 +523,7 @@ mod tests {
         let t = |name, dims| T { name, ty: F8, dims, data: &[1, 2, 3, 4] };
         write_gguf(&p, &[], &[t("a", &[2, 2, 1, 1]), t("b", &[4, 1, 1, 1]), t("c", &[1, 2, 2, 1]), t("d", &[4, 1]), t("e", &[4]), t("f", &[2, 2])]);
         let g = Gguf::open(&p).unwrap();
-        for (name, dims) in [("a", &[2, 2][..]), ("b", &[4, 1]), ("c", &[1, 2, 2]), ("d", &[4, 1]), ("e", &[4]), ("f", &[2, 2])] {
+        for (name, dims) in [("a", &[2, 2][..]), ("b", &[4]), ("c", &[1, 2, 2]), ("d", &[4, 1]), ("e", &[4]), ("f", &[2, 2])] {
             let t = g.tensor(name).unwrap();
             assert_eq!((t.dims.as_slice(), t.count()), (dims, 4), "{name}");
         }

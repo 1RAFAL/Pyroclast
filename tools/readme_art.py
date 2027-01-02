@@ -165,7 +165,7 @@ def label(m):
     return d["title"].split(",")[0], {"muse": "Unbound ", "nemochonk": "Uncensored "}.get(m, "") + d["quant"]
 
 
-MAKERS = {"nemochonk": "mistral", "qwen4": "qwen", "muse": "meta", "flash-next": "qwen", "deepseek": "deepseek", "gemma": "gemma"}
+MAKERS = {"nemochonk": "mistral", "qwen4": "qwen", "muse": "meta", "flash-next": "qwen", "deepseek": "deepseek", "hy4": "tencent", "gemma": "gemma"}
 
 
 maker = lambda model: next(n for m, n in MAKERS.items() if model.startswith(m))

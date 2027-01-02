@@ -102,11 +102,11 @@ function offer(o, at) {
   return el("div", o.fit === "no" && !have ? "item no" : "item", el("div", "", el("h4", "", o.title), el("p", "facts", facts), el("p", "dim", o.about), have ? null : fitLine(o.fit, o.say)), right, boxAt(at));
 }
 // The logo of a model's maker, which comes with the program; for what Pyroclast does not know, the first letter.
-const MAKERS = { "flash-next": "qwen", qwen4: "qwen", muse: "meta", "gemma-26b": "gemma", "gemma-31b": "gemma", gemma: "gemma", nemochonk: "mistral", mistral: "mistral", deepseek: "deepseek" };
+const MAKERS = { "flash-next": "qwen", qwen4: "qwen", muse: "meta", "gemma-26b": "gemma", "gemma-31b": "gemma", gemma: "gemma", nemochonk: "mistral", mistral: "mistral", deepseek: "deepseek", hy4: "tencent" };
 function offerFamily(o) {
   const s = `${o.id || ""} ${o.title || ""} ${o.project || ""}`.toLowerCase().replaceAll("flash next", "flash-next");
   if (s.includes("gemma")) return s.includes("26b") ? "gemma-26b" : s.includes("31b") ? "gemma-31b" : "gemma";
-  return ["flash-next", "nemochonk", "deepseek", "muse", "mistral"].find(f => s.includes(f)) || (s.includes("qwen") ? "qwen4" : "");
+  return ["flash-next", "nemochonk", "deepseek", "muse", "mistral", "hy4"].find(f => s.includes(f)) || (s.includes("qwen") ? "qwen4" : "");
 }
 function familyIcon(family, name) {
   const wrap = el("span", "offer-icon"), maker = MAKERS[family];

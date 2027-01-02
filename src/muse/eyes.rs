@@ -194,7 +194,7 @@ impl Reader for Eyes {
                 while let Some((name, p)) = jobs.get(next.fetch_add(1, Relaxed)) {
                     let t = g.tensor(name).unwrap();
                     let to = unsafe { std::slice::from_raw_parts_mut((to + p.w) as *mut u8, weight_bytes(p.fmt, p.k, p.n)) };
-                    let got = g.read(t, 0, p.k * p.n, &mut buf).and_then(|d| { match p.fmt { BF => to.copy_from_slice(&crate::picture::as_bf16(d, t.ty, name)?), Q8_OWN => unpack_q8(d, p.k, p.n, to), _ => to.copy_from_slice(d) } Ok(()) });
+                    let got = g.read(t, 0, p.k * p.n, &mut buf).and_then(|d| { match p.fmt { BF => to.copy_from_slice(&crate::picture::as_bf16(d, t.ty, name)?), Q8_OWN => unsafe { unpack_q8(d, p.k, 0, p.n, to.as_mut_ptr()) }, _ => to.copy_from_slice(d) } Ok(()) });
                     if let Err(e) = got { *err.lock().unwrap() = Some(e); break; }
                 }
             });
