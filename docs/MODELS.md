@@ -370,7 +370,7 @@ hf download nokeepai/Muse-Glimmer-1.5-30B-Unbound-GGUF Muse-Glimmer-1.5-30B-Unbo
 | Feed-forward layers, most of the model | Q4_K and Q6_K (4 and 6 bits) |
 | Attention, word table and output layer | Q8_0 (8-bit) |
 | Draft model (guesses ahead), separate file | Q4_0, 1.5 GiB |
-| Picture reader, separate file | BF16 (16-bit), 3.6 GiB |
+| Picture reader, separate file | BF16 (16-bit), 3.6 GiB; files in Q8_0 (1.9 GiB) work too |
 
 The other sizes on that page do not work.
 
