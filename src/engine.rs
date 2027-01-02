@@ -2985,13 +2985,15 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
                     }
                     ssd.pump(c, &self.m.store, &svc.fetch, lay);
                     // All places of this size are taken, and nothing that would free one is on its way. Then experts make room as they do while
-                    // writing: any but those that this layer still waits for. The CPU is through with its share, the copies are once `copy` is idle.
+                    // writing: any but those that this layer still needs, or if there are no others, those of its later parts, which are then read once
+                    // more. The CPU is through with its share, the copies are once `copy` is idle.
                     let st = &self.m.store;
                     let none: Vec<usize> = part.iter().map(|&e| lay + e).filter(|&e| st.state(e) == (false, false)).collect();
                     if ssd.held.is_empty() && !none.is_empty() {
                         copy.sync();
-                        let still = |e: usize| e / EXPERTS == mi && parts[i..].iter().any(|p| p.1.contains(&(e - lay)));
-                        let left = read_in(c, st, &svc.fetch, &none, true, &still);
+                        let needed = |e: usize, parts: &[(usize, Vec<usize>)]| e / EXPERTS == mi && parts.iter().any(|p| p.1.contains(&(e - lay)));
+                        let left = read_in(c, st, &svc.fetch, &none, true, &|e| needed(e, &parts[i..]));
+                        let left = read_in(c, st, &svc.fetch, &left, true, &|e| needed(e, &parts[i..i + 1]));
                         ssd.wait.retain(|e| !none.contains(e) || left.contains(e));
                     }
                     self.drive(t);

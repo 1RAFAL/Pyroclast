@@ -1,11 +1,12 @@
 # Makes a release when a version tag is pushed: ready-made programs for Windows and Linux, the Docker image on ghcr.io, and a page on GitHub
-# with the changelog of that version. Started by hand it builds everything and publishes nothing, which is how changes to this file are tried.
+# with the changelog of that version. Started by hand, or for the branch release-test, it builds everything and publishes nothing, which is how changes to this file are tried.
 # There is no graphics card here: whether the program calculates properly is checked before the tag is set.
 name: Release
 
 on:
   push:
     tags: ["v[0-9]*"]
+    branches: [release-test] # builds everything and publishes nothing
   workflow_dispatch:
 
 permissions:
