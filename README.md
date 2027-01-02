@@ -77,7 +77,31 @@ Building it needs ROCm 10.2; on Linux [older versions](docs/HARDWARE.md#ram-and-
 
 ## Getting started
 
-For Windows. On Linux, follow [Pyroclast on Linux](docs/LINUX-PORT.md#building-and-running) or use [Docker](docs/DOCKER.md).
+You need a [supported Radeon](docs/HARDWARE.md) with AMD's current graphics driver. Nothing else has to be installed.
+
+**Windows**, in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/AlienTekOrigin/Pyroclast/main/install.ps1 | iex
+```
+
+**Linux**:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/AlienTekOrigin/Pyroclast/main/install.sh | sh
+```
+
+The page opens in your browser and leads through the rest: it checks your PC, shows which models fit, downloads the one you choose and starts it. Close programs that use a lot of graphics memory first. Then use the page's own chat, or connect your app to `http://127.0.0.1:8083/v1`, with any API key.
+
+The same command brings Pyroclast up to date; models, chats and settings stay. Prefer to load the files yourself? They are under [Releases](https://github.com/AlienTekOrigin/Pyroclast/releases). There is also [Docker](docs/DOCKER.md).
+
+[More about the page](docs/USAGE.md#page-in-the-browser) · [set up opencode](docs/USAGE.md#opencode) · [several agents at once](docs/USAGE.md#several-agents-at-once) · [API](docs/USAGE.md#api)
+
+<details>
+<summary><b>Build it yourself</b></summary>
+<br>
+
+For Windows. On Linux, follow [Pyroclast on Linux](docs/LINUX-PORT.md#building-and-running).
 
 **1. Make a folder** `AI` with ROCm 10.2 for Windows in `AI\rocm-10.2`. If you have installed ROCm already, skip that: `HIP_PATH`, which its installer sets, is enough.
 
@@ -91,12 +115,9 @@ cargo build --release
 
 That builds for the graphics card in your PC. After changing the card, or to run the program on another PC, build again with `$env:PYROCLAST_CHIPS="all"`, which takes much longer. [More build options](docs/DEVELOPMENT.md)
 
-**3. Double-click `open-pyroclast.bat`.** The page opens in your browser and leads through the rest: it checks your PC, shows which models fit, downloads the one you
-choose and starts it. Close programs that use a lot of graphics memory first.
+**3. Double-click `open-pyroclast.bat`.** That opens the page.
 
-**4. Use it:** in the page's own chat, or connect your app to `http://127.0.0.1:8083/v1`, with any API key.
-
-[More about the page](docs/USAGE.md#page-in-the-browser) · [set up opencode](docs/USAGE.md#opencode) · [several agents at once](docs/USAGE.md#several-agents-at-once) · [API](docs/USAGE.md#api)
+</details>
 
 <details>
 <summary><b>Without the page, from the command line</b></summary>

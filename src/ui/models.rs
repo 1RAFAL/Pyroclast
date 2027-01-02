@@ -191,7 +191,8 @@ pub fn judge(mut g: Gguf) -> Verdict {
             let next = crate::is_next(&g);
             let kind = if next { Kind::FlashNext } else { Kind::Qwen4 };
             let (h, experts) = if next { (crate::flash::model::H, crate::flash::model::EXPERTS) } else { (crate::qwen4::model::H, crate::qwen4::model::EXPERTS) };
-            if !(has(&g, "embedding_length", h) && has(&g, "expert_count", experts)) { return another(kind); }
+            let blocks = if next { crate::flash::model::Model::blocks_fit(&g) } else { crate::qwen4::model::Model::blocks_fit(&g) };
+            if !(has(&g, "embedding_length", h) && has(&g, "expert_count", experts) && blocks.is_ok()) { return another(kind); }
             if let Err(why) = word_table(&mut g) { return no(kind, why, "per_layer_token_embd.weight".into()); }
             (kind, if next { crate::flash::model::Model::formats(&g).map(|_| ()) } else { crate::qwen4::model::Model::formats(&g).map(|_| ()) })
         }

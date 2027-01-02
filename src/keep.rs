@@ -160,13 +160,13 @@ impl Keeper {
         if e.opt().park == 0 { return Err("--keep-chats and --slot-save-path need RAM for chats that come back: --park must not be 0".into()); }
         if let Some(d) = &asked { std::fs::create_dir_all(d).map_err(|x| format!("--slot-save-path {}: {x}", d.display()))?; }
         let who = format!("{} {} {}", crate::VERSION, model_of(&FILES.lock().unwrap())?, e.shape());
-        let mut k = Keeper { who, dir: FOLDER.into(), most: (keep.max(0.0) * (1u64 << 30) as f64) as u64, asked, idle, list: vec![], skip: vec![], full: false };
+        let mut k = Keeper { who, dir: crate::ui::data().unwrap_or_default().join(FOLDER), most: (keep.max(0.0) * (1u64 << 30) as f64) as u64, asked, idle, list: vec![], skip: vec![], full: false };
         if k.most > 0 {
             std::fs::create_dir_all(&k.dir).map_err(|x| format!("{FOLDER}: {x}"))?;
             k.look();
             k.make_room();
             let (n, all) = k.list.iter().filter(|x| x.ours).fold((0, 0), |s, x| (s.0 + 1, s.1 + x.all));
-            eprintln!("  long chats are kept on the SSD, in {FOLDER}, up to {:.0} GiB: {n} of this model there now, {:.1} GiB", gib(k.most), gib(all));
+            eprintln!("  long chats are kept on the SSD, in {}, up to {:.0} GiB: {n} of this model there now, {:.1} GiB", k.dir.display(), gib(k.most), gib(all));
         }
         Ok(Some(k))
     }

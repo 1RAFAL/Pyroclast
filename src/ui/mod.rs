@@ -192,10 +192,16 @@ fn alone(a: &crate::Args) -> Result<(), String> {
 fn extra(a: &crate::Args) -> Result<Option<PathBuf>, String> { a.str("models").map(|d| std::path::absolute(d).ok().filter(|d| d.is_dir()).ok_or_else(|| format!("--models {d}: there is no such folder"))).transpose() }
 fn go(name: &str, f: impl FnOnce() + Send + 'static) -> Result<(), String> { std::thread::Builder::new().name(name.into()).spawn(f).map(|_| ()).map_err(|e| e.to_string()) }
 
+/// PYROCLAST_DATA: the folder for what belongs to the page (settings, chats, logs, downloads) and for saved chats, if that cannot lie beside the
+/// program: in a container it would be gone with it.
+pub fn data() -> Option<PathBuf> { std::env::var_os("PYROCLAST_DATA").filter(|d| !d.is_empty()).map(PathBuf::from) }
 /// Everything behind the page: who looks after the engine, who watches it, the downloads and the first look for models.
 fn begin(door: Door, engine: Vec<u16>, api: String, key: Option<Key>, typed: Typed, extra: Option<PathBuf>, beside: Option<PathBuf>, router: bool) -> Result<Arc<Ui>, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let root = exe.ancestors().find(|d| d.join("pyroclast.ps1").is_file() || d.join("pyroclast.sh").is_file()).or(exe.parent()).unwrap_or(&exe).to_path_buf();
+    let root = match data() {
+        Some(d) => { std::fs::create_dir_all(&d).map_err(|e| format!("PYROCLAST_DATA={}: {e}", d.display()))?; d }
+        None => exe.ancestors().find(|d| d.join("pyroclast.ps1").is_file() || d.join("pyroclast.sh").is_file()).or(exe.parent()).unwrap_or(&exe).to_path_buf(),
+    };
     let (kept, link) = (Kept::load(&root), connect::Link::load(&root));
     hub::use_mirror(mirror(&kept)?);
     let (tx, rx) = channel();

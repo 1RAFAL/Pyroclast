@@ -4,8 +4,29 @@ Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from versio
 
 ## Not released yet
 
+**New**
+- **Installing with one command**, without Rust and ROCm: [how](README.md#getting-started). Every version now has a page on GitHub with its changelog and ready-made programs for Windows and Linux (#212, #224).
+- **A finished Docker image** for all supported cards, `ghcr.io/alientekorigin/pyroclast` (#143, #223), and the page in Docker, with its chats and settings in a volume, after [epic0421](https://github.com/epic0421)'s #219. [More](docs/DOCKER.md#without-building)
+- **Models from a mirror**, where Hugging Face cannot be reached: **Download from** on Get models takes its address. Everybody else goes on as before (#221).
+- **The server loads the model that a request names:** `serve --ui --router`, by [sonjek](https://github.com/sonjek) (#214).
+- **The arguments of a tool call arrive while they are written**, by [en-b](https://github.com/en-b) (#217).
+- **`logit_bias`** in the API makes single tokens more or less likely, by [fahad-hasan](https://github.com/fahad-hasan) (#236).
+- **Muse Glimmer:** picture readers (#235) and draft models (#234) in Q8_0, by [ppkrol](https://github.com/ppkrol). A draft model that cannot be used no longer stops the start (#230).
+- **`--keep-free MIB`** says how much graphics memory stays really free. `--reserve` only limits Pyroclast's own buffers, and its description promised more. By [ppkrol](https://github.com/ppkrol) (#241).
+- **`--keep-idle SEC`:** how long nothing may happen before a chat is saved to the SSD, by [iSkaCh](https://github.com/iSkaCh) (#242).
+
 **Faster**
 - **Qwen4 35B-A3B reads prompts faster on RDNA 2**: 6 to 17% less time for 1,500 to 60,000 tokens with UD-IQ4_NL, 5 to 7% for 8,000 to 60,000 with UD-Q3_K_XL, by [de0rc](https://github.com/de0rc). Measured with an RX 6800 XT in a PCIe 3.0 x4 slot on Linux; a faster slot should gain less. The part for prompts of 16,384 tokens or more is off on Windows, where nobody has tried it yet.
+- **The same on Linux with one hardware queue**, as an RX 6800 XT in a PCIe 3.0 x4 slot has: prompts take 22 to 41% less time with UD-Q3_K_XL by its author's measurement, by [de0rc](https://github.com/de0rc) (#228).
+- **DeepSeek reads prompts faster**, by [leisenx111](https://github.com/leisenx111) (#226). Here it is about 2.5% with a prompt of 16K tokens: 1,987 -> 2,037 tok/s.
+
+**Fixed**
+- **Experts on the SSD: no more stop after hours** with "the drive with the model file has delivered nothing for a minute" (#227, #101). If all places in RAM of one size were taken, nobody made room. [ciskje](https://github.com/ciskje) found the cause.
+- **A chat with Muse keeps the date it began with.** With the new date after midnight the whole chat was read again, and chats on the SSD were not found (#243).
+- **After error 719 at a start the page starts the model once more** with less page-locked RAM, instead of leaving that to you. Why some PCs do not cope with much of it is still not known (#48).
+- **Linux: RAM that the graphics card reads stays where it is**, if `ulimit -l` allows it. Before, the card stood still whenever Linux moved some of it. Found and solved by [davdittrich](https://github.com/davdittrich) (#220).
+- **Files with another number of blocks are refused.** Before, only the first ones were calculated, and the answers were nonsense (#239).
+- **`bench` says so if the context is too small**, by [yesisr](https://github.com/yesisr) (#233).
 
 ## 0.7.6 - 2026-12-31
 

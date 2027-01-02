@@ -22,12 +22,25 @@ const CLANG: [&str; 5] = ["lib/llvm/bin/clang++.exe", "lib/llvm/bin/clang++", "b
 fn main() {
     let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    for v in ["PYROCLAST_ROCM", "PYROCLAST_CHIPS", "PYROCLAST_KERNELS", "PYROCLAST_CCACHE", "ROCM_PATH", "HIP_PATH", "HIPCXX", "HIP_DEVICE_LIB_PATH", "GPU_TARGETS", "AMDGPU_TARGETS"] { println!("cargo:rerun-if-env-changed={v}"); }
+    for v in ["PYROCLAST_ROCM", "PYROCLAST_CHIPS", "PYROCLAST_KERNELS", "PYROCLAST_CODE", "PYROCLAST_CCACHE", "ROCM_PATH", "HIP_PATH", "HIPCXX", "HIP_DEVICE_LIB_PATH", "GPU_TARGETS", "AMDGPU_TARGETS"] { println!("cargo:rerun-if-env-changed={v}"); }
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=kernels");
     println!("cargo:rerun-if-changed=src/qwen4/grids.rs");
     std::fs::write(out.join("grids.h"), grids::header()).unwrap();
     std::fs::write(out.join("grids16.h"), grids::header16()).unwrap();
+    println!("cargo:rustc-env=PYROCLAST_ALL_CHIPS={}", CHIPS.join(","));
+    let every = || CHIPS.iter().map(|c| c.to_string()).collect::<Vec<_>>();
+    let named = |c: String| c.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect::<Vec<_>>();
+    // PYROCLAST_CODE: a folder with the GPU code of all kernels, NAME-CHIP.co, that another build of the same source has made. Then no ROCm is needed.
+    if let Some(from) = set("PYROCLAST_CODE").map(PathBuf::from) {
+        println!("cargo:rerun-if-changed={}", from.display());
+        let chips = match std::env::var("PYROCLAST_CHIPS") { Ok(c) if !c.trim().eq_ignore_ascii_case("all") => named(c), _ => every() };
+        for name in KERNELS { for chip in &chips {
+            let f = from.join(format!("{name}-{chip}.co"));
+            if std::fs::copy(&f, out.join(format!("{name}-{chip}.co"))).unwrap_or_else(|e| panic!("PYROCLAST_CODE: {}: {e}", f.display())) == 0 { panic!("PYROCLAST_CODE: {} is empty", f.display()); }
+        } }
+        return embed(&out, &chips);
+    }
     // PYROCLAST_ROCM, else a ROCm folder beside the repository (rocm-10.2 on Windows, rocm on Linux), else what ROCm's own ROCM_PATH or HIP_PATH
     // name, if there is a compiler (HIPCXX may name one elsewhere), else /opt/rocm. On Windows those two often name an older ROCm.
     let compiler = set("HIPCXX").map(PathBuf::from);
@@ -62,10 +75,9 @@ fn main() {
             runs(&p).then_some(p)
         }
     };
-    let every = || CHIPS.iter().map(|c| c.to_string()).collect::<Vec<_>>();
     let chips: Vec<String> = match std::env::var("PYROCLAST_CHIPS") {
         Ok(c) if c.trim().eq_ignore_ascii_case("all") => every(),
-        Ok(c) => c.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(),
+        Ok(c) => named(c),
         Err(_) if as_rdna4 || as_rdna2 => CHIPS.iter().filter(|c| c.starts_with("gfx110")).map(|c| c.to_string()).collect(),
         // For the cards in this PC only: all 13 chips take many times as long. Without one, or for another system, for all.
         Err(_) => targets().unwrap_or_else(|| {
@@ -74,7 +86,6 @@ fn main() {
             else { println!("cargo:warning=building for the card in this PC only: {}. PYROCLAST_CHIPS=all builds for every card", here.join(", ")); here }
         }),
     };
-    println!("cargo:rustc-env=PYROCLAST_ALL_CHIPS={}", CHIPS.join(","));
     if let Some(c) = chips.iter().find(|c| !CHIPS.contains(&c.as_str())) { panic!("PYROCLAST_CHIPS: {c} is not one of {}", CHIPS.join(", ")); }
     let kernels: Vec<String> = match std::env::var("PYROCLAST_KERNELS") {
         Ok(k) => k.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(),
@@ -123,6 +134,11 @@ fn main() {
             if !st.success() { panic!("kernel compile failed: {} for {chip}", src.display()); }
         });
     });
+    embed(&out, &chips);
+}
+
+/// Writes the list of the GPU code in `out`, which hip.rs includes.
+fn embed(out: &std::path::Path, chips: &[String]) {
     let list: String = chips.iter().map(|c| format!("    (\"{c}\", include_bytes!(\"nemochonk-{c}.co\"), include_bytes!(\"qwen4-{c}.co\"), include_bytes!(\"probe-{c}.co\"), include_bytes!(\"qwen4k-{c}.co\"), include_bytes!(\"muse-{c}.co\"), include_bytes!(\"qwen4n-{c}.co\"), include_bytes!(\"qwen4k3-{c}.co\"), include_bytes!(\"qwen4i-{c}.co\"), include_bytes!(\"qwen4km-{c}.co\"), include_bytes!(\"deepseek-{c}.co\"), include_bytes!(\"qwen4f-{c}.co\"), include_bytes!(\"qwen4a-{c}.co\"), include_bytes!(\"nemochonka-{c}.co\"), include_bytes!(\"nemochonki-{c}.co\"), include_bytes!(\"qwen4g-{c}.co\"), include_bytes!(\"deepseekm-{c}.co\"), include_bytes!(\"nemochonkm-{c}.co\"), include_bytes!(\"gemma-{c}.co\"), include_bytes!(\"gemmax-{c}.co\"), include_bytes!(\"gemmad-{c}.co\"), include_bytes!(\"gemmadx-{c}.co\")),\n")).collect();
     std::fs::write(out.join("codes.rs"), format!("&[\n{list}]\n")).unwrap();
 }

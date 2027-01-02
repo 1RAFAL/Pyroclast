@@ -330,17 +330,33 @@ pub fn tiles_of(tokens: usize, rows: usize, tt: usize, rr: usize) -> ((u32, u32)
     if r <= 2 * t { ((r, t), true) } else { ((t, r), false) }
 }
 
+/// On Linux HIP's page-lock lets the kernel still swap or move the pages, and amdgpu stops the card each time (issue 220, which found this and how
+/// to help). mlock keeps them in RAM. Without the right to lock so much (`ulimit -l`) all works as before, and the start says so once.
+#[cfg(target_os = "linux")]
+fn keep_in_ram(p: *mut u8, n: usize) {
+    extern "C" { fn mlock(p: *const c_void, n: usize) -> i32; }
+    static TOLD: std::sync::Once = std::sync::Once::new();
+    if unsafe { mlock(p as _, n) } != 0 {
+        let why = std::io::Error::last_os_error();
+        TOLD.call_once(|| eprintln!("  Linux may still swap out RAM that the graphics card reads, which makes answers slow when RAM is short: {why}. Allow it to be locked with \"ulimit -l unlimited\", or LimitMEMLOCK=infinity in a systemd unit"));
+    }
+}
+#[cfg(not(target_os = "linux"))]
+fn keep_in_ram(_: *mut u8, _: usize) {}
+
 /// Page-locked host memory. `coherent`: GPU and CPU see each other's writes while a kernel runs.
 pub fn host_alloc(n: usize, coherent: bool) -> *mut u8 { try_host_alloc(n, coherent).unwrap_or_else(|e| panic!("{e} ({:.1} MiB)", n as f64 / 1048576.0)) }
 pub fn try_host_alloc(n: usize, coherent: bool) -> Result<*mut u8, String> {
     let mut p = null_mut();
     try_ck(unsafe { (api().hipHostMalloc)(&mut p, n, if coherent { 0x4000_0000 } else { 0x8000_0000 }) }, "hipHostMalloc")?;
     unsafe { std::ptr::write_bytes(p as *mut u8, 0, n) };
+    keep_in_ram(p as *mut u8, n);
     Ok(p as *mut u8)
 }
 pub fn host_free(p: *mut u8) { ck(unsafe { (api().hipHostFree)(p as H) }, "hipHostFree"); }
 pub fn host_register(p: *mut u8, n: usize) -> Result<Ptr, String> {
     try_ck(unsafe { (api().hipHostRegister)(p as H, n, 2) }, "hipHostRegister")?; // 2 = mapped
+    keep_in_ram(p, n);
     let mut d = null_mut();
     try_ck(unsafe { (api().hipHostGetDevicePointer)(&mut d, p as H, 0) }, "hipHostGetDevicePointer")?;
     Ok(d as Ptr)

@@ -308,6 +308,7 @@ impl Engine {
             if ctx < opt.ctx.min(m.ctx) {
                 eprintln!("  graphics memory: {:.1} GiB, less {:.1} for other programs (--reserve) and {:.1} for the model and its working memory: {:.1} are left for the chat, {ctx} of {} tokens. Every GiB more holds {} more",
                     gib(opt.card), opt.reserve, gib(own.get()), gib(bytes), opt.ctx.min(m.ctx), (1 << 30) / (FULL_LAYERS * form.both()) / 1000 * 1000);
+                if ctx < 65536 { eprintln!("  For a longer chat: a smaller --reserve, if other programs need less{}", if opt.kv == Kv::F16 { ", or --kv int8, which keeps the chat in half the memory and is not exact" } else { "" }); }
             }
             // Each block its own piece: if Windows finds no room for all of them on the card, it moves whole pieces to system RAM.
             for (_, x) in kv.iter_mut().enumerate().filter(|x| full(x.0)) { *x = (get(ctx * form.k)?, get(ctx * form.v)?); }
