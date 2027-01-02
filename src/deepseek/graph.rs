@@ -61,8 +61,9 @@ const PAIRS: usize = PRING * 2 * HD * 4; // bytes per layer whose keys are made 
 const STATE: usize = LAYERS * WINDOW + 3 * PAIRS;
 /// Prompt tokens that go through a half layer together, and the rings they use meanwhile: with room for them and the window before them.
 const PSUB: usize = 1024; // 512 left the attention out projection a grid of 80: half the card idle for a quarter of the kernel time
-const PWIN: usize = 1024; // positions
+const PWIN: usize = 2048; // positions
 const WINDOW_KEYS: usize = 128; // positions in the window
+const _: () = assert!(PWIN.is_power_of_two() && PWIN >= PSUB + WINDOW_KEYS); // or a portion's keys would replace those that its first tokens still look at
 /// Routed experts of a prompt: tokens per group and its threads, then the groups for the rows of the first and of the second layer.
 const XT: (usize, u32) = (128, 256);
 const XG: (u32, u32) = ((XM / 128) as u32, (H / 256) as u32);
