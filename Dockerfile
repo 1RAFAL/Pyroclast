@@ -26,7 +26,7 @@ RUN --mount=type=cache,target=/ccache if [ -n "$CHIPS" ]; then export PYROCLAST_
 
 # Only the GPU code, for release.yml: --target code --output code
 FROM build AS compiled
-RUN mkdir /code && cp target/release/build/pyroclast-*/out/*.co /code/
+RUN mkdir /code && find target/release/build -name "*.co" -exec cp {} /code/ \; && ls /code/*.co
 FROM scratch AS code
 COPY --from=compiled /code/ /
 
