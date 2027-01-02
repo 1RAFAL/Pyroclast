@@ -10,11 +10,33 @@ use crate::gguf::{self, Gguf};
 use crate::json::{q, J};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-/// PYROCLAST_HUB: another address on this PC, for tests without the internet.
-pub fn site() -> String { std::env::var("PYROCLAST_HUB").ok().filter(|s| s.starts_with("http://127.0.0.1:")).unwrap_or("https://huggingface.co".into()) }
+const USUAL: &str = "https://huggingface.co";
+/// The mirror that models come from instead, if the user has named one.
+static MIRROR: RwLock<String> = RwLock::new(String::new());
+pub fn site() -> String { let m = MIRROR.read().unwrap(); if m.is_empty() { USUAL.into() } else { m.clone() } }
+/// Only its name, for messages.
+pub fn host() -> String { let s = site(); s.split_once("://").map_or(s.clone(), |x| x.1.into()) }
+pub fn mirrored() -> bool { !MIRROR.read().unwrap().is_empty() }
+/// `at`: from `mirror`.
+pub fn use_mirror(at: String) { *MIRROR.write().unwrap() = at; }
+/// The address of a mirror as it was typed, or nothing for Hugging Face itself. What comes from a mirror is checked against the list that the
+/// same mirror sends, so nobody on the way may change it: HTTPS, or a program on this PC.
+pub fn mirror(typed: &str) -> Result<String, String> {
+    let s = typed.trim().trim_end_matches('/');
+    if s.is_empty() { return Ok(String::new()); }
+    let (kind, rest) = s.split_once("://").unwrap_or(("https", s));
+    let (place, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let (name, port) = place.split_once(':').map_or((place, None), |(n, p)| (n, Some(p)));
+    let plain = |s: &str, more: &str| !s.is_empty() && !s.contains("..") && s.chars().all(|c| c.is_ascii_alphanumeric() || more.contains(c));
+    if !plain(name, "-.") || port.is_some_and(|p| !p.parse::<u16>().is_ok_and(|p| p > 0)) || !path.is_empty() && !plain(path, "-._~/") { return Err("This is not the address of a mirror. It looks like https://mirror.example".into()); }
+    let (kind, name) = (kind.to_ascii_lowercase(), name.to_ascii_lowercase());
+    if kind != "https" && !(kind == "http" && matches!(name.as_str(), "127.0.0.1" | "localhost")) { return Err("The address of a mirror has to begin with https://, or anybody on the way could change the files.".into()); }
+    let s = format!("{kind}://{name}{}{}{path}", port.map_or(String::new(), |p| format!(":{p}")), if path.is_empty() { "" } else { "/" });
+    Ok(if s == USUAL { String::new() } else { s })
+}
 
 const GIB: f64 = (1u64 << 30) as f64;
 /// Files of a project: all whose path fits `what`, in which one * may stand for anything. `to`: their folder in the folder of the models.
@@ -192,8 +214,15 @@ fn safe(path: &str) -> bool {
 fn under(folder: &Path, to: &str) -> PathBuf { let mut p = folder.to_path_buf(); p.extend(to.split('/').filter(|x| !x.is_empty())); p }
 fn escaped(s: &str) -> String { s.bytes().map(|b| if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/') { (b as char).to_string() } else { format!("%{b:02X}") }).collect() }
 fn address(repo: &str, path: &str) -> String { format!("{}/{repo}/resolve/main/{}", site(), escaped(path)) }
-/// Whether an address from downloads.json is one of ours.
-pub fn ours(url: &str) -> bool { url.strip_prefix(&site()).is_some_and(|r| r.starts_with('/') && r.contains("/resolve/main/") && !r.contains("..")) }
+/// The same file on the site that models come from now: downloads.json may be from before a mirror was named. None: not an address that we made.
+pub fn again(url: &str) -> Option<String> {
+    let (front, path) = url.split_once("/resolve/main/")?;
+    let mut back = front.rsplitn(3, '/');
+    let (name, owner, from) = (back.next()?, back.next()?, back.next()?);
+    let repo = repo_name(&format!("{owner}/{name}"))?;
+    let good = from.contains("://") && mirror(from).is_ok() && !path.is_empty() && !path.contains("..") && path.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./%".contains(&b));
+    good.then(|| format!("{}/{repo}/resolve/main/{path}", site()))
+}
 
 fn listing(text: &str) -> Result<Vec<Remote>, String> {
     let j = J::parse(text)?;
@@ -206,6 +235,8 @@ fn listing(text: &str) -> Result<Vec<Remote>, String> {
 }
 
 impl Hub {
+    /// Forgets what another site has said.
+    pub fn forget(&self) { self.lists.lock().unwrap().clear(); self.judged.lock().unwrap().clear(); self.plans.lock().unwrap().clear(); }
     fn list(&self, repo: &str) -> Result<Vec<Remote>, String> {
         if let Some((t, l)) = self.lists.lock().unwrap().get(repo) { if t.elapsed() < Duration::from_secs(600) { return Ok(l.clone()); } }
         let l = listing(&fetch::text(&format!("{}/api/models/{repo}/tree/main?recursive=true", site()))?)?;
@@ -489,11 +520,19 @@ pub fn room(d: &Path) -> Option<u64> { d.ancestors().find(|d| d.is_dir()).and_th
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn a_mirror_is_named_by_its_address() {
+        for (typed, at) in [("", ""), ("  ", ""), ("https://huggingface.co/", ""), ("huggingface.co", ""), ("hf-mirror.com", "https://hf-mirror.com"), (" https://HF-Mirror.com/ ", "https://hf-mirror.com"),
+            ("https://files.example:8443/hf/", "https://files.example:8443/hf"), ("http://127.0.0.1:9000", "http://127.0.0.1:9000"), ("http://localhost:9000/", "http://localhost:9000")] { assert_eq!(mirror(typed).as_deref(), Ok(at), "{typed}"); }
+        for typed in ["http://mirror.example", "http://127.0.0.1.evil.example", "ftp://mirror.example", "https://", "https://user:pass@mirror.example", "https://a@b", "https://x.example/?a=b", "https://x.example/../y", "https://x.example:0", "https://x.example:port", "https://x y"] { assert!(mirror(typed).is_err(), "{typed}"); }
+    }
     #[test] fn names_of_projects() {
         for s in ["unsloth/Qwen4-35B-A3B-GGUF", "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF", " hf.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main?x=1#y "] { assert_eq!(repo_name(s).as_deref(), Some("unsloth/Qwen4-35B-A3B-GGUF"), "{s}"); }
         for s in ["", "a", "a/", "/b", "../b", "a/..", "a b/c", "-x/y", "a/b\"c", "https://evil.example/a/b/c d", "a/b%2e"] { assert_eq!(repo_name(s), None, "{s}"); }
         assert_eq!(address("a/b", "x y/ä#.gguf"), format!("{}/a/b/resolve/main/x%20y/%C3%A4%23.gguf", site()));
-        assert!(ours(&address("a/b", "c.gguf")) && !ours("https://evil.example/a/b/resolve/main/c") && !ours("https://huggingface.co.evil.example/a/resolve/main/c"));
+        // what was begun on one site goes on from the one that counts now, and from no other
+        let c = address("a/b", "x y/c.gguf");
+        for from in [USUAL, "https://mirror.example", "https://mirror.example/hf", "http://127.0.0.1:9000"] { assert_eq!(again(&c.replace(&site(), from)).as_ref(), Some(&c), "{from}"); }
+        for bad in ["https://evil.example/a/resolve/main/c", "http://evil.example/a/b/resolve/main/c", "https://x.example/a/b/resolve/main/../c", "https://x.example/a/b/resolve/main/{c,d}", "https://x.example/a/b/blob/main/c", "file:///a/b/resolve/main/c"] { assert_eq!(again(bad), None, "{bad}"); }
     }
     #[test] fn families_of_projects() {
         // as the site describes Agent-Venus-35BA3B, -125BA6B, the latter without and with nothing but its word table

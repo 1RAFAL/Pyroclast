@@ -1067,9 +1067,10 @@ th:last-child, td:last-child { padding-right: 0; }
 #models a:not(.button), #steps a { color: var(--title); }
 
 /* ---------------------------------------------------------------- models to download */
-#tested { margin: 10px 0; border: 1px solid var(--hairline); border-radius: var(--radius-control); }
-#tested > summary { padding: 10px 14px; cursor: pointer; color: var(--name); font-weight: 500; font-size: 14px; }
-#tested > summary .dim { margin-left: 6px; font-weight: 400; font-size: 13px; }
+#tested, #source { margin: 10px 0; border: 1px solid var(--hairline); border-radius: var(--radius-control); }
+#tested > summary, #source > summary { padding: 10px 14px; cursor: pointer; color: var(--name); font-weight: 500; font-size: 14px; }
+#tested > summary .dim, #source > summary .dim { margin-left: 6px; font-weight: 400; font-size: 13px; }
+#source > p, #source > form { margin: 0 14px 12px; }
 #offers { display: grid; gap: 24px; padding: 10px 16px 14px; }
 .offer-head { display: flex; align-items: center; gap: 12px; margin-bottom: 4px; }
 .offer-head h3 { margin: 0; font-size: 16px; font-weight: 600; color: var(--name); }

@@ -10,6 +10,8 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const GIB: f64 = (1u64 << 30) as f64;
+/// In what the engine says before it ends if the next start will lock less: by that the page knows that another try is worth it.
+pub const AGAIN: &str = "please start the model again";
 /// Starts that lock less than this are no suspects.
 const MUCH: usize = 8 << 30;
 /// Bytes that this program has page-locked for the model.

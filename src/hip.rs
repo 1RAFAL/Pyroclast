@@ -101,7 +101,7 @@ fn several() -> String {
 /// `most`: None if there is nothing left that could stay unlocked.
 fn less(had: f64, most: Option<f64>) -> String {
     match most {
-        Some(most) => format!("The graphics driver gave up with {had:.1} GiB of RAM page-locked, which is too much on some PCs. Pyroclast has noted that and will lock at most {most:.1} GiB\non this PC: please start the model again. Reading gets a little slower that way, the answers are as good."),
+        Some(most) => format!("The graphics driver gave up with {had:.1} GiB of RAM page-locked, which is too much on some PCs. Pyroclast has noted that and will lock at most {most:.1} GiB\non this PC: {}. Reading gets a little slower that way, the answers are as good.", crate::pins::AGAIN),
         None => format!("The graphics driver gave up with {had:.1} GiB of RAM page-locked. The graphics card reads all of that by itself, so Pyroclast cannot lock less: starting again will hardly help.\nWith a Qwen4 model the option --table disk does, because its word table then stays on the SSD. Otherwise a smaller model file is needed."),
     }
 }

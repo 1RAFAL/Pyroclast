@@ -89,6 +89,10 @@ The search looks on Hugging Face for the models that Pyroclast runs and for thei
   come along if the file has none and there is none on the PC.
 - **Downloads** can be paused, go on after a crash or a restart, and are compared with the checksum on Hugging Face. They need the program `curl`, which is part of Windows 10 and 11.
   Files that ask for a login are not supported.
+- **Where models come from:** Hugging Face. Where it cannot be reached, **Download from** below the search takes the address of a mirror of your own choice, such as `https://mirror.example`; **Back to Hugging Face** undoes that.
+  Search, checks and downloads then all go there and never quietly to another site. Use only a mirror that you trust: the checksums come from it too. It has to be `https://`, except for a program on the same PC, and no login is sent to it.
+  With `serve --ui` only the PC that Pyroclast runs on can change it; for one without a browser, set `PYROCLAST_HUB` to the address before the start. What was chosen on the page counts more.
+- **Behind a proxy:** searches and downloads use `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` from the environment that Pyroclast was started in, as `curl` does. This is not "Names of your proxy" in the settings, which is about requests that come in.
 
 ### Settings
 

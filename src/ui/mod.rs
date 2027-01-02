@@ -56,9 +56,9 @@ fn files() -> u64 {
         h.finish()
     })
 }
-/// What the page remembers: a folder with models that the user named, and the model that ran last (id and name). In ui.json.
+/// What the page remembers: a folder with models that the user named, the mirror that models come from (empty: Hugging Face), and the model that ran last (id and name). In ui.json.
 #[derive(Default, Clone, PartialEq)]
-struct Kept { folder: String, last: (String, String) }
+struct Kept { folder: String, mirror: String, last: (String, String) }
 /// The models that were found, and where was looked.
 #[derive(Default)]
 struct Scan { busy: bool, folders: Vec<PathBuf>, list: Vec<models::Found> }
@@ -163,7 +163,7 @@ pub fn front(a: &crate::Args, ports: &[u16], hosts: Vec<String>, lan: bool, way:
         let (file, key) = models::named(&m, &name);
         typed.id = models::id(&file);
         beside = file.parent().map(PathBuf::from);
-        first = Some(Start { id: typed.id.clone(), name, model: a.str("model").unwrap_or(&key).into(), key, typed: true, undo: None });
+        first = Some(Start { id: typed.id.clone(), name, model: a.str("model").unwrap_or(&key).into(), key, typed: true, undo: None, again: false });
     }
     // 0.0.0.0 is every address of this PC, and no address to go to
     let api = SocketAddr::new(if ip.is_unspecified() { IpAddr::V4(Ipv4Addr::LOCALHOST) } else { ip }, ports[0]).to_string();
@@ -197,6 +197,7 @@ fn begin(door: Door, engine: Vec<u16>, api: String, key: Option<Key>, typed: Typ
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let root = exe.ancestors().find(|d| d.join("pyroclast.ps1").is_file() || d.join("pyroclast.sh").is_file()).or(exe.parent()).unwrap_or(&exe).to_path_buf();
     let (kept, link) = (Kept::load(&root), connect::Link::load(&root));
+    hub::use_mirror(mirror(&kept)?);
     let (tx, rx) = channel();
     let ui = Arc::new(Ui { door, engine, api, key, typed, root, extra, beside, card: pc::card(), keeper: Mutex::new(tx), own: Mutex::default(), seen: Mutex::default(), scan: Mutex::default(), kept: Mutex::new(kept), asked: Mutex::default(), connections: AtomicUsize::new(0), hub: Default::default(), jobs: Default::default(), link: Mutex::new(link), router: router.then(Default::default) });
     ui.jobs.load(&ui.root);
@@ -239,13 +240,18 @@ fn leave(ui: &Ui) {
     }
 }
 
+/// Where models come from: the mirror that was named on the page, else the one in PYROCLAST_HUB, else Hugging Face. Never another one than was asked for.
+fn mirror(k: &Kept) -> Result<String, String> {
+    let (from, said) = if k.mirror.is_empty() { ("PYROCLAST_HUB", std::env::var("PYROCLAST_HUB").unwrap_or_default()) } else { ("\"mirror\" in ui.json", k.mirror.clone()) };
+    hub::mirror(&said).map_err(|e| format!("{from}: {e}"))
+}
 impl Kept {
     fn load(root: &std::path::Path) -> Kept {
         let j = std::fs::read_to_string(root.join("ui.json")).ok().and_then(|t| J::parse(&t).ok()).unwrap_or(J::Null);
         let s = |k: &str| j.get(k).and_then(J::str).unwrap_or("").to_string();
-        Kept { folder: s("folder"), last: (s("last_id"), s("last_name")) }
+        Kept { folder: s("folder"), mirror: s("mirror"), last: (s("last_id"), s("last_name")) }
     }
-    fn json(&self) -> String { format!("{{\n  \"folder\": {},\n  \"last_id\": {},\n  \"last_name\": {}\n}}", q(&self.folder), q(&self.last.0), q(&self.last.1)) }
+    fn json(&self) -> String { format!("{{\n  \"folder\": {},\n  \"mirror\": {},\n  \"last_id\": {},\n  \"last_name\": {}\n}}", q(&self.folder), q(&self.mirror), q(&self.last.0), q(&self.last.1)) }
 }
 impl Ui {
     fn front(&self) -> Option<&Served> { match &self.door { Door::Served(f) => Some(f), Door::Here(_) => None } }
@@ -319,7 +325,7 @@ impl Ui {
     }
     fn start(&self, f: &models::Found, undo: Option<settings::Chosen>) -> Result<(), String> {
         if !f.verdict.ok { return Err(f.verdict.why.clone()); }
-        let s = Start { id: f.id.clone(), name: f.name.clone(), model: f.model(), key: f.key().into(), typed: false, undo };
+        let s = Start { id: f.id.clone(), name: f.name.clone(), model: f.model(), key: f.key().into(), typed: false, undo, again: false };
         self.tell(|t| Do::Start(Box::new(s), t))
     }
 }
@@ -422,7 +428,7 @@ fn requests(mut s: TcpStream, ui: &Arc<Ui>) -> std::io::Result<()> {
         if let Some((l, key)) = ui.front().and_then(|f| f.login.as_ref()).zip(ui.key.as_ref()) {
             if l.gate(&mut s, &rq, key)? { if rq.keep { continue; } return Ok(()); }
         }
-        if ui.served() && rq.path == "/api/lan" && !at_home(local, &rq) { return reply(&mut s, 400, "application/json", "{\"error\":\"This can only be switched on the PC that Pyroclast runs on.\"}", false); }
+        if ui.served() && matches!(rq.path.as_str(), "/api/lan" | "/api/mirror") && !at_home(local, &rq) { return reply(&mut s, 400, "application/json", "{\"error\":\"This can only be switched on the PC that Pyroclast runs on.\"}", false); }
         match (rq.method.as_str(), file) {
             ("GET", Some((kind, text))) => reply(&mut s, 200, kind, text, rq.keep)?,
             ("POST", _) if rq.path == "/api/chat" => return chat(&mut s, &rq.body, ui),
@@ -453,7 +459,7 @@ fn answer(ui: &Arc<Ui>, method: &str, path: &str, body: &[u8]) -> Option<Result<
         }
         ("GET", "/api/get") => {
             let ((card, ram), store) = (ui.sizes(), ui.store());
-            Ok(format!("{{\"offers\":{},\"jobs\":{},\"folder\":{},\"room\":{},\"curl\":{},\"card\":{card}}}", hub::Hub::offers(card, ram), ui.jobs.json(), q(&store.to_string_lossy()), hub::room(&store).map_or("null".into(), |r| r.to_string()), fetch::there()))
+            Ok(format!("{{\"offers\":{},\"jobs\":{},\"folder\":{},\"room\":{},\"curl\":{},\"card\":{card},\"site\":{},\"mirrored\":{}}}", hub::Hub::offers(card, ram), ui.jobs.json(), q(&store.to_string_lossy()), hub::room(&store).map_or("null".into(), |r| r.to_string()), fetch::there(), q(&hub::site()), hub::mirrored()))
         }
         ("GET", "/api/get/jobs") => Ok(ui.jobs.json()),
         ("POST", "/api/get/search") => sent().and_then(|b| { let (card, ram) = ui.sizes(); ui.hub.search(&b, card, ram) }),
@@ -461,6 +467,15 @@ fn answer(ui: &Arc<Ui>, method: &str, path: &str, body: &[u8]) -> Option<Result<
         ("POST", "/api/get/plan") => sent().and_then(|b| { let (card, ram) = ui.sizes(); ui.hub.plan(&b, &ui.store(), card, ram) }),
         ("POST", "/api/get/start") => done(sent().and_then(|b| ui.hub.planned(&b)).and_then(|p| ui.jobs.add(&ui.root, p))),
         ("POST", "/api/get/change") => done(sent().and_then(|b| ui.jobs.change(&ui.root, &b))),
+        ("POST", "/api/mirror") => done(sent().and_then(|b| {
+            let at = hub::mirror(b.get("at").and_then(J::str).unwrap_or(""))?;
+            if ui.jobs.busy() { return Err("Pause the downloads first.".into()); }
+            ui.remember(|k| k.mirror = at.clone());
+            hub::use_mirror(at);
+            ui.hub.forget();
+            ui.jobs.moved(&ui.root);
+            Ok(())
+        })),
         ("GET", "/api/options") => Ok(settings::options(&ui.limits())),
         ("GET", "/api/checks") => Ok(format!("[{}]", pc::checks(&ui.folders(), &ui.store()).iter().map(|c| c.json()).collect::<Vec<_>>().join(","))),
         ("GET", "/api/opencode") => Ok(connect::state(ui)),
