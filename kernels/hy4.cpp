@@ -3260,64 +3260,6 @@ template <bool LAT> DEV void attn_swa_t(PAttnSwaArgs a) {
 }
 KERNEL WG(256) void p_attn_swa(PAttnSwaArgs a) { attn_swa_t<false>(a); }
 
-// SWA for visible windows wider than one block's LDS (picture tokens): one block per head, tokens in order.
-KERNEL WG(256) void p_attn_swa_long(PAttnSwaArgs a) {
-    LDS f32 ql[KEY_LEN];
-    LDS f32 lat[KVR];
-    LDS f32 red[8];
-    const int l = tid(), lane = l & 31, wave = l >> 5, head = gid();
-    if (head >= HEADS_SWA) return;
-    f32* logits = a.work + (i64)head * SWA_RING;
-    for (int t = 0; t < a.T; ++t) {
-        const i32 pos = a.pos0 + t;
-        const i32 start = a.starts[t];
-        const int n = pos - start + 1;
-        const f32* qh = a.q + ((i64)t * HEADS_SWA + head) * KEY_LEN;
-        for (int i = l; i < KEY_LEN; i += 256) ql[i] = qh[i];
-        barrier();
-        for (int i = wave; i < n; i += 8) {
-            const int qp = start + i;
-            const f16* key = qp >= a.pos0 ? (const f16*)(a.fresh + (i64)(qp - a.pos0) * KEY_LEN * 2)
-                                          : kv_row(a.ring, qp);
-            f32 acc = 0;
-            for (int k = lane; k < KEY_LEN; k += 32) acc += ql[k] * (f32)key[k];
-            acc = lane_sum<32>(acc) * KQ_SCALE;
-            if (lane == 0) logits[i] = acc;
-        }
-        barrier_global();
-        f32 mx = -__builtin_inff();
-        for (int i = l; i < n; i += 256) { const f32 v = logits[i]; if (v > mx) mx = v; }
-        mx = block_max(mx, red, lane, wave);
-        const f32 sk = a.sinks[head];
-        if (sk > mx) mx = sk;
-        f32 ss = 0;
-        for (int i = l; i < n; i += 256) { const f32 w = __ocml_exp_f32(logits[i] - mx); logits[i] = w; ss += w; }
-        barrier_global();
-        ss = block_sum(ss, red, lane, wave) + __ocml_exp_f32(sk - mx);
-        barrier();
-        const f32 invz = 1.0f / ss;
-        for (int half = 0; half < 2; ++half) {
-            const int d = l + half * 256;
-            f32 acc = 0;
-            for (int i = 0; i < n; ++i) {
-                const int qp = start + i;
-                const f16* row = qp >= a.pos0 ? (const f16*)(a.fresh + (i64)(qp - a.pos0) * KEY_LEN * 2)
-                                              : kv_row(a.ring, qp);
-                acc += logits[i] * invz * (f32)row[d];
-            }
-            lat[d] = acc;
-        }
-        barrier();
-        const u8* vw = a.vw + (i64)head * VAL_MLA * KVR;
-        const u8* vs = a.vs + (i64)head * (VAL_MLA * KVR / 16);
-        for (int row = wave; row < VAL_MLA; row += 8) {
-            const f32 v = tiled_q8_row(vw, vs, row, KVR, lat, lane);
-            if (lane == 0) a.out[((i64)t * HEADS_SWA + head) * VAL_MLA + row] = v;
-        }
-        barrier();
-    }
-}
-
 struct PAttnSparseArgs { const f32* q; const u8* cache; const u32* cells; const f32* sinks; const u8* vw; const u8* vs; f32* out; i32 n_cells, pos0, T; };
 template <bool LAT> DEV void attn_sparse_t(PAttnSparseArgs a) {
     LDS f32 ql[KEY_LEN];
@@ -3746,61 +3688,6 @@ KERNEL WG(256) void p_attn_swa_any(PAttnSwaAnyArgs a) {
     softmax(logits0, head);
     softmax(logits1, head + 1);
 }
-KERNEL WG(256) void p_attn_swa_long_any(PAttnSwaAnyArgs a) {
-    LDS f32 ql[KEY_LEN];
-    LDS f32 lat[KVR];
-    LDS f32 red[8];
-    const int l = tid(), lane = l & 31, wave = l >> 5, head = gid();
-    if (head >= HEADS_SWA) return;
-    f32* logits = a.work + (i64)head * SWA_RING;
-    for (int t = 0; t < a.T; ++t) {
-        const i32 pos = a.pos0 + t;
-        const i32 start = a.starts[t];
-        const int n = pos - start + 1;
-        const f32* qh = a.q + ((i64)t * HEADS_SWA + head) * KEY_LEN;
-        for (int i = l; i < KEY_LEN; i += 256) ql[i] = qh[i];
-        barrier();
-        for (int i = wave; i < n; i += 8) {
-            const int qp = start + i;
-            const f16* key = qp >= a.pos0 ? (const f16*)(a.fresh + (i64)(qp - a.pos0) * KEY_LEN * 2)
-                                          : kv_row(a.ring, qp);
-            f32 acc = 0;
-            for (int k = lane; k < KEY_LEN; k += 32) acc += ql[k] * (f32)key[k];
-            acc = lane_sum<32>(acc) * KQ_SCALE;
-            if (lane == 0) logits[i] = acc;
-        }
-        barrier_global();
-        f32 mx = -__builtin_inff();
-        for (int i = l; i < n; i += 256) { const f32 v = logits[i]; if (v > mx) mx = v; }
-        mx = block_max(mx, red, lane, wave);
-        const f32 sk = a.sinks[head];
-        if (sk > mx) mx = sk;
-        f32 ss = 0;
-        for (int i = l; i < n; i += 256) { const f32 w = __ocml_exp_f32(logits[i] - mx); logits[i] = w; ss += w; }
-        barrier_global();
-        ss = block_sum(ss, red, lane, wave) + __ocml_exp_f32(sk - mx);
-        barrier();
-        const f32 invz = 1.0f / ss;
-        for (int half = 0; half < 2; ++half) {
-            const int d = l + half * 256;
-            f32 acc = 0;
-            for (int i = 0; i < n; ++i) {
-                const int qp = start + i;
-                const f16* row = qp >= a.pos0 ? (const f16*)(a.fresh + (i64)(qp - a.pos0) * KEY_LEN * 2)
-                                              : kv_row(a.ring, qp);
-                acc += logits[i] * invz * (f32)row[d];
-            }
-            lat[d] = acc;
-        }
-        barrier();
-        const u8* vw = a.vw + (i64)head * VAL_MLA * KVR * tiled_bytes(a.vfmt);
-        for (int row = wave; row < VAL_MLA; row += 8) {
-            const f32 v = tiled_row_fmt(vw, 0, row, KVR, lat, lane, a.vfmt);
-            if (lane == 0) a.out[((i64)t * HEADS_SWA + head) * VAL_MLA + row] = v;
-        }
-        barrier();
-    }
-}
 struct PAttnSparseAnyArgs { const f32* q; const u8* cache; const u32* cells; const f32* sinks; const u8* vw; const u8* vs; f32* out; i32 n_cells, T; u32 vfmt; };
 KERNEL WG(256) void p_attn_sparse_any(PAttnSparseAnyArgs a) {
     LDS f32 ql[KEY_LEN];
@@ -4012,6 +3899,7 @@ KERNEL WG(256) void d_dfly_conf(DFlyConfArgs a) {
 // The blocks are in f32 between layers; the products use BF16 weights via eyes.h's v_gemm (input split to BF16).
 #define EYES_BIAS
 #include "eyes.h"
+#include "eyesq8.h"
 static constexpr int VIT_D = 1152, VIT_F = 4304, VIT_FP = 4320, VIT_HEADS = 16, VIT_VHD = 72, VIT_FREQ = 72;
 static constexpr int VIT_PX = 3 * 16 * 16, VIT_TAIL_H = 3072, VIT_POS_GRID = 128;
 

@@ -84,13 +84,13 @@ kernels! {
     d_table d_token d_copy d_flag d_stamp s_adjust s_max s_gum s_sum s_pick t_hist t_pick t_count t_emit m_sum m_pick
     d_rms_norm d_q8 p_q8 p_q8_wmma d_rope p_rope d_add d_ihc_pre d_ihc_post d_ihc_head d_sandwich p_sandwich
     d_q8_glu p_q8_glu p_q8_glu_up_wmma p_q8_glu_wmma d_routed_up d_routed_down d_f32_rows p_f32_rows p_f32_rows_wmma d_gate_mul
-    d_absorb_q p_absorb_q p_absorb_q_wmma d_mla_kv d_attn_swa d_attn_swa_ref p_attn_swa p_attn_swa_wide p_attn_swa_long d_attn_sparse p_attn_sparse p_attn_sparse_wide p_attn_v_wmma
+    d_absorb_q p_absorb_q p_absorb_q_wmma d_mla_kv d_attn_swa d_attn_swa_ref p_attn_swa p_attn_swa_wide d_attn_sparse p_attn_sparse p_attn_sparse_wide p_attn_v_wmma
     d_indexer_store p_indexer_store d_indexer_pool d_pool_norm d_indexer_weights p_indexer_weights d_indexer_score p_indexer_score d_indexer_topk
     d_put3 d_put4 d_embed p_embed d_engram_norm d_engram_kv d_engram_delta d_head_bf16 p_head_bf16 p_kv_store
     d_route_shared d_route_share d_look d_experts_shared1 d_experts_shared2 d_merge_shared
     p_route_shared p_groups_s1 p_groups_s2 p_groups_s1_wmma p_groups_s1_any_wmma p_groups_s2_wmma p_groups_s2_any_wmma p_merge_shared
     d_embed_any p_any p_any_glu d_head_any p_head_any
-    p_absorb_q_any p_attn_swa_any p_attn_swa_long_any p_attn_sparse_any
+    p_absorb_q_any p_attn_swa_any p_attn_sparse_any
     d_experts_shared1_any d_experts_shared2_any p_groups_s1_any p_groups_s2_any
     d_front d_front_2 d_front_3 d_front_4 d_guess_3 p_dfly_attn p_dfly_attn_any d_draft_embed d_dfly_fuse d_dfly_take d_dfly_conf
 }
@@ -995,7 +995,7 @@ pub fn many_ids(table: &EngramTable, nears: &[NearWords]) -> (Vec<u32>, Vec<[f32
     (ids, valids)
 }
 pub const KV_BYTES: usize = KEY_LEN * 2;
-pub const SWA_RING: usize = 16384; // most tokens that a window with pictures in it may have
+pub const SWA_RING: usize = 16384; // room for the scores of a head
 pub const SPARSE_LAYERS: usize = INDEXER_LAYERS.len();
 pub const IDX_F16: usize = 2 * INDEXER_KEY;
 pub const IDX_BYTES: usize = IDX_F16 * 2;
@@ -1079,19 +1079,6 @@ impl Engine {
             }
         }
         (out, next)
-    }
-    fn swa_starts(&self, pos_hist: &[i32], pos_info: &[[i32; 3]], pos0: usize) -> Vec<i32> {
-        let window = SWA as i32;
-        let mut out = Vec::with_capacity(pos_info.len());
-        for i in 0..pos_info.len() {
-            let t = pos_info[i][0];
-            let thresh = t - (window - 1);
-            let mut start = pos_hist.partition_point(|&x| x < thresh);
-            if start == pos_hist.len() { start = pos0 + pos_info[..=i].partition_point(|p| p[0] < thresh); }
-            if start > pos0 + i { start = pos0 + i; }
-            out.push(start as i32);
-        }
-        out
     }
     fn update_pool_pos(&self, pos_info: &[[i32; 3]], pos0: usize) {
         let first = pos0.next_multiple_of(KPOOL);
@@ -1364,12 +1351,12 @@ impl Engine {
         assert!(n >= 1 && n <= 16384, "Hy4 batch holds 1 to 16384 tokens");
         self.sync_pos();
         let own = &self.chats[self.cur].own;
-        let pos_hist = own.tpos.borrow().clone();
         let (posv, new_pos) = self.positions_for(toks, pos0);
-        let starts = self.swa_starts(&pos_hist, &posv, pos0);
+        // The window counts words, and those of a picture one by one, although they share a position: as Tencent's code for vLLM and SGLang does.
+        let starts: Vec<i32> = (pos0..pos0 + n).map(|i| (i + 1).saturating_sub(model::SWA) as i32).collect();
         self.update_pool_pos(&posv, pos0);
         let model = self.m.clone();
-        let front = (decode && n <= MOST_TOKENS && starts.iter().enumerate().all(|(i, &from)| pos0 + i + 1 - from as usize <= model::SWA) && self.front_ready()).then(|| {
+        let front = (decode && n <= MOST_TOKENS && self.front_ready()).then(|| {
             let mut t = Front { n, pos: pos0, mrope: (model.rope_sections || !self.pictures.is_empty()) as i32, ..Front::default() };
             for i in 0..n {
                 let b0 = (pos0 + i) / KPOOL * KPOOL;
@@ -1556,13 +1543,11 @@ impl Engine {
                 self.stamp("attention: kv_a");
                 if !sparse {
                     let base = self.kv_base(b);
-                    let long = (t0..t0 + sn).any(|i| pos0 + i + 1 - starts[i] as usize > model::SWA);
                     let total = (sn * KEY_LEN) as u32;
                     let mut stored = false;
                     if att.v_b.fmt == 0 {
                         let args = PAttnSwaArgs { q: sc.qcur, ring: base, fresh: sc.kv_chunk, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, work: sc.swa_work, starts: cstart_s, pos0: spos as i32, t: sn as i32 };
-                        if long { s.launch(k.p_attn_swa_long, (HEADS_SWA as u32, 1), 256, &args); }
-                        else if decode && sn == 1 {
+                        if decode && sn == 1 {
                             s.launch(k.p_kv_store, (total.div_ceil(256), 1), 256, &PKvStoreArgs { src: sc.kv_chunk, dst: base, pos0: spos as i32, n: sn as i32, slots: 0 });
                             stored = true;
                             s.launch(k.d_attn_swa, (HEADS_SWA as u32, 1), 1024, &AttnSwaArgs { q: sc.qcur, ring: base, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, work: sc.swa_work, pos: spos as i32, start: starts[t0] });
@@ -1572,8 +1557,7 @@ impl Engine {
                         }
                     } else {
                         let args = PAttnSwaAnyArgs { q: sc.qcur, ring: base, fresh: sc.kv_chunk, sinks: att.sinks, vw: att.v_b.w, vs: att.v_b.s, out: sc.attn_lat, work: sc.swa_work, starts: cstart_s, pos0: spos as i32, t: sn as i32, vfmt: att.v_b.fmt };
-                        if long { s.launch(k.p_attn_swa_long_any, (HEADS_SWA as u32, 1), 256, &args); }
-                        else { s.launch(k.p_attn_swa_any, ((HEADS_SWA / 2) as u32, sn as u32), 256, &args); }
+                        s.launch(k.p_attn_swa_any, ((HEADS_SWA / 2) as u32, sn as u32), 256, &args);
                     }
                     if !stored { s.launch(k.p_kv_store, (total.div_ceil(256), 1), 256, &PKvStoreArgs { src: sc.kv_chunk, dst: base, pos0: spos as i32, n: sn as i32, slots: 0 }); }
                 } else {

@@ -661,13 +661,14 @@ impl Form {
     /// Bytes of a matrix of `k` columns and `r` rows.
     const fn bytes(self, k: usize, r: usize) -> usize { match self { Form::Bf16 => k * r * 2, Form::Q8 => k * r + k * r / 16 } }
 }
-/// From Q8_0 blocks (an f16 scale, then 32 bytes) of `r` rows of `k` columns: the bytes, then the scales by blocks of 32 columns.
-fn unpack_q8(d: &[u8], k: usize, r: usize, to: &mut [u8]) {
-    let (w, s) = to.split_at_mut(k * r);
-    for (row, blocks) in d.chunks_exact(k / 32 * 34).enumerate() {
+/// Rows of `k` columns in Q8_0 blocks (an f16 scale, then 32 bytes) to where v_gemm_q8 wants them: the bytes row by row, then the scales by
+/// blocks of 32 columns. They are the rows from `first` on of the `all` of the matrix at `to`, and several threads may each bring some.
+pub unsafe fn unpack_q8(d: &[u8], k: usize, first: usize, all: usize, to: *mut u8) {
+    let scales = to.add(k * all);
+    for (row, blocks) in (first..all).zip(d.chunks_exact(k / 32 * 34)) {
         for (b, x) in blocks.chunks_exact(34).enumerate() {
-            w[row * k + b * 32..][..32].copy_from_slice(&x[2..]);
-            s[(b * r + row) * 2..][..2].copy_from_slice(&x[..2]);
+            std::ptr::copy_nonoverlapping(x[2..].as_ptr(), to.add(row * k + b * 32), 32);
+            std::ptr::copy_nonoverlapping(x.as_ptr(), scales.add((b * all + row) * 2), 2);
         }
     }
 }
@@ -692,9 +693,9 @@ pub fn usable(file: &Path, kind: Kind, width: usize) -> Result<(), String> {
     let g = Gguf::open(file)?;
     if Kind::of(&g) != Some(kind) { return Err(format!("{} is not a picture reader for this model", file.display())); }
     if g.int("clip.vision.projection_dim").is_some_and(|x| x as usize != width) { return Err(format!("{} belongs to a model of another size", file.display())); }
-    let quant: &[u32] = match kind { Kind::Muse => &[gguf::Q8_0, gguf::Q4_1], Kind::Nemo => &[gguf::Q8_0], _ => &[] };
+    let quant: &[u32] = match kind { Kind::Muse => &[gguf::Q8_0, gguf::Q4_1], Kind::Nemo | Kind::Hy => &[gguf::Q8_0], _ => &[] };
     match g.tensors.values().find(|t| t.dims.len() > 1 && ![gguf::BF16, gguf::F16, gguf::F32].contains(&t.ty) && !quant.contains(&t.ty)) {
-        Some(t) => Err(format!("{}: {} is quantized; pictures need the BF16 or the F16 file{}", file.display(), t.name, if kind == Kind::Nemo { ", or Q8_0" } else { "" })),
+        Some(t) => Err(format!("{}: {} is quantized; pictures need the BF16 or the F16 file{}", file.display(), t.name, if quant.contains(&gguf::Q8_0) { ", or Q8_0" } else { "" })),
         None => Ok(()),
     }
 }
@@ -724,7 +725,7 @@ fn fill(g: &Gguf, i: usize, forms: [Form; 7], ends: [Form; 2], to: &mut [u8], bu
     for (name, k, r, form) in matrices(i, forms, ends) {
         let t = matrix(g, &name, k, r, form)?;
         let (d, to) = (g.read(t, 0, k * r, buf)?, &mut to[at..at + form.bytes(k, r)]);
-        match form { Form::Q8 => unpack_q8(d, k, r, to), Form::Bf16 => to.copy_from_slice(&as_bf16(d, t.ty, &name)?) }
+        match form { Form::Q8 => unsafe { unpack_q8(d, k, 0, r, to.as_mut_ptr()) }, Form::Bf16 => to.copy_from_slice(&as_bf16(d, t.ty, &name)?) }
         at += form.bytes(k, r);
     }
     let norms = if i < LAYERS { [1, 2].map(|n| format!("v.blk.{i}.ln{n}.weight")) } else { ["v.pre_ln.weight".into(), "mm.input_norm.weight".into()] };
@@ -891,7 +892,7 @@ pub fn eyes_test() -> Result<(), String> {
         }
         let weight = |r: usize, c: usize| { let b = &file[(r * k / 32 + c / 32) * 34..]; gguf::f16_to_f32(u16::from_le_bytes([b[0], b[1]])) * b[2 + c % 32] as i8 as f32 };
         let mut packed = vec![0u8; Form::Q8.bytes(k, n)];
-        unpack_q8(&file, k, n, &mut packed);
+        unsafe { unpack_q8(&file, k, 0, n, packed.as_mut_ptr()) };
         let rounded: Vec<u16> = (0..n * k).map(|i| { let v = weight(i / k, i % k).to_bits(); ((v + 0x7FFF + (v >> 16 & 1)) >> 16) as u16 }).collect();
         let (dx, dq, db, dy) = (up(x.as_ptr() as _, x.len() * 4), up(packed.as_ptr(), packed.len()), up(rounded.as_ptr() as _, rounded.len() * 2), hip::malloc(t * n * 4));
         let g = (t.div_ceil(128) as u32, n.div_ceil(128) as u32);

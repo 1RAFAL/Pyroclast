@@ -59,15 +59,18 @@ impl Table {
     pub fn word(&self, token: u32) -> Option<u32> { self.words.get(token as usize).copied() }
     pub fn pad_word(&self) -> u64 { self.pad }
 
+    /// The word for a token in the history. A picture's tokens (bit 31 set) all count as the one that stands for them in the text.
+    fn past_word(&self, token: u32) -> Option<u32> { self.word(if token >> 31 == 1 { crate::tok::hy4::IMAGE_PAD } else { token }) }
+
     /// Row ids and valid flags for one module. `near[0]` is the current token, then the two before it; None marks missing
-    /// history, an embedding position or a dead token. The current token's death clears every valid flag.
+    /// history or a dead token. A current token that is dead or part of a picture clears every valid flag.
     pub fn hash(&self, module: usize, near: [Option<u32>; ENGRAM_NGRAM]) -> ([u32; ENGRAM_COLS], [f32; ENGRAM_COLS]) {
         let cur = near[0].and_then(|t| self.word(t));
         let dead = cur.is_none();
         let mut toks = [0u64; ENGRAM_NGRAM];
         toks[0] = if dead { self.pad } else { cur.unwrap() as u64 };
         for s in 1..ENGRAM_NGRAM {
-            toks[s] = near[s].and_then(|t| self.word(t)).map_or(self.pad, |w| w as u64);
+            toks[s] = near[s].and_then(|t| self.past_word(t)).map_or(self.pad, |w| w as u64);
         }
         let mut rolling = toks[0].wrapping_mul(self.mult[module][0]);
         let mut ids = [0u32; ENGRAM_COLS];
@@ -159,6 +162,11 @@ mod tests {
         let (ids, valid) = t.hash(0, [Some(100), Some(120999), Some(102)]);
         assert_eq!(ids, t.hash(0, [Some(100), None, Some(102)]).0);
         assert_eq!(valid, [1.0; 16]);
+        // Behind a picture its stand-in counts; on the picture itself the table adds nothing.
+        let (ids, valid) = t.hash(0, [Some(100), Some(1 << 31 | 7), Some(1 << 31 | 8)]);
+        assert_eq!(ids, t.hash(0, [Some(100), Some(crate::tok::hy4::IMAGE_PAD), Some(crate::tok::hy4::IMAGE_PAD)]).0);
+        assert_eq!(valid, [1.0; 16]);
+        assert_eq!(t.hash(0, [Some(1 << 31 | 7), Some(101), Some(102)]).1, [0.0; 16]);
     }
     #[test] fn load_reads_the_metadata() {
         let mut g = Gguf::listed(vec![]);
