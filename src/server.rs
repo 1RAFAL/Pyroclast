@@ -118,6 +118,8 @@ impl Shared {
         if l.doing.load(SeqCst) != READS { return "null".into(); }
         format!("[{},{},{},{}]", l.read.load(SeqCst), l.prompt.load(SeqCst), l.had.load(SeqCst), l.ms.load(SeqCst))
     }
+    /// Tokens of the chat that is being answered, or was last: prompt and answer so far. With several slots that of the longest chat.
+    fn chat(&self) -> usize { self.lanes.iter().take(self.slots.load(SeqCst)).map(|l| l.prompt.load(SeqCst) + l.written.load(SeqCst)).max().unwrap_or(0) }
     /// A prompt gets a slot. What of it is known already turns out when it is read.
     fn takes(&self, slot: usize, prompt: usize) {
         let l = &self.lanes[slot];
@@ -505,7 +507,7 @@ impl Talk {
     fn token(&mut self, id: u32, tk: &Tokenizer, sh: &Shared) -> bool {
         if self.n == 0 { self.first = Instant::now(); }
         self.n += 1;
-        if let Some(s) = self.slot { sh.lanes[s].written.store(self.n, Relaxed); }
+        sh.lanes[self.slot.unwrap_or(0)].written.store(self.n, Relaxed);
         if self.muse {} else if id == tk.c.think { self.thinking = true; } else if id == tk.c.think_end { self.thinking = false; } else if self.thinking { self.thought += 1; }
         sh.tokens.fetch_add(1, Relaxed);
         self.over = !self.a.token(id, tk.bytes(id), tk.is_special(id), &mut self.out);
@@ -786,7 +788,7 @@ fn serve(mut s: TcpStream, sh: &Arc<Shared>, jobs: &Sender<Job>) -> std::io::Res
                 let r = *sh.read.lock().unwrap();
                 let storage = *sh.storage.lock().unwrap();
                 let timing = *sh.time_per_token.lock().unwrap();
-                let b = format!("{{\"active\":{},\"decoding\":{},\"slots\":{},\"queued\":{},\"agents\":[{}],\"prompt\":{},\"tokens_total\":{},\"read\":[{},{:.1}],\"last\":{},\"learnt\":{},\"storage\":[{},{},{}],\"token_time\":{},\"work\":[{}],\"paths\":[{}],\"now\":{:.3}}}", sh.active.load(SeqCst), sh.decoding.load(SeqCst), sh.slots.load(SeqCst), sh.queued(), sh.agents(), sh.prompt(), sh.tokens.load(SeqCst), r.0, r.1, sh.last.lock().unwrap(), Some(crate::habit::SHOWN.lock().unwrap().as_str()).filter(|x| !x.is_empty()).unwrap_or("null"), storage[0], storage[1], storage[2], timing.map_or("null".into(), |t| format!("[{}]", t.map(|x| format!("{x:.4}")).join(","))), sh.work.lock().unwrap().0.map(|x| format!("{x:.3}")).join(","), sh.paths.lock().unwrap().map(|x| format!("{x:.2}")).join(","), now());
+                let b = format!("{{\"active\":{},\"decoding\":{},\"slots\":{},\"queued\":{},\"agents\":[{}],\"prompt\":{},\"chat\":{},\"tokens_total\":{},\"read\":[{},{:.1}],\"last\":{},\"learnt\":{},\"storage\":[{},{},{}],\"token_time\":{},\"work\":[{}],\"paths\":[{}],\"now\":{:.3}}}", sh.active.load(SeqCst), sh.decoding.load(SeqCst), sh.slots.load(SeqCst), sh.queued(), sh.agents(), sh.prompt(), sh.chat(), sh.tokens.load(SeqCst), r.0, r.1, sh.last.lock().unwrap(), Some(crate::habit::SHOWN.lock().unwrap().as_str()).filter(|x| !x.is_empty()).unwrap_or("null"), storage[0], storage[1], storage[2], timing.map_or("null".into(), |t| format!("[{}]", t.map(|x| format!("{x:.4}")).join(","))), sh.work.lock().unwrap().0.map(|x| format!("{x:.3}")).join(","), sh.paths.lock().unwrap().map(|x| format!("{x:.2}")).join(","), now());
                 reply(&mut s, Some(&rq), 200, &b)?
             }
             ("GET", "/status") => reply(&mut s, Some(&rq), 200, &status(sh))?,

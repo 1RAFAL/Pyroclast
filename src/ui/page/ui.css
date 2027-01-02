@@ -416,6 +416,7 @@ body.chatting #main { display: flex; flex-direction: column; overflow: hidden; }
 #model-panel.resting #model-icon { opacity: 0.6; }
 #model-panel.resting .name { color: var(--muted-foreground); }
 #model-about { list-style: none; display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+#context { margin-bottom: 14px; }
 #model-about li { padding: 3px 9px; border-radius: 999px; background-color: var(--surface-2); color: var(--text); font-size: 12.5px; line-height: 1.4; white-space: nowrap; }
 #model-note { font-size: 13px; }
 .crash-box {

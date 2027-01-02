@@ -2,9 +2,11 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
-## Not released yet
+## 0.7.7 - 2027-01-02
 
 **New**
+- **Hy4.1 Flash**, Tencent's mixture of 20,992 experts, after [noctrex](https://github.com/noctrex)'s #110: text, pictures, tools, several agents, finetunes, and a chat of 139,264 tokens on a 24 GB card. The 2-bit file writes 63 tok/s here and reads up to 1,618. It is new and not tuned as far as the others yet. [More](docs/MODELS.md#hy41-flash)
+- **The Status page shows the context:** how long a chat can get, and how much of that the present one takes, also while it is answered.
 - **Installing with one command**, without Rust and ROCm: [how](README.md#getting-started). Every version now has a page on GitHub with its changelog and ready-made programs for Windows and Linux (#212, #224).
 - **A finished Docker image** for all supported cards, `ghcr.io/alientekorigin/pyroclast` (#143, #223), and the page in Docker, with its chats and settings in a volume, after [epic0421](https://github.com/epic0421)'s #219. [More](docs/DOCKER.md#without-building)
 - **Models from a mirror**, where Hugging Face cannot be reached: **Download from** on Get models takes its address. Everybody else goes on as before (#221).

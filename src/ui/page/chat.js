@@ -44,10 +44,6 @@ function drawChatState() {
   if ($("chat-title")) put($("chat-title"), chat && chat.title ? chat.title : "New chat");
   $("room").classList.toggle("closed", !sendable || !!writing); // nothing can be asked: no retrying and changing either
   $("room").classList.toggle("empty", !talk.length && (ready || canAutoStart() || (state && state.engine === "none" && !models.some(m => m.ok))));
-  if ($("chat-ctx")) {
-    const showCtx = !!(state && state.engine === "ready" && state.ctx > 0 && state.chat > 0 && talk.length > 0);
-    show($("chat-ctx"), showCtx);
-  }
   if (typeof syncComposerMenus === "function") syncComposerMenus();
   drawChats(); drawNeed(); drawWelcome();
 }

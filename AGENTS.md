@@ -1,7 +1,7 @@
 # AGENTS.md
 
 Pyroclast: a from-scratch inference engine in Rust (no crates) with HIP C++ kernels, written for six
-families of models, NemoChonk Nano 95B A7B, Qwen4 35B-A3B, Qwen3.8-Flash-Next, DeepSeek V4.1 Flash, Muse Glimmer 1.5 30B and Gemma 4 (26B-A4B and 31B), with their finetunes in the common formats, on one Radeon with RDNA 2, 3 or 4. Developed and tested on one PC with Windows;
+families of models, NemoChonk Nano 95B A7B, Qwen4 35B-A3B, Qwen3.8-Flash-Next, DeepSeek V4.1 Flash, Hy4.1 Flash, Muse Glimmer 1.5 30B and Gemma 4 (26B-A4B and 31B), with their finetunes in the common formats, on one Radeon with RDNA 2, 3 or 4. Developed and tested on one PC with Windows;
 the Linux version (docs/LINUX-PORT.md) and all other cards were tested by others (docs/HARDWARE.md, docs/benchmarks/community.md). Every other number comes from this PC:
 Radeon RX 7900 XTX, Ryzen 9 9950X3D, 96 GB RAM.
 See [README.md](README.md) and [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
@@ -11,7 +11,7 @@ Layout:
 - `src/main.rs` commands: `serve`, `chat`, `bench`, `logits`, `check`, `same`, `tune`, `profile`,
   `tokens`, `see`, `probe`, `prompt`, `gdn-test`, `attn-test`, `tiles-test`, `search-test`, `nv-test`, `kv-test`, `iq-test`
 - `src/engine.rs` the engine (prefill/decode, expert cache, draft guessing), shared by all models with experts: it is included by
-  the `mod.rs` of `src/nemochonk/`, `src/qwen4/`, `src/flash/` (Qwen3.8-Flash-Next, with most of Qwen4's code), `src/deepseek/` and `src/gemma/moe/`. Each of these folders holds what is the model's own: `model.rs` shapes and weight
+  the `mod.rs` of `src/nemochonk/`, `src/qwen4/`, `src/flash/` (Qwen3.8-Flash-Next, with most of Qwen4's code), `src/deepseek/`, `src/hy4/` and `src/gemma/moe/`. Each of these folders holds what is the model's own: `model.rs` shapes and weight
   loading, `graph.rs` what a pass launches on the GPU, `experts.rs` the experts on the CPU, their maths
   twice: `avx512.rs` and `avx2.rs`, chosen at the start (`src/cpu.rs`)
 - `src/source.rs` texts to guess from besides the chat (`Lookup::ready` in `engine.rs`): files with numbered lines without the numbers, for NemoChonk also as a
