@@ -25,7 +25,7 @@
   $work = Join-Path ([IO.Path]::GetTempPath()) ('pyroclast-' + [Guid]::NewGuid().ToString('N'))
   New-Item -ItemType Directory $work | Out-Null
   try {
-    Write-Host 'Loading Pyroclast (about 170 MB) ...'
+    Write-Host 'Loading Pyroclast (about 320 MB) ...'
     Get-Part $name "$work\$name"
     Get-Part 'SHA256SUMS.txt' "$work\SHA256SUMS.txt"
     $line = Get-Content "$work\SHA256SUMS.txt" | Where-Object { $_ -match ('^[0-9a-f]{64}\s+\*?' + [Regex]::Escape($name) + '$') } | Select-Object -First 1

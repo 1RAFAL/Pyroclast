@@ -26,7 +26,7 @@ main() {
     work=$(mktemp -d)
     trap 'rm -rf "$work"' EXIT
     load SHA256SUMS.txt
-    echo "Loading Pyroclast (about 170 MB) ..."
+    echo "Loading Pyroclast (about 320 MB) ..."
     part pyroclast-linux-x64.tar.gz "$work/new"
     if wanted; then
         echo "Loading AMD's HIP runtime, because this PC has none ..."
