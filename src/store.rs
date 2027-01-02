@@ -218,9 +218,10 @@ impl Store {
 fn sum(b: &[u8]) -> u64 { b.chunks_exact(8).fold(0xCBF2_9CE4_8422_2325, |h, x| (h ^ u64::from_le_bytes(x.try_into().unwrap())).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29)) }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    fn store(all: usize, places: usize) -> Store {
+    /// With places that are all alike, in plain memory.
+    pub(crate) fn store(all: usize, places: usize) -> Store {
         let mem = vec![0u8; all * 8].leak().as_mut_ptr();
         let full = places >= all;
         Store { on_ssd: false, pieces: [1; 2], pins: (0..all).map(|_| AtomicU8::new(0)).collect(), base: mem, sizes: Sizes::one(8), class: vec![], places, locked: 2, place: (0..all).map(|e| AtomicU32::new(if full { e as u32 } else { NONE })).collect(), free: Mutex::new(vec![if full { vec![] } else { (0..places as u32).rev().collect() }]), left: (0..all).map(|_| AtomicU8::new(1)).collect(), direct: vec![0; all], sums: vec![], apart: vec![] }

@@ -2696,8 +2696,9 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         for e in want {
             let Some((place, _, _)) = st.take(st.class(e)) else {
                 if st.sizes.classes() == 1 { break; }
-                self.from_ssd.wait.push_back(e);
-                self.from_ssd.begun.push(e);
+                let f = &mut self.from_ssd;
+                if !f.wait.contains(&e) { f.wait.push_back(e); }
+                if !f.begun.contains(&e) { f.begun.push(e); }
                 continue;
             };
             let few = st.few();
@@ -2761,6 +2762,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         self.copy.sync();
         let mut f = std::mem::take(&mut self.from_ssd);
         f.coldest.clear();
+        f.wait.clear(); // nobody would give back the places of those
         f.spare.append(&mut f.begun);
         let t = Instant::now();
         while !(f.spare.is_empty() && f.held.is_empty()) {
@@ -2964,6 +2966,16 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
                         if !has && !coming && !ssd.wait.contains(&e) { ssd.wait.push_back(e); }
                     }
                     ssd.pump(c, &self.m.store, &svc.fetch, lay);
+                    // All places of this size are taken, and nothing that would free one is on its way. Then experts make room as they do while
+                    // writing: any but those that this layer still waits for. The CPU is through with its share, the copies are once `copy` is idle.
+                    let st = &self.m.store;
+                    let none: Vec<usize> = part.iter().map(|&e| lay + e).filter(|&e| st.state(e) == (false, false)).collect();
+                    if ssd.held.is_empty() && !none.is_empty() {
+                        copy.sync();
+                        let still = |e: usize| e / EXPERTS == mi && parts[i..].iter().any(|p| p.1.contains(&(e - lay)));
+                        let left = read_in(c, st, &svc.fetch, &none, true, &still);
+                        ssd.wait.retain(|e| !none.contains(e) || left.contains(e));
+                    }
                     self.drive(t);
                 }
             }
@@ -3250,13 +3262,16 @@ impl FromSsd {
             let (_, pass, mut v) = self.held.pop_front().unwrap();
             while let Some(e) = v.pop() { self.leave(c, st, e, &v, pass, end); }
         }
-        while let Some(&e) = self.wait.front() {
-            let Some((place, _, _)) = st.take(st.class(e)) else { break };
+        let mut full = 0u32; // classes without a place
+        self.wait.retain(|&e| {
+            if st.state(e) != (false, false) { return false; } // came in another way; begun again it would lose the place it has
+            if full >> st.class(e) & 1 != 0 { return true; }
+            let Some((place, _, _)) = st.take(st.class(e)) else { full |= 1 << st.class(e); return true };
             let few = st.few();
             st.begin(e, place, few.len() as u8);
             fetch.ask(e, few, false);
-            self.wait.pop_front();
-        }
+            false
+        });
     }
     /// The copy of `e` was queued in layer `pass` and is made, and so are all that were queued before it; those of `others` follow.
     fn leave(&mut self, c: &Cache, st: &crate::store::Store, e: usize, others: &[usize], pass: u32, end: usize) {
@@ -3477,6 +3492,24 @@ mod tests {
         assert_eq!(c.idlest().unwrap().0, 4); // the idler one of the draft head's
         (c.slots[3], c.slots[4]) = (-2, -2);
         assert!(c.idlest().is_none()); // never the one that has no copy in RAM
+    }
+    #[test] fn an_expert_from_the_ssd_always_finds_a_place() {
+        let st = crate::store::tests::store(ALL, 4);
+        let c = Cache { table: vec![-1; ALL], slots: vec![], heat: vec![0.0; ALL], prior: vec![0.0; ALL], counted: None, last: vec![0; ALL], pass: 1, stage: vec![], staged: vec![], ahead: vec![], idle: vec![], lone: 0..0 };
+        for e in 0..4 { st.load_to(e); }
+        let (fetch, asked) = (crate::fetch::Fetch::default(), |f: &crate::fetch::Fetch| f.count.load(Relaxed));
+        let mut f = FromSsd { wait: [1, 5, 5, 4].into(), ..Default::default() };
+        // one that is there already needs nothing, and for the others there is no place yet
+        f.pump(&c, &st, &fetch, 0);
+        assert_eq!((f.wait.iter().copied().collect::<Vec<_>>(), asked(&fetch), st.has(1)), (vec![5, 5, 4], 0, true));
+        // a place becomes free: whoever waits twice gets one all the same
+        st.release(2);
+        f.pump(&c, &st, &fetch, 0);
+        assert_eq!((f.wait.iter().copied().collect::<Vec<_>>(), asked(&fetch), st.coming(5)), (vec![4], 1, true));
+        // nothing else will become free: one that is not needed now gives way, and only such a one
+        assert_eq!(read_in(&c, &st, &fetch, &[4], true, &|e| e != 3), vec![]);
+        assert!(st.coming(4) && !st.has(3) && st.has(0) && st.has(1));
+        assert_eq!(read_in(&c, &st, &fetch, &[3], true, &|_| true), vec![3]);
     }
     #[test] fn penalties_follow_the_text() {
         let p = Penalty { repeat: 1.2, window: 3, frequency: 0.5, presence: 0.25, ..Default::default() };
