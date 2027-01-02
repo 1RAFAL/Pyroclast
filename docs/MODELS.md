@@ -398,6 +398,21 @@ With a long prompt it can miss the task: asked to ignore a list of 300 lines and
 An Unbound LoRA adapter can be applied to the INT4 base without another model file: `pyroclast serve --model muse-int4 --lora path\to\Muse-Glimmer-1.5-30B-Unbound-rank16-LoRA.gguf` (`--lora-scale 0` turns it off).
 The `rank16` adapter (59.3 MiB, SHA-256 `475e811c5076979bf9c5e79f9d0d43a6966be814afce5609e9a5e027b18ca706`) comes from [jpashazade/Muse-Glimmer-1.5-30B-Unbound-LoRA-GGUF](https://huggingface.co/jpashazade/Muse-Glimmer-1.5-30B-Unbound-LoRA-GGUF), a third-party repository, not from nokeepai. Its author describes it as an SVD extraction of the difference between `nokeepai/Muse-Glimmer-1.5-30B-Unbound` and `meta-models/Muse-Glimmer-1.5-30B`; spot checks of sampled tensors agree (cosine similarity 0.99 on three attention matrices and 0.97 to 0.99 on sampled feed-forward rows; one checked unchanged matrix matched exactly). It carries the upstream Apache-2.0 NOTICE. Like the Unbound model, it removes refusals and needs moderation.
 
+### Draft models in other formats
+
+Draft models for Muse Glimmer (`dflash-*.gguf`) work in Q4_0, in Q4_K and, since [#230](https://github.com/AlienTekOrigin/Pyroclast/issues/230), in Q8_0, each with or without BF16 parts.
+[Unsloth](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) offers two of them. With its UD-Q4_K_XL file (14.6 GiB) on an RX 7900 XTX with a Ryzen 7 5800X3D:
+
+| Draft model | Size | Writes English prose | Writes text like source code | Longest chat |
+| --- | ---: | ---: | ---: | ---: |
+| none | | 48 tok/s | | 514,048 tokens |
+| `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` | 1.8 GiB | 94 tok/s | 324 tok/s | 369,664 tokens |
+| `dflash/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf` | 2.8 GiB | 94 tok/s | 314 tok/s | 296,960 tokens |
+
+So take the smaller one: the 8-bit one guesses hardly better. Other languages can be slower, Polish prose came at 65 tok/s. [Numbers and checks](bench-results/2027-01-01-muse-draft-q8/README.md).
+
+The draft models in BF16 and NVFP4 on that page do not work, and neither do those with tables in Q4_K. One that lies beside the model is left out, with a line that says why; another one in the folder or in that of another model takes its place, or none.
+
 ### The 3-bit file
 
 For cards with 16 GB, and the fastest of the three. [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) made it with GSQ-RCO, which gives every matrix the format that hurts it least,

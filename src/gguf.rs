@@ -193,6 +193,13 @@ fn ple_only(path: &Path) -> bool {
     open_raw(path).is_ok_and(|f| one(f).unwrap_or(false)) && open_one(path).is_ok_and(|(_, _, t)| t[0].name == "per_layer_token_embd.weight")
 }
 
+/// What a format of numbers is called.
+pub fn format_name(ty: u32) -> String {
+    const NAMES: [(u32, &str); 26] = [(F32, "F32"), (F16, "F16"), (Q4_0, "Q4_0"), (Q4_1, "Q4_1"), (6, "Q5_0"), (Q5_1, "Q5_1"), (Q8_0, "Q8_0"), (Q2_K, "Q2_K"), (Q3_K, "Q3_K"), (Q4_K, "Q4_K"), (Q5_K, "Q5_K"), (Q6_K, "Q6_K"),
+        (IQ2_XXS, "IQ2_XXS"), (IQ2_XS, "IQ2_XS"), (IQ3_XXS, "IQ3_XXS"), (IQ1_S, "IQ1_S"), (IQ4_NL, "IQ4_NL"), (IQ3_S, "IQ3_S"), (IQ2_S, "IQ2_S"), (IQ4_XS, "IQ4_XS"), (IQ1_M, "IQ1_M"), (BF16, "BF16"), (MXFP4, "MXFP4"), (NVFP4, "NVFP4"), (Q1_0, "Q1_0"), (F8, "FP8")];
+    NAMES.iter().find(|n| n.0 == ty).map_or(format!("type {ty}"), |n| n.1.into())
+}
+
 /// The formats of n-gram tables that some kind of model can use.
 pub fn is_table(ty: u32) -> bool { matches!(ty, IQ4_NL | Q8_0 | BF16 | F8) }
 /// Those that Qwen4 35B-A3B and Qwen3.8-Flash-Next can use besides, see qwen4/any.rs.
@@ -221,21 +228,22 @@ pub fn is_companion(name: &str) -> bool { is_draft(name) || name.to_lowercase().
 fn is_adapter(path: &Path) -> bool {
     open_one(path).is_ok_and(|(_, meta, _)| matches!(meta.get("general.type"), Some(Value::Str(t)) if t.as_slice() == b"adapter"))
 }
-/// A draft model (or a picture reader) for the model in `dir`: a file whose name `is` one, in that folder or, if there is none, in the folder of another model
-/// that lies in the same `models` folder and that `fits`. Finetunes rarely come with one, and that of the model they were made from still
+/// A draft model (or a picture reader) for the model in `dir`: a file whose name `is` one and that `fits`, in that folder or, if there is none, in the folder of
+/// another model that lies in the same `models` folder. `fits` is also told whether the file lies beside the model. Finetunes rarely come with one, and that of the model they were made from still
 /// guesses well. What it guesses is checked, so it changes how fast the text comes and not the text.
-pub fn draft_near(dir: &Path, is: impl Fn(&str) -> bool, fits: impl Fn(&Gguf) -> bool) -> Option<PathBuf> {
+pub fn draft_near(dir: &Path, is: impl Fn(&str) -> bool, fits: impl Fn(&Gguf, bool) -> bool) -> Option<PathBuf> {
     let list = |d: &Path| -> Vec<PathBuf> { let mut v: Vec<PathBuf> = std::fs::read_dir(d).into_iter().flatten().filter_map(|e| e.ok()).map(|e| e.path()).collect(); v.sort(); v };
     let drafts = |d: &Path| -> Vec<PathBuf> { list(d).into_iter().filter(|p| { let n = name_of(p); n.ends_with(".gguf") && is(&n) }).collect() };
-    if let Some(p) = drafts(dir).into_iter().next() { return Some(p); }
+    // one that cannot be opened is taken: loading it then says what is wrong with it
+    if let Some(p) = drafts(dir).into_iter().find(|p| Gguf::open(p).map_or(true, |g| fits(&g, true))) { return Some(p); }
     let models = dir.ancestors().skip(1).take(3).find(|d| name_of(d).eq_ignore_ascii_case("models")).or(dir.parent())?;
-    let folders: Vec<PathBuf> = list(models).into_iter().filter(|p| p.is_dir()).flat_map(|d| { let inner: Vec<PathBuf> = list(&d).into_iter().filter(|p| p.is_dir()).collect(); std::iter::once(d).chain(inner) }).collect();
+    let folders: Vec<PathBuf> = list(models).into_iter().filter(|p| p.is_dir()).flat_map(|d| { let inner: Vec<PathBuf> = list(&d).into_iter().filter(|p| p.is_dir()).collect(); std::iter::once(d).chain(inner) }).filter(|d| d != dir).collect();
     // the folder whose name begins most like this one's comes first
     let mine = dir.strip_prefix(models).map_or(String::new(), |p| p.to_string_lossy().to_lowercase());
     let alike = |d: &Path| d.strip_prefix(models).map_or(0, |p| p.to_string_lossy().to_lowercase().chars().zip(mine.chars()).take_while(|(a, b)| a == b).count());
     let mut found: Vec<(usize, PathBuf)> = folders.iter().flat_map(|d| { let n = alike(d); drafts(d).into_iter().map(move |p| (n, p)) }).collect();
     found.sort_by_key(|f| std::cmp::Reverse(f.0));
-    found.into_iter().map(|f| f.1).find(|p| Gguf::open(p).is_ok_and(|g| fits(&g)))
+    found.into_iter().map(|f| f.1).find(|p| Gguf::open(p).is_ok_and(|g| fits(&g, false)))
 }
 fn name_of(p: &Path) -> String { p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() }
 
@@ -618,6 +626,34 @@ mod tests {
         part("mtp-qwen.gguf");
         assert_eq!(shards(&e).unwrap(), vec![a, b]);
         for x in [d, e] { let _ = std::fs::remove_dir_all(&x); }
+    }
+
+    #[test]
+    fn a_draft_model_that_cannot_be_used_is_passed_over() {
+        let models = temp_dir("drafts").join("models");
+        let put = |folder: &str, name: &str, good: i32| {
+            let d = models.join(folder);
+            std::fs::create_dir_all(&d).unwrap();
+            let p = d.join(name);
+            write_gguf(&p, &[("good", M::Int(good))], &[T { name: "x", ty: F8, dims: &[4], data: &[1, 2, 3, 4] }]);
+            p
+        };
+        let find = |folder: &str| draft_near(&models.join(folder), |n| n.starts_with("dflash-"), |g, _| g.int("good") == Some(1));
+        put("a", "model.gguf", 0);
+        put("a", "dflash-a.gguf", 0);
+        assert_eq!(find("a"), None);
+        // another folder's, then another one beside the model
+        let far = put("b", "dflash-b.gguf", 1);
+        assert_eq!(find("a"), Some(far));
+        let near = put("a", "dflash-b.gguf", 1);
+        assert_eq!(find("a"), Some(near.clone()));
+        // `fits` knows which of them lie beside the model, and may take those as they are
+        assert_eq!(draft_near(&models.join("a"), |n| n.starts_with("dflash-"), |_, beside| beside), Some(models.join("a").join("dflash-a.gguf")));
+        assert_eq!(draft_near(&models.join("a"), |n| n.starts_with("dflash-"), |g, beside| !beside && g.int("good") == Some(1)), Some(models.join("b").join("dflash-b.gguf")));
+        // one that cannot be read is not passed over in silence: loading it says what is wrong
+        std::fs::write(models.join("a").join("dflash-0.gguf"), b"GGUF").unwrap();
+        assert_eq!(find("a"), Some(models.join("a").join("dflash-0.gguf")));
+        let _ = std::fs::remove_dir_all(models.parent().unwrap());
     }
 
     #[test]

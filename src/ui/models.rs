@@ -165,12 +165,6 @@ fn with_parts(mut v: Verdict, missing: &[usize], of: usize) -> Verdict {
     v
 }
 
-fn format_name(ty: u32) -> String {
-    const NAMES: [(u32, &str); 26] = [(gguf::F32, "F32"), (gguf::F16, "F16"), (gguf::Q4_0, "Q4_0"), (gguf::Q4_1, "Q4_1"), (6, "Q5_0"), (gguf::Q5_1, "Q5_1"), (gguf::Q8_0, "Q8_0"), (gguf::Q2_K, "Q2_K"), (gguf::Q3_K, "Q3_K"), (gguf::Q4_K, "Q4_K"), (gguf::Q5_K, "Q5_K"), (gguf::Q6_K, "Q6_K"),
-        (gguf::IQ2_XXS, "IQ2_XXS"), (gguf::IQ2_XS, "IQ2_XS"), (gguf::IQ3_XXS, "IQ3_XXS"), (gguf::IQ1_S, "IQ1_S"), (gguf::IQ4_NL, "IQ4_NL"), (gguf::IQ3_S, "IQ3_S"), (gguf::IQ2_S, "IQ2_S"), (gguf::IQ4_XS, "IQ4_XS"), (gguf::IQ1_M, "IQ1_M"), (gguf::BF16, "BF16"), (gguf::MXFP4, "MXFP4"), (gguf::NVFP4, "NVFP4"), (gguf::Q1_0, "Q1_0"), (gguf::F8, "FP8")];
-    NAMES.iter().find(|n| n.0 == ty).map_or(format!("type {ty}"), |n| n.1.into())
-}
-
 /// Whether Pyroclast can run this file, by its header alone: THE one place that decides it for the page. NemoChonk's and Qwen4's loaders
 /// plan the whole file without a card, so what they say holds. For the others this looks at what their loaders look at first and can miss
 /// a detail; then the start fails and says why.
@@ -251,7 +245,7 @@ fn only(g: &Gguf, end: &str, formats: &[u32]) -> Result<(), String> {
     if found.is_empty() { return Err(format!("there is no tensor {end}")); }
     found.sort();
     found.dedup();
-    let bad: Vec<String> = found.into_iter().filter(|t| !formats.contains(t)).map(format_name).collect();
+    let bad: Vec<String> = found.into_iter().filter(|t| !formats.contains(t)).map(gguf::format_name).collect();
     if bad.is_empty() { Ok(()) } else { Err(format!("{end} in {}", bad.join(", "))) }
 }
 

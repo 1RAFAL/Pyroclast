@@ -163,7 +163,7 @@ fn eyes_file(a: &Args) -> Option<PathBuf> {
         .find(|p| p.file_name().is_some_and(|n| is(&n.to_string_lossy())) && gguf::Gguf::open(p).is_ok_and(|g| picture::Kind::of(&g) == Some(kind)));
     let up = dir.parent()?.to_path_buf();
     // a finetune without one: more training rarely touches the picture reader, so that of another model of its family will do
-    let near = |kind: picture::Kind, wide: i64| gguf::draft_near(&dir, is, |g| picture::Kind::of(g) == Some(kind) && g.int("clip.vision.projection_dim").is_none_or(|n| n == wide));
+    let near = |kind: picture::Kind, wide: i64| gguf::draft_near(&dir, is, |g, _| picture::Kind::of(g) == Some(kind) && g.int("clip.vision.projection_dim").is_none_or(|n| n == wide));
     let (family, next) = family_guess(a);
     if family == tok::Family::DeepSeek { return find(dir, picture::Kind::Deep).or_else(|| find(up, picture::Kind::Deep)); }
     if family == tok::Family::Gemma {
@@ -249,7 +249,13 @@ fn other_table(g: &mut gguf::Gguf, file: &str) -> Result<(), String> { g.adopt(s
 
 /// Gemma's draft model lies next to it or to its like: mtp-*.gguf.
 fn gemma_draft(a: &Args, g: &gguf::Gguf, wide: usize) -> Option<PathBuf> {
-    match a.str("draft") { Some("off") => None, Some(d) => Some(PathBuf::from(d)), None => borrowed(&g.dir, gguf::draft_near(&g.dir, |n| n.starts_with("mtp-"), |d| gemma::draft::Draft::fits(d, wide))) }
+    match a.str("draft") { Some("off") => None, Some(d) => Some(PathBuf::from(d)), None => borrowed(&g.dir, gguf::draft_near(&g.dir, |n| n.starts_with("mtp-"), |d, beside| beside || gemma::draft::Draft::fits(d, wide))) }
+}
+/// Whether a file can be Muse's draft model. Says so if one that lies beside the model cannot: it is there to be used.
+fn muse_draft(d: &gguf::Gguf, beside: bool) -> bool {
+    let r = muse::draft::Draft::usable(d);
+    if let (Err(e), true) = (&r, beside) { eprintln!("  the draft model {} is left out: {e}", d.paths[0].display()); }
+    r.is_ok()
 }
 /// Says so if a draft model lies in another folder than the model's, `dir`.
 fn borrowed(dir: &std::path::Path, file: Option<PathBuf>) -> Option<PathBuf> { if let Some(f) = file.as_ref().filter(|f| f.parent() != Some(dir)) { eprintln!("  this model came without a draft model: guessing ahead with {}", f.display()); } file }
@@ -312,10 +318,12 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
 
     let (m, vram, dg) = if tk.family == tok::Family::Muse {
         // the draft model lies next to the model: dflash-*.gguf or *-dflash.gguf
-        let file = match a.str("draft") { Some("off") => None, Some(d) => Some(PathBuf::from(d)), None => borrowed(&g.dir, gguf::draft_near(&g.dir, |n| n.starts_with("dflash-") || n.ends_with("-dflash.gguf"), muse::draft::Draft::fits)) };
+        let file = match a.str("draft") { Some("off") => None, Some(d) => Some(PathBuf::from(d)), None => borrowed(&g.dir, gguf::draft_near(&g.dir, |n| n.starts_with("dflash-") || n.ends_with("-dflash.gguf"), muse_draft)) };
         drafts.extend(file.clone());
+        // before the model is read, which takes long
+        let dg = file.map(|f| gguf::Gguf::open_draft(&f).and_then(|d| match muse::draft::Draft::usable(&d) { Ok(()) => Ok(d), Err(e) => Err(format!("the draft model {} cannot be used: {e}. --draft FILE names another one, --draft off does without", d.paths[0].display())) })).transpose()?;
         let m = muse::model::Model::load(&g, 16)?;
-        let d = file.map(|f| muse::draft::Draft::load(&gguf::Gguf::open_draft(&f)?, 16)).transpose()?;
+        let d = dg.map(|d| muse::draft::Draft::load(&d, 16)).transpose()?;
         let v = m.vram + d.as_ref().map_or(0, |d| d.vram);
         (Loaded::M(m, d), v, None)
     } else if tk.family == tok::Family::Gemma && gemma::moe::model::Model::known(&g) {
@@ -342,7 +350,7 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
             let (head, wide) = if is_next(&g) { (flash::model::BLOCKS, flash::model::H) } else { (qwen4::model::BLOCKS, qwen4::model::H) };
             let head = format!("blk.{head}.nextn.eh_proj.weight");
             let within = g.tensors.contains_key(&head); // then only a head that lies beside the model comes before the model's own
-            borrowed(&g.dir, gguf::draft_near(&g.dir, |n| n.starts_with("mtp-"), |d| !within && d.tensors.get(&head).is_some_and(|t| t.dims == [2 * wide, wide])))
+            borrowed(&g.dir, gguf::draft_near(&g.dir, |n| n.starts_with("mtp-"), |d, beside| beside || !within && d.tensors.get(&head).is_some_and(|t| t.dims == [2 * wide, wide])))
         } };
         let dg = file.map(|f| gguf::Gguf::open_draft(&f)).transpose()?;
         // or it is part of the file
