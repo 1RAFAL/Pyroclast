@@ -222,7 +222,7 @@ pub fn table_near(dir: &Path, fits: impl Fn(u32) -> bool) -> Option<PathBuf> {
 }
 
 /// Files that lie beside a model without being part of it: draft models and picture readers.
-pub fn is_draft(name: &str) -> bool { let n = name.to_lowercase(); n.starts_with("mtp") || n.starts_with("dspark") || n.starts_with("dflash") || n.starts_with("dfly") || n.ends_with("-dflash.gguf") || n.ends_with("-dfly.gguf") }
+pub fn is_draft(name: &str) -> bool { let n = name.to_lowercase(); n.starts_with("mtp") || n.starts_with("dspark") || n.starts_with("dflash") || n.starts_with("dfly") || n.ends_with("-dflash.gguf") || n.ends_with("-dfly.gguf") || n.split_once("-dfly").is_some_and(|x| x.1.starts_with(|c: char| c.is_ascii_digit())) }
 pub fn is_companion(name: &str) -> bool { is_draft(name) || name.to_lowercase().contains("mmproj") }
 /// A LoRA or other adapter file, not a model or a model shard.
 fn is_adapter(path: &Path) -> bool {

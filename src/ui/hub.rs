@@ -497,6 +497,29 @@ pub fn room(d: &Path) -> Option<u64> { d.ancestors().find(|d| d.is_dir()).and_th
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Which files of a family on the site would run, and why the others do not, from their first 16 MB. One file of every format that a project
+    /// has and no project before it had, and at least two of each; with PYROCLAST_NAMES=A,B only those with A or B in their names:
+    /// PYROCLAST_FAMILY=hy4 cargo test --release which_files_run -- --ignored --nocapture
+    #[test] #[ignore] fn which_files_run() {
+        let Ok(of) = std::env::var("PYROCLAST_FAMILY") else { println!("PYROCLAST_FAMILY is not set: nothing checked"); return };
+        let hub = Hub::default();
+        let found = J::parse(&hub.search(&J::parse(&format!("{{\"family\":{}}}", q(&of))).unwrap(), 24.0, 96.0).unwrap()).unwrap();
+        let only: Vec<String> = std::env::var("PYROCLAST_NAMES").map_or(vec![], |v| v.split(',').map(str::to_string).collect());
+        let (mut seen, mut jobs) = (std::collections::HashSet::new(), vec![]);
+        for m in found.get("projects").unwrap().arr() {
+            let repo = m.get("id").and_then(J::str).unwrap().to_string();
+            let Ok(list) = hub.list(&repo) else { println!("  {repo}: no list of its files"); continue };
+            let mut n = 0;
+            for (key, _) in groups(&list) { if !only.is_empty() && !only.iter().any(|x| repo.contains(x) || key.contains(x)) { continue; } let new = seen.insert(models::quant(key.rsplit('/').next().unwrap()).1); if new || n < 2 { n += 1; jobs.push((repo.clone(), key)); } }
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|s| for _ in 0..8 { s.spawn(|| while let Some((repo, key)) = jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+            match hub.plan_other(repo, key, Path::new("nowhere"), 24.0, 96.0) {
+                Ok(p) => println!("{} {repo} {key}: {} {} {:?}", if p.verdict.ok { "RUNS" } else { "NO  " }, p.verdict.why, p.verdict.detail, p.roles.iter().filter(|r| !matches!(r, Role::Model)).collect::<Vec<_>>()),
+                Err(e) => println!("FAIL {repo} {key}: {e}"),
+            }
+        }); });
+    }
     #[test] fn names_of_projects() {
         for s in ["unsloth/Qwen4-35B-A3B-GGUF", "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF", " hf.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main?x=1#y "] { assert_eq!(repo_name(s).as_deref(), Some("unsloth/Qwen4-35B-A3B-GGUF"), "{s}"); }
         for s in ["", "a", "a/", "/b", "../b", "a/..", "a b/c", "-x/y", "a/b\"c", "https://evil.example/a/b/c d", "a/b%2e"] { assert_eq!(repo_name(s), None, "{s}"); }

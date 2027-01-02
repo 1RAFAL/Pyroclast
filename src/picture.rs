@@ -679,7 +679,7 @@ unsafe impl Send for Eyes {}
 struct Kernels { norm: Kernel, gemm: Kernel, gemm_q8: Kernel, split: Kernel, dot: Kernel, soft: Kernel, val: Kernel, sum: Kernel, gate: Kernel, fold: Kernel }
 
 /// f32 values that are bf16 ones written out: exact, or an error.
-fn exact_bf16(v: &[f32], name: &str) -> Result<Vec<u16>, String> { v.iter().map(|x| if x.to_bits() & 0xFFFF == 0 { Ok((x.to_bits() >> 16) as u16) } else { Err(format!("{name} has more precision than expected")) }).collect() }
+pub fn exact_bf16(v: &[f32], name: &str) -> Result<Vec<u16>, String> { v.iter().map(|x| if x.to_bits() & 0xFFFF == 0 { Ok((x.to_bits() >> 16) as u16) } else { Err(format!("{name} has more precision than expected")) }).collect() }
 
 /// The same for a matrix as it lies in the file. F16 files are made from BF16 weights, whose 8 digits fit into F16's 11: turned back,
 /// they are what they were. The picture readers calculate with BF16.

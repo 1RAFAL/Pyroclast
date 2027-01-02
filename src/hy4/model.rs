@@ -205,11 +205,10 @@ pub(crate) fn want(g: &Gguf, name: &str, ty: u32, dims: &[usize]) -> Result<(), 
     Ok(())
 }
 
-fn want_any(g: &Gguf, name: &str, types: &[u32], dims: &[usize]) -> Result<(), String> {
+/// A small matrix that is calculated with in Q8_0 or else in f32.
+fn want_small(g: &Gguf, name: &str, dims: &[usize]) -> Result<(), String> {
     let t = g.tensor(name)?;
-    if !types.contains(&t.ty) || t.dims.as_slice() != dims {
-        return Err(format!("{name}: expected one of types {types:?} {dims:?}, found type {} {:?}", t.ty, t.dims));
-    }
+    if !opens(t.ty, t.count()) || t.dims.as_slice() != dims { return Err(format!("{name}: expected a supported matrix {dims:?}, found type {} {:?}", t.ty, t.dims)); }
     Ok(())
 }
 
@@ -239,7 +238,7 @@ fn legacy_kind(g: &Gguf, b: usize) -> Option<usize> {
 }
 fn want_mat(g: &Gguf, name: &str, dims: &[usize]) -> Result<(), String> {
     let t = g.tensor(name)?;
-    if !mat_ok(t.ty) || t.dims.as_slice() != dims { return Err(format!("{name}: expected a supported matrix {dims:?}, found type {} {:?}", t.ty, t.dims)); }
+    if !(mat_ok(t.ty) || t.ty == gguf::F32) || t.dims.as_slice() != dims { return Err(format!("{name}: expected a supported matrix {dims:?}, found type {} {:?}", t.ty, t.dims)); }
     Ok(())
 }
 fn want_tiled(g: &Gguf, name: &str, dims: &[usize]) -> Result<(), String> {
@@ -255,9 +254,9 @@ fn check_indexer(g: &Gguf, b: usize) -> Result<(), String> {
     want(g, &n("indexer.k_norm.weight"), gguf::F32, &[INDEXER_KEY])?;
     want(g, &n("indexer.proj.weight"), gguf::F32, &[H, INDEXER_HEADS])?;
     want(g, &n("indexer_compressor_ape.weight"), gguf::F32, &[INDEXER_KEY, KPOOL])?;
-    want_any(g, &n("indexer_compressor_gate.weight"), &[gguf::Q8_0, gguf::F32, gguf::BF16, gguf::F16], &[INDEXER_KEY, INDEXER_KEY])?;
+    want_small(g, &n("indexer_compressor_gate.weight"), &[INDEXER_KEY, INDEXER_KEY])?;
     want(g, &n("indexer_compressor_norm.weight"), gguf::F32, &[INDEXER_KEY])?;
-    want_any(g, &n("indexer_compressor_value.weight"), &[gguf::Q8_0, gguf::F32, gguf::BF16, gguf::F16], &[INDEXER_KEY, INDEXER_KEY])?;
+    want_small(g, &n("indexer_compressor_value.weight"), &[INDEXER_KEY, INDEXER_KEY])?;
     Ok(())
 }
 
@@ -437,7 +436,6 @@ impl Model {
         want_mat(g, "token_embd.weight", &[H, VOCAB])?;
         Model::check_table(g)?;
         for b in 0..BLOCKS { check_block(g, b)?; }
-        if has_nextn { super::draft::check_nextn(g)?; }
         check_offsets(g)?;
         Ok(())
     }
@@ -471,6 +469,7 @@ impl Model {
         if with_nextn && !g.tensors.contains_key("blk.42.nextn.eh_proj.weight") {
             return Err("this Hy4 file has no nextn block: --draft on is not available".into());
         }
+        if with_nextn { super::draft::check_nextn(g)?; }
         let table = Table::load(g)?;
         let rows = Model::table(g)?;
         let table_ty = g.tensor("per_layer_token_embd.weight")?.ty;
@@ -676,6 +675,11 @@ impl Loader<'_> {
         let t = self.g.tensor(name)?;
         if t.dims.as_slice() != [k, n] { return Err(format!("{name}: expected [{k}, {n}], found {:?}", t.dims)); }
         if t.ty == gguf::Q8_0 { return self.q8(name, k, n); }
+        if t.ty == gguf::F32 {
+            // written out in 32 bits, as some files have the indexer's: the model itself has 16
+            let w = if self.dry { self.v.get(n * k * 2) } else { let v = crate::picture::exact_bf16(&self.g.floats(name)?, name)?; self.dev(&v) };
+            return Ok(Mat { w, s: 0, k, n, fmt: gguf::BF16 });
+        }
         if !mat_ok(t.ty) { return Err(format!("{name}: matrix type {} is not supported", t.ty)); }
         if matches!(t.ty, gguf::BF16 | gguf::F16) {
             let w = self.v.get(n * k * 2);
@@ -1390,7 +1394,7 @@ mod tests {
         // missing nextn tensor
         let mut g = valid();
         g.tensors.remove("blk.42.nextn.eh_proj.weight");
-        assert!(Model::check(&g).is_err());
+        assert!(Model::check(&g).is_ok() && super::super::draft::check_nextn(&g).is_err()); // only --draft on needs it
         // overlapping offsets
         let mut g = valid();
         let a = g.tensors.get("blk.0.attn_q_a.weight").unwrap().off;
