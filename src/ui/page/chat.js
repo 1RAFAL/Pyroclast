@@ -283,10 +283,11 @@ const web = async (path, body, signal) => {
 };
 /// Does what the model asks for. A call: {id, name, args} from the model, `what` for the reader, `text` for the model, `links`, `came` or `bad`.
 async function lookUp(c, list, signal) {
-  let a = {};
-  try { a = JSON.parse(c.args) || {}; } catch (e) { /* then something is missing, which is said below */ }
+  let a = {}, valid = true;
+  try { a = JSON.parse(c.args) || {}; } catch (e) { valid = false; }
   const words = String(a.query || "").trim(), url = String(a.url || "").trim(), part = Math.max(1, parseInt(a.part, 10) || 1);
   c.what = c.name === "web_search" ? words : url.replace(/^https?:\/\/(www\.)?/i, "").replace(/\/$/, "") + (part > 1 ? `, part ${part}` : "");
+  if (!valid) { c.bad = "Invalid or incomplete tool arguments."; c.text = `Error: ${c.bad}`; return; }
   try {
     if (c.over) { c.came = "enough for one answer"; c.text = "Error: no more lookups for this answer. Answer with what you have."; return; }
     if (c.name === "web_search") {
@@ -653,8 +654,9 @@ async function answer() {
           if (c.delta.content) { thought(); a.content += c.delta.content; }
           for (const x of c.delta.tool_calls || []) { // an engine may send a call in pieces
             thought();
-            const k = calls[x.index || 0] = calls[x.index || 0] || { id: "", name: "", args: "" }, f = x.function || {};
+            const k = calls[x.index || 0] = calls[x.index || 0] || { id: "", name: "", args: "", end: undefined }, f = x.function || {};
             k.id = x.id || k.id; k.name += f.name || ""; k.args += f.arguments || "";
+            if (x.end !== undefined) k.end = k.end === true || x.end;
           }
         }
         const t = j.timings, long = t ? (t.cache_n || 0) + t.prompt_n + t.predicted_n : 0;
@@ -665,7 +667,9 @@ async function answer() {
     }
     thought();
     if (!ended) throw new Error("The answer ended early. The Status page says whether the model is still running.");
-    return calls.filter(c => c && c.name);
+    // Only execute calls the server marked complete. Older engines do not send
+    // `end`; their whole calls still go through lookUp's JSON validation.
+    return calls.filter(c => c && c.name && c.end !== false);
   };
   try {
     if (!canChat()) {

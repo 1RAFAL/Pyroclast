@@ -6,7 +6,7 @@
 // is the answer, and any other name is the tool that is called.
 use crate::json::J;
 use crate::prompt::{meaning_of, role, url, Look, Memory, Out, Prompt, Start, PICTURE};
-use crate::qwen4::chat::{kinds, value};
+#[cfg(test)] use crate::qwen4::chat::{kinds, value};
 use crate::tok::{muse::*, Tokenizer};
 
 const HEAD: &str = "You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: ";
@@ -62,7 +62,7 @@ const TO: &str = r#"Use the appropriate recipient for each message:
 fn lines(s: &str) -> String { s.replace("\r\n", "\n") }
 fn line(s: &str) -> String { s.replace(['\r', '\n'], " ") }
 fn attr(s: &str) -> String { line(s).replace('&', "&amp;").replace('"', "&quot;").replace('\'', "&#39;").replace('<', "&lt;").replace('>', "&gt;") }
-fn plain(s: &str) -> String { s.replace("&gt;", ">").replace("&lt;", "<").replace("&#39;", "'").replace("&quot;", "\"").replace("&amp;", "&") }
+pub(crate) fn plain(s: &str) -> String { s.replace("&gt;", ">").replace("&lt;", "<").replace("&#39;", "'").replace("&quot;", "\"").replace("&amp;", "&") }
 
 fn part(p: &J) -> Result<&str, String> {
     match p.get("type").and_then(|t| t.str()).unwrap_or("text") {
@@ -305,12 +305,14 @@ pub fn recipient(head: &str) -> Option<&str> {
     Some(rest.trim().strip_prefix("to=").unwrap_or("").split_whitespace().next().unwrap_or("user"))
 }
 /// Map a namespaced tool name ("exec.exec", "functions.exec") to the declared tool.
-fn declared(name: &str, schemas: &[(String, J)]) -> String {
+pub(crate) fn declared(name: &str, schemas: &[(String, J)]) -> String {
     if schemas.iter().any(|t| t.0 == name) { return name.to_string(); }
     name.rsplit('.').find(|part| schemas.iter().any(|t| t.0 == *part)).unwrap_or(name).to_string()
 }
 
 /// The calls in a message to the tool `to`, as name and JSON arguments. `whole`: the model ended the message itself.
+/// Production parses calls as fragments (`muse_feed` in `prompt.rs`); this is what the tests compare the fragments against.
+#[cfg(test)]
 pub fn calls(raw: &str, to: &str, schemas: &[(String, J)], whole: bool) -> Vec<(String, String)> {
     const OPEN: &str = "<atem:invoke name=\"";
     const PARAMETER: &str = "<atem:parameter name=\"";

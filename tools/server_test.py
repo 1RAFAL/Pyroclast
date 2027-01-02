@@ -14,6 +14,23 @@ def post(body, headers={}, timeout=300):
     r = urllib.request.Request(B + "/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json", **headers})
     try: return 200, json.load(urllib.request.urlopen(r, timeout=timeout))
     except urllib.error.HTTPError as e: return e.code, json.load(e)
+def collect_calls(out, deltas):
+    """Accumulate streaming tool-call deltas by their index."""
+    for x in deltas:
+        i = x.get("index") or 0
+        while len(out["calls"]) <= i:
+            j = len(out["calls"])
+            out["calls"].append({"id": "", "type": "function", "index": j, "end": None, "function": {"name": "", "arguments": ""}})
+        c = out["calls"][i]
+        c["id"] = x.get("id") or c["id"]
+        c["type"] = x.get("type") or c["type"]
+        f = x.get("function") or {}
+        c["function"]["name"] += f.get("name") or ""
+        c["function"]["arguments"] += f.get("arguments") or ""
+        if "end" in x: c["end"] = c["end"] is True or bool(x["end"])
+def finish_calls(out):
+    """Drop explicitly unfinished calls and keep the wire shape clean."""
+    out["calls"] = [c for c in out["calls"] if c.pop("end", None) is not False]
 def stream(body):
     r = urllib.request.Request(B + "/v1/chat/completions", json.dumps({**body, "stream": True, "stream_options": {"include_usage": True}}).encode(), {"Content-Type": "application/json"})
     out = {"text": "", "think": "", "calls": [], "finish": None, "usage": None, "timings": None, "done": False}
@@ -26,8 +43,10 @@ def stream(body):
         out["usage"] = c.get("usage") or out["usage"]; out["timings"] = c.get("timings") or out["timings"]
         for x in c["choices"]:
             d = x["delta"]
-            out["text"] += d.get("content") or ""; out["think"] += d.get("reasoning_content") or ""; out["calls"] += d.get("tool_calls") or []
+            out["text"] += d.get("content") or ""; out["think"] += d.get("reasoning_content") or ""
+            collect_calls(out, d.get("tool_calls") or [])
             out["finish"] = x["finish_reason"] or out["finish"]
+    finish_calls(out)
     return out
 u = lambda t: {"role": "user", "content": t}
 T = [{"type": "function", "function": {"name": "get_weather", "description": "Current weather of a city", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}},
@@ -50,7 +69,8 @@ def slots_test():
                 for x in c["choices"]:
                     d = x["delta"]
                     if d.get("content") or d.get("reasoning_content") or d.get("tool_calls"): o["first"] = o["first"] or time.time()
-                    o["text"] += d.get("content") or ""; o["calls"] += d.get("tool_calls") or []
+                    o["text"] += d.get("content") or ""; collect_calls(o, d.get("tool_calls") or [])
+            finish_calls(o)
             o["end"] = time.time(); res[i] = o
         ts = [threading.Thread(target=run, args=(i,)) for i in range(len(jobs))]
         [t.start() for t in ts]; [t.join() for t in ts]
