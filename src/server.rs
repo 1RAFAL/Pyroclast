@@ -130,7 +130,7 @@ impl Shared {
         self.active.load(SeqCst).saturating_sub(run)
     }
 }
-struct Job { seen: usize, begun: Vec<u32>, schemas: Vec<(String, J)>, ids: Vec<u32>, base: usize, start: prompt::Start, stops: Vec<String>, one_call: bool, tools: Vec<String>, max: usize, sp: Sampling, rules: Option<Rules>, pictures: Vec<(usize, Arc<Picture>)>, to: Sender<Event>, cancel: Arc<AtomicBool>, return_progress: bool }
+struct Job { day: Option<crate::muse::chat::Day>, seen: usize, begun: Vec<u32>, schemas: Vec<(String, J)>, ids: Vec<u32>, base: usize, start: prompt::Start, stops: Vec<String>, one_call: bool, tools: Vec<String>, max: usize, sp: Sampling, rules: Option<Rules>, pictures: Vec<(usize, Arc<Picture>)>, to: Sender<Event>, cancel: Arc<AtomicBool>, return_progress: bool }
 #[derive(Clone, Copy)]
 struct Progress { total: usize, cache: usize, processed: usize, time_ms: f64 }
 enum Event { Piece(Piece), Progress(Progress), Done(Report), Failed(String) }
@@ -245,6 +245,7 @@ impl Server {
             e.set_pictures(std::mem::take(&mut job.pictures));
             e.split_at(job.base);
             e.passing(job.passing(&tk));
+            job.dated(&*e, &x.keeper);
             if let Some(k) = &mut x.keeper { k.before(&mut *e, &job.ids); }
             let swapped = e.switch_to(&job.ids);
             // what the answer may copy is made ready meanwhile, so that it does not hold up the first word
@@ -339,7 +340,9 @@ impl Server {
             reading.retain(|p| !stopped(p));
 
             // One prompt at a time, so that the next one finds what they have in common; a much shorter one may overtake.
-            while let Some(job) = waiting.front() {
+            while let Some(job) = waiting.front_mut() {
+                job.dated(&*e, &x.keeper);
+                let job = &*job;
                 let left = |p: &Prompt, e: &mut Box<dyn Engine>| { e.select(p.slot); p.job.ids.len().saturating_sub(e.tokens().len()) };
                 let next = match reading.last() { None => true, Some(p) => reading.len() < 2 && job.ids.len() * 4 < left(p, &mut e) };
                 if !next || reading.len() + talks.len() >= e.slots() { break; }
@@ -460,6 +463,10 @@ const ALONE: usize = 16384;
 const WRITING: Duration = Duration::from_millis(250);
 
 impl Job {
+    /// Before anyone looks for what is known of it: a chat with Muse goes on with the date it began with.
+    fn dated(&mut self, e: &dyn Engine, keeper: &Option<Keeper>) {
+        if let Some(d) = self.day.take() { d.keep(&mut self.ids, e.known().into_iter().chain(keeper.iter().flat_map(Keeper::saved))); }
+    }
     /// NemoChonk without thoughts: the empty thought that starts this answer is not part of the chat afterwards.
     fn passing(&self, tk: &Tokenizer) -> usize { if tk.family == Family::Tekken && self.ids.ends_with(&[tk.c.think, tk.c.think_end]) { 2 } else { 0 } }
 }
@@ -967,7 +974,8 @@ fn chat(s: &mut TcpStream, rq: &Request, sh: &Shared, jobs: &Sender<Job>, respon
     let (to, events) = channel();
     let stream = b.get("stream").is_some_and(|x| x.is_true());
     let return_progress = !responses && stream && b.get("return_progress").is_some_and(|x| x.is_true());
-    if jobs.send(Job { seen: p.pictures.len(), begun: p.begun, schemas: p.schemas, ids: p.ids, base: p.base, start: p.start, stops, one_call, tools: p.tools, max, sp, rules, pictures: p.pictures, to, cancel: cancel.clone(), return_progress }).is_err() { reply(s, Some(rq), 500, &fail("engine_error", "the engine has stopped"))?; return Ok(false); }
+    let day = if tk.family == Family::Muse { crate::muse::chat::Day::of(&p.ids, p.base, &b, tk) } else { None };
+    if jobs.send(Job { day, seen: p.pictures.len(), begun: p.begun, schemas: p.schemas, ids: p.ids, base: p.base, start: p.start, stops, one_call, tools: p.tools, max, sp, rules, pictures: p.pictures, to, cancel: cancel.clone(), return_progress }).is_err() { reply(s, Some(rq), 500, &fail("engine_error", "the engine has stopped"))?; return Ok(false); }
     let r = if responses { answer(s, rq, &events, &mut crate::responses::Writer::new(stream, id.rsplit("pyro").next().unwrap_or(&id), made, &model)) }
         else if stream { streamed(s, rq, &b, &events, &id, made, &model) } else { whole(s, rq, &events, &id, made, &model) };
     if !matches!(r, Ok(Some(_))) { cancel.store(true, SeqCst); } // the client left or cannot be written to

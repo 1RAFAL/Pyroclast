@@ -193,6 +193,8 @@ impl Keeper {
         }
     }
 
+    /// The chats on the SSD that this model can go on with.
+    pub fn saved(&self) -> impl Iterator<Item = &[u32]> { self.list.iter().filter(|x| x.ours).map(|x| &x.head.tokens[..]) }
     /// Before the engine looks for what it knows of a request: if a file knows more, that chat comes back.
     pub fn before(&mut self, e: &mut dyn Engine, ids: &[u32]) {
         if self.list.is_empty() || ids.len() < LEAST { return; }
