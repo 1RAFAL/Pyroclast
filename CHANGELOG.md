@@ -2,6 +2,11 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
+## Not released yet
+
+**Faster**
+- **Qwen4 35B-A3B reads prompts faster on RDNA 2**: 6 to 17% less time for 1,500 to 60,000 tokens with UD-IQ4_NL, 5 to 7% for 8,000 to 60,000 with UD-Q3_K_XL, by [de0rc](https://github.com/de0rc). Measured with an RX 6800 XT in a PCIe 3.0 x4 slot on Linux; a faster slot should gain less. The part for prompts of 16,384 tokens or more is off on Windows, where nobody has tried it yet.
+
 ## 0.7.6 - 2026-12-31
 
 **New**

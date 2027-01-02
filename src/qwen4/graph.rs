@@ -86,11 +86,16 @@ const HINT: usize = if NEXT { 12288 } else { 0 }; // where in a mail the guess a
 const SSD_CHUNK: usize = 8192; // the longest chunk of a prompt if some experts stay on the SSD
 const LONG_CHUNK: usize = 32768; // of a long prompt, if there is room: reads faster
 const MAX_PARTS: usize = if NEXT { 20 } else { PARTS }; // of the staging ring while a prompt is read: few experts are missing per layer of the 35B, more parts only take slots away
+const FULL_PARTS: usize = if NEXT { 0 } else { 12 }; // the same for a chunk that leaves the CPU out, see `gpu_only`
 const ABATCH: usize = 128; // prompt tokens per attention batch
 const FA_SPLIT: u32 = 8; // parts of the keys of a prompt token, each its own workgroups; kernels know this number too
 const N_FLASH: u32 = 2 * NA.div_ceil(16) * FA_SPLIT; // a workgroup takes up to eight query heads of one key head
 const BEST: usize = 512; // blocks of 4 positions a token attends to
 const SCORED: usize = 16; // blocks a group scores in decode (128 in prompts, which fill the GPU anyway)
+/// RDNA 2 has its own way with a few things in the 35B, measured on an RX 6800 XT: RDNA2_35B in kernels/qwen4.cpp.
+fn rdna2_35b() -> bool { !NEXT && hip::gpu().rdna2() }
+const LONG: usize = 40_000; // positions from which on it scores four times as many a group: 52 -> 39 us a layer at 60,000, as fast at 32,000, slower below
+fn low_rows() -> usize { if rdna2_35b() { 8 } else { 2 } } // rows a group of d_low takes
 const DOTTED: i32 = 8; // keys a group multiplies in decode
 const CHOOSE: usize = 32768; // blocks up to which decode's choice is a single kernel
 const KEYS: usize = 2304; // room for their positions and the open block
@@ -158,6 +163,7 @@ const STATE: usize = PAST + 9 * WIDE * 4;
 #[repr(C)] #[derive(Clone, Copy)] struct PMix { w: Ptr, lo: Ptr, xn: Ptr, y: Ptr, t: i32, scale: f32, s: Ptr }
 #[repr(C)] #[derive(Clone, Copy)] struct PFirst { w: Ptr, x: Ptr, y: Ptr, t: i32, scale: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct PRoute { logits: Ptr, ids: Ptr, wts: Ptr }
+#[repr(C)] #[derive(Clone, Copy)] struct PRouteSend { r: PRoute, x: Ptr, to: Ptr, here: [u32; EXPERTS / 32] }
 #[repr(C)] #[derive(Clone, Copy)] struct Join { table: Ptr, ids: Ptr, h: Ptr, ne: Ptr, nh: Ptr, y: Ptr, eps: f32 }
 #[repr(C)] #[derive(Clone, Copy)] struct ExpertA { groups: Ptr, tasks: Ptr, lat: Ptr, inter: Ptr, part: Ptr, kind: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct ExpertMixedA { x: ExpertA, sh: Ptr }
@@ -179,6 +185,7 @@ kernels! {
     d_attn_prep_i p_attn_prep_i a_dot_i a_val_i p_int8 p_int8_list p_int8_sum p_attn_exact_i p_idx_score8
     p_mul_k
     c_gdn c_attn_prep c_idx_score c_choose c_dot c_soft c_val c_attn_sum
+    | p_route_send
 }
 /// The rows of the n-gram table for the next pass or chunk, if the table stays on the SSD. They are asked for as early as possible: a
 /// token's as soon as it is known, a chunk's while the one before is read.
@@ -382,10 +389,10 @@ fn prompt_attn() -> PromptAttn {
         _ => PromptAttn::Flash,
     })
 }
-/// PYROCLAST_PROMPT_SEARCH = old: every block scored in FP32 and sorted, for measuring. RDNA 2 has no matrix units and always does that.
+/// PYROCLAST_PROMPT_SEARCH = old: every block scored in FP32 and sorted, for measuring. RDNA 2 has no matrix units and does that in Qwen3.8-Flash-Next.
 fn fast_search() -> bool {
     static P: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *P.get_or_init(|| match std::env::var("PYROCLAST_PROMPT_SEARCH").as_deref() { Ok("old") => { eprintln!("a prompt's blocks: every one in FP32"); false } Ok("new") => true, _ => hip::gpu().family() != "RDNA 2" })
+    *P.get_or_init(|| match std::env::var("PYROCLAST_PROMPT_SEARCH").as_deref() { Ok("old") => { eprintln!("a prompt's blocks: every one in FP32"); false } Ok("new") => true, _ => hip::gpu().family() != "RDNA 2" || rdna2_35b() })
 }
 /// PYROCLAST_PROMPT_GDN = fp32: the token by token kernels of the linear attention, for measuring.
 fn old_gdn() -> bool {
@@ -1666,7 +1673,7 @@ pub fn gdn_test(t: usize) -> Result<(), String> {
 }
 
 // Decode kernels that exist once per number of tokens in the pass; index with T - 1.
-batch_kernels! { d_mul_2048 d_mul_4096 d_mulq_4096 d_head d_head6 d_low d_lowh d_lin d_proj d_mix d_mix_head d_ffn_a d_ffn2 d_ffn2_both d_idx_score d_idx_score4 d_idx_score8 d_mulk_2048 d_mulk_4096; d_join = JOIN }
+batch_kernels! { d_mul_2048 d_mul_4096 d_mulq_4096 d_head d_head6 d_low d_lowh d_lin d_proj d_mix d_mix_head d_ffn_a d_ffn2 d_ffn2_both d_idx_score d_idx_score4 d_idx_score8 d_mulk_2048 d_mulk_4096 | d_idx_long; d_join = JOIN }
 
 fn spill_test_kind(module: &Module, kv: Kv) -> Result<(), String> {
     use crate::gguf::f32_to_f16;
@@ -2065,7 +2072,7 @@ impl Engine {
     /// A mixer's squeeze for `n` tokens, FP32: 8 bits, or f16 in files that have it as bf16.
     fn low(&self, m: &Mat, n: usize) {
         let sc = &self.sc;
-        if m.q8() { self.main.launch(self.kt.d_low[n - 1], (groups(LOW, 2), 1), GH, &Low { w: m.w, s: m.s, x: sc.xn, y: sc.lo }); }
+        if m.q8() { self.main.launch(self.kt.d_low[n - 1], (groups(LOW, low_rows()), 1), GH, &Low { w: m.w, s: m.s, x: sc.xn, y: sc.lo }); }
         else { self.main.launch(self.kt.d_lowh[n - 1], (groups(LOW, 2), 1), GH, &Mul { w: m.w, s: 0, x: sc.xn, y: sc.lo, rows: 0, scale: m.scale }); }
     }
     /// The same for many tokens, f16.
@@ -2242,7 +2249,8 @@ impl Engine {
                         self.look_up(&mut t, k.d_attn_sum, SCORED, |t, g| s.launch(sl.d_score[i], (g, 1), 32, &self.spill_args(*t)));
                     } else {
                         s.launch(lk.d_prep, (N_PREP, tn), 256, &t);
-                        self.look_up(&mut t, k.d_attn_sum, SCORED, |t, g| s.launch(lk.d_score[i], (g, 1), 32, t));
+                        let long = kt.d_idx_long.filter(|_| self.opt.kv == Kv::F16 && pos + n >= LONG);
+                        self.look_up(&mut t, k.d_attn_sum, SCORED, |t, g| if let Some(long) = long { s.launch(long[i], (g.div_ceil(4), 1), 32, t) } else { s.launch(lk.d_score[i], (g, 1), 32, t) });
                     }
                     }
                     self.gemv(&a.out, sc.o, sc.um, n);
@@ -2691,8 +2699,17 @@ impl Engine {
             
             let q = &blk.moe;
             s.launch(k.p_router, (groups(EXPERTS, 128), groups(t, 128)), 128, &PFirst { w: q.router.w, x: sc.lat, y: sc.logits, t: t as i32, scale: q.router.scale });
-            s.launch(k.p_route, (t as u32, 1), 32, &PRoute { logits: sc.logits, ids: p(self.h_route), wts: p(self.h_wts) });
-            self.lat_to_ram(t);
+            let route = PRoute { logits: sc.logits, ids: p(self.h_route), wts: p(self.h_wts) };
+            let mut here = [0u32; EXPERTS / 32]; // which of the layer's experts are in VRAM
+            if let Some(send) = k.p_route_send {
+                // It also sends the experts' inputs to RAM, only of tokens that need an expert outside VRAM, before the flag that `experts`
+                // waits for. No expert leaves VRAM before `experts` has read the same table.
+                { let c = self.svc.cache.lock().unwrap(); for e in 0..EXPERTS { here[e / 32] |= ((c.0.table[b * EXPERTS + e] >= 0) as u32) << (e % 32); } }
+                s.launch(send, (t as u32, 1), 32, &PRouteSend { r: route, x: sc.lat, to: if self.full { 0 } else { p(self.h_lat) }, here });
+            } else {
+                s.launch(k.p_route, (t as u32, 1), 32, &route);
+                self.lat_to_ram(t);
+            }
             self.stamp("router, route");
             let seq = self.signal();
             self.flush();
@@ -2702,6 +2719,11 @@ impl Engine {
             self.stamp("shared expert");
             self.flush();
             let cpu = self.experts(b, t, seq);
+            if k.p_route_send.is_some() && !self.full { // the bytes it sent, as `lat_to_ram` counts its own
+                let route = unsafe { std::slice::from_raw_parts(self.h_route, t * KX) };
+                let sent = route.chunks_exact(KX).filter(|r| r.iter().any(|&e| here[e as usize / 32] >> (e % 32) & 1 == 0)).count();
+                self.came.fetch_add((sent * XI * 2) as u64, Relaxed);
+            }
             self.stamp("waiting for the CPU's experts");
             let sc = &self.sc;
             self.enter(k.p_enter_moe, 0, t, None, EnterA { u: sc.us, part: sc.part, cpu: if cpu { p(self.h_cpu) } else { 0 }, wts: p(self.h_wts), on_gpu: p(self.h_on), x: sc.lat, gate: q.gate, ..EnterA::default() });

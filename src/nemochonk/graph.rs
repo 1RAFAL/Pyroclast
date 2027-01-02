@@ -25,6 +25,7 @@ const HINT: usize = 0; // where in a mail the guess at the next layer's experts 
 const SSD_CHUNK: usize = 8192; // the longest chunk of a prompt if some experts stay on the SSD
 const LONG_CHUNK: usize = 32768; // of a long prompt, if there is room: reads faster
 const MAX_PARTS: usize = 12; // of the staging ring while a prompt is read
+const FULL_PARTS: usize = 0; // see `gpu_only`
 const ABATCH: usize = 128; // prompt tokens per attention batch
 const SEEN: usize = 2048; // pairs the draft head attends to
 use super::experts::PIECES;

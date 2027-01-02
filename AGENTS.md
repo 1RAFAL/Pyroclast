@@ -113,6 +113,14 @@ Rules of the road:
   A `Stream::new()` while loading made the copy of the experts' inputs hold up the main queue, and Qwen4 read prompts 5 to 16% slower with the very same kernels.
   So after changes to loading or streams, compare the reading speed of 8-bit Qwen4 with the version before (step "router, route" of `PYROCLAST_STAMPS=1`).
 - RDNA 2 and RDNA 4 changes must not touch RDNA 3: compare the disassembly of the gfx1100 code object before and after.
+- Qwen4 35B has ways of its own on RDNA 2: `RDNA2_35B` in `kernels/qwen4.cpp` and `rdna2_35b()` in `src/qwen4/graph.rs` are one condition, so change both. Measured on one Linux PC with an RX 6800 XT in a
+  PCIe 3.0 x4 slot (`docs/bench-results/2027-01-01-qwen4-rx-6800-xt`), not with a faster slot and not on Windows.
+  - What it shares with the other cards and models is shared as text, by a macro or a file that is included twice (`gemm_few`, `ROWS_AHEAD` with `mulv_row.h`). A function around the old one changed their machine code too.
+  - `p_route_send` sends an expert's inputs to RAM only for tokens that need an expert outside VRAM. The other tokens' places in `h_lat` hold old numbers: never read them.
+  - `gpu_only` leaves the processor out of prompt chunks of 16,384 tokens or more (`FULL_PARTS`). Any `--prefill-cpu-cost` turns that off, so test it without. The card then calculates what the processor did
+    before, which rounds differently: compare with `--prefill-cpu-cost 1e9`, where the processor gets nothing either.
+- What a group writes to VRAM and then reads itself needs `barrier_vram()` on RDNA 2 (`kernels/qwen4.cpp`). With a plain fence the compiler puts the wait for the writes behind the barrier: `p_rest*` then
+  chose wrong blocks on RDNA 2, which did not use them before.
 - Changes to the code for the processor or to how it is built (`[profile.release]`, `build.rs`): compare the microseconds per expert that `PYROCLAST_PACE=1` prints, with `--simd avx2` too and for every format of experts. 0.6.3 checked only AVX-512 and made 4-bit Qwen4 up to 29% slower (#130)
   Test RDNA 4 code with `--features as-rdna4`: logits should be bit-identical to the normal build's. Since 0.2.2 or earlier they are not (Qwen4 4-bit: mean KL
   0.009, cause unknown), so compare with the as-rdna4 build of the version before until that is found.

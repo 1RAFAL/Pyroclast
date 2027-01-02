@@ -60,9 +60,9 @@ const LENT: usize = 1 << 24; // slot numbers from here on lie in the buffers of 
 #[repr(C)] struct Hint { seq: AtomicU32, ids: [u32; 10], above: [f32; 10] }
 #[repr(C)] struct Out { seq: AtomicU32, token: u32, overflow: u32, max_logit: f32 }
 
-macro_rules! kernels { ($($n:ident)*) => { #[derive(Clone, Copy)] struct Kernels { $($n: Kernel,)* } impl Kernels { fn new(m: &Module) -> Kernels { Kernels { $($n: m.get(stringify!($n)),)* } } } } }
-
 // After `|` those that only some builds of a model's kernels have.
+macro_rules! kernels { ($($n:ident)* $(| $($o:ident)*)?) => { #[derive(Clone, Copy)] struct Kernels { $($n: Kernel,)* $($($o: Option<Kernel>,)*)? } impl Kernels { fn new(m: &Module) -> Kernels { Kernels { $($n: m.get(stringify!($n)),)* $($($o: m.find(stringify!($o)),)*)? } } } } }
+
 macro_rules! batch_kernels { ($($n:ident)* $(| $($o:ident)*)? $(; $a:ident = $k:expr)?) => { #[derive(Clone, Copy)] struct Batched { $($n: [Kernel; VT],)* $($a: [Kernel; VT],)? $($($o: Option<[Kernel; VT]>,)*)? } impl Batched { fn new(m: &Module) -> Batched { let get = |n: &str| std::array::from_fn(|i| m.get(&format!("{n}_t{}", i + 1))); Batched { $($n: get(stringify!($n)),)* $($a: get($k),)? $($($o: m.find(concat!(stringify!($o), "_t1")).map(|_| get(stringify!($o))),)*)? } } } } }
 
 
@@ -139,6 +139,8 @@ fn draw_mode(sp: &Sampling) -> i32 { if sp.temp <= 0.0 { 1 } else if sp.top_p >=
 /// If slots have classes, a prompt's staging ring cannot borrow any slot: the ones beyond `PARTS` get so many bytes beside the buffers
 /// of a chunk of `t` tokens.
 fn lent(sizes: &Sizes, t: usize) -> usize { if sizes.classes() == 1 { 0 } else { ((t / 128).clamp(PARTS, MAX_PARTS) - PARTS) * STAGE * sizes.large() } }
+/// The same for a chunk that leaves the CPU out, see `gpu_only`.
+fn lent_full(sizes: &Sizes) -> usize { FULL_PARTS.saturating_sub(PARTS) * STAGE * sizes.large() }
 /// Who moves in for whom: the hottest of `want` for the coldest of `have` of the same class. Both are sorted.
 fn pairs(want: Vec<(f32, usize)>, have: Vec<(f32, usize)>, sizes: &Sizes, class: impl Fn(usize) -> u8) -> Vec<((f32, usize), (f32, usize))> {
     let mut of: Vec<VecDeque<(f32, usize)>> = vec![VecDeque::new(); sizes.classes()];
@@ -389,6 +391,7 @@ pub struct Engine {
     back: Stream,
     lat_ready: Event,
     lat_copied: Event,
+    full: bool, // the prompt chunk at work leaves the CPU out, see `gpu_only`
     // prefill host buffers
     h_ids: *mut u32,
     h_route: *mut u32,
@@ -694,7 +697,7 @@ impl Engine {
         let mut e = Engine {
             own, habit, fault: None, sizes, lent: 0, k, kt, sk, states, small: sc, look: Lookup::default(), pace: PACE, rest: 0, refused: None, trust: std::array::from_fn(|_| std::array::from_fn(|b| 0.1 + 0.08 * b as f32)), last_h: 0, last_n: 0, last_chunk: false, pairs: 0, main, copy, ferry: Ferry::new(), sc, arena, arena_len, kv_end: arena + arena_len as Ptr, kvb, kvkvb, kv_layer, kv_stage, kv_idxb, stage: 0, win_base: if plan.win > 0 { arena + arena_len as Ptr - (plan.win * kvkvb) as Ptr } else { 0 }, win: plan.win, win_mask: plan.win_mask, first: 0, spill_host, spill_dev, spill_blocks: plan.spill_blocks, spill_src: Relay::new(), spill_dst: Relay::new(), spill_copy: Stream::new(), stage_bufs: [0; 2], stage_ready: [Relay::new(), Relay::new()], stage_free: [Relay::new(), Relay::new()], table, n_slots, state, ring: 0, tokens: vec![], marks: vec![], spare: vec![], parked: vec![], passing: 0, chats: std::iter::once((0, Own::default())).chain(more).zip(shown).map(|((s, o), h)| Chat::new(s, o, kv_top, h)).collect(), cur: 0, ids_at: 0, pays: std::array::from_fn(Pays::new), pause: None, lead: None, splits: vec![], ending: false, clock: 0, cancel: Arc::new(AtomicBool::new(false)), progress: None, progress_cache: 0,
             svc, pool: Pool::new(opt.threads), mails: co((MOE + 1) * VT * MAIL) as _, share: None, replies: co((MOE + 1) * VT * XO * 4) as _, reply_flags: co((MOE + 1) * 64) as _, outs: co(8192) as _,
-            step: 0, ev: (0..8).map(|_| Event::new()).collect(), part_done: (0..MAX_PARTS).map(|_| Relay::new()).collect(), belt: vec![], lanes: vec![], leaving: VecDeque::new(), refill: VecDeque::new(), refill_ev: vec![], eager: false, part_ready: (0..MAX_PARTS).map(|_| Relay::new()).collect(), early: vec![], turn: 0, from_ssd: FromSsd { read: vec![0; ALL], ..Default::default() }, coming: vec![], ahead_ready: Relay::new(), ahead_done: Relay::new(), back: Stream::new(), lat_ready: Event::new(), lat_copied: Event::new(),
+            step: 0, ev: (0..8).map(|_| Event::new()).collect(), part_done: (0..MAX_PARTS.max(FULL_PARTS)).map(|_| Relay::new()).collect(), belt: vec![], lanes: vec![], leaving: VecDeque::new(), refill: VecDeque::new(), refill_ev: vec![], eager: false, part_ready: (0..MAX_PARTS.max(FULL_PARTS)).map(|_| Relay::new()).collect(), early: vec![], turn: 0, from_ssd: FromSsd { read: vec![0; ALL], ..Default::default() }, coming: vec![], ahead_ready: Relay::new(), ahead_done: Relay::new(), back: Stream::new(), lat_ready: Event::new(), lat_copied: Event::new(), full: false,
             h_ids: co(c.max(64) * 4) as _, h_route: co(c * KX * 4) as _, h_wts: co(c * KX * 4) as _, h_lat: co(c * XI * 2) as _, h_on: co(c * KX) as _, h_cpu: co(c * XO * 4) as _,
             h_groups: co(1 << 20) as _, h_tasks: co(c * KX * 4 + 4096) as _, h_table: co(ALL * 4) as _, flag: co(4096) as _, flag_seq: 0,
             h_adjust: std::ptr::null_mut(), adjust: [0; VT], usual: 0..VOCAB as u32, pictures: vec![], eyes: None, placed: (0, 0, 0),
@@ -2551,6 +2554,17 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         let kv = (self.tokens.len() + left.min(self.longest_chunk)).div_ceil(KV_POS) * self.kvb;
         if self.small.size(self.longest_chunk) + lent(&self.sizes, self.longest_chunk) + kv <= long_room(self.arena_len) { self.longest_chunk } else { self.opt.chunk }
     }
+    /// Whether a prompt chunk of `t` tokens leaves the CPU out: PCIe brings every missing expert, most of them ahead of time (`FULL_PARTS`: how
+    /// many parts the staging ring has for that, 0: never), and the experts' inputs stay in VRAM. For slow processors, which can take few
+    /// experts in any case. Measured on Linux only, with an RX 6800 XT in a PCIe 3.0 x4 slot and a processor that takes 4.8 times as long as
+    /// the one of `COST`; so only there on RDNA 2, from three times on, never against --prefill-cpu-cost, and only where the ring fits beside
+    /// the chat and the chunk's buffers. Not on Windows, where a PC crashed during the copies inside the card that a larger ring makes more
+    /// of (#199, `PYROCLAST_CARD_COPIES`).
+    fn gpu_only(&self, t: usize) -> bool {
+        if cfg!(windows) || FULL_PARTS == 0 || t < USUAL_CHUNK || !hip::gpu().rdna2() || self.sizes.classes() == 1 || self.m.store.on_ssd || self.win > 0 { return false; }
+        let kv = self.kv_bytes((self.tokens.len() + t).div_ceil(KV_POS) + self.others());
+        self.opt.cpu_pace.is_some_and(|p| p.1 >= 3.0) && self.sizes.at(self.fewest()) + self.small.size(t.next_multiple_of(SUB).min(self.longest_chunk)) + lent_full(&self.sizes) + kv <= self.arena_len
+    }
     /// Reads tokens in chunks; `logits` also gets the logits of every position from the given one on (for checks; slow).
     pub fn prefill(&mut self, ids: &[u32], mut logits: Option<(usize, &mut dyn FnMut(&[f32]))>) {
         self.wait_service();
@@ -2568,11 +2582,13 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
             let split = self.splits.iter().copied().filter(|&s| s >= now + 512 && s < end).min().map(|s| s - now);
             let t = self.uncut(now, (ids.len() - at).min(self.chunk_now(ids.len() - at)).min(split.unwrap_or(usize::MAX)));
             self.ring_of(PARTS); // gives the borrowed slots back first: the room for this chunk may come out of them
+            self.full = self.gpu_only(t);
             self.prompt_room(t);
             // at most an eighth of the experts in VRAM, and no more than a layer streams
             let streamed = self.missing().saturating_sub(self.svc.cache.lock().unwrap().0.ahead.len());
             let most = if self.sizes.classes() == 1 { self.loose() / (8 * STAGE) } else { MAX_PARTS };
-            self.ring_of((t / 128).min(most).min(streamed.div_ceil(STAGE)).clamp(PARTS, MAX_PARTS));
+            let (most, limit) = if self.full { (FULL_PARTS, FULL_PARTS) } else { (most, MAX_PARTS) };
+            self.ring_of((t / 128).min(most).min(streamed.div_ceil(STAGE)).clamp(PARTS, limit));
             if self.svc.cache.lock().unwrap().0.slots.contains(&-1) { self.fill(); }
             self.last_chunk = at + t == ids.len();
             self.early.clear();
@@ -2609,6 +2625,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         self.ssd_over();
         self.sc = self.small;
         if self.sizes.classes() > 1 { self.ring_of(PARTS); }
+        self.full = false;
         self.set_ahead(0);
         self.stage = 0;
         self.stage_bufs = [0, 0];
@@ -2630,7 +2647,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         let spilled = if self.win > 0 { self.first.max(blocks.saturating_sub(self.win)) } else { 0 };
         let stage_bytes = spilled * self.kv_stage;
         let stage_slots = 2 * stage_bytes;
-        let lent = lent(&self.sizes, t);
+        let lent = if self.full { lent_full(&self.sizes) } else { lent(&self.sizes, t) };
         self.room(pos, size + stage_slots + lent);
         self.advance_kv(pos);
         let mut at = if self.win > 0 {
@@ -2791,8 +2808,9 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         self.pool.hot(true);
         self.lat_copied.wait();
         self.pool.run(t.div_ceil(64), &|j| unsafe {
-            let (a, b) = (j * 64, ((j + 1) * 64).min(t));
-            cpu::half_to_f32((hl as *const u16).add(a * XI), (cl as *mut f32).add(a * XI), (b - a) * XI);
+            for x in j * 64..((j + 1) * 64).min(t) { // most tokens have all their experts in VRAM; some kernels send only the others (p_route_send)
+                if at[x * KX..(x + 1) * KX].iter().any(|&n| n != u32::MAX) { cpu::half_to_f32((hl as *const u16).add(x * XI), (cl as *mut f32).add(x * XI), XI); }
+            }
         });
         self.pool.run(cold.len(), &|j| unsafe {
             thread_local! { static TMP: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) }; }
@@ -2896,7 +2914,7 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
                 (read * pace.0, per * pace.1)
             }
         };
-        let cpu_cost = crate::run::prefill_cost(self.opt.prefill_cpu_cost, self.opt.prefill_cpu_cost_1k, t);
+        let cpu_cost = if self.full { f64::INFINITY } else { crate::run::prefill_cost(self.opt.prefill_cpu_cost, self.opt.prefill_cpu_cost_1k, t) };
         let mut n_cpu = 0;
         let (mut us, mut taken) = (0.0, 0);
         while n_cpu < cold.len() {
