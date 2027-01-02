@@ -213,7 +213,7 @@ impl Tokenizer {
             }
             Family::DeepSeek => {
                 use deepseek::*;
-                for (id, want) in [(BEGIN, "<｜begin▁of▁sentence｜>"), (END, "<｜end▁of▁sentence｜>"), (PAD, "<｜▁pad▁｜>"), (SYSTEM, "<｜System｜>"), (USER, "<｜User｜>"), (ASSISTANT, "<｜Assistant｜>"), (THINK, "<think>"), (THINK_END, "</think>"), (DSML, "｜DSML｜"), (REMINDER, "<｜latest_reminder｜>"), (IMG, "<|deepseek_image|>")] {
+                for (id, want) in [(BEGIN, "<｜begin▁of▁sentence｜>"), (END, "<｜end▁of▁sentence｜>"), (PAD, "<｜▁pad▁｜>"), (SYSTEM, "<｜System｜>"), (USER, "<｜User｜>"), (ASSISTANT, "<｜Assistant｜>"), (THINK, "<think>"), (THINK_END, "</think>"), (DSML, "｜DSML｜"), (REMINDER, "<｜latest_reminder｜>"), (IMG, "<｜deepseek_image｜>")] {
                     if toks.get(id as usize).map(|t| &t[..]) != Some(want.as_bytes()) { return Err(format!("token {id} is not {want}: this DeepSeek tokenizer is not supported")); }
                 }
                 if types[PAD as usize + 1..USUAL_END as usize].iter().any(|&t| t != 1) { return Err("the ordinary tokens are not where DeepSeek has them: this tokenizer is not supported".into()); }
