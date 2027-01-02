@@ -557,7 +557,7 @@ impl Engine {
         t("ihc_head", 1.0, 0, &|| s.launch(k.d_ihc_head, (1, 1), 256, &IhcHeadArgs { h: sc.st, f: m.head_hc.func, scale: m.head_hc.scale, base: m.head_hc.base, y: sc.cur_h, n: H as i32, t: 1 }));
         t("head norm (rms_norm)", 1.0, 0, &|| s.launch(k.d_rms_norm, (1, 1), 256, &RmsArgs { x: sc.cur_h, w: m.output_norm, y: sc.xa, n: H as i32, rows: 1, eps: NORM_EPS as f32 }));
         t("output head", 1.0, if m.head.fmt == 0 { m.head.n * m.head.k * 2 } else { 0 }, &|| if m.head.fmt == 0 {
-            s.launch(k.d_head_bf16, (m.head.n.div_ceil(8) as u32, 1), 256, &HeadArgs { w: m.head.w, x: sc.xa, y: sc.vocab, k: m.head.k as i32, rows: m.head.n as i32, scale: 1.0 });
+            s.launch(k.d_head_bf16, (m.head.n.div_ceil(32) as u32, 1), 256, &HeadArgs { w: m.head.w, x: sc.xa, y: sc.vocab, k: m.head.k as i32, rows: m.head.n as i32, scale: 1.0 });
         } else {
             s.launch(k.d_head_any, (m.head.n.div_ceil(8) as u32, 1), 256, &HeadAnyArgs { w: m.head.w, x: sc.xa, y: sc.vocab, fmt: m.head.fmt, k: m.head.k as i32, rows: m.head.n as i32, scale: 1.0 });
         });
@@ -1136,9 +1136,9 @@ impl Engine {
     fn gemv(&self, m: &OutHead, x: Ptr, y: Ptr, t: usize) {
         if m.fmt == 0 {
             if t == 1 {
-                self.main.launch(self.k.d_head_bf16, (m.n.div_ceil(8) as u32, 1), 256, &HeadArgs { w: m.w, x, y, k: m.k as i32, rows: m.n as i32, scale: 1.0 });
+                self.main.launch(self.k.d_head_bf16, (m.n.div_ceil(32) as u32, 1), 256, &HeadArgs { w: m.w, x, y, k: m.k as i32, rows: m.n as i32, scale: 1.0 });
             } else {
-                self.main.launch(self.k.p_head_bf16, (m.n.div_ceil(8) as u32, 1), 256, &PHeadArgs { w: m.w, x, y, k: m.k as i32, rows: m.n as i32, t: t as i32, scale: 1.0, stride: LOGITS as i32 });
+                self.main.launch(self.k.p_head_bf16, (m.n.div_ceil(32) as u32, 1), 256, &PHeadArgs { w: m.w, x, y, k: m.k as i32, rows: m.n as i32, t: t as i32, scale: 1.0, stride: LOGITS as i32 });
             }
         } else if t == 1 {
             self.main.launch(self.k.d_head_any, (m.n.div_ceil(8) as u32, 1), 256, &HeadAnyArgs { w: m.w, x, y, fmt: m.fmt, k: m.k as i32, rows: m.n as i32, scale: 1.0 });

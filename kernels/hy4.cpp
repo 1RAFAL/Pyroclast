@@ -1751,20 +1751,42 @@ DEV f32 dot4_bf16(u32x2 p, f32x4 xv) {
     const f32 a2 = as_f32((p.y & 0xFFFFu) << 16), a3 = as_f32((p.y >> 16) << 16);
     return a0 * xv.x + a1 * xv.y + a2 * xv.z + a3 * xv.w;
 }
-KERNEL WG(256) void d_head_bf16(HeadArgs a) {
-    const int l = tid(), wave = l >> 5, lane = l & 31;
-    const int row = gid() * 8 + wave;
-    if (row >= a.rows) return;
-    const u16* wr = a.w + (i64)row * a.k;
-    f32 acc = 0;
-    for (int j = lane * 4; j < a.k; j += 128) {
-        const u32x2 p = *(const u32x2*)(wr + j);
-        const f32x4 xv = *(const f32x4*)(a.x + j);
-        acc += dot4_bf16(p, xv);
+// Where a row begins to be read: waves that start at the same moment and all read the same columns would ask only a few of the card's memory
+// channels. So every row has a beginning of its own and goes round.
+DEV int row_from(int row, int n) { return (row & 7) * (n >> 3); }
+DEV int step_of(int i, int from, int n) { const int e = i + from; return i < n ? (e < n ? e : e - n) : 0; }
+// Rows of the head times up to four inputs, four rows per wave, with the next loads on their way while this is added up. The same order for any T.
+constexpr int HEAD_ROWS = 4;
+template <int T> DEV void head_rows(const u16* w, const f32* x, f32* y, i32 k, i32 rows, i64 stride, f32 scale) {
+    constexpr int N = T == 1 ? 8 : 4;
+    const int l = tid(), lane = l & 31, n = k / 128, first = (gid() * 8 + (l >> 5)) * HEAD_ROWS;
+#pragma unroll 1
+    for (int row = first; row < first + HEAD_ROWS && row < rows; ++row) {
+        const u32x2* wr = (const u32x2*)(w + (i64)row * k);
+        const int from = row_from(row, n);
+        f32 acc[T];
+#pragma unroll
+        for (int t = 0; t < T; ++t) acc[t] = 0;
+#pragma unroll 1
+        for (int i = 0; i < n; i += N) {
+            u32x2 q[N]; f32x4 v[T][N];
+#pragma unroll
+            for (int c = 0; c < N; ++c) {
+                const int e = step_of(i + c, from, n) * 32 + lane;
+                q[c] = wr[e];
+#pragma unroll
+                for (int t = 0; t < T; ++t) v[t][c] = ((const f32x4*)(x + (i64)t * k))[e];
+            }
+#pragma unroll
+            for (int c = 0; c < N; ++c)
+#pragma unroll
+                for (int t = 0; t < T; ++t) acc[t] += i + c < n ? dot4_bf16(q[c], v[t][c]) : 0.0f;
+        }
+#pragma unroll
+        for (int t = 0; t < T; ++t) { const f32 v = lane_sum<32>(acc[t]); if (lane == 0) y[t * stride + row] = v * scale; }
     }
-    acc = lane_sum<32>(acc);
-    if (lane == 0) a.y[row] = acc * a.scale;
 }
+KERNEL WG(256) void d_head_bf16(HeadArgs a) { head_rows<1>(a.w, a.x, a.y, a.k, a.rows, 0, a.scale); }
 
 // ================================================================ RoPE, MLA preparation and attention
 extern "C" __attribute__((device)) float __ocml_sin_f32(float);
@@ -3857,24 +3879,15 @@ KERNEL WG(256) void p_indexer_weights(PIdxWArgs a) {
 
 struct PHeadArgs { const u16* w; const f32* x; f32* y; i32 k, rows, T; f32 scale; i32 stride; };
 KERNEL WG(256) void p_head_bf16(PHeadArgs a) {
-    const int l = tid(), wave = l >> 5, lane = l & 31, row = gid() * 8 + wave;
-    if (row >= a.rows) return;
-    const u16* wr = a.w + (i64)row * a.k;
-    for (int t0 = 0; t0 < a.T; t0 += 4) {
-        const int n = a.T - t0 < 4 ? a.T - t0 : 4;
-        f32 acc[4] = {0, 0, 0, 0};
-        for (int j = lane * 4; j < a.k; j += 128) {
-            const u32x2 p = *(const u32x2*)(wr + j);
-#pragma unroll
-            for (int r = 0; r < 4; ++r) if (r < n) {
-                const f32x4 xv = *(const f32x4*)(a.x + (i64)(t0 + r) * a.k + j);
-                acc[r] += dot4_bf16(p, xv);
-            }
-        }
-#pragma unroll
-        for (int r = 0; r < 4; ++r) if (r < n) {
-            const f32 v = lane_sum<32>(acc[r]);
-            if (lane == 0) a.y[(i64)(t0 + r) * a.stride + row] = v * a.scale;
+#pragma unroll 1
+    for (int t = 0; t < a.T; t += 4) {
+        const f32* x = a.x + (i64)t * a.k;
+        f32* y = a.y + (i64)t * a.stride;
+        switch (a.T - t) {
+            case 1: head_rows<1>(a.w, x, y, a.k, a.rows, a.stride, a.scale); break;
+            case 2: head_rows<2>(a.w, x, y, a.k, a.rows, a.stride, a.scale); break;
+            case 3: head_rows<3>(a.w, x, y, a.k, a.rows, a.stride, a.scale); break;
+            default: head_rows<4>(a.w, x, y, a.k, a.rows, a.stride, a.scale);
         }
     }
 }

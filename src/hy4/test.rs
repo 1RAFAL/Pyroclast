@@ -635,7 +635,7 @@ fn head(l: &mut Lab) {
     let bits: Vec<u16> = (0..R * H).map(|_| ((l.num() * 0.02).to_bits() >> 16) as u16).collect();
     let ph = l.up(&bits);
     let pout = l.room(R * 4);
-    l.run("d_head_bf16", (R.div_ceil(8), 1), 256, &HeadArgs { w: ph, x: px, y: pout, k: H as i32, rows: R as i32, scale: 1.0 });
+    l.run("d_head_bf16", (R.div_ceil(32), 1), 256, &HeadArgs { w: ph, x: px, y: pout, k: H as i32, rows: R as i32, scale: 1.0 });
     let got = l.get::<f32>(pout, R);
     let want: Vec<f64> = (0..R).map(|r| (0..H).map(|i| bf16_to_f32(bits[r * H + i]) as f64 * x[i] as f64).sum()).collect();
     l.near("d_head_bf16 (BF16 rows times x)", &got, &want, 1e-5);
@@ -1602,10 +1602,10 @@ fn prompt_parity(l: &mut Lab) {
     for t in [2usize, 5, 16] {
         let mut want = vec![];
         for i in 0..t {
-            l.run("d_head_bf16", (rows / 8, 1), 256, &HeadArgs { w: phw, x: px + (i * k * 4) as Ptr, y: hd, k: k as i32, rows: rows as i32, scale: 1.0 });
+            l.run("d_head_bf16", (rows.div_ceil(32), 1), 256, &HeadArgs { w: phw, x: px + (i * k * 4) as Ptr, y: hd, k: k as i32, rows: rows as i32, scale: 1.0 });
             want.extend(l.get::<f32>(hd, rows));
         }
-        l.run("p_head_bf16", (rows / 8, 1), 256, &PHeadArgs { w: phw, x: px, y: hp, k: k as i32, rows: rows as i32, t: t as i32, scale: 1.0, stride: rows as i32 });
+        l.run("p_head_bf16", (rows.div_ceil(32), 1), 256, &PHeadArgs { w: phw, x: px, y: hp, k: k as i32, rows: rows as i32, t: t as i32, scale: 1.0, stride: rows as i32 });
         ok &= l.get::<f32>(hp, t * rows) == want;
     }
     let ihc_w = WIDE;

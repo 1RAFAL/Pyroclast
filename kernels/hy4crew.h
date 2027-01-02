@@ -166,10 +166,7 @@ DEV bool wait_for(u32* count, u32 goal, u32* quit, u64 from) {
 }
 
 // ---------------------------------------------------------------- rows
-// Where a row begins to be read: after a meeting all waves start at the same moment, and if all read the same columns, their addresses are so
-// regular that only a few of the card's memory channels have work. So every row has a beginning of its own and goes round.
-DEV int row_from(int row, int n) { return (row & 7) * (n >> 3); }
-DEV int step_of(int i, int from, int n) { const int e = i + from; return i < n ? (e < n ? e : e - n) : 0; }
+// Every row begins at a place of its own, see row_from in hy4.cpp.
 template <int T> DEV void f32_line(const f32* w, const f32* xp, int k, int apart, int row, f32 (&v)[T][2]) {
     constexpr int N = T == 1 ? 8 : 4;
     const int n = k / 128, lane = here() & 31, from = row_from(row, n);
