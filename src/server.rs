@@ -1,6 +1,6 @@
 // The OpenAI-compatible HTTP server. One thread owns the engine and answers one request after another; every connection has
 // its own thread that reads the request, builds the prompt and passes the answer on as it is written.
-use crate::run::{Engine, Pen, Penalty, ProgressCallback, Sampling, Told};
+use crate::run::{Bias, Engine, Pen, Penalty, ProgressCallback, Sampling, Told};
 use crate::grammar::{Rules, Words};
 use crate::json::{q, J};
 use crate::keep::{Ask, Keeper};
@@ -866,7 +866,17 @@ fn sampling(b: &J, family: Family, thinks: bool, drawn: Drawn) -> Result<Samplin
     // `repeat_penalty` is llama.cpp's name and looks back 64 tokens, `repetition_penalty` is vLLM's and looks at everything
     let all = b.get("repeat_penalty").is_none() && b.get("repetition_penalty").is_some();
     let back = number(b, "repeat_last_n", if all { -1.0 } else { 64.0 }, -1.0, 1e9)?;
-    let penalty = Penalty {
+    let mut bias = Bias::default();
+    match b.get("logit_bias") {
+        None => {}
+        Some(J::Obj(of)) => for (t, by) in of {
+            let t = t.parse::<u32>().map_err(|_| format!("'logit_bias': {t} is not the number of a token"))?;
+            let by = by.num().filter(|x| (-100.0..=100.0).contains(x)).ok_or("'logit_bias' takes numbers from -100 to 100")? as f32;
+            if !bias.set(t, by) { return Err(format!("'logit_bias' takes at most {} tokens", Bias::MOST)); }
+        },
+        _ => return Err("'logit_bias' must be an object".into()),
+    }
+    let penalty = Penalty { bias,
         repeat: if back == 0.0 { 1.0 } else { number(b, if all { "repetition_penalty" } else { "repeat_penalty" }, 1.0, 0.1, 10.0)? as f32 },
         window: if back < 1.0 { 1 << 16 } else { (back as usize).min(1 << 16) },
         frequency: number(b, "frequency_penalty", 0.0, -2.0, 2.0)? as f32, presence: number(b, "presence_penalty", 0.0, -2.0, 2.0)? as f32,
@@ -1124,6 +1134,16 @@ mod tests {
     }
 
     /// The makers' values only fill in what the client leaves out.
+    #[test]
+    fn logit_bias_is_read_or_refused() {
+        use super::{sampling, Family, J};
+        let ask = |b: &str| sampling(&J::parse(b).unwrap(), Family::Qwen, true, Default::default()).map(|s| s.penalty.bias.all().to_vec());
+        for b in ["{}", r#"{"logit_bias": null}"#, r#"{"logit_bias": {}}"#] { assert_eq!(ask(b), Ok(vec![])); }
+        assert_eq!(ask(r#"{"logit_bias": {"14190": -4, "13824": 0.5}}"#), Ok(vec![(14190, -4.0), (13824, 0.5)]));
+        for b in ["[]", "3", r#"{"wait": -4}"#, r#"{"-1": -4}"#, r#"{"5000": 101}"#, r#"{"5000": "-4"}"#] { assert!(ask(&format!("{{\"logit_bias\": {b}}}")).is_err(), "{b}"); }
+        let many = |n: u32| format!("{{\"logit_bias\": {{{}}}}}", (0..n).map(|t| format!("\"{t}\": 1")).collect::<Vec<_>>().join(", "));
+        assert!(ask(&many(64)).is_ok() && ask(&many(65)).is_err());
+    }
     #[test]
     fn words_are_drawn_as_recommended() {
         use super::{sampling, Family, J};

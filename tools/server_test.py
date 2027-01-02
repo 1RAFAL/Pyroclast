@@ -290,6 +290,11 @@ before = kept()
 echo = {"messages": [u("Write the word echo 150 times, separated by spaces. Nothing else.")], "temperature": 0, "max_tokens": 200, "reasoning_effort": "none"}
 n = {k: text(post({**echo, **x})[1]).split().count("echo") for k, x in {"none": {}, "zero": {"frequency_penalty": 0, "repeat_penalty": 1}, "frequency": {"frequency_penalty": 1.5}, "presence": {"presence_penalty": 2}, "weak": little, "repeat": {"repeat_penalty": strong, **little}, "vllm": {"repetition_penalty": strong, **little}}.items()}
 check("penalties stop repetition, zero changes nothing", n["none"] == n["zero"] > 80 and n["weak"] > 80 and n["frequency"] < 60 and max(n["repeat"], n["vllm"]) < (0.7 * n["weak"] if arch == "gemma" else 60), str(n))
+# logit_bias: any ordinary token will do. Pushed up, it is all the model writes, whatever the question
+few = {"messages": [u("Say hello.")], "temperature": 0, "max_tokens": 8, "reasoning_effort": "none"}
+plain, zero, pushed, other = (text(post({**few, **x})[1]) for x in ({}, {"logit_bias": {"5000": 0}}, {"logit_bias": {"5000": 100}}, {"logit_bias": {"5000": 100}, "messages": [u("Count to ten.")]}))
+check("logit_bias pushes a token, zero changes nothing", plain == zero != pushed == other, repr((plain, zero, pushed, other))[:200])
+check("wrong logit_bias gets error 400", [post({**few, "logit_bias": x})[0] for x in ([], {"hello": 1}, {"5000": 101}, {"5000": "up"}, {str(5000 + i): 1 for i in range(65)})] == [400] * 5)
 # under penalties most guesses are wrong; the next chat must not suffer from that
 after = kept()
 check("guesses ahead come back after penalties", after > 0.6 * before, f"{before:.0%} of the words before, {after:.0%} after")
