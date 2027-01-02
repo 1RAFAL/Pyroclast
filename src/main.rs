@@ -54,6 +54,7 @@ const USAGE: &str = "Pyroclast - NemoChonk Nano 95B, Qwen4 35B-A3B, Muse Glimmer
                   [--lan on|off]                                     other devices in this PC's network may use it too (default off); the page can switch it while a model runs
                   [--progress SEC]                                   print the speed every SEC seconds while reading and writing (default 0: only at the end)
                   [--ui]                                             also serves the page in the browser, on the same address and port: http://ADDR:PORT
+                  [--router]                                         with --ui: no model at the start; every request names one, which is loaded when it is needed
                   [--api-key KEY]                                    only who knows this key may use the API and that page (also as PYROCLAST_API_KEY; default: nobody is asked)
                   [--lan-bind ADDR] [--lan-port N]                   LAN interface (or 0.0.0.0 for all) and port; default all, first server port
   pyroclast ui [--port 8090] [--browser off] [--models DIR]           a page in the browser: start and stop models, settings, chat (also without the word ui)
@@ -88,8 +89,8 @@ impl Args {
         let mut it = it.peekable();
         while let Some(a) = it.next() {
             match a.strip_prefix("--") {
-                // the one option that may stand alone
-                Some("ui") => { let v = it.next_if(|v| v == "on" || v == "off"); opt.insert("ui".into(), v.unwrap_or("on".into())); }
+                // the options that may stand alone
+                Some(k @ ("ui" | "router")) => { let v = it.next_if(|v| v == "on" || v == "off"); opt.insert(k.into(), v.unwrap_or("on".into())); }
                 Some(k) => { let v = it.next().ok_or_else(|| format!("--{k} needs a value"))?; opt.insert(k.to_string(), v); }
                 None => pos.push(a),
             }
@@ -874,6 +875,9 @@ fn ui_may_stand_alone() {
         let a = of(t);
         assert_eq!((a.str("ui"), a.str("port"), a.pos.len()), (ui, port, 1), "{t}");
     }
+    let a = of("serve --ui --router --port 1");
+    assert_eq!((a.str("ui"), a.str("router"), a.str("port")), (Some("on"), Some("on"), Some("1")));
+    assert!(serve(&of("serve --router")).unwrap_err().contains("--ui"));
     assert!(Args::parse(["serve".to_string(), "--port".into()].into_iter()).is_err());
 }
 
@@ -885,6 +889,7 @@ fn serve(a: &Args) -> Result<(), String> {
     let way = server::Way::new(a.str("lan-bind").unwrap_or("0.0.0.0"), a.str("lan-port").map(|_| a.num("lan-port", 0.0f64)).transpose()?, ports[0])?;
     let key = key::Key::of(a)?;
     if let Some(k) = key.as_ref().filter(|_| !server::behind()) { k.warn(); }
+    if a.str("router") == Some("on") && a.str("ui") != Some("on") { return Err("--router needs the page as well: serve --ui --router".into()); }
     if a.str("ui") == Some("on") { return ui::front(a, &ports, hosts, lan, way, key); }
     let s = server::Server::open(&ports, { model_dir(a)?; family_guess(a).0 }, served_name(a)?, hosts, tailscale_host(a.str("tailscale"))?, a.str("bind").unwrap_or("127.0.0.1"), lan, way, key, drawn(a)?)?;
     // Without the engine nothing can be answered: if one of its threads fails, the whole program ends and says why.
