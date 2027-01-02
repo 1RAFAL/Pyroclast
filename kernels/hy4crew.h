@@ -1,4 +1,5 @@
-// One launch for all that up to FRONT_MOST layers of Hy4.1 flash do for one token, or for up to four in a row: T of them, all but the first guessed.
+// One launch for all that up to FRONT_MOST layers of Hy4.1 flash do for up to four tokens: T of them, of one chat or of
+// several. A chat's tokens follow each other, all but the first guessed.
 //
 // A layer has some thirty small steps. As launches of their own each of them empties the card and fills it again, and together that takes
 // longer than the matrices themselves. Here the threads stay on the card: one workgroup of 1024 on every WGP, and between two steps that
@@ -10,8 +11,8 @@
 // Every wait ends by the card's clock, and then the streams become NaN, which ends the answer with an error: a card that waits for two seconds
 // makes Windows restart its driver.
 #pragma once
-#define LAYER_BYTES 2000
-#define ARGS_BYTES 280
+#define LAYER_BYTES 1992
+#define ARGS_BYTES 320
 
 constexpr int CREW = 1024, CREW_RING = 64, CREW_WORDS = 256, FRONT_MOST = 12, MOST_TOKENS = 4;
 // The words of a layer: how many meetings all have attended, whether to stop, two counts of rows, who has come, how many are the crew, the meetings of
@@ -48,7 +49,7 @@ struct FrontLayer {
     u32* cells;
     const u32* pools;
     const f32* mask;
-    const i32 *pool_pos, *table;
+    const i32* table;
     const f32 *was, *next;
     f32* bias;
     f32 *now_parts, *logits_parts, *lat_parts;                  // what comes in parts
@@ -61,14 +62,17 @@ struct FrontArgs {
     const FrontLayer* f;
     u32* meet;                                                  // for each of CREW_RING launches in turns the words above
     u64* clock;                                                 // the time of every meeting, or null
-    u8 *kv, *idx, *pool;                                        // where this layer's part of the chat begins
+    u8* chat[MOST_TOKENS];                                      // each token's chat: where its first block begins
     const f32* cpu; const volatile u32* flag;                   // the processor's part of the layer before
     u8 *mail, *hint;
+    const u32* chosen;                                          // see hy4guess.h
     u32 turn, todo, seq, before;                                // `todo`: 1 the end of the layer before, 2 attention, 4 the choice of experts and the shared one, 8 the experts
-    i32 pos, start[MOST_TOKENS], p[MOST_TOKENS][3], mrope;       // `pos`: of the first token; the others follow
-    i32 new_pool, new_pools, stride;                            // pools that have become complete: the first and how many; how far the scores of two tokens lie apart
-    u32 tail[MOST_TOKENS][4];
+    u32 kv, idx, pool;                                          // where this layer's latent keys, indexer rows and pooled keys lie in a chat's block
+    i32 mrope, new_pools, stride;                               // how many pools have become complete; how far the scores of two tokens lie apart
+    i32 at[MOST_TOKENS], p[MOST_TOKENS][3];                     // each token's number in its chat, and its place for the turns
+    i32 new_pool[MOST_TOKENS], new_row[MOST_TOKENS], new_p[MOST_TOKENS][3];     // those pools, a token of their chat, and their places
     f32 cpu_us, gpu_us, begin_us;
+    i32 pad;
     const u8 *arena, *ram;
     volatile u32* lost;                                         // see no_answer
 };
@@ -270,7 +274,7 @@ template <int T, int N, class F> DEV void rows_ahead(const FrontArgs& a, const R
                     for (int r = 0; r < 2; ++r) if (r == 0 || !one) {
                         const int at = t * p.rows + row + r;
                         const f32 z = v[t][r] * p.scale + (p.add && p.seg == 0 ? p.add[at] : 0.0f);
-                        if (p.kind & ROW_INDEX) idx_row(a.idx, a.pos + t)[(i64)p.y + row + r] = (f16)z;
+                        if (p.kind & ROW_INDEX) idx_row(a.chat[t] + a.idx, a.at[t])[(i64)p.y + row + r] = (f16)z;
                         else p.y[(i64)at * p.segs + p.seg] = z;
                     }
 #pragma unroll
@@ -416,19 +420,20 @@ template <class O> DEV void put_turned(O* y, f32 a0, f32 a1, Turn t, int mrope) 
 DEV void front_key(const FrontArgs& a, int t, f32* red) {
     const int l = here();
     const f32* raw = layer_of(a).kvraw + (i64)t * KEY_LEN * PARTS;
-    f16* out = kv_row(a.kv, a.pos + t);
+    f16* out = kv_row(a.chat[t] + a.kv, a.at[t]);
     const f32 v = l < KVR ? whole(raw, l) : 0.0f, r = rsqrt(crew_sum(red, v * v) * (1.0f / KVR) + NORM_EPS);
     if (l < KVR) out[l] = (f16)(v * r * layer_of(a).kv_norm[l]);
     if (l < 32) put_turned(out + KVR, whole(raw, KVR + l * 2), whole(raw, KVR + l * 2 + 1), front_turn(a, a.p[t]), a.mrope);
 }
-// The pooled key of four rows that have become complete, by one wave (d_indexer_pool, d_pool_norm, d_rope).
-DEV void front_pool(const FrontArgs& a, int p, f32* tail) {
-    const int lane = here() & 31;
+// The pooled key number `i` of those whose four rows have become complete, by one wave (d_indexer_pool, d_pool_norm, d_rope).
+DEV void front_pool(const FrontArgs& a, int i, f32* tail) {
+    const int lane = here() & 31, p = a.new_pool[i];
+    const u8* chat = a.chat[a.new_row[i]];
     const FrontLayer& f = layer_of(a);
     const f16* row[KPOOL];
     f32 v[4], ss = 0;
 #pragma unroll
-    for (int i = 0; i < KPOOL; ++i) row[i] = idx_row(a.idx, f.pools[p * KPOOL + i]);
+    for (int i = 0; i < KPOOL; ++i) row[i] = idx_row(chat + a.idx, f.pools[p * KPOOL + i]);
 #pragma unroll
     for (int q = 0; q < 4; ++q) {
         const int c = lane + q * 32;
@@ -442,17 +447,18 @@ DEV void front_pool(const FrontArgs& a, int p, f32* tail) {
     }
     ss = lane_sum<32>((v[0] * v[0] + v[1] * v[1]) + (v[2] * v[2] + v[3] * v[3]));
     const f32 r = rsqrt(ss * (1.0f / INDEXER_KEY) + NORM_EPS);
-    f32* y = (f32*)pool_key((const f32*)a.pool, p);
+    f32* y = (f32*)pool_key((const f32*)(chat + a.pool), p);
 #pragma unroll
     for (int q = 0; q < 4; ++q) v[q] = v[q] * r * f.pool_norm[lane + q * 32];
     y[lane] = v[0]; y[lane + 32] = v[1];
     tail[lane] = v[2]; tail[lane + 32] = v[3];
     __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup", "local");
-    put_turned(y + INDEXER_KEY - ROT, tail[lane * 2], tail[lane * 2 + 1], turn_at(f.turns, lane, a.mrope ? mrope_pos_sel(f.pool_pos, p, 0, 0, 0, lane) : f.pool_pos[(i64)p * 3]), a.mrope);
+    put_turned(y + INDEXER_KEY - ROT, tail[lane * 2], tail[lane * 2 + 1], front_turn(a, a.new_p[i]), a.mrope);
 }
 // How well the pools before token t fit, eight at a time (d_indexer_score).
 DEV void front_scores(const FrontArgs& a, int t, int me, int waves) {
-    const int lane = here() & 31, n = (a.pos + t) / KPOOL;
+    const int lane = here() & 31, n = a.at[t] / KPOOL;
+    const f32* keys = (const f32*)(a.chat[t] + a.pool);
     const FrontLayer& f = layer_of(a);
     f32x4 q[INDEXER_HEADS];
     f32 w[INDEXER_HEADS];
@@ -463,7 +469,7 @@ DEV void front_scores(const FrontArgs& a, int t, int me, int waves) {
         f32x4 k[8];
         f32 m[8];
 #pragma unroll
-        for (int j = 0; j < 8; ++j) { const int at = p + j * waves < n ? p + j * waves : p; k[j] = ((const f32x4*)pool_key((const f32*)a.pool, at))[lane]; m[j] = f.mask ? f.mask[at] : 0.0f; }
+        for (int j = 0; j < 8; ++j) { const int at = p + j * waves < n ? p + j * waves : p; k[j] = ((const f32x4*)pool_key(keys, at))[lane]; m[j] = f.mask ? f.mask[at] : 0.0f; }
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             f32 acc = m[j];
@@ -799,10 +805,10 @@ template <int T> DEV void front_heads(const FrontArgs& a, u32* room, int g, int 
     const FrontLayer& f = layer_of(a);
     const int l = here(), all = T * f.heads;
     // `at`: token times heads + head
-    const auto head_at = [&](auto& h, auto TEAM_, int at, int n, auto cell) {
+    const auto head_at = [&](auto& h, auto TEAM_, int at, int t, int n, auto cell) {
         const bool in = at < all;
         const int i = in ? at : 0, head = T == 1 ? i : i % f.heads;
-        mla_head<decltype(TEAM_)::n>(h, f.qcur + (i64)i * KEY_LEN, a.kv, in ? n : 0, f.sinks[head], f.vw + (i64)head * VAL_MLA * KVR, f.vs + (i64)head * (VAL_MLA * KVR / 16), 0, in ? f.lat + (i64)i * VAL_MLA : nullptr, nullptr, cell);
+        mla_head<decltype(TEAM_)::n>(h, f.qcur + (i64)i * KEY_LEN, a.chat[t] + a.kv, in ? n : 0, f.sinks[head], f.vw + (i64)head * VAL_MLA * KVR, f.vs + (i64)head * (VAL_MLA * KVR / 16), 0, in ? f.lat + (i64)i * VAL_MLA : nullptr, nullptr, cell);
     };
     const auto token = [&](int at) { return T == 1 || at >= all ? 0 : at / f.heads; };
     if (f.sparse) {
@@ -818,7 +824,7 @@ template <int T> DEV void front_heads(const FrontArgs& a, u32* room, int g, int 
                 barrier();
                 had = t;
             }
-            head_at(h, Team{}, at, TOP_K_CELLS, [&](int c) { return cells[c]; });
+            head_at(h, Team{}, at, token(at), TOP_K_CELLS, [&](int c) { return cells[c]; });
         }
     } else {
         struct Team { enum { n = CREW / 2 }; };
@@ -826,8 +832,8 @@ template <int T> DEV void front_heads(const FrontArgs& a, u32* room, int g, int 
         static_assert(sizeof(h) / 4 * 2 <= 14400);
 #pragma unroll 1
         for (int i = 0; i < (all + 2 * groups - 1) / (2 * groups); ++i) {
-            const int at = (g + i * groups) * 2 + l / Team::n, t = token(at), start = a.start[t];
-            head_at(h, Team{}, at, a.pos + t - start + 1, [&](int c) { return (u32)(start + c); });
+            const int at = (g + i * groups) * 2 + l / Team::n, t = token(at), last = a.at[t], start = last < SWA_WINDOW ? 0 : last + 1 - SWA_WINDOW;
+            head_at(h, Team{}, at, t, last - start + 1, [&](int c) { return (u32)(start + c); });
         }
     }
 }
@@ -881,7 +887,7 @@ template <int T> DEV bool front_layer(u64 args, u32* room, bool* on, int g, int 
                 if (!first && a.todo & 8 && g == groups - 1) for (int i = l; i < 2 * T * KX * TILES; i += CREW) f.tiles[i] = 0;
                 break;
             }
-            case FIRST: if (T == 1 && a.new_pools && me == waves - 1) front_pool(a, a.new_pool, red); matrices(f.first, 5); break;
+            case FIRST: if (T == 1 && a.new_pools && me == waves - 1) front_pool(a, 0, red); matrices(f.first, 5); break;
             case NORMS:
 #pragma unroll 1
                 for (int i = g; i < 3 * T; i += n) {
@@ -902,7 +908,7 @@ template <int T> DEV bool front_layer(u64 args, u32* room, bool* on, int g, int 
             case SECOND: matrices(f.second, 4); break;
             case QUERIES:
                 // with several tokens the last row of a pool may be one of theirs, which has only just been written
-                if (T > 1 && waves - 1 - me < a.new_pools) front_pool(a, a.new_pool + waves - 1 - me, red + (l >> 5) * 64);
+                if (T > 1 && waves - 1 - me < a.new_pools) front_pool(a, waves - 1 - me, red + (l >> 5) * 64);
                 front_queries<T>(a, me, waves);
                 break;
             case SCORES:
@@ -911,7 +917,7 @@ template <int T> DEV bool front_layer(u64 args, u32* room, bool* on, int g, int 
                 break;
             case PICK:
 #pragma unroll 1
-                for (int t = g; t < T; t += n) pick_pools<CREW>(*(PickLds*)room, f.scores + (i64)t * a.stride, f.pools, a.tail[t], (a.pos + t) / KPOOL, f.cells + (i64)t * TOP_K_CELLS);
+                for (int t = g; t < T; t += n) pick_pools<CREW>(*(PickLds*)room, f.scores + (i64)t * a.stride, f.pools, [&](int i) { const int last = a.at[t], c = last / KPOOL * KPOOL + i; return (u32)(c < last ? c : last); }, a.at[t] / KPOOL, f.cells + (i64)t * TOP_K_CELLS);
                 break;
             case HEADS: front_heads<T>(a, room, g, n); break;
             case GATE:

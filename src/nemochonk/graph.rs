@@ -1750,7 +1750,7 @@ impl Engine {
     /// Where a pass leaves what the draft head wants to see of the model.
     fn for_draft(&self) -> Ptr { self.sc.xa }
     /// Whether one pass can serve several chats, see `Rows` in engine.rs.
-    fn shares(&self) -> bool { self.opt.kv == Kv::F16 } // the kernels for several chats read f16
+    fn shares(&self) -> usize { if self.opt.kv == Kv::F16 { self.widest() } else { 0 } } // the kernels for several chats read f16
     /// The 40 blocks for `n` tokens; their final hidden states land in sc.xa. With `rows` they belong to several chats, and `pos` means nothing.
     fn graph(&self, ids: Ptr, pos: usize, n: usize, rows: Option<&Rows>) {
         let m = self.m.clone();

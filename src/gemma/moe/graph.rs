@@ -151,7 +151,7 @@ impl Engine {
     fn inside(&self, _: usize) -> Option<(usize, Ptr)> { None }
     fn tokens_after(&self, t: usize) -> usize { t }
     fn for_draft(&self) -> Ptr { self.sc.xa }
-    fn shares(&self) -> bool { true }
+    fn shares(&self) -> usize { self.widest() }
     fn forget(&mut self) {}
     fn draft_catch_up(&mut self, _: u32) {}
     /// Guesses the tokens after `input` and keeps as many as are likely enough to be right together, see gemma/draft.rs.

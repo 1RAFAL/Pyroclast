@@ -2150,7 +2150,7 @@ impl Engine {
     /// Where a pass leaves what the draft head wants to see of the model: the four streams after the last block.
     fn for_draft(&self) -> Ptr { self.sc.st }
     /// Whether one pass can serve several chats, see `Rows` in engine.rs. With a rounded chat memory they take turns.
-    fn shares(&self) -> bool { self.sk.is_none() && self.opt.kv == Kv::F16 }
+    fn shares(&self) -> usize { if self.sk.is_none() && self.opt.kv == Kv::F16 { self.widest() } else { 0 } }
     /// Where the rows of every chat begin, and how many there are, with their first position.
     fn each(r: &Rows) -> impl Iterator<Item = (usize, usize, usize)> + '_ { (0..r.chats()).map(|c| (r.first[c], r.first[c + 1] - r.first[c], r.pos[r.first[c]])) }
     /// An attention for the rows of several chats, up to its result in sc.o.

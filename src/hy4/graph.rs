@@ -56,7 +56,7 @@ const RING: usize = VT + 1;
 const FEW_STATES: usize = RING;
 const ROOMY: usize = 0;
 const ONE_STATE: bool = true;
-const SHOWN: usize = 0;
+const SHOWN: usize = H * 4;
 const STATE: usize = 8;
 const XT: (usize, u32) = (128, 192);
 const XG: (u32, u32) = ((XM / 32) as u32, (LATENT / 64) as u32);
@@ -86,7 +86,7 @@ kernels! {
     d_q8_glu p_q8_glu p_q8_glu_up_wmma p_q8_glu_wmma d_routed_up d_routed_down d_f32_rows p_f32_rows p_f32_rows_wmma d_gate_mul
     d_absorb_q p_absorb_q p_absorb_q_wmma d_mla_kv d_attn_swa d_attn_swa_ref p_attn_swa p_attn_swa_wide d_attn_sparse p_attn_sparse p_attn_sparse_wide p_attn_v_wmma
     d_indexer_store p_indexer_store d_indexer_pool d_pool_norm d_indexer_weights p_indexer_weights d_indexer_score p_indexer_score d_indexer_topk
-    d_put3 d_put4 d_embed p_embed d_engram_norm d_engram_kv d_engram_delta d_head_bf16 p_head_bf16 p_kv_store
+    d_put4 d_embed p_embed d_engram_norm d_engram_kv d_engram_delta d_head_bf16 p_head_bf16 p_kv_store
     d_route_shared d_route_share d_look d_experts_shared1 d_experts_shared2 d_merge_shared
     p_route_shared p_groups_s1 p_groups_s2 p_groups_s1_wmma p_groups_s1_any_wmma p_groups_s2_wmma p_groups_s2_any_wmma p_merge_shared
     d_embed_any p_any p_any_glu d_head_any p_head_any
@@ -143,7 +143,7 @@ impl Scratch {
             let turns_sparse = get(ROPE_TURNS * 8);
             let turns_swa = get(ROPE_TURNS * 8);
             let pool_cells = g(get, max_pool * 4);
-            let pool_pos = g(get, max_pool * 3);
+            let pool_pos = g(get, POOL_POS * 3);
             let pool_mask = g(get, max_pool);
             let pool_raw = g(get, POOL_POS * INDEXER_KEY);
             let swa_work = g(get, HEADS_SWA * SWA_RING);
@@ -215,8 +215,7 @@ impl Scratch {
             strm.copy_h2d(turns_swa, tw.as_ptr() as _, tw.len() * 8);
             let cells: Vec<u32> = (0..max_pool).flat_map(|p| { let b = (p * KPOOL) as u32; [b, b + 1, b + 2, b + 3] }).collect();
             strm.copy_h2d(pool_cells, cells.as_ptr() as _, cells.len() * 4);
-            let pos3 = vec![0i32; max_pool * 3];
-            strm.copy_h2d(pool_pos, pos3.as_ptr() as _, pos3.len() * 4);
+            strm.zero(pool_pos, POOL_POS * 3 * 4);
             strm.zero(pool_mask, max_pool);
             strm.sync();
         }
@@ -275,15 +274,16 @@ impl Drop for Near {
     }
 }
 
-/// Per-chat Hy4 position state. The context caches themselves are position-indexed in Scratch.
+/// How many of a chat's pooled keys are made: of each sparse layer, and of the guesser that some files have.
 #[derive(Default)]
-struct Own { tpos: RefCell<Vec<i32>>, next_pos: Cell<i32>, pool_filled: RefCell<[usize; SPARSE_LAYERS]>, n_pool_filled: Cell<usize> }
+struct Own { pool_filled: RefCell<[usize; SPARSE_LAYERS]>, n_pool_filled: Cell<usize> }
 impl Own { fn new(_: &mut Vram) -> Own { Own::default() } }
 impl Engine {
-    fn swap_own(&mut self, own: &mut Own) { own.pool_filled.borrow_mut().fill(0); own.n_pool_filled.set(0); }
+    fn swap_own(&mut self, _: &mut Own) {}
     fn clear_pools(&self) { self.chats[self.cur].own.pool_filled.borrow_mut().fill(0); self.chats[self.cur].own.n_pool_filled.set(0); }
     fn past(&self, _: &Own) -> Ptr { 0 }
-    fn shares(&self) -> bool { false }
+    /// Only the merged launches take tokens of several chats.
+    fn shares(&self) -> usize { if self.front_ready() { MOST_TOKENS } else { 0 } }
     fn step_by_step(&self) -> bool { true }
     fn for_draft(&self) -> Ptr { self.sc.xa }
     /// These tokens probably follow: their rows are fetched already.
@@ -751,8 +751,14 @@ impl Engine {
         self.fit_kv(1);
         self.reset();
     }
-    fn forget(&mut self) { let own = &self.chats[self.cur].own; own.tpos.borrow_mut().clear(); own.next_pos.set(0); self.near.next.clear(); self.clear_pools(); }
+    fn forget(&mut self) { self.near.next.clear(); self.clear_pools(); }
     fn now(&mut self, ids: &[u32]) { self.near.now.borrow_mut().clear(); self.now_too(ids); }
+    /// The places of the pairs `at` and on for that guesser.
+    fn pair_places(&self, at: usize, n: usize) -> Ptr {
+        let places: Vec<[i32; 3]> = (at..at + n).map(|i| self.turn_place(i)).collect();
+        self.main.copy_h2d(self.sc.chunk_pos, places.as_ptr() as _, n * 12);
+        self.sc.chunk_pos
+    }
     fn draft_catch_up(&mut self, input: u32) {
         let m = self.m.clone();
         let Some(draft::Drafter::Nextn(nx)) = m.draft.as_ref() else { return; };
@@ -760,8 +766,7 @@ impl Engine {
         let c = self.new_pairs(input);
         let ids = self.pair_ids();
         let at = self.pairs;
-        let pos = self.sc.chunk_pos;
-        self.nextn_cache_pairs(nx, ids, self.last_h, pos, c, at);
+        self.nextn_cache_pairs(nx, ids, self.last_h, self.pair_places(at, c), c, at);
         self.pairs += c;
     }
     fn draft(&mut self, input: u32, most: usize, (sp, us): (&Sampling, [f32; ROWS])) -> (Ptr, Vec<(u32, f32)>) {
@@ -794,14 +799,16 @@ impl Engine {
         if merged { q = GUESS; }
         if q == 0 || self.last_n == 0 || self.last_n > VT || pos + q > self.sc.ctx { return (p(self.h_ids) + 32, vec![]); }
         let (sc, k, s) = (self.sc, self.k, self.main);
+        // what the model chose for the token before is still there only right after that token's pass
+        let Some(row) = self.last_h.checked_sub(sc.xa).map(|d| d as usize / SHOWN).filter(|&r| r < VT) else { return (p(self.h_ids) + 32, vec![]) };
         self.hush();
-        let source_row = self.last_n - 1;
+        let (source_row, place) = (row + self.last_n - 1, self.turn_place(pos)[0]);
         let target_cache: Vec<Ptr> = d.target_kv.iter().map(|&il| self.kv_base(il)).collect();
         let target_hist: Vec<Ptr> = d.target_index.iter().map(|&il| {
             let slot = sparse_index(il).expect("DFly target index layer is sparse");
             sc.snap + ((slot * VT + source_row) * TOP_K * 4) as Ptr
         }).collect();
-        let target_hidden = self.last_h + (source_row * H * 4) as Ptr;
+        let target_hidden = sc.xa + (source_row * SHOWN) as Ptr;
         let turns = sc.turns_sparse;
         let proj = |mat: &model::Mat, x: Ptr, y: Ptr, width: usize, rows: usize, t: usize| {
             if mat.fmt == 0 {
@@ -829,7 +836,7 @@ impl Engine {
             s.launch(k.d_rms_norm, (rows as u32, 1), 256, &RmsArgs { x, w, y, n: n as i32, rows: rows as i32, eps: NORM_EPS as f32 });
         };
         let mut phost = Vec::with_capacity(q * 3);
-        for t in 0..q { let v = (pos + t) as i32; phost.extend_from_slice(&[v, v, v]); }
+        for t in 0..q { let v = place + t as i32; phost.extend_from_slice(&[v, v, v]); }
         s.copy_h2d(sc.chunk_pos, phost.as_ptr() as _, q * 12);
         let mut idhost = vec![d.mask; q];
         idhost[0] = input;
@@ -839,7 +846,7 @@ impl Engine {
         norm(target_hidden, d.fusion_hnorm, sc.dl_fusion + (H * 4) as Ptr, H, 1);
         proj(&d.fusion_eh, sc.dl_fusion, sc.dl_fused, 2 * H, H, 1);
         s.launch(k.d_dfly_fuse, (1, 1), 256, &DFlyFuseArgs { h: sc.dl_h, fused: sc.dl_fused, gate: d.fusion_gate, gate1: d.fusion_gate1, gate2: d.fusion_gate2, q: q as i32 });
-        if merged { self.guess_go(pos, &target_hist, &target_cache); }
+        if merged { self.guess_go(pos, place, &target_hist, &target_cache); }
         for (i, ly) in d.layers.iter().enumerate().take(if merged { 0 } else { d.layers.len() }) {
             norm(sc.dl_h, ly.norm, sc.dl_xn, H, q);
             proj(&ly.q_a, sc.dl_xn, sc.dl_qr_raw, H, QR, q);
@@ -910,8 +917,8 @@ impl Engine {
         out.truncate(good);
         (p(self.h_ids) + 32, out)
     }
-    fn restored(&self) { self.clear_pools(); self.sync_pos(); }
-    fn turned(&mut self) { self.clear_pools(); self.sync_pos(); }
+    fn restored(&self) { self.clear_pools(); }
+    fn turned(&mut self) { self.clear_pools(); }
     fn share_test(&self) -> Result<String, String> { super::test::verify_share() }
     pub fn verify_indexer(&self) -> Result<String, String> { super::test::verify_indexer() }
 }
@@ -1030,96 +1037,49 @@ impl Drop for LookNear { fn drop(&mut self) { hip::host_free(self.ring); } }
 pub fn chunk(tokens: usize) -> *mut u8 { hip::host_alloc(tokens * NEAR_BYTES, true) }
 pub fn chunk_free(p: *mut u8) { hip::host_free(p); }
 
+/// The place of token number `at` for the turns, in a chat with these pictures: one's tokens share places, and what follows goes on behind them.
+fn place_in(pictures: &[(usize, Arc<Picture>)], at: usize) -> [i32; 3] {
+    let saved: usize = pictures.iter().filter(|(from, p)| from + p.tokens() <= at).map(|(_, p)| p.tokens() - picture_advance(p.gw, p.gh) as usize).sum();
+    match pictures.iter().find(|(from, p)| (*from..from + p.tokens()).contains(&at)) {
+        Some((from, p)) => picture_position((from - saved) as i32, p.gw, p.gh, at - from),
+        None => [(at - saved) as i32; 3],
+    }
+}
+/// Where the latent keys of a layer begin in a chat's first block; layer BLOCKS is the guesser that some files have.
+const fn kv_at(layer: usize) -> usize { layer * KV_POS * KV_BYTES }
+/// The same for the indexer's rows of sparse layer number `i`, and for its pooled keys; number SPARSE_LAYERS is the guesser.
+const fn idx_at(i: usize) -> usize { kv_at(BLOCKS + 1) + i * KV_POS * IDX_BYTES }
+const fn pool_at(i: usize) -> usize { idx_at(SPARSE_LAYERS + 1) + i * POOL_POS * POOL_BYTES }
+
 impl Engine {
-    fn sync_pos(&self) {
-        let own = &self.chats[self.cur].own;
-        let len = self.tokens.len();
-        let mut tpos = own.tpos.borrow_mut();
-        if tpos.len() > len { tpos.truncate(len); }
-        if tpos.len() != len { let (v, next) = self.build_positions(&self.tokens); *tpos = v.into_iter().map(|p| p[0]).collect(); own.next_pos.set(next); }
-        else if len == 0 { own.next_pos.set(0); }
-        else {
-            let last = len - 1;
-            let next = if let Some((p, loc)) = self.picture_at(last) {
-                if loc + 1 == p.tokens() { tpos[last] + picture_advance(p.gw, p.gh) } else { tpos[last] }
-            } else { tpos[last] + 1 };
-            own.next_pos.set(next);
-        }
-    }
-    fn build_positions(&self, toks: &[u32]) -> (Vec<[i32; 3]>, i32) {
-        let mut out = Vec::with_capacity(toks.len());
-        let mut next = 0i32;
-        for (abs, &t) in toks.iter().enumerate() {
-            if let Some((p, loc)) = self.picture_at(abs) {
-                out.push(picture_position(next, p.gw, p.gh, loc));
-                if loc + 1 == p.tokens() { next += picture_advance(p.gw, p.gh); }
-            } else {
-                if t >> 31 == 1 { panic!("Hy4 picture token at {abs} has no picture span"); }
-                out.push([next, next, next]); next += 1;
-            }
-        }
-        (out, next)
-    }
-    fn picture_at(&self, idx: usize) -> Option<(&crate::picture::Picture, usize)> {
-        self.pictures.iter().find_map(|(at, p)| (idx >= *at && idx < *at + p.tokens()).then_some((p.as_ref(), idx - *at)))
-    }
-    fn positions_for(&self, toks: &[u32], pos0: usize) -> (Vec<[i32; 3]>, i32) {
-        self.sync_pos();
-        let own = &self.chats[self.cur].own;
-        let mut next = own.next_pos.get();
-        let mut out = Vec::with_capacity(toks.len());
-        for (i, &t) in toks.iter().enumerate() {
-            let abs = pos0 + i;
-            if let Some((p, loc)) = self.picture_at(abs) {
-                out.push(picture_position(next, p.gw, p.gh, loc));
-                if loc + 1 == p.tokens() { next += picture_advance(p.gw, p.gh); }
-            } else {
-                if t >> 31 == 1 { panic!("Hy4 picture token at {abs} has no picture span"); }
-                out.push([next, next, next]); next += 1;
-            }
-        }
-        (out, next)
-    }
-    fn update_pool_pos(&self, pos_info: &[[i32; 3]], pos0: usize) {
-        let first = pos0.next_multiple_of(KPOOL);
-        let new: Vec<[i32; 3]> = pos_info.iter().skip(first - pos0).step_by(KPOOL).copied().collect();
-        let to = self.sc.pool_pos + (first / KPOOL * 12) as Ptr;
-        if pos_info.len() > VT { self.main.copy_h2d(to, new.as_ptr() as _, new.len() * 12); return; }
-        #[repr(C)] #[derive(Clone, Copy)] struct Put3 { y: Ptr, v: [i32; 3] }
-        for (i, &v) in new.iter().enumerate() { self.main.launch(self.k.d_put3, (1, 1), 1, &Put3 { y: to + (i * 12) as Ptr, v }); }
-    }
-    /// Where the latent keys of a layer begin in the chat's first block; layer BLOCKS is the guesser that some files have.
-    fn kv_base(&self, layer: usize) -> Ptr { self.kv_end - KV_BLOCK as Ptr + (layer * KV_POS * KV_BYTES) as Ptr }
-    /// The same for the indexer's rows of sparse layer number `i`, and for its pooled keys; number SPARSE_LAYERS is the guesser.
-    fn idx_base(&self, i: usize) -> Ptr { self.kv_base(BLOCKS + 1) + (i * KV_POS * IDX_BYTES) as Ptr }
-    fn pool_base(&self, i: usize) -> Ptr { self.idx_base(SPARSE_LAYERS + 1) + (i * POOL_POS * POOL_BYTES) as Ptr }
-    /// Makes the pooled keys `from` to `to` - 1 of sparse layer number `i`, a block at a time.
-    /// Which pools of sparse layer `i` a pass of `n` tokens from `pos` on has to make: from one to before another. A pool with a row of its own, or with
+    /// The present chat's `place_in`.
+    fn turn_place(&self, at: usize) -> [i32; 3] { place_in(&self.pictures, at) }
+    fn first_block(&self) -> Ptr { self.kv_end - KV_BLOCK as Ptr }
+    fn kv_base(&self, layer: usize) -> Ptr { self.first_block() + kv_at(layer) as Ptr }
+    fn idx_base(&self, i: usize) -> Ptr { self.first_block() + idx_at(i) as Ptr }
+    fn pool_base(&self, i: usize) -> Ptr { self.first_block() + pool_at(i) as Ptr }
+    /// Which pools of sparse layer `i` a pass of `n` tokens of a chat from `pos` on has to make: from one to before another. A pool with a row of its own, or with
     /// one of a pass before whose guess was wrong, is made anew.
-    fn new_pools(&self, i: usize, pos: usize, n: usize) -> (usize, usize) {
+    fn new_pools(&self, chat: usize, i: usize, pos: usize, n: usize) -> (usize, usize) {
         let all = (pos + n - 1) / KPOOL;
-        let had = std::mem::replace(&mut self.chats[self.cur].own.pool_filled.borrow_mut()[i], all);
+        let had = std::mem::replace(&mut self.chats[chat].own.pool_filled.borrow_mut()[i], all);
         (had.min(pos / KPOOL), all)
     }
-    fn fill_pools(&self, i: usize, ix: &model::Indexer, from: usize, to: usize, mrope: i32) {
+    /// Makes the pooled keys `from` to `to` - 1 of sparse layer number `i`, a block at a time, for the chat whose first block is at `base`.
+    fn fill_pools(&self, base: Ptr, pictures: &[(usize, Arc<Picture>)], i: usize, ix: &model::Indexer, from: usize, to: usize, mrope: i32) {
         let (k, s, sc) = (self.k, self.main, &self.sc);
         let mut at = from;
         while at < to {
             let n = (POOL_POS - at % POOL_POS).min(to - at);
-            let keys = row_at(self.pool_base(i), at, POOL_POS, POOL_BYTES);
-            s.launch(k.d_indexer_pool, ((n as u32).div_ceil(8), 1), 256, &IdxPoolArgs { cache: self.idx_base(i), cells: sc.pool_cells + (at * KPOOL * 4) as Ptr, ape: ix.comp_ape, out: sc.pool_raw, n: n as i32 });
+            let keys = row_at(base + pool_at(i) as Ptr, at, POOL_POS, POOL_BYTES);
+            let places: Vec<[i32; 3]> = (at..at + n).map(|p| place_in(pictures, p * KPOOL)).collect();
+            s.copy_h2d(sc.pool_pos, places.as_ptr() as _, n * 12);
+            s.launch(k.d_indexer_pool, ((n as u32).div_ceil(8), 1), 256, &IdxPoolArgs { cache: base + idx_at(i) as Ptr, cells: sc.pool_cells + (at * KPOOL * 4) as Ptr, ape: ix.comp_ape, out: sc.pool_raw, n: n as i32 });
             s.launch(k.d_pool_norm, ((n as u32).div_ceil(8), 1), 256, &PoolNormArgs { x: sc.pool_raw, w: ix.comp_norm, y: keys, n: n as i32 });
-            s.launch(k.d_rope, (n as u32, 1), 32, &RopeArgs { x: keys, turns: sc.turns_sparse, pos: sc.pool_pos + (at * 3 * 4) as Ptr, p0: 0, p1: 0, p2: 0, n: n as i32, stride: INDEXER_KEY as i32, off: (INDEXER_KEY - ROT) as i32, mrope });
+            s.launch(k.d_rope, (n as u32, 1), 32, &RopeArgs { x: keys, turns: sc.turns_sparse, pos: sc.pool_pos, p0: 0, p1: 0, p2: 0, n: n as i32, stride: INDEXER_KEY as i32, off: (INDEXER_KEY - ROT) as i32, mrope });
             at += n;
         }
     }
-    fn append_positions(&self, posv: &[[i32; 3]], next: i32) {
-        let own = &self.chats[self.cur].own;
-        let mut tpos = own.tpos.borrow_mut();
-        for p in posv { tpos.push(p[0]); }
-        own.next_pos.set(next);
-    }
-
     fn gemv(&self, m: &OutHead, x: Ptr, y: Ptr, t: usize) {
         if m.fmt == 0 {
             if t == 1 {
@@ -1231,15 +1191,11 @@ impl Engine {
         s.launch(k.d_indexer_store, ((2 * INDEXER_KEY / 8) as u32, 1), 256, &IdxStoreArgs { ik: sc.dl_qr, vw: ix.comp_value.w, vs: ix.comp_value.s, gw: ix.comp_gate.w, gs: ix.comp_gate.s, vf: ix.comp_value_f32, gf: ix.comp_gate_f32, out: row_at(self.idx_base(SPARSE_LAYERS), pos, KV_POS, IDX_BYTES) });
         let iw_scale = 1.0f32 / ((INDEXER_KEY * INDEXER_HEADS) as f32).sqrt();
         s.launch(k.d_indexer_weights, (1, 1), 256, &IdxWArgs { w: ix.proj, x: sc.dl_xn, out: sc.idx_w, scale: iw_scale });
-        if pos % KPOOL == 0 {
-            let group = pos / KPOOL;
-            s.copy_h2d(sc.pool_pos + (group * 3 * 4) as Ptr, p3.as_ptr() as _, 12);
-        }
         let max_pool = sc.ctx.div_ceil(KPOOL).max(1) + 1;
         let max_sel = pos / KPOOL;
         let own = &self.chats[self.cur].own;
         let filled = own.n_pool_filled.get().min(max_sel);
-        self.fill_pools(SPARSE_LAYERS, ix, filled, max_sel, mrope);
+        self.fill_pools(self.first_block(), &self.pictures, SPARSE_LAYERS, ix, filled, max_sel, mrope);
         own.n_pool_filled.set(max_sel);
         if max_sel > 0 {
             let g = max_sel as u32;
@@ -1305,9 +1261,8 @@ impl Engine {
         if last_pos + q >= self.sc.ctx { return (p(self.h_ids) + 32, vec![]); }
         let m = self.m.clone();
         let ids = self.pair_ids();
-        if c > 1 { self.nextn_cache_pairs(nx, ids, self.last_h, self.sc.chunk_pos, c - 1, self.pairs); }
-        self.sync_pos();
-        let rope0 = *self.chats[self.cur].own.tpos.borrow().last().unwrap_or(&(last_pos as i32));
+        if c > 1 { self.nextn_cache_pairs(nx, ids, self.last_h, self.pair_places(self.pairs, c - 1), c - 1, self.pairs); }
+        let rope0 = self.turn_place(last_pos)[0];
         let (sc, k, s) = (self.sc, self.k, self.main);
         self.hush();
         s.launch(k.d_token, (1, 1), 1, &TokenA { token: sc.dl_prev_tok, v: input });
@@ -1346,24 +1301,27 @@ impl Engine {
 
     /// Runs all 42 blocks for `toks` starting at token position `pos0`.
     /// `decode`: routed experts go through the shared mailbox service; otherwise through `self.experts()`.
-    fn eval_batch(&mut self, toks: &[u32], pos0: usize, decode: bool) {
+    /// The tokens `toks` of the present chat from `pos0` on, a part of a prompt or a token and what was guessed to follow; or those of several chats,
+    /// as `rows` says, each at a position of its own.
+    fn eval_batch(&mut self, toks: &[u32], pos0: usize, decode: bool, rows: Option<&Rows>) {
         let n = toks.len();
         assert!(n >= 1 && n <= 16384, "Hy4 batch holds 1 to 16384 tokens");
-        self.sync_pos();
-        let own = &self.chats[self.cur].own;
-        let (posv, new_pos) = self.positions_for(toks, pos0);
+        let model = self.m.clone();
+        let posv: Vec<[i32; 3]> = match rows {
+            None => (pos0..pos0 + n).map(|i| self.turn_place(i)).collect(),
+            Some(r) => r.spots().map(|(chat, row)| place_in(&self.chats[chat].pictures, r.pos[row])).collect(),
+        };
         // The window counts words, and those of a picture one by one, although they share a position: as Tencent's code for vLLM and SGLang does.
         let starts: Vec<i32> = (pos0..pos0 + n).map(|i| (i + 1).saturating_sub(model::SWA) as i32).collect();
-        self.update_pool_pos(&posv, pos0);
-        let model = self.m.clone();
         let front = (decode && n <= MOST_TOKENS && self.front_ready()).then(|| {
-            let mut t = Front { n, pos: pos0, mrope: (model.rope_sections || !self.pictures.is_empty()) as i32, ..Front::default() };
-            for i in 0..n {
-                let b0 = (pos0 + i) / KPOOL * KPOOL;
-                (t.start[i], t.place[i], t.tail[i]) = (starts[i], posv[i], [b0, b0 + 1, b0 + 2, b0 + 3].map(|c| c.min(pos0 + i) as u32));
+            let mut t = Front { n, mrope: (model.rope_sections || posv.iter().any(|p| p[0] != p[1] || p[0] != p[2])) as i32, ..Front::default() };
+            match rows {
+                None => for i in 0..n { t.spots[i] = Spot { chat: self.cur, base: self.first_block(), at: pos0 + i, place: posv[i] }; },
+                Some(r) => for (chat, i) in r.spots() { t.spots[i] = Spot { chat, base: r.kv[i] - KV_BLOCK as Ptr, at: r.pos[i], place: posv[i] }; },
             }
             t
         });
+        assert!(rows.is_none() || front.is_some(), "only a merged launch takes several chats");
         let sc = self.sc;
         let (s, k) = (self.main, self.k);
         let proj = |m: &model::Mat, x: Ptr, y: Ptr, bias: Ptr, width: usize, rows: usize, t: usize| {
@@ -1392,7 +1350,7 @@ impl Engine {
                 s.launch(k.p_any_glu, (rows.div_ceil(8) as u32, 1), 256, &PAnyGluArgs { gw: g.w, uw: u.w, x, mid, gfmt: g.fmt, ufmt: u.fmt, k: width as i32, rows: rows as i32, t: t as i32 });
             }
         };
-        let mrope = (model.rope_sections || !self.pictures.is_empty()) as i32;
+        let mrope = front.as_ref().map_or((model.rope_sections || !self.pictures.is_empty()) as i32, |t| t.mrope);
         let pos_host: Vec<i32> = posv.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
         let start_host: Vec<i32> = starts.clone();
         let mut tails = Vec::with_capacity(n * 4);
@@ -1401,8 +1359,17 @@ impl Engine {
             let abs = pos0 + i;
             let b0 = (abs / KPOOL * KPOOL) as u32;
             tails.extend_from_slice(&[b0, (b0 + 1).min(abs as u32), (b0 + 2).min(abs as u32), (b0 + 3).min(abs as u32)]);
-            let prev = |q: usize| if q >= pos0 { toks[q - pos0] } else { self.tokens[q] };
-            nears.push([Some(toks[i]), abs.checked_sub(1).map(prev), abs.checked_sub(2).map(prev)]);
+            if rows.is_none() {
+                let prev = |q: usize| if q >= pos0 { toks[q - pos0] } else { self.tokens[q] };
+                nears.push([Some(toks[i]), abs.checked_sub(1).map(prev), abs.checked_sub(2).map(prev)]);
+            }
+        }
+        if let Some(r) = rows {
+            for (chat, i) in r.spots() {
+                let (own, at) = (&self.chats[chat].tokens, r.pos[i]);
+                let prev = |q: usize| if q >= own.len() { toks[i - (at - q)] } else { own[q] };
+                nears.push([Some(toks[i]), at.checked_sub(1).map(prev), at.checked_sub(2).map(prev)]);
+            }
         }
         let row_bytes = model.rows.row();
         let near_bytes = row_bytes * ROWS_PER_TOKEN;
@@ -1439,7 +1406,7 @@ impl Engine {
                 Some((nx.to_vec(), ids, valids))
             }
         };
-        for (at, pic) in &self.pictures {
+        for (at, pic) in self.pictures.iter().filter(|_| !decode) {
             let (from, to) = (pos0.max(*at), (pos0 + n).min(*at + pic.tokens()));
             if from >= to { continue; }
             let seen = pic.seen().expect("picture read before the prompt");
@@ -1459,7 +1426,7 @@ impl Engine {
             let blk = &model.blocks[b];
             let sparse = model::is_sparse(b);
             let mut todo = ATTENTION | if matches!(blk.ffn, Ffn::Moe(_)) { ROUTING | if model::Model::is_any_kind(model.kinds[b - 1]) { EXPERTS_TOO } else { 0 } } else { 0 } | if b > model::MOE_START { END } else { 0 };
-            if let (Some(t), true) = (&front, blk.engram.is_some() && todo & END != 0) { self.front(b, END, t, (0, 0)); self.front_go(n); todo &= !END; }
+            if let (Some(t), true) = (&front, blk.engram.is_some() && todo & END != 0) { self.front(b, END, t, &Pools::default()); self.front_go(n); todo &= !END; }
             let heads = model::head_count(b);
             let turns = if sparse { sc.turns_sparse } else { sc.turns_swa };
             if b == model::ENGRAM_LAYERS[0] {
@@ -1478,19 +1445,28 @@ impl Engine {
             let att = &blk.attn;
             let vdim = heads * VAL_MLA;
             if let Some(t) = &front {
-                let mut pools = (0, 0);
+                let mut pools = Pools::default();
                 if let (true, Some(ix)) = (sparse, att.indexer.as_ref()) {
                     let i = sparse_index(b).unwrap();
-                    let (from, to) = self.new_pools(i, pos0, n);
-                    pools = (from, to - from);
-                    if pools.1 > if n == 1 { 1 } else { 2 } {
-                        let whole = pos0 / KPOOL; // the rows of these are all there already
-                        self.front_go(n);
-                        self.fill_pools(i, ix, from, whole, mrope);
-                        pools = (whole, to - whole);
+                    let mut row = 0;
+                    while row < n {
+                        let (spot, first) = (t.spots[row], row);
+                        while row < n && t.spots[row].chat == spot.chat { row += 1; }
+                        let (mut from, to) = self.new_pools(spot.chat, i, spot.at, row - first);
+                        let pictures = if rows.is_some() { &self.chats[spot.chat].pictures } else { &self.pictures };
+                        if pools.n + to - from > n {
+                            let whole = spot.at / KPOOL; // the rows of these are all there already
+                            self.front_go(n);
+                            self.fill_pools(spot.base, pictures, i, ix, from, whole, mrope);
+                            from = whole;
+                        }
+                        for p in from..to {
+                            (pools.pool[pools.n], pools.row[pools.n], pools.place[pools.n]) = (p as i32, first as i32, place_in(pictures, p * KPOOL));
+                            pools.n += 1;
+                        }
                     }
                 }
-                self.front(b, todo, t, pools);
+                self.front(b, todo, t, &pools);
                 if todo & ROUTING == 0 { self.front_go(n); }
             }
             // The attention half runs in slices of ASLICE tokens; the buffers of that half are sized for one slice.
@@ -1583,8 +1559,8 @@ impl Engine {
                     let max_sel = (spos + sn - 1) / KPOOL;
                     let cells = if decode { sc.snap + (sidx * VT * TOP_K * 4) as Ptr } else { sc.selected }; // a guesser needs them after the pass
                     let max_pool = sc.ctx.div_ceil(KPOOL).max(1) + 1;
-                    let (old, _) = self.new_pools(sidx, spos, sn);
-                    self.fill_pools(sidx, ix, old, max_sel, mrope);
+                    let (old, _) = self.new_pools(self.cur, sidx, spos, sn);
+                    self.fill_pools(self.first_block(), &self.pictures, sidx, ix, old, max_sel, mrope);
                     if max_sel > 0 {
                         s.launch(k.p_indexer_score, ((max_sel as u32).div_ceil(256), sn as u32), 256, &IdxScoreArgs { q: sc.idx_q, keys: self.pool_base(sidx), w: sc.idx_w, mask: sc.pool_mask, out: sc.scores, n: max_sel as i32, pos0: spos as i32, t: sn as i32, stride: max_pool as i32 });
                     }
@@ -1687,13 +1663,12 @@ impl Engine {
             self.stamp("ffn end");
             if decode && b > 0 && front.is_none() { self.foresee(b - 1, n, seq_of(self.step, b - 1)); self.stamp("look ahead"); }
         }
-        if let Some(t) = &front { self.front(BLOCKS, END, t, (0, 0)); self.front_go(n); }
+        if let Some(t) = &front { self.front(BLOCKS, END, t, &Pools::default()); self.front_go(n); }
         if decode {
             let hm = &model.head_hc;
             s.launch(k.d_ihc_head, (n as u32, 1), 256, &IhcHeadArgs { h: sc.st, f: hm.func, scale: hm.scale, base: hm.base, y: sc.cur_h, n: H as i32, t: n as i32 });
             s.launch(k.d_rms_norm, (n as u32, 1), 256, &RmsArgs { x: sc.cur_h, w: model.output_norm, y: sc.xa, n: H as i32, rows: n as i32, eps: NORM_EPS as f32 });
         }
-        self.append_positions(&posv, new_pos);
     }
     /// Of MoE layer `mi`: the usual difference and the guessed values.
     fn foreseen(&self, mi: usize) -> (Ptr, Ptr) {
@@ -1715,15 +1690,15 @@ impl Engine {
         else { s.launch(k.p_f32_rows_wmma, (n.div_ceil(128) as u32, EXPERTS.div_ceil(128) as u32), 128, &PF32Args { w: q.router, x: sc.cur_h, y: now, k: H as i32, rows: EXPERTS as i32, t: n as i32 }); }
         s.launch(k.d_look, (n as u32, 1), 32, &LookArgs { logits: sc.route_logits, was: if mi > 0 { was } else { 0 }, bias, now, next, fixed: q.bias, mail: self.mails as Ptr + (mi * VT * MAIL) as Ptr, seq, rate: 0.03 });
     }
-    fn graph(&mut self, _ids: Ptr, pos: usize, n: usize, _rows: Option<&Rows>) {
+    fn graph(&mut self, _ids: Ptr, pos: usize, n: usize, rows: Option<&Rows>) {
         let toks = self.near.now.borrow().clone();
         assert!(toks.len() >= n, "Hy4 decode pass has no host token ids");
-        self.eval_batch(&toks[..n], pos, true);
+        self.eval_batch(&toks[..n], pos, true, rows);
     }
     fn chunk(&mut self, ids: &[u32]) {
         let pos = self.tokens.len();
         let host0 = Instant::now();
-        self.eval_batch(ids, pos, false);
+        self.eval_batch(ids, pos, false, None);
         // With PYROCLAST_STAMPS: the GPU's time per step of the chunk, read once the queue is empty (the stamps of `experts` included).
         if stamps().is_some() {
             self.main.sync();
@@ -1772,6 +1747,10 @@ mod graph_tests {
         assert_eq!(picture_position(100, 2, 2, 2), [100, 100, 102]);
         assert_eq!(picture_position(100, 2, 2, 3), [100, 101, 100]);
         assert_eq!(picture_advance(2, 2), 3);
+        let picture = |n: usize| Arc::new(Picture::new(crate::picture::Kind::Hy, n as u64, &crate::picture::Rgb { w: 64, h: 64, px: vec![n as u8; 64 * 64 * 3] }).unwrap());
+        let two = [(5, picture(1)), (20, picture(2))]; // 2 x 2 cells and a line's end each: six tokens on three places
+        assert_eq!(two[0].1.tokens(), 6);
+        assert_eq!([0, 4, 5, 8, 10, 11, 19, 20, 26].map(|at| place_in(&two, at)), [[0; 3], [4; 3], [5; 3], [5, 6, 5], [5, 6, 7], [8; 3], [16; 3], [17; 3], [20; 3]]);
     }
     #[test] fn a_context_fits_the_budget() {
         let reserve = 4 << 30;

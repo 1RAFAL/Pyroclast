@@ -255,7 +255,7 @@ impl Engine {
     /// Where a pass leaves what a guesser wants to see of the model.
     fn for_draft(&self) -> Ptr { self.sc.tap }
     /// One pass serves one chat: several take turns.
-    fn shares(&self) -> bool { false }
+    fn shares(&self) -> usize { 0 }
     /// Gives the last half layer's result to the streams, and leaves the next one's input in sc.xa. `how`: see WideArgs.
     fn half(&self, how: i32, n: usize, h: &Half) {
         let (s, sc, tn) = (self.main, &self.sc, n as u32);

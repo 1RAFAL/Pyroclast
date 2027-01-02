@@ -299,7 +299,6 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
         let kv = a.str("kv").map_or(Ok(run::Kv::F16), run::Kv::parse)?;
         if kv != run::Kv::F16 { return Err(format!("--kv {}: Hy4 keeps its latent KV and indexer caches in f16 only", kv.name())); }
         if a.num("kv-spill", 0.0f64)? != 0.0 { return Err("--kv-spill is not supported for Hy4 models".into()); }
-        if a.num("slots", 1usize)? > 1 { return Err("--slots more than 1 is not supported for Hy4 models yet".into()); }
         let off = a.str("draft") == Some("off");
         let mut nextn = !off && a.str("draft") == Some("on");
         let mut file = if off { None } else { a.str("draft").filter(|x| *x != "on").map(PathBuf::from) };

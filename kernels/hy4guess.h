@@ -41,17 +41,17 @@ template <int T> DEV void guess_heads(const FrontArgs& a, u32* room, int g, int 
     auto& h = *(HeadLds<CREW, GUESS_CELLS>*)room;
     static_assert(sizeof(h) / 4 + GUESS_CELLS <= 14400);
     u32* cells = room + sizeof(h) / 4;
-    const u32* chosen = (const u32*)a.idx;
+    const u32* chosen = a.chosen;
     for (int i = l; i < GUESS_CELLS; i += CREW) {
         const u32 c = i < TOP_K_CELLS ? chosen[i] : 0;
-        cells[i] = i >= TOP_K_CELLS ? (u32)(a.pos + i - TOP_K_CELLS) : c >= (u32)a.pos ? NO_CELL : c;
+        cells[i] = i >= TOP_K_CELLS ? (u32)(a.at[0] + i - TOP_K_CELLS) : c >= (u32)a.at[0] ? NO_CELL : c;
     }
     barrier();
 #pragma unroll 1
     for (int at = g; at - g < (all + groups - 1) / groups * groups; at += groups) {
         const bool in = at < all;
         const int i = in ? at : 0, head = i % HEADS_SPARSE, t = i / HEADS_SPARSE;
-        mla_head<CREW>(h, f.qcur + (i64)i * KEY_LEN, a.kv, in ? TOP_K_CELLS + t + 1 : 0, f.sinks[head], f.vw + (i64)head * VAL_MLA * KVR, f.vs + (i64)head * (VAL_MLA * KVR / 16), 0, in ? f.lat + (i64)i * VAL_MLA : nullptr, nullptr, [&](int c) { return cells[c]; });
+        mla_head<CREW>(h, f.qcur + (i64)i * KEY_LEN, a.chat[0] + a.kv, in ? TOP_K_CELLS + t + 1 : 0, f.sinks[head], f.vw + (i64)head * VAL_MLA * KVR, f.vs + (i64)head * (VAL_MLA * KVR / 16), 0, in ? f.lat + (i64)i * VAL_MLA : nullptr, nullptr, [&](int c) { return cells[c]; });
     }
 }
 // One layer. False: it gave up. As in front_layer, those who are not needed for the heads read the gate meanwhile.

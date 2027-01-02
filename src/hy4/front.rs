@@ -36,22 +36,23 @@ struct FrontLayer {
     kw: Ptr, ks: Ptr, vw: Ptr, vs: Ptr, turns: Ptr,
     st: Ptr, xn: Ptr, xl: Ptr, mix1: Ptr, mix2: Ptr, lat_out: Ptr, routed: Ptr, expert_out: Ptr, qr_raw: Ptr, qr: Ptr, qraw: Ptr, qcur: Ptr, kvraw: Ptr, lat: Ptr, gate: Ptr, attn_out: Ptr,
     ik_raw: Ptr, ik: Ptr, iq: Ptr, iw: Ptr, scores: Ptr, logits: Ptr, latf: Ptr, now: Ptr,
-    route: Ptr, cells: Ptr, pools: Ptr, mask: Ptr, pool_pos: Ptr, table: Ptr, was: Ptr, next: Ptr, bias: Ptr,
+    route: Ptr, cells: Ptr, pools: Ptr, mask: Ptr, table: Ptr, was: Ptr, next: Ptr, bias: Ptr,
     now_parts: Ptr, logits_parts: Ptr, lat_parts: Ptr,
     mid: Ptr, sums: Ptr, tiles: Ptr,
     heads: i32, sparse: i32, kind: i32,
 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct FrontArgs {
-    f: Ptr, meet: Ptr, clock: Ptr, kv: Ptr, idx: Ptr, pool: Ptr, cpu: Ptr, flag: Ptr, mail: Ptr, hint: Ptr,
+    f: Ptr, meet: Ptr, clock: Ptr, chat: [Ptr; MOST_TOKENS], cpu: Ptr, flag: Ptr, mail: Ptr, hint: Ptr, chosen: Ptr,
     turn: u32, todo: u32, seq: u32, before: u32,
-    pos: i32, start: [i32; MOST_TOKENS], p: [[i32; 3]; MOST_TOKENS], mrope: i32, new_pool: i32, new_pools: i32, stride: i32,
-    tail: [[u32; 4]; MOST_TOKENS], cpu_us: f32, gpu_us: f32, begin_us: f32,
+    kv: u32, idx: u32, pool: u32, mrope: i32, new_pools: i32, stride: i32,
+    at: [i32; MOST_TOKENS], p: [[i32; 3]; MOST_TOKENS],
+    new_pool: [i32; MOST_TOKENS], new_row: [i32; MOST_TOKENS], new_p: [[i32; 3]; MOST_TOKENS], cpu_us: f32, gpu_us: f32, begin_us: f32, pad: i32,
     arena: Ptr, ram: Ptr, lost: Ptr,
 }
 /// The layers of a launch.
 #[repr(C)] #[derive(Clone, Copy)] struct FrontList { n: u32, pad: u32, a: [FrontArgs; FRONT_MOST] }
-const _: () = assert!(std::mem::size_of::<RowJob>() == 88 && std::mem::size_of::<FrontLayer>() == 2000 && std::mem::size_of::<FrontArgs>() == 280 && VT >= 7); // as in hy4crew.h
+const _: () = assert!(std::mem::size_of::<RowJob>() == 88 && std::mem::size_of::<FrontLayer>() == 1992 && std::mem::size_of::<FrontArgs>() == 320 && VT >= 7); // as in hy4crew.h
 /// What a launch does: the end of the layer before; this layer's attention and the input of its second half; its routing and shared expert;
 /// the experts that are on the card, in the formats of any.h.
 /// Tokens in a block of the guesser when it goes this way, see hy4guess.h.
@@ -60,8 +61,12 @@ const END: u32 = 1;
 const ATTENTION: u32 = 2;
 const ROUTING: u32 = 4;
 const EXPERTS_TOO: u32 = 8;
+/// A token of a pass: its chat and where that one's first block begins, its number there, and its place for the turns.
+#[derive(Clone, Copy, Default)] struct Spot { chat: usize, base: Ptr, at: usize, place: [i32; 3] }
 /// What the launches of one pass have in common.
-#[derive(Clone, Copy, Default)] struct Front { n: usize, pos: usize, start: [i32; MOST_TOKENS], place: [[i32; 3]; MOST_TOKENS], tail: [[u32; 4]; MOST_TOKENS], mrope: i32 }
+#[derive(Clone, Copy, Default)] struct Front { n: usize, spots: [Spot; MOST_TOKENS], mrope: i32 }
+/// Pools of the indexer that have become complete, each with a token of its chat.
+#[derive(Clone, Copy, Default)] struct Pools { n: usize, pool: [i32; MOST_TOKENS], row: [i32; MOST_TOKENS], place: [[i32; 3]; MOST_TOKENS] }
 /// How many workgroups to launch (None: not tried yet, 0: the model's matrices are not for this), the buffers that the layers' table is for, and the
 /// layers that wait for their launch.
 #[derive(Default)] struct Crew { groups: Cell<Option<u32>>, turn: Cell<u32>, made: RefCell<Option<Scratch>>, list: RefCell<Vec<FrontArgs>> }
@@ -94,7 +99,7 @@ impl Engine {
             self.main.zero(self.sc.meet, CREW_RING * CREW_WORDS * 4);
             let most = (0..3).map(|_| {
                 let at = self.sc.meet + ((crew.turn.get() as usize * CREW_WORDS + 5) * 4) as Ptr;
-                self.front(0, 0, &Front { n: 1, ..Front::default() }, (0, 0));
+                self.front(0, 0, &Front { n: 1, ..Front::default() }, &Pools::default());
                 self.front_go(1);
                 let mut n = 0u32;
                 self.main.copy_d2h(&mut n as *mut u32 as _, at, 4);
@@ -125,7 +130,7 @@ impl Engine {
             ik_raw: sc.idx_ik_raw, ik: sc.idx_ik, iq: sc.idx_q, iw: sc.idx_w, scores: sc.scores, logits: sc.route_logits, latf: sc.latf,
             // these buffers have room for the tokens of a longer pass: behind the first ones' places lie the parts
             logits_parts: sc.route_logits + (MOST_TOKENS * EXPERTS * 4) as Ptr, now_parts: sc.cur, lat_parts: sc.latf + (MOST_TOKENS * LATENT * 4) as Ptr,
-            route: sc.route, mid: sc.expert_mid, sums: sc.expert_sums, tiles: sc.expert_sums + EXPERT_SUMS as Ptr, pools: sc.pool_cells, mask: sc.pool_mask, pool_pos: sc.pool_pos, ..FrontLayer::default()
+            route: sc.route, mid: sc.expert_mid, sums: sc.expert_sums, tiles: sc.expert_sums + EXPERT_SUMS as Ptr, pools: sc.pool_cells, mask: sc.pool_mask, ..FrontLayer::default()
         };
         if let Some(q) = b.checked_sub(1).and_then(moe) {
             f.up = RowJob { add: sc.shared_out, ..job(&q.routed_up, sc.lat_out, sc.routed_full, LATENT, H) };
@@ -200,9 +205,9 @@ impl Engine {
         all.push(FrontLayer { attn: norm(d.norm), xn: sc.dl_out, ..buffers });
         all
     }
-    /// The guesser's layers for a block of GUESS tokens from `pos` on, whose inputs are in `dl_h`: their normed state comes to `dl_out`. `cells`: what
+    /// The guesser's layers for a block of GUESS tokens from `pos` on, which is at `place` for the turns, and whose inputs are in `dl_h`: their normed state comes to `dl_out`. `cells`: what
     /// the model's own layers have chosen for the token before, `cache`: where those layers' part of the chat begins.
-    fn guess_go(&self, pos: usize, cells: &[Ptr], cache: &[Ptr]) {
+    fn guess_go(&self, pos: usize, place: i32, cells: &[Ptr], cache: &[Ptr]) {
         let (sc, crew) = (&self.sc, &self.near.crew);
         let mut all = FrontList { n: cells.len() as u32 + 1, pad: 0, a: [FrontArgs::default(); FRONT_MOST] };
         for (i, a) in all.a.iter_mut().enumerate().take(cells.len() + 1) {
@@ -211,14 +216,14 @@ impl Engine {
             let here = i < cells.len();
             *a = FrontArgs {
                 f: sc.front + ((BLOCKS + 1 + i) * std::mem::size_of::<FrontLayer>()) as Ptr, meet: sc.meet, turn, todo: if i > 0 { END } else { 0 } | if here { ATTENTION } else { 0 },
-                kv: if here { cache[i] } else { 0 }, idx: if here { cells[i] } else { 0 }, pos: pos as i32, p: std::array::from_fn(|t| [(pos + t) as i32; 3]), mrope: 1, ..FrontArgs::default()
+                chat: if here { [cache[i]; MOST_TOKENS] } else { [0; MOST_TOKENS] }, chosen: if here { cells[i] } else { 0 }, at: std::array::from_fn(|t| (pos + t) as i32), p: std::array::from_fn(|t| [place + t as i32; 3]), mrope: 1, ..FrontArgs::default()
             };
         }
         self.main.launch(self.k.d_guess_3, (crew.groups.get().unwrap_or(1), 1), 1024, &all);
     }
-    /// Layer `b` joins the next launch: call `front_go` before anything else is queued. `pools`: the first of the indexer's pools that have become
-    /// complete, and how many they are.
-    fn front(&self, b: usize, todo: u32, t: &Front, pools: (usize, usize)) {
+    /// Layer `b` joins the next launch: call `front_go` before anything else is queued. `pools`: those of the indexer that have
+    /// become complete.
+    fn front(&self, b: usize, todo: u32, t: &Front, pools: &Pools) {
         let (sc, crew) = (&self.sc, &self.near.crew);
         let turn = crew.turn.get();
         crew.turn.set((turn + 1) % CREW_RING as u32);
@@ -227,8 +232,8 @@ impl Engine {
         let mail = |mi: usize| self.mails as Ptr + (mi * VT * MAIL) as Ptr;
         let mut a = FrontArgs {
             f: sc.front + (b * std::mem::size_of::<FrontLayer>()) as Ptr, meet: sc.meet, turn, todo,
-            kv: self.kv_base(b.min(BLOCKS - 1)), idx: self.idx_base(i), pool: self.pool_base(i),
-            pos: t.pos as i32, start: t.start, p: t.place, mrope: t.mrope, new_pool: pools.0 as i32, new_pools: pools.1 as i32, stride: (sc.ctx.div_ceil(KPOOL).max(1) + 1) as i32, tail: t.tail,
+            chat: t.spots.map(|s| s.base), kv: kv_at(b.min(BLOCKS - 1)) as u32, idx: idx_at(i) as u32, pool: pool_at(i) as u32, at: t.spots.map(|s| s.at as i32), p: t.spots.map(|s| s.place), mrope: t.mrope,
+            new_pools: pools.n as i32, new_pool: pools.pool, new_row: pools.row, new_p: pools.place, stride: (sc.ctx.div_ceil(KPOOL).max(1) + 1) as i32,
             cpu_us: share.cpu, gpu_us: share.gpu, begin_us: share.begin, arena: self.arena, ram: share.ram, lost: self.lost_flag(), ..FrontArgs::default()
         };
         if b >= 2 {

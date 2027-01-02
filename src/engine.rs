@@ -224,13 +224,15 @@ const IDLE: u64 = 60;
 struct Writing { input: u32, left: usize, sp: Sampling, repeats: Option<Repeats>, trust: Option<Box<Trust>>, begun: bool, over: bool, told: crate::run::Told }
 type Trust = ([[f32; 10]; VT - 1], (f32, f32), usize);
 impl Writing { fn new(first: u32, max: usize, sp: &Sampling) -> Writing { Writing { input: first, left: max, sp: *sp, repeats: None, trust: None, begun: false, over: false, told: Default::default() } } }
-/// A pass for several chats: chat i has the rows first[i] to first[i + 1] - 1. `from`: its state before them; `to`: where the state after
+/// A pass for several chats: chat who[i] has the rows first[i] to first[i + 1] - 1. `from`: its state before them; `to`: where the state after
 /// each row goes; `kv`, `pos`, `past`: each row's cache, position and list of tokens.
 #[allow(dead_code)]
-struct Rows { n: usize, first: Vec<usize>, from: Vec<Ptr>, to: [Ptr; VT], kv: [Ptr; VT], pos: [usize; VT], past: [Ptr; VT], shift: [i32; VT] }
+struct Rows { n: usize, who: Vec<usize>, first: Vec<usize>, from: Vec<Ptr>, to: [Ptr; VT], kv: [Ptr; VT], pos: [usize; VT], past: [Ptr; VT], shift: [i32; VT] }
 #[allow(dead_code)]
 impl Rows {
     fn chats(&self) -> usize { self.first.len() - 1 }
+    /// Every row, and the chat that it is of.
+    fn spots(&self) -> impl Iterator<Item = (usize, usize)> + '_ { (0..self.chats()).flat_map(move |i| (self.first[i]..self.first[i + 1]).map(move |r| (self.who[i], r))) }
     /// The position after the last row of the longest chat.
     fn end(&self) -> usize { self.pos[..self.n].iter().max().unwrap() + 1 }
 }
@@ -2072,8 +2074,8 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
         if let [one] = pens { return self.alone(one, usize::MAX); }
         for p in pens.iter_mut() { if self.chats[p.slot].answer.as_ref().is_some_and(|w| !w.begun) { self.alone(p, 1); } }
         if pens.iter().any(|p| p.over) { return; }
-        if !self.shares() { for p in pens { self.alone(p, TURN); } return; }
-        let most = self.widest().min(CROWD);
+        let most = self.shares().min(CROWD); // 0: a pass is for one chat only
+        if most == 0 { for p in pens { self.alone(p, TURN); } return; }
         if pens.len() <= most { return self.together(pens, usize::MAX); }
         // a full pass is the best use of the time: those who wrote longest ago go next
         pens.sort_by_key(|p| self.chats[p.slot].wrote);
@@ -2130,8 +2132,8 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
             // the rows: each chat's token and its guesses
             let (began, way) = (Instant::now(), self.pays[n_chats].next());
             let mut news = 0;
-            let spare = self.widest() - n_chats;
-            let mut rows = Rows { n: 0, first: vec![0], from: vec![], to: std::array::from_fn(|r| free.get(r).map_or(0, |&f| self.state[f])), kv: [0; VT], pos: [0; VT], past: [0; VT], shift: [0; VT] };
+            let spare = self.shares() - n_chats;
+            let mut rows = Rows { n: 0, who: who.clone(), first: vec![0], from: vec![], to: std::array::from_fn(|r| free.get(r).map_or(0, |&f| self.state[f])), kv: [0; VT], pos: [0; VT], past: [0; VT], shift: [0; VT] };
             let (mut said, mut refused) = (vec![], vec![]);
             self.now(&[]);
             for j in 0..n_chats {

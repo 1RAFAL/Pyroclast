@@ -2268,7 +2268,7 @@ DEV u32 score_key(f32 f) {
 // Scores <= -inf are masked: they become sentinel cells 0xffffffff, and unused pool slots are sentinels too.
 struct TopkArgs { const f32* scores; const u32* pools; const u32* tail; u32* out; i32 n, pos0, T, stride; };
 struct PickLds { u32 hb[2048], sel[2], c[32][2], selp[512]; };
-template <int TEAM> DEV void pick_pools(PickLds& s_, const f32* scores, const u32* pools, const u32* tail, int n, u32* out) {
+template <int TEAM, class Tail> DEV void pick_pools(PickLds& s_, const f32* scores, const u32* pools, Tail tail, int n, u32* out) {
     u32 (&hb)[2048] = s_.hb; u32 (&sel)[2] = s_.sel; u32 (&c)[32][2] = s_.c; u32 (&selp)[512] = s_.selp;
     const int l = tid();
     constexpr int N = 511;
@@ -2355,7 +2355,7 @@ template <int TEAM> DEV void pick_pools(PickLds& s_, const f32* scores, const u3
         u32 uniq[4];
         int cnt = 0;
         for (int j = 0; j < 4; ++j) {
-            const u32 v = tail[j];
+            const u32 v = tail(j);
             bool dup = false;
             for (int q = 0; q < cnt; ++q) if (uniq[q] == v) dup = true;
             if (!dup) uniq[cnt++] = v;
@@ -2366,7 +2366,7 @@ template <int TEAM> DEV void pick_pools(PickLds& s_, const f32* scores, const u3
 KERNEL WG(256) void d_indexer_topk(TopkArgs a) {
     LDS PickLds s;
     const int t = gidy(), vis = (a.pos0 + t) / KPOOL;
-    if (t < a.T) pick_pools<256>(s, a.scores + (i64)t * a.stride, a.pools, a.tail + (i64)t * 4, a.n < vis ? a.n : vis, a.out + (i64)t * TOP_K_CELLS);
+    if (t < a.T) pick_pools<256>(s, a.scores + (i64)t * a.stride, a.pools, [&](int i) { return a.tail[(i64)t * 4 + i]; }, a.n < vis ? a.n : vis, a.out + (i64)t * TOP_K_CELLS);
 }
 
 // ================================================================ token embedding and small engine helpers
