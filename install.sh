@@ -41,6 +41,7 @@ main() {
     echo "$("$home/pyroclast" --version) is installed in $home"
 
     if [ ! -w /dev/kfd ]; then echo "You may not use the graphics card yet: /dev/kfd. Usually this helps, after logging in again: sudo usermod -aG render,video \$USER"; fi
+    python3 -c "import PIL" 2>/dev/null || echo "To show pictures to a model, Python needs Pillow: python3-pil on Ubuntu and Debian, python3-pillow on Fedora, python-pillow on Arch."
     case ":$PATH:" in *":$bin:"*) start=pyroclast ;; *) start=$bin/pyroclast; echo "$bin is not in your PATH, so write the whole name:" ;; esac
     echo "Start it with: $start"
     if [ "${PYROCLAST_START:-1}" != 0 ] && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && [ -t 1 ]; then exec "$home/pyroclast" ui </dev/null; fi

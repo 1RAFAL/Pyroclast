@@ -44,6 +44,7 @@ jobs:
   program:
     needs: kernels
     strategy:
+      fail-fast: false
       matrix:
         include:
           - { os: windows-2022, file: pyroclast.exe, as: pyroclast-windows-x64.zip }
@@ -62,6 +63,9 @@ jobs:
           pattern: code-*
           path: code
           merge-multiple: true
+      - name: Pillow, which opens pictures on Linux, for the tests
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-pil
       - name: Build and test
         run: |
           cargo build --release
